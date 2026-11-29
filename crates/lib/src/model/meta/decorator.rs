@@ -57,6 +57,20 @@ impl Table {
     }
 
     fn derive(&mut self, owner: &str, arg: &Expression, dec: &Decorator) -> Result<(), Finding> {
+        if let Expression::Member { base, field, .. } = arg
+            && let Expression::Word { text, .. } = base.as_ref()
+        {
+            let upper = field
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase());
+            if self.imports.contains(text) && upper {
+                self.satisfied
+                    .insert((owner.to_owned(), format!("{text}.{field}")));
+                return Ok(());
+            }
+            return Err(fault(Code::Placement, dec));
+        }
         let Expression::Word { text, .. } = arg else {
             return Err(fault(Code::Placement, dec));
         };
@@ -89,8 +103,7 @@ impl Table {
                 inputs: req.inputs.iter().map(|p| p.annotation.clone()).collect(),
                 output: req.output.clone(),
             };
-            self.methods
-                .insert((owner.to_owned(), req.name.clone()), sig);
+            self.attach(owner.to_owned(), req.name.clone(), sig);
         }
     }
 

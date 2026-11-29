@@ -1,3 +1,4 @@
+mod conform;
 mod export;
 mod layout;
 mod loader;
@@ -22,8 +23,9 @@ pub struct Contract {
 
 pub fn extract(root: &Path, manifest: &Manifest) -> Result<Contract, Fault> {
     let graph = loader::load(root, manifest)?;
-    let exports = export::collect(&graph);
-    let layouts = layout::collect(&graph);
+    let mut exports = export::collect(&graph);
+    let mut layouts = layout::collect(&graph);
+    conform::collect(&graph, &mut exports, &mut layouts);
     let api = hash("simplex.api/v1", &exports);
     let abi = hash("simplex.abi/v1", &layouts);
     Ok(Contract {

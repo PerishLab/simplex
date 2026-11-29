@@ -26,6 +26,7 @@ pub fn check(program: &Program) -> Result<(), Finding> {
     table.verify(program)
 }
 
+#[derive(Clone)]
 pub(crate) struct Signature {
     pub(crate) asynchronous: bool,
     pub(crate) generics: Vec<Generic>,
@@ -37,6 +38,7 @@ pub(crate) struct Claim {
     pub(crate) subject: String,
     pub(crate) contract: String,
     pub(crate) methods: Vec<String>,
+    pub(crate) signatures: BTreeMap<String, Signature>,
     pub(crate) line: usize,
     pub(crate) column: usize,
 }
@@ -51,11 +53,13 @@ pub(crate) struct Table {
     pub(crate) bodies: BTreeMap<String, (Vec<Parameter>, Body)>,
     pub(crate) externals: BTreeSet<String>,
     pub(crate) methods: BTreeMap<(String, String), Signature>,
+    pub(crate) ambiguous: BTreeSet<(String, String)>,
     pub(crate) claims: Vec<Claim>,
     pub(crate) satisfied: BTreeSet<(String, String)>,
     pub(crate) copies: BTreeSet<String>,
     pub(crate) callers: BTreeSet<String>,
     pub(crate) assets: BTreeSet<String>,
+    pub(crate) imports: BTreeSet<String>,
 }
 
 impl Table {
@@ -69,6 +73,9 @@ impl Table {
 
     fn register(&mut self, item: &Item) {
         match &item.statement {
+            Statement::Import(entry) => {
+                self.imports.insert(entry.name.clone());
+            }
             Statement::Struct(entry) => {
                 self.structs.insert(entry.name.clone(), entry.clone());
             }
@@ -108,16 +115,24 @@ impl Table {
         }
     }
 
+    pub(crate) fn attach(&mut self, owner: String, name: String, sig: Signature) {
+        let key = (owner, name);
+        if self.methods.insert(key.clone(), sig).is_some() {
+            self.ambiguous.insert(key);
+        }
+    }
+
     fn bind(&mut self, entry: &Conformance, pos: (usize, usize)) {
         let Spec::Named { module, name, .. } = &entry.contract else {
             return;
         };
         let mut names = Vec::new();
+        let mut signatures = BTreeMap::new();
         for method in &entry.methods {
             names.push(method.name.clone());
             if let Some(sig) = callable(&method.value) {
-                self.methods
-                    .insert((entry.subject.clone(), method.name.clone()), sig);
+                signatures.insert(method.name.clone(), sig.clone());
+                self.attach(entry.subject.clone(), method.name.clone(), sig);
             }
         }
         if module.is_some() {
@@ -130,6 +145,7 @@ impl Table {
             subject: entry.subject.clone(),
             contract: name.clone(),
             methods: names,
+            signatures,
             line: pos.0,
             column: pos.1,
         });
@@ -172,8 +188,7 @@ impl Table {
             });
         }
         for req in &contract.methods {
-            let key = (claim.subject.clone(), req.name.clone());
-            let Some(found) = self.methods.get(&key) else {
+            let Some(found) = claim.signatures.get(&req.name) else {
                 return Err(Finding {
                     code: Code::Conformance,
                     line: claim.line,
@@ -219,6 +234,28 @@ impl Table {
             .iter()
             .find(|slot| slot.name == field)
             .map(|slot| slot.spec.clone())
+    }
+
+    pub(crate) fn ambiguous(&self, owner: &str, name: &str) -> bool {
+        let resolved = self.resolve(owner);
+        if self
+            .ambiguous
+            .contains(&(resolved.clone(), name.to_owned()))
+        {
+            return true;
+        }
+        let count = self
+            .satisfied
+            .iter()
+            .filter(|(subject, contract)| {
+                self.resolve(subject) == resolved
+                    && self
+                        .interfaces
+                        .get(&self.resolve(contract))
+                        .is_some_and(|iface| iface.methods.iter().any(|m| m.name == name))
+            })
+            .count();
+        count >= 2
     }
 
     pub(crate) fn method(&self, owner: &str, name: &str) -> Option<&Signature> {

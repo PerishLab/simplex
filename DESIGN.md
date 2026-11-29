@@ -35,10 +35,14 @@ accumulate.
 - **`singleword` and 1:1 file-is-module**: Every locally declared identifier is
   a single vocabulary atom (no underscore-joined or camelCase/PascalCase
   multi-word compounds). Module paths map 1:1 to filesystem paths via
-  `leaf := import path.leaf`, with strictly binary file-private vs `pub`
-  visibility, zero barrel files (`mod.sx`, `index.sx`, `lib.sx`), zero `pub
-  import` re-exports, zero cyclic imports and string-quarantined C FFI bindings
-  (`name := extern "c" "symbol" fn(...)`).
+  prologue-only `import path.leaf` and `dylib path.leaf` directives at the top
+  of each file (canonically sorted as the `import` group followed by the `dylib`
+  group by dotted path, with a single blank line before declarations, zero `as`
+  aliasing, zero duplicate leaf or top-level name collisions, zero mid-file or
+  block-local imports), with strictly binary file-private vs `pub` visibility,
+  zero barrel files (`mod.sx`, `index.sx`, `lib.sx`), zero `pub import` or `pub
+  dylib <path>` re-exports, zero cyclic imports and string-quarantined C FFI
+  bindings (`name := extern "c" "symbol" fn(...)`).
 - **`no comment`**: The `.sx` grammar has no line or block comments. Intent that
   cannot be expressed through names, types, exhaustive structure and contracts
   belongs in governed design or Issue records, never inline excuses.
@@ -63,11 +67,23 @@ accumulate.
   inference eliminates repetitive type noise, while explicit type annotations
   and explicit conversions remain supported and mandatory at conversion edges
   (zero implicit coercion).
-- **No inheritance; orthogonal `interface`, aliases and generics**: Data
-  declarations (`struct`, `enum`) carry data only and forbid scattered inherent
-  methods (`Type.method`). Methods exist strictly through `interface` contracts
-  bound in closed `Type : Interface { ... }` blocks, paired with type aliases
-  and generics, with zero inheritance hierarchies.
+- **No inheritance; orthogonal `interface`, aliases, generics and stack SAM
+  closures**: Data declarations (`struct`, `enum`) carry data only and forbid
+  scattered inherent methods (`Type.method`). Methods exist strictly through
+  `interface` contracts bound in closed `Type : Interface { ... }` blocks
+  (including cross-`dylib` conformances `Type : mod.Interface { ... }`), paired
+  with type aliases and generics, with zero inheritance hierarchies. When a
+  receiver conforms to two or more interfaces declaring the same method name,
+  the call is hard-refused (`model.conformance`) rather than picking first-match.
+  Single-method `&Interface` and `&var Interface` targets (including concrete
+  generic `Interface<Args>`) admit stack-borrowed SAM closures (`(x) { ... }`,
+  `(x) bucket ...`, `(x) switch ...`, `(x) loop ...`, `async (x) { ... }`) with
+  contextual parameter/return inference and 4A stack capture borrow rules:
+  read-only `&Interface` closures forbid mutating captured outer `var`s
+  (`borrow.mutable`), `&var Interface` closures hold exclusive mutable borrows
+  of mutated captures (`borrow.conflict` / `async.borrow`), and stack SAM
+  closures cannot be stored in structs/enums (`borrow.storage`) or escape their
+  lexical frame (`borrow.escape`).
 - **Errors as values**: Failure is represented as ordinary typed values
   decomposed through `switch`, with no exception unwinding.
 - **Ownership and low-noise `borrow` model**: Memory and resource safety follow
@@ -107,11 +123,11 @@ accumulate.
   paired with isolated black-box process trials (`Seatrial`) and function-level
   causal observation (`Locus`).
 - **`no llvm` and first-class `dylib` ABI boundary**: Native machine-code
-  generation without LLVM pairs with `pub dylib` / `leaf := dylib path.leaf`
+  generation without LLVM pairs with `pub dylib` / prologue `dylib path.leaf`
   dynamic library boundaries (zero-`dyn` `&Interface` fat-pointer dispatch,
-  library-internal monomorphization and transparent layouts), targeting
-  millisecond incremental builds so black-box integration trials run at inner-loop
-  speed.
+  cross-`dylib` conformances, library-internal monomorphization and transparent
+  layouts), targeting millisecond incremental builds so black-box integration
+  trials run at inner-loop speed.
 
 ## Target-neutral substrate and tri-OS binary ABI contract
 

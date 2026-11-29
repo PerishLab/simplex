@@ -1,8 +1,58 @@
 use super::{Stream, capitalized};
-use crate::code::{Code, Finding, Kind};
+use crate::code::{Code, Finding, Kind, Token};
 use crate::tree::{External, Generic, Import, Statement};
 
 impl<'a> Stream<'a> {
+    pub(crate) fn exposed(&mut self, braced: bool) -> Result<Statement, Finding> {
+        let kw = self.bump().unwrap();
+        if braced || self.peek().is_some_and(|tok| tok.symbol("(")) {
+            return Err(kw.fault(Code::Visibility));
+        }
+        if self.peek().is_some_and(|tok| tok.word("import")) {
+            return Err(kw.fault(Code::Reexport));
+        }
+        let dynamic = if self.peek().is_some_and(|tok| tok.word("dylib")) {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        let Some(next) = self.peek() else {
+            return Err(kw.fault(Code::Visibility));
+        };
+        if next.kind == Kind::Word
+            && capitalized(&next.text)
+            && let Some(model) = self.nominal((true, dynamic))?
+        {
+            return Ok(model);
+        }
+        if next.kind == Kind::Word && self.declaration() {
+            return self.declared((true, dynamic));
+        }
+        if dynamic && next.kind == Kind::Word && !capitalized(&next.text) {
+            return Err(kw.fault(Code::Boundary));
+        }
+        Err(kw.fault(Code::Visibility))
+    }
+
+    pub(crate) fn prologue(
+        &mut self,
+        token: &Token,
+        braced: bool,
+        allowed: bool,
+    ) -> Result<Statement, Finding> {
+        let dynamic = token.word("dylib");
+        if braced || !allowed {
+            let code = if dynamic {
+                Code::Boundary
+            } else {
+                Code::Import
+            };
+            return Err(token.fault(code));
+        }
+        self.directive(dynamic)
+    }
+
     pub(crate) fn declared(&mut self, exposure: (bool, bool)) -> Result<Statement, Finding> {
         if !self.ahead(1).is_some_and(|tok| tok.symbol(":=")) {
             return Ok(Statement::Bind(self.binding(exposure)?));
@@ -17,21 +67,17 @@ impl<'a> Stream<'a> {
             return Ok(Statement::Bind(self.binding(exposure)?));
         }
         let dynamic = self.ahead(2).is_some_and(|tok| tok.word("dylib"));
-        if exposure.0 {
-            let code = if dynamic {
-                Code::Boundary
-            } else {
-                Code::Reexport
-            };
-            return Err(self.fault(code));
-        }
-        self.imported(dynamic)
+        let code = if dynamic {
+            Code::Boundary
+        } else if exposure.0 {
+            Code::Reexport
+        } else {
+            Code::Import
+        };
+        Err(self.fault(code))
     }
 
-    fn imported(&mut self, dynamic: bool) -> Result<Statement, Finding> {
-        let first = self.word()?;
-        let (name, line, column) = (first.text.clone(), first.line, first.column);
-        self.expect(":=")?;
+    pub(crate) fn directive(&mut self, dynamic: bool) -> Result<Statement, Finding> {
         self.bump();
         let fault = if dynamic {
             Code::Boundary
@@ -43,13 +89,10 @@ impl<'a> Stream<'a> {
             self.bump();
             path.push(self.segment(fault)?);
         }
-        if path.last().is_none_or(|leaf| *leaf != name) {
-            return Err(Finding {
-                code: fault,
-                line,
-                column,
-            });
+        if self.peek().is_some_and(|tok| tok.kind != Kind::Newline) {
+            return Err(self.fault(fault));
         }
+        let name = path.last().cloned().unwrap_or_default();
         Ok(Statement::Import(Import {
             dynamic,
             name,
@@ -59,7 +102,7 @@ impl<'a> Stream<'a> {
 
     fn segment(&mut self, fault: Code) -> Result<String, Finding> {
         match self.peek() {
-            Some(tok) if tok.kind == Kind::Word && !capitalized(&tok.text) => {
+            Some(tok) if tok.kind == Kind::Word && lowercase(&tok.text) => {
                 Ok(self.bump().unwrap().text.clone())
             }
             _ => Err(self.fault(fault)),
@@ -130,4 +173,10 @@ impl<'a> Stream<'a> {
         self.expect(">")?;
         Ok(list)
     }
+}
+
+fn lowercase(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|ch| ch.is_ascii_lowercase())
+        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
 }

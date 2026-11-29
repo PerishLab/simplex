@@ -19,6 +19,9 @@ impl<'b, 'a> Frame<'b, 'a> {
             value,
         });
         self.declare(&b.name, kind);
+        if let Some(slot) = self.scopes.last_mut().and_then(|s| s.last_mut()) {
+            slot.mutable = b.mutable;
+        }
     }
 
     pub fn assign(
@@ -27,8 +30,9 @@ impl<'b, 'a> Frame<'b, 'a> {
         out: &mut Vec<Statement>,
     ) {
         let (target, operator, value) = triple;
-        if let syntax::Expression::Word { text, .. } = target {
-            let kind = self.lookup(text).unwrap_or(Type::Signed(8));
+        if let syntax::Expression::Word { text, .. } = target
+            && let Some(kind) = self.lookup(text)
+        {
             let (raw, actual) = self.expr(value, Some(&kind));
             let rhs = self.coerce(raw, &actual, &kind);
             if operator == "=" {

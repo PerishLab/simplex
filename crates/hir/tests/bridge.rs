@@ -185,7 +185,7 @@ fn golden() {
             total += 1;
         }
     }
-    assert_eq!(total, 37);
+    assert_eq!(total, 41);
 }
 
 #[test]

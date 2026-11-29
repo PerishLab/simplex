@@ -1,15 +1,26 @@
+pub use crate::front::choice::{field, pad};
 use crate::front::numeric::{encode, primitive};
-use crate::front::world::World;
-use crate::layout::{Catalog, Field, Footprint, Layout, Type};
-use simplex::tree::{Generic, Spec, Structure};
+use crate::front::world::{Shape, Shapes, World};
+use crate::layout::{Catalog, Footprint, Layout, Type};
+use simplex::tree::{Generic, Spec};
 use std::collections::BTreeMap;
 
 pub type Map = BTreeMap<String, Type>;
+
+#[derive(Clone, Debug)]
+pub struct Facet {
+    pub owner: String,
+    pub name: String,
+    pub arguments: Vec<Type>,
+    pub shapes: Vec<Shape>,
+    pub mutable: bool,
+}
 
 pub struct Typing<'a> {
     pub world: &'a World,
     pub catalog: Catalog,
     pub owners: BTreeMap<String, (String, String, Vec<Type>)>,
+    pub traits: BTreeMap<String, Facet>,
 }
 
 impl<'a> Typing<'a> {
@@ -18,28 +29,8 @@ impl<'a> Typing<'a> {
             world,
             catalog: Catalog::default(),
             owners: BTreeMap::new(),
+            traits: BTreeMap::new(),
         }
-    }
-
-    pub fn origin(&mut self) -> Type {
-        let key = String::from("Origin");
-        if !self.catalog.records.contains_key(&key) {
-            let slice = Type::Slice(Box::new(Type::Unsigned(1)));
-            let fields = vec![
-                field("package", 0, slice.clone()),
-                field("module", 16, slice.clone()),
-                field("file", 32, slice),
-                field("line", 48, Type::Unsigned(8)),
-                field("column", 56, Type::Unsigned(8)),
-            ];
-            let layout = Layout {
-                name: key.clone(),
-                footprint: Footprint::aggregate(64, 8),
-                fields,
-            };
-            self.catalog.records.insert(key.clone(), layout);
-        }
-        Type::Record(key)
     }
 
     pub fn owner(&self, key: &str) -> Option<&(String, String, Vec<Type>)> {
@@ -47,16 +38,15 @@ impl<'a> Typing<'a> {
     }
 
     pub fn optional(&mut self, stem: &str, spec: Option<&Spec>, subst: &Map) -> Type {
-        match spec {
-            Some(inner) => self.resolve(stem, inner, subst),
-            None => Type::Void,
-        }
+        spec.map_or(Type::Void, |inner| self.resolve(stem, inner, subst))
     }
 
     pub fn resolve(&mut self, stem: &str, spec: &Spec, subst: &Map) -> Type {
         match spec {
             Spec::Slice(inner) => Type::Slice(Box::new(self.resolve(stem, inner, subst))),
-            Spec::Borrow { target, .. } => self.borrowed(stem, target, subst),
+            Spec::Borrow { mutable, target } => {
+                self.borrowed((stem, *mutable), target, (subst, None))
+            }
             Spec::Callable {
                 asynchronous,
                 inputs,
@@ -84,36 +74,99 @@ impl<'a> Typing<'a> {
         }
     }
 
-    fn borrowed(&mut self, stem: &str, target: &Spec, subst: &Map) -> Type {
+    fn borrowed(
+        &mut self,
+        ctx: (&str, bool),
+        target: &Spec,
+        maps: (&Map, Option<Vec<Shape>>),
+    ) -> Type {
+        let (stem, mutable) = ctx;
+        let (subst, hint) = maps;
         match target {
             Spec::Slice(elem) => Type::Slice(Box::new(self.resolve(stem, elem, subst))),
             Spec::Named {
                 module,
                 name,
                 arguments,
-            } if arguments.is_empty() => {
-                if let Some(bound) = subst.get(name) {
+            } => {
+                if module.is_none()
+                    && arguments.is_empty()
+                    && let Some(bound) = subst.get(name)
+                {
                     return Type::Pointer(Box::new(bound.clone()));
                 }
+                let shapes =
+                    hint.unwrap_or_else(|| match self.world.shape(stem, target, &Shapes::new()) {
+                        Shape::Nominal(_, _, list) => list,
+                        _ => Vec::new(),
+                    });
                 let owner = module
                     .as_deref()
                     .map_or_else(|| stem.to_owned(), |m| self.world.target(stem, m));
-                let (real, resolved) = self.world.unalias(&owner, name);
-                let interfaces = &self.world.interfaces;
-                if let Spec::Named { name: found, .. } = &resolved
-                    && interfaces.contains_key(&(real.clone(), found.clone()))
+                if let Some(alias) = self
+                    .world
+                    .aliases
+                    .get(&(owner.clone(), name.clone()))
+                    .cloned()
                 {
-                    return Type::Trait(self.world.traitname(&real, found));
+                    let next = bind(&alias.generics, arguments, (stem, subst), self);
+                    return self.borrowed((&owner, mutable), &alias.target, (&next, Some(shapes)));
                 }
-                let plain = Spec::Named {
-                    module: module.clone(),
-                    name: name.clone(),
-                    arguments: Vec::new(),
-                };
-                Type::Pointer(Box::new(self.resolve(stem, &plain, subst)))
+                if self
+                    .world
+                    .interfaces
+                    .contains_key(&(owner.clone(), name.clone()))
+                {
+                    let args = arguments
+                        .iter()
+                        .map(|a| self.resolve(stem, a, subst))
+                        .collect();
+                    return self.facet((&owner, name), (args, shapes), mutable);
+                }
+                Type::Pointer(Box::new(self.resolve(stem, target, subst)))
             }
             other => Type::Pointer(Box::new(self.resolve(stem, other, subst))),
         }
+    }
+
+    pub fn facet(
+        &mut self,
+        target: (&str, &str),
+        args: (Vec<Type>, Vec<Shape>),
+        mutable: bool,
+    ) -> Type {
+        let (owner, name) = target;
+        let (arguments, shapes) = args;
+        let head = self.world.traitname(owner, name);
+        let core = match arguments.is_empty() {
+            true => head,
+            false => {
+                let parts: Vec<String> = arguments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| match shapes.get(i) {
+                        Some(s) if !matches!(s, Shape::Unknown) => s.mangle(""),
+                        _ => encode(t),
+                    })
+                    .collect();
+                format!("{head}${}", parts.join("$"))
+            }
+        };
+        let key = match mutable {
+            true => format!("var${core}"),
+            false => core,
+        };
+        self.traits.insert(
+            key.clone(),
+            Facet {
+                owner: owner.to_owned(),
+                name: name.to_owned(),
+                arguments,
+                shapes,
+                mutable,
+            },
+        );
+        Type::Trait(key)
     }
 
     fn named(
@@ -181,9 +234,8 @@ impl<'a> Typing<'a> {
         if let Some(choice) = self.choice(owner, name, args) {
             return choice;
         }
-        let interfaces = &self.world.interfaces;
-        if interfaces.contains_key(&pair) {
-            return Type::Trait(self.world.traitname(owner, name));
+        if self.world.interfaces.contains_key(&pair) {
+            return self.facet((owner, name), (args.to_vec(), Vec::new()), false);
         }
         let key = self.label(owner, name, args);
         self.catalog.records.entry(key.clone()).or_insert(Layout {
@@ -207,37 +259,6 @@ impl<'a> Typing<'a> {
             }
         }
     }
-
-    fn structure(&mut self, key: &str, owner: &str, def: &Structure, args: &[Type]) -> Layout {
-        let local = zip(&def.generics, args);
-        let (mut offset, mut align, mut fields) = (0u64, 1u64, Vec::new());
-        for slot in &def.fields {
-            let kind = self.resolve(owner, &slot.spec, &local);
-            let fp = kind.footprint(&self.catalog);
-            let step = fp.align.max(1);
-            offset = pad(offset, step);
-            fields.push(field(&slot.name, offset, kind));
-            offset += fp.size;
-            align = align.max(step);
-        }
-        let size = match offset {
-            0 => 0,
-            _ => pad(offset, align),
-        };
-        Layout {
-            name: key.to_owned(),
-            footprint: Footprint::aggregate(size, align),
-            fields,
-        }
-    }
-}
-
-pub fn field(name: &str, offset: u64, kind: Type) -> Field {
-    Field {
-        name: name.to_owned(),
-        offset,
-        kind,
-    }
 }
 
 fn bind(generics: &[Generic], args: &[Spec], caller: (&str, &Map), typing: &mut Typing<'_>) -> Map {
@@ -246,17 +267,4 @@ fn bind(generics: &[Generic], args: &[Spec], caller: (&str, &Map), typing: &mut 
         .zip(args)
         .map(|(g, a)| (g.name.clone(), typing.resolve(caller.0, a, caller.1)))
         .collect()
-}
-
-pub fn zip(generics: &[Generic], args: &[Type]) -> Map {
-    generics
-        .iter()
-        .zip(args)
-        .map(|(g, t)| (g.name.clone(), t.clone()))
-        .collect()
-}
-
-pub fn pad(offset: u64, align: u64) -> u64 {
-    let step = align.max(1);
-    (offset + step - 1) & !(step - 1)
 }

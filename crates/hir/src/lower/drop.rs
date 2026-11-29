@@ -135,6 +135,7 @@ impl<'b, 'a> Frame<'b, 'a> {
             top.push(Local {
                 name: name.to_owned(),
                 kind,
+                mutable: false,
                 dropper,
                 moved: false,
             });

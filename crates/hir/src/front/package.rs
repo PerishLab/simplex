@@ -29,19 +29,14 @@ pub fn load(
     shared: bool,
     building: &BTreeSet<Coordinate>,
 ) -> Result<(Bundle, Requested), Fault> {
-    match shared {
-        false => {
-            let entry = target.root.join("main.sx");
-            if !entry.is_file() {
-                return Err(Fault::Io(entry.display().to_string()));
-            }
-            walkfiles(graph, target, &[entry], building)
-        }
-        true => {
-            let files = Folder(&target.root).discover()?;
-            walkfiles(graph, target, &files, building)
-        }
+    if shared {
+        return walkfiles(graph, target, &Folder(&target.root).discover()?, building);
     }
+    let entry = target.root.join("main.sx");
+    if !entry.is_file() {
+        return Err(Fault::Io(entry.display().to_string()));
+    }
+    walkfiles(graph, target, &[entry], building)
 }
 
 fn walkfiles(
@@ -199,25 +194,7 @@ impl<'a> Linker<'a> {
         let canonical = canonicalize(&entry);
         let module = Folder(&target.root).module(&canonical);
         let key = format!("dylib${}${}", target.coordinate.namespace(), module);
-        if let Some(existing) = self.shared.get(&key) {
-            return Ok((key, summarize(&existing.entry.program, true)));
-        }
-        let (sub, _) = walkfiles(self.graph, target, &[canonical], self.building)?;
-        let mut units = sub.units;
-        let Some(mut main) = units.pop() else {
-            return Err(fault(Code::Import, pos));
-        };
-        main.key.clone_from(&key);
-        let exports = summarize(&main.program, true);
-        self.shared.insert(
-            key.clone(),
-            Dynamic {
-                library: target.coordinate.stem(),
-                entry: main,
-                support: units,
-            },
-        );
-        Ok((key, exports))
+        self.shared(target, &canonical, (key, target.coordinate.stem()), pos)
     }
 
     fn localshared(
@@ -226,16 +203,48 @@ impl<'a> Linker<'a> {
         path: &Path,
         pos: (usize, usize),
     ) -> Result<(String, Exports), Fault> {
-        let mut parsed = read(package, path, false, pos)?;
-        let key = format!("dylib${}", parsed.key);
-        let library = format!("{}.so", parsed.meta.module);
-        parsed.key.clone_from(&key);
-        let exports = summarize(&parsed.program, true);
-        self.shared.entry(key.clone()).or_insert(Dynamic {
-            library,
-            entry: parsed,
-            support: Vec::new(),
-        });
+        let canonical = canonicalize(path);
+        let module = Folder(&package.root).module(&canonical);
+        let key = format!("dylib${}${module}", package.coordinate.namespace());
+        let library = format!("{module}.so");
+        self.shared(package, &canonical, (key, library), pos)
+    }
+
+    fn shared(
+        &mut self,
+        target: &Linked,
+        canonical: &Path,
+        names: (String, String),
+        pos: (usize, usize),
+    ) -> Result<(String, Exports), Fault> {
+        let (key, library) = names;
+        if let Some(existing) = self.shared.get(&key) {
+            return Ok((key, summarize(&existing.entry.program, true)));
+        }
+        let (sub, _) = walkfiles(
+            self.graph,
+            target,
+            &[canonical.to_path_buf()],
+            self.building,
+        )?;
+        let mut units = sub.units;
+        let Some(mut main) = units.pop() else {
+            return Err(fault(Code::Import, pos));
+        };
+        main.key.clone_from(&key);
+        main.meta.local = false;
+        for sup in &mut units {
+            sup.meta.local = false;
+        }
+        let exports = summarize(&main.program, true);
+        self.shared.insert(
+            key.clone(),
+            Dynamic {
+                library,
+                entry: main,
+                support: units,
+            },
+        );
         Ok((key, exports))
     }
 }

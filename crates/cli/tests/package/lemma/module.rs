@@ -5,15 +5,17 @@ use crate::server::Server;
 use std::fs;
 
 const CONTROL: &str = "\
-parse := import json.parse
+import json.parse
+
 pub main := () -> i64 {
     (parse.scan(1) + 2).as<i64>()
 }
 ";
 
 const MAIN: &str = "\
-parse := import json.parse
-format := dylib json.format
+import json.parse
+dylib json.format
+
 emit := extern \"c\" \"write\" fn(handle: i32, buffer: &u8, count: usize) -> isize
 Scale := struct {
     factor: u64
@@ -97,10 +99,10 @@ fn boundary() {
     let (server, client, sandbox) = prepare();
     sandbox.write("app/main.sx", CONTROL);
     assert!(build(&sandbox, &client, "control"));
-    let replacements = ["json := import json\n", "json := dylib json\n"];
+    let replacements = ["import json\n", "dylib json\n"];
     for (index, line) in replacements.into_iter().enumerate() {
         let text = CONTROL
-            .replace("parse := import json.parse\n", line)
+            .replace("import json.parse\n", line)
             .replace("parse.scan", "json.scan");
         sandbox.write("app/main.sx", &text);
         assert!(

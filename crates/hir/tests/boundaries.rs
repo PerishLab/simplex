@@ -67,8 +67,11 @@ fn consumer() {
         i.symbol == "sx$app$codec$transcode" && i.library.as_deref() == Some("codec.so")
     }));
     assert!(unit.tables.iter().any(|t| {
-        t.symbol == "sx$vt$app$plugin$Xor$Codec"
-            && t.methods == vec![String::from("sx$impl$app$plugin$Xor$Codec$encode")]
+        t.symbol == "sx$vt$app$plugin$Xor$app$codec$Codec"
+            && t.methods
+                == vec![String::from(
+                    "sx$impl$app$plugin$Xor$app$codec$Codec$encode",
+                )]
     }));
 }
 
@@ -96,7 +99,7 @@ fn zeroprefix() {
     .expect("write libwrap");
     fs::write(
         scratch.path().join("app.sx"),
-        "libwrap := dylib libwrap\n\npub main := () -> i64 {\n    libwrap.ping(2)\n}\n",
+        "dylib libwrap\n\npub main := () -> i64 {\n    libwrap.ping(2)\n}\n",
     )
     .expect("write app");
     let unit = lower("app", &scratch.path().join("app.sx"), false).expect("lower app");

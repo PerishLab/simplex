@@ -1,21 +1,17 @@
+mod claim;
+pub mod shape;
+
+pub use claim::Claim;
+pub use shape::{Shape, Shapes};
+
 use crate::front::loader::{Bundle, Meta, Source};
 use crate::front::scan::placeholders;
 use crate::layout::Mangle;
 use simplex::tree::{
-    Alias, Binding, Conformance, Contract, Decorator, Enumeration, Expression, External, Item,
-    Spec, Statement, Structure,
+    Alias, Binding, Contract, Enumeration, External, Item, Spec, Statement, Structure,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-
-#[derive(Clone, Debug)]
-pub struct Claim {
-    pub module: String,
-    pub subject: String,
-    pub target: (String, String),
-    pub methods: BTreeMap<String, Expression>,
-    pub derived: bool,
-}
 
 #[derive(Default)]
 pub struct World {
@@ -33,6 +29,7 @@ pub struct World {
     pub copies: BTreeSet<(String, String)>,
     pub callers: BTreeSet<(String, String)>,
     pub dynamics: Vec<(String, String)>,
+    pub libraries: BTreeMap<String, String>,
     pub programs: BTreeMap<String, Vec<Item>>,
 }
 
@@ -41,17 +38,28 @@ impl World {
         let mut world = Self::default();
         for (key, shared) in &bundle.shared {
             world.dynamics.push((key.clone(), shared.library.clone()));
-            world.attach(&shared.entry);
+            world
+                .libraries
+                .insert(shared.entry.key.clone(), shared.library.clone());
+            world.attach(&shared.entry, false);
             world.ingest(&shared.entry, true, true);
             for sup in &shared.support {
-                world.attach(sup);
+                if sup.meta.ns == shared.entry.meta.ns {
+                    world
+                        .libraries
+                        .insert(sup.key.clone(), shared.library.clone());
+                }
+                world.attach(sup, false);
                 world.ingest(sup, true, false);
             }
         }
         for source in &bundle.units {
+            world
+                .claims
+                .retain(|c| !(c.linked && c.module == source.key));
             world.order.push(source.key.clone());
             world.files.insert(source.key.clone(), source.file.clone());
-            world.attach(source);
+            world.attach(source, true);
             world
                 .programs
                 .insert(source.key.clone(), source.program.items.clone());
@@ -62,13 +70,18 @@ impl World {
                 placeholders(&mut world, &stem, &items);
             }
         }
+        world.finalize();
         world
     }
 
-    fn attach(&mut self, source: &Source) {
-        self.meta
-            .entry(source.key.clone())
-            .or_insert_with(|| source.meta.clone());
+    fn attach(&mut self, source: &Source, overwrite: bool) {
+        if overwrite {
+            self.meta.insert(source.key.clone(), source.meta.clone());
+        } else {
+            self.meta
+                .entry(source.key.clone())
+                .or_insert_with(|| source.meta.clone());
+        }
         for (alias, target) in &source.imports {
             self.imports
                 .insert((source.key.clone(), alias.clone()), target.clone());
@@ -93,11 +106,11 @@ impl World {
                 });
             }
             Statement::Struct(s) => {
-                self.derives(stem, &s.name, &s.decorators);
+                self.derives(stem, &s.name, &s.decorators, linked);
                 self.structs.insert(key(&s.name), s.clone());
             }
             Statement::Enum(e) => {
-                self.derives(stem, &e.name, &e.decorators);
+                self.derives(stem, &e.name, &e.decorators, linked);
                 self.enums.insert(key(&e.name), e.clone());
             }
             Statement::Interface(c) => {
@@ -110,7 +123,7 @@ impl World {
             Statement::Extern(ext) if !linked => {
                 self.externals.insert(key(&ext.name), ext.clone());
             }
-            Statement::Conform(conf) if !linked => self.conform(stem, conf),
+            Statement::Conform(conf) => self.conform(stem, conf, linked),
             _ => {}
         }
     }
@@ -126,60 +139,6 @@ impl World {
         if !linked || b.dynamic {
             self.bindings.insert(key, b.clone());
         }
-    }
-
-    fn derives(&mut self, stem: &str, subject: &str, list: &[Decorator]) {
-        for dec in list {
-            if dec.module.is_some() || dec.name != "derive" {
-                continue;
-            }
-            for arg in &dec.arguments {
-                self.derived(stem, subject, arg);
-            }
-        }
-    }
-
-    fn derived(&mut self, stem: &str, subject: &str, arg: &Expression) {
-        let Expression::Word { text, .. } = arg else {
-            return;
-        };
-        if text == "Copy" {
-            self.copies.insert((stem.to_owned(), subject.to_owned()));
-            return;
-        }
-        self.claims.push(Claim {
-            module: stem.to_owned(),
-            subject: subject.to_owned(),
-            target: (stem.to_owned(), text.clone()),
-            methods: BTreeMap::new(),
-            derived: true,
-        });
-    }
-
-    fn conform(&mut self, stem: &str, conf: &Conformance) {
-        let Spec::Named { module, name, .. } = &conf.contract else {
-            return;
-        };
-        let owner = match module {
-            Some(alias) => self.target(stem, alias),
-            None => stem.to_owned(),
-        };
-        if module.is_none() && name == "Copy" {
-            self.copies.insert((stem.to_owned(), conf.subject.clone()));
-            return;
-        }
-        let methods = conf
-            .methods
-            .iter()
-            .map(|m| (m.name.clone(), m.value.clone()))
-            .collect();
-        self.claims.push(Claim {
-            module: stem.to_owned(),
-            subject: conf.subject.clone(),
-            target: (owner, name.clone()),
-            methods,
-            derived: false,
-        });
     }
 
     pub fn coords<'a>(&'a self, fallback: &'a str, key: &'a str) -> (&'a str, &'a str) {

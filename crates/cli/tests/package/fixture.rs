@@ -14,7 +14,8 @@ pub lift := (packet: &Packet) -> u64 {
 ";
 
 pub const PARSE: &str = "\
-packet := import wire.packet
+import wire.packet
+
 table := embed(\"assets/table.bin\")
 pub scan := (seed: u64) -> u64 {
     frame := packet.Packet { tag: table[1], base: seed + table[3].into<u64>() }
@@ -32,8 +33,9 @@ spread := (value: u64) -> u64 {
 ";
 
 pub const BRIDGE: &str = "\
-packet := import wire.packet
-parse := import json.parse
+import json.parse
+import wire.packet
+
 pub relay := (seed: u64) -> u64 {
     frame := packet.Packet { tag: 1, base: seed }
     packet.lift(&frame) + frame.base + parse.scan(seed)

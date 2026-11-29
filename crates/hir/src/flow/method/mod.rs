@@ -1,10 +1,17 @@
+mod unify;
+
+pub use unify::{unbound, unify};
+
 use crate::front::numeric::encode;
-use crate::front::types::{Map, Typing};
+use crate::front::types::Map;
+use crate::front::world::Claim;
 use crate::layout::{Mangle, Type};
 use crate::lower::coerce::load;
 use crate::lower::frame::Frame;
 use crate::tree::Expression;
+use simplex::Code;
 use simplex::tree as syntax;
+use std::collections::BTreeSet;
 
 impl<'b, 'a> Frame<'b, 'a> {
     pub fn route(
@@ -25,7 +32,7 @@ impl<'b, 'a> Frame<'b, 'a> {
         {
             return self.modulecall((&leaf, linked), field, call, pos);
         }
-        self.method(base, field, call.1)
+        self.method(base, field, call.1, pos)
     }
 
     fn modulecall(
@@ -58,6 +65,7 @@ impl<'b, 'a> Frame<'b, 'a> {
         base: &syntax::Expression,
         field: &str,
         args: &[syntax::Expression],
+        pos: (usize, usize),
     ) -> (Expression, Type) {
         let (recv, rkind) = self.place(base);
         let (peeled, ptype) = load(recv.clone(), rkind.clone());
@@ -71,7 +79,7 @@ impl<'b, 'a> Frame<'b, 'a> {
             .owner(&raw)
             .cloned()
             .unwrap_or_else(|| (self.stem.clone(), raw, Vec::new()));
-        let Some(claim) = self.locate(&owner, &sname, field) else {
+        let Some(claim) = self.locate(&owner, &sname, field, pos) else {
             let mut full = vec![recv];
             full.extend(args.iter().map(|a| self.expr(a, None).0));
             let sym = self.engine.symbol(&owner, field);
@@ -84,6 +92,21 @@ impl<'b, 'a> Frame<'b, 'a> {
                 Type::Unsigned(8),
             );
         };
+        if claim.linked {
+            let (msym, ins, ret) = self.engine.importmethod(&claim, &gargs, field);
+            let receiver = self.receiver(base, recv, peeled, (&rkind, ins.first()));
+            let expected: Vec<Type> = ins.iter().skip(1).map(|(_, t)| t.clone()).collect();
+            let mut full = vec![receiver];
+            full.extend(self.arguments(args, &expected));
+            return (
+                Expression::Call {
+                    symbol: msym,
+                    arguments: full,
+                    kind: ret.clone(),
+                },
+                ret,
+            );
+        }
         let tsym = self.engine.table(&claim, &gargs);
         let msym = Mangle::method(&tsym, field);
         let info = self
@@ -112,25 +135,49 @@ impl<'b, 'a> Frame<'b, 'a> {
     }
 
     fn locate(
-        &self,
+        &mut self,
         owner: &str,
         subject: &str,
         field: &str,
-    ) -> Option<crate::front::world::Claim> {
-        let claims = &self.engine.world.claims;
-        let interfaces = &self.engine.world.interfaces;
-        let matches = |c: &crate::front::world::Claim| {
-            c.subject == subject
-                && (c.methods.contains_key(field)
-                    || interfaces
-                        .get(&c.target)
-                        .is_some_and(|i| i.methods.iter().any(|m| m.name == field)))
+        pos: (usize, usize),
+    ) -> Option<Claim> {
+        let world = self.engine.world;
+        let provides = |c: &Claim| {
+            c.methods.contains_key(field)
+                || world
+                    .interfaces
+                    .get(&c.target)
+                    .is_some_and(|i| i.methods.iter().any(|m| m.name == field))
         };
-        claims
-            .iter()
-            .find(|c| c.module == owner && matches(c))
-            .or_else(|| claims.iter().find(|c| matches(c)))
-            .cloned()
+        let mut exact = Vec::new();
+        let mut targets = BTreeSet::new();
+        for c in &world.claims {
+            let (sowner, sraw) = world.subject(c);
+            if sowner == owner && sraw == subject && provides(c) {
+                targets.insert((c.target.clone(), format!("{:?}", c.arguments)));
+                exact.push(c.clone());
+            }
+        }
+        if targets.len() >= 2 {
+            self.engine.record(Code::Conformance, pos);
+            return exact.into_iter().next();
+        }
+        if let Some(first) = exact.into_iter().next() {
+            return Some(first);
+        }
+        let mut fallback = Vec::new();
+        let mut seen = BTreeSet::new();
+        for c in &world.claims {
+            let (_, sraw) = world.subject(c);
+            if sraw == subject && provides(c) {
+                seen.insert((c.target.clone(), format!("{:?}", c.arguments)));
+                fallback.push(c.clone());
+            }
+        }
+        if seen.len() >= 2 {
+            self.engine.record(Code::Conformance, pos);
+        }
+        fallback.into_iter().next()
     }
 
     fn receiver(
@@ -165,13 +212,21 @@ impl<'b, 'a> Frame<'b, 'a> {
         field: &str,
         args: &[syntax::Expression],
     ) -> (Expression, Type) {
+        let base = cname.strip_prefix("var$").unwrap_or(cname);
+        let facet = self.engine.typing.traits.get(cname).cloned();
         let world = self.engine.world;
-        let found = world
-            .interfaces
-            .iter()
-            .find(|((m, n), _)| world.traitname(m, n) == cname || n == cname)
-            .map(|((m, _), c)| (m.clone(), c.clone()));
-        let Some((imod, contract)) = found else {
+        let found = match &facet {
+            Some(info) => world
+                .interfaces
+                .get(&(info.owner.clone(), info.name.clone()))
+                .map(|c| (info.owner.clone(), c.clone(), info.arguments.clone())),
+            None => world
+                .interfaces
+                .iter()
+                .find(|((m, n), _)| world.traitname(m, n) == base || n == base)
+                .map(|((m, _), c)| (m.clone(), c.clone(), Vec::new())),
+        };
+        let Some((imod, contract, targs)) = found else {
             let lowered = args.iter().map(|a| self.expr(a, None).0).collect();
             return (
                 Expression::Virtual {
@@ -191,10 +246,14 @@ impl<'b, 'a> Frame<'b, 'a> {
         let req = &contract.methods[slot];
         let mut subst = Map::new();
         subst.insert(String::from("Self"), Type::Trait(cname.to_owned()));
+        for (g, arg) in contract.generics.iter().zip(&targs) {
+            subst.insert(g.name.clone(), arg.clone());
+        }
+        let skip = usize::from(req.inputs.first().is_some_and(|p| p.name == "self"));
         let expected: Vec<Type> = req
             .inputs
             .iter()
-            .skip(1)
+            .skip(skip)
             .map(|p| {
                 self.engine
                     .typing
@@ -219,74 +278,5 @@ impl<'b, 'a> Frame<'b, 'a> {
             },
             out,
         )
-    }
-}
-
-pub fn parametric(spec: &syntax::Spec, generics: &[syntax::Generic]) -> bool {
-    match spec {
-        syntax::Spec::Named {
-            module,
-            name,
-            arguments,
-        } => {
-            (module.is_none() && generics.iter().any(|g| g.name == *name))
-                || arguments.iter().any(|a| parametric(a, generics))
-        }
-        syntax::Spec::Borrow { target, .. } | syntax::Spec::Slice(target) => {
-            parametric(target, generics)
-        }
-        _ => false,
-    }
-}
-
-pub fn unify(
-    ctx: (&Typing<'_>, &syntax::Spec),
-    actual: &Type,
-    generics: &[syntax::Generic],
-    subst: &mut Map,
-) {
-    let (typing, spec) = ctx;
-    match (spec, actual) {
-        (
-            syntax::Spec::Named {
-                module: None,
-                name,
-                arguments,
-            },
-            _,
-        ) if arguments.is_empty() && generics.iter().any(|g| g.name == *name) => {
-            subst.entry(name.clone()).or_insert_with(|| actual.clone());
-        }
-        (syntax::Spec::Named { arguments, .. }, Type::Record(key) | Type::Choice(key))
-            if !arguments.is_empty() =>
-        {
-            unifyrecord((typing, arguments), key, generics, subst)
-        }
-        (
-            syntax::Spec::Named { arguments, .. },
-            Type::List(inner) | Type::Fiber(inner) | Type::Slice(inner),
-        ) if arguments.len() == 1 => unify((typing, &arguments[0]), inner, generics, subst),
-        (syntax::Spec::Borrow { target, .. }, Type::Pointer(inner)) => {
-            unify((typing, target), inner, generics, subst);
-        }
-        (syntax::Spec::Slice(elem), Type::Slice(inner)) => {
-            unify((typing, elem), inner, generics, subst);
-        }
-        _ => {}
-    }
-}
-
-fn unifyrecord(
-    ctx: (&Typing<'_>, &[syntax::Spec]),
-    key: &str,
-    generics: &[syntax::Generic],
-    subst: &mut Map,
-) {
-    let (typing, arguments) = ctx;
-    let Some((_, _, args)) = typing.owner(key) else {
-        return;
-    };
-    for (sub, found) in arguments.iter().zip(args) {
-        unify((typing, sub), found, generics, subst);
     }
 }

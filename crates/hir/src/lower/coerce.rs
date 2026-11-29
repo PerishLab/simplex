@@ -3,11 +3,17 @@ use crate::front::world::Claim;
 use crate::layout::Type;
 use crate::lower::frame::Frame;
 use crate::tree::Expression;
+use simplex::Code;
 use simplex::tree as syntax;
 
 impl<'b, 'a> Frame<'b, 'a> {
     pub fn coerce(&mut self, expr: Expression, actual: &Type, expected: &Type) -> Expression {
         if actual == expected || matches!(expected, Type::Void) {
+            return expr;
+        }
+        if let (Type::Trait(from), Type::Trait(to)) = (actual, expected)
+            && from.strip_prefix("var$") == Some(to.as_str())
+        {
             return expr;
         }
         if let (Expression::Int(n, _), Type::Signed(_) | Type::Unsigned(_)) = (&expr, expected) {
@@ -29,6 +35,11 @@ impl<'b, 'a> Frame<'b, 'a> {
             return slice(expr, expected);
         }
         if let (Type::Pointer(inner), Type::Trait(contract)) = (actual, expected) {
+            if contract.starts_with("var$")
+                && matches!(&expr, Expression::Borrow { mutable: false, .. })
+            {
+                self.engine.record(Code::Mutable, (1, 1));
+            }
             let raw = encode(inner);
             let owner = self
                 .engine
@@ -48,18 +59,61 @@ impl<'b, 'a> Frame<'b, 'a> {
         expr
     }
 
-    fn conformance(&self, owner: &str, subject: &str, contract: &str) -> Option<Claim> {
-        let world = self.engine.world;
-        let matches = |c: &Claim| {
-            c.subject == subject
-                && (world.traitname(&c.target.0, &c.target.1) == contract || c.target.1 == contract)
-        };
-        world
-            .claims
+    fn conformance(&mut self, owner: &str, subject: &str, contract: &str) -> Option<Claim> {
+        let base = contract.strip_prefix("var$").unwrap_or(contract);
+        let facet = self.engine.typing.traits.get(contract).cloned();
+        let claims = self.engine.world.claims.clone();
+        let empty = crate::front::types::Map::new();
+        let mut found = Vec::new();
+        for claim in claims {
+            let (sowner, sraw) = self.engine.world.subject(&claim);
+            if sraw != subject {
+                continue;
+            }
+            let ok = match &facet {
+                Some(info) => self.matches(&claim, info, &empty),
+                None => {
+                    self.engine
+                        .world
+                        .traitname(&claim.target.0, &claim.target.1)
+                        == base
+                        || claim.target.1 == base
+                }
+            };
+            if ok {
+                if sowner == owner {
+                    return Some(claim);
+                }
+                found.push(claim);
+            }
+        }
+        found.into_iter().next()
+    }
+
+    fn matches(
+        &mut self,
+        claim: &Claim,
+        info: &crate::front::types::Facet,
+        empty: &crate::front::types::Map,
+    ) -> bool {
+        if claim.target != (info.owner.clone(), info.name.clone()) {
+            return false;
+        }
+        if info.arguments.is_empty() {
+            return true;
+        }
+        let types = claim
+            .arguments
             .iter()
-            .find(|c| c.module == owner && matches(c))
-            .or_else(|| world.claims.iter().find(|c| matches(c)))
-            .cloned()
+            .map(|a| self.engine.typing.resolve(&claim.module, a, empty))
+            .eq(info.arguments.iter().cloned());
+        let sempty = crate::front::world::Shapes::new();
+        let shapes = claim
+            .arguments
+            .iter()
+            .zip(&info.shapes)
+            .all(|(a, s)| s.matches(&self.engine.world.shape(&claim.module, a, &sempty)));
+        types && shapes
     }
 
     pub fn window(

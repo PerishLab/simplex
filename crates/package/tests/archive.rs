@@ -21,7 +21,7 @@ fn populate(root: &Path) {
     fs::write(root.join("sub/helper.sx"), "pub value := 7\n").expect("helper");
     fs::write(
         root.join("parse.sx"),
-        "helper := import sub.helper\npub run := helper.value\n",
+        "import sub.helper\n\npub run := helper.value\n",
     )
     .expect("parse");
     fs::write(root.join("assets/weights.bin"), [1_u8, 2, 3, 4]).expect("asset");
@@ -118,7 +118,7 @@ fn determinism() {
     fs::write(second.path().join("assets/weights.bin"), [1_u8, 2, 3, 4]).expect("w");
     fs::write(
         second.path().join("parse.sx"),
-        "helper := import sub.helper\npub run := helper.value\n",
+        "import sub.helper\n\npub run := helper.value\n",
     )
     .expect("p");
     fs::write(second.path().join("sub/helper.sx"), "pub value := 7\n").expect("h");

@@ -135,7 +135,7 @@ fn dispatch() {
         "}\n",
     );
     let main = concat!(
-        "codec := dylib codec\n\n",
+        "dylib codec\n\n",
         "Cipher := struct {\n    key: u8\n}\n\n",
         "Cipher : codec.Codec {\n",
         "    encode: (self: &Cipher, input: &[u8]) -> usize {\n",

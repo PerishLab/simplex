@@ -171,9 +171,9 @@ fn aggregates() {
 #[test]
 fn modules() {
     let parse = concat!(
-        "wire := import wire\n",
-        "text := import math.text\n",
-        "format := dylib math.format\n\n",
+        "import math.text\n",
+        "import wire\n",
+        "dylib math.format\n\n",
         "pub Frame := struct {\n    pub head: wire.Header\n    pub text: text.Span\n}\n\n",
         "pub render := () -> format.Output {\n    format.make()\n}\n"
     );
@@ -209,11 +209,11 @@ fn guards() {
         let res = stage(&[(bad, "pub x := 1\n")], "1.0.0", &[]);
         assert!(matches!(res, Err(Fault::Surface(_))), "accepted {bad}");
     }
-    let missing = stage(&[("parse.sx", "ghost := import ghost\n")], "1.0.0", &[]);
+    let missing = stage(&[("parse.sx", "import ghost\n")], "1.0.0", &[]);
     assert!(matches!(missing, Err(Fault::Surface(_))));
-    let singleseg = stage(&[("parse.sx", "math := import math\n")], "1.0.0", &["math"]);
+    let singleseg = stage(&[("parse.sx", "import math\n")], "1.0.0", &["math"]);
     assert!(matches!(singleseg, Err(Fault::Surface(_))));
-    let singledylib = stage(&[("parse.sx", "math := dylib math\n")], "1.0.0", &["math"]);
+    let singledylib = stage(&[("parse.sx", "dylib math\n")], "1.0.0", &["math"]);
     assert!(matches!(singledylib, Err(Fault::Surface(_))));
     let shadowfile = stage(
         &[("parse.sx", "pub ok := 1\n"), ("math.sx", "pub bad := 2\n")],
@@ -230,4 +230,61 @@ fn guards() {
         &["math"],
     );
     assert!(matches!(shadowdir, Err(Fault::Surface(_))));
+}
+
+#[test]
+fn conformances() {
+    let base = concat!(
+        "pub Equal := interface {\n    same: (self: &Self, other: &Self) -> bool\n}\n\n",
+        "pub Parser := interface {\n    parse: (self: &Self, data: &[u8]) -> u64\n}\n\n",
+        "Hidden := interface {\n    secret: (self: &Self) -> u64\n}\n\n",
+        "pub dylib Decoder := struct {\n    pub seed: u64\n}\n\n",
+        "Decoder : Hidden {\n    secret: (self: &Decoder) -> u64 {\n        self.seed\n    }\n}\n",
+    );
+    let added = concat!(
+        "pub Equal := interface {\n    same: (self: &Self, other: &Self) -> bool\n}\n\n",
+        "pub Parser := interface {\n    parse: (self: &Self, data: &[u8]) -> u64\n}\n\n",
+        "@derive(Equal)\n",
+        "pub dylib Decoder := struct {\n    pub seed: u64\n}\n\n",
+        "Decoder : Parser {\n    parse: (self: &Decoder, data: &[u8]) -> u64 {\n        self.seed + data.len().into<u64>()\n    }\n}\n",
+    );
+    let partial = concat!(
+        "pub Equal := interface {\n    same: (self: &Self, other: &Self) -> bool\n}\n\n",
+        "pub Parser := interface {\n    parse: (self: &Self, data: &[u8]) -> u64\n}\n\n",
+        "pub dylib Decoder := struct {\n    pub seed: u64\n}\n\n",
+        "Decoder : Parser {\n    parse: (self: &Decoder, data: &[u8]) -> u64 {\n        self.seed + data.len().into<u64>()\n    }\n}\n",
+    );
+    let (m0, c0) = stage(&[("json.sx", base)], "1.0.0", &[]).unwrap();
+    assert!(!c0.exports.keys().any(|k| k.contains("conform:")));
+    assert!(!c0.layouts.keys().any(|k| k.contains("conform:")));
+
+    let (m1, c1) = stage(&[("json.sx", added)], "1.0.1", &[]).unwrap();
+    assert!(c1.exports.contains_key("json::conform:Decoder:Equal"));
+    assert!(c1.exports.contains_key("json::conform:Decoder:Parser"));
+    assert!(
+        c1.layouts
+            .contains_key("json::conform:Decoder:dyn:json.Equal")
+    );
+    assert!(
+        c1.layouts
+            .contains_key("json::conform:Decoder:dyn:json.Parser")
+    );
+    assert_eq!(check((&m0, &c0), (&m1, &c1)), Ok(Verdict::Compatible));
+
+    let (mz, cz) = stage(&[("json.sx", partial)], "1.0.2", &[]).unwrap();
+    match check((&m1, &c1), (&mz, &cz)) {
+        Err(Fault::Breaking(msg)) => assert!(msg.contains("json::conform:Decoder:Equal")),
+        other => panic!("expected breaking fault on conformance removal, got {other:?}"),
+    }
+    let (my, cy) = stage(&[("json.sx", partial)], "1.1.0", &[]).unwrap();
+    assert_eq!(check((&m1, &c1), (&my, &cy)), Ok(Verdict::Breaking));
+
+    let (mbase, _) = stage(&[("json.sx", partial)], "1.1.1", &[]).unwrap();
+    let (mz2, cz2) = stage(&[("json.sx", base)], "1.1.2", &[]).unwrap();
+    match check((&mbase, &cy), (&mz2, &cz2)) {
+        Err(Fault::Breaking(msg)) => assert!(msg.contains("json::conform:Decoder:Parser")),
+        other => panic!("expected breaking fault on manual conformance removal, got {other:?}"),
+    }
+    let (my2, cy2) = stage(&[("json.sx", base)], "1.2.0", &[]).unwrap();
+    assert_eq!(check((&mbase, &cy), (&my2, &cy2)), Ok(Verdict::Breaking));
 }

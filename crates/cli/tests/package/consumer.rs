@@ -13,8 +13,9 @@ pub fn consumer(sandbox: &Sandbox, channel: &str) {
     sandbox.write(
         "app/main.sx",
         "\
-parse := import json.parse
-metric := dylib math.metric
+import json.parse
+dylib math.metric
+
 emit := extern \"c\" \"write\" fn(handle: i32, buffer: &u8, count: usize) -> isize
 Scale := struct {
     factor: u64
@@ -155,7 +156,8 @@ fn pipeline() {
 fn side(alias: &str, field: &str) -> String {
     format!(
         "\
-metric := dylib {alias}.metric
+dylib {alias}.metric
+
 Unit := struct {{
     weight: u64
 }}
@@ -194,8 +196,9 @@ fn coexistence() {
     sandbox.write(
         "dual/main.sx",
         "\
-left := import left
-right := import right
+import left
+import right
+
 pub main := () -> i64 {
     (left.score() + right.score()).as<i64>()
 }

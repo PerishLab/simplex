@@ -78,12 +78,16 @@ impl<'a> Stream<'a> {
             return Err(self.fault(Code::Format));
         }
         let mut blank = false;
+        let mut prologue = !braced;
         while let Some(token) = self.peek() {
             if braced && token.symbol("}") {
                 break;
             }
             let (line, column) = (token.line, token.column);
-            let statement = self.statement(braced)?;
+            let statement = self.statement(braced, prologue)?;
+            if !matches!(statement, Statement::Import(_)) {
+                prologue = false;
+            }
             items.push(Item {
                 statement,
                 blank,
@@ -105,7 +109,7 @@ impl<'a> Stream<'a> {
         Ok(items)
     }
 
-    fn statement(&mut self, braced: bool) -> Result<Statement, Finding> {
+    pub(crate) fn statement(&mut self, braced: bool, prologue: bool) -> Result<Statement, Finding> {
         let Some(token) = self.peek() else {
             return Err(self.fault(Code::Syntax));
         };
@@ -114,6 +118,9 @@ impl<'a> Stream<'a> {
         }
         if token.word("pub") {
             return self.exposed(braced);
+        }
+        if token.word("import") || token.word("dylib") {
+            return self.prologue(token, braced, prologue);
         }
         if let Some(code) = banned(token, self.ahead(1)) {
             return Err(token.fault(code));
@@ -144,32 +151,6 @@ impl<'a> Stream<'a> {
         self.action()
     }
 
-    fn exposed(&mut self, braced: bool) -> Result<Statement, Finding> {
-        let kw = self.bump().unwrap();
-        if braced || self.peek().is_some_and(|tok| tok.symbol("(")) {
-            return Err(kw.fault(Code::Visibility));
-        }
-        let dynamic = if self.peek().is_some_and(|tok| tok.word("dylib")) {
-            self.bump();
-            true
-        } else {
-            false
-        };
-        let Some(next) = self.peek() else {
-            return Err(kw.fault(Code::Visibility));
-        };
-        if next.kind == Kind::Word
-            && capitalized(&next.text)
-            && let Some(model) = self.nominal((true, dynamic))?
-        {
-            return Ok(model);
-        }
-        if next.kind == Kind::Word && self.declaration() {
-            return self.declared((true, dynamic));
-        }
-        Err(kw.fault(Code::Visibility))
-    }
-
     fn action(&mut self) -> Result<Statement, Finding> {
         let left = self.expression(0)?;
         if let Some(op) = self.peek().filter(|tok| assignment(&tok.text)) {
@@ -185,7 +166,7 @@ impl<'a> Stream<'a> {
         Ok(Statement::Evaluate(left))
     }
 
-    fn declaration(&self) -> bool {
+    pub(crate) fn declaration(&self) -> bool {
         self.ahead(1)
             .is_some_and(|tok| tok.symbol(":=") || tok.symbol(":"))
     }

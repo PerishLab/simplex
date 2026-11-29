@@ -25,7 +25,7 @@ fn dynamicgraph() {
         &jsondir,
         "parse.sx",
         concat!(
-            "frame := dylib wire.frame\n\n",
+            "dylib wire.frame\n\n",
             "pub dylib parse := (head: u64, body: u64) -> u64 {\n",
             "    var item := frame.Frame { head: head, body: body }\n",
             "    frame.checksum(&item)\n",
@@ -36,7 +36,7 @@ fn dynamicgraph() {
         &jsondir,
         "format.sx",
         concat!(
-            "frame := dylib wire.frame\n\n",
+            "dylib wire.frame\n\n",
             "pub dylib Cipher := interface {\n    mix: (self: &Self, seed: u64) -> u64\n}\n\n",
             "pub dylib encode := (cipher: &Cipher, head: u64, body: u64) -> u64 {\n",
             "    var item := frame.Frame { head: head, body: body }\n",
@@ -60,7 +60,7 @@ fn dynamicgraph() {
         &pipedir,
         "wrap.sx",
         concat!(
-            "frame := dylib wire.frame\n\n",
+            "dylib wire.frame\n\n",
             "pub wrap := (value: u64) -> u64 {\n",
             "    var item := frame.Frame { head: value, body: 5 }\n",
             "    frame.checksum(&item)\n",
@@ -71,10 +71,10 @@ fn dynamicgraph() {
         &appdir,
         "main.sx",
         concat!(
-            "parse := dylib json.parse\n",
-            "format := dylib json.format\n",
-            "tok := dylib json.lexer.tok\n",
-            "wrap := import pipe.wrap\n\n",
+            "import pipe.wrap\n",
+            "dylib json.format\n",
+            "dylib json.lexer.tok\n",
+            "dylib json.parse\n\n",
             "Rotator := struct {\n    shift: u64\n}\n\n",
             "Rotator : format.Cipher {\n",
             "    mix: (self: &Rotator, seed: u64) -> u64 {\n        seed + self.shift\n    }\n",

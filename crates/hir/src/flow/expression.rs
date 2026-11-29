@@ -47,8 +47,11 @@ impl<'b, 'a> Frame<'b, 'a> {
                 ..
             } => self.binary(operator, (left, right), expected),
             syntax::Expression::Borrow {
-                mutable, target, ..
-            } => self.borrowed(*mutable, target, expected),
+                mutable,
+                target,
+                line,
+                column,
+            } => self.borrowed((*mutable, (*line, *column)), target, expected),
             syntax::Expression::Index {
                 base, start, limit, ..
             } => self.indexed(base, start, limit.as_deref()),
@@ -74,7 +77,14 @@ impl<'b, 'a> Frame<'b, 'a> {
             syntax::Expression::Switch(d) => self.switch(d, expected),
             syntax::Expression::Bucket(p) => self.bucket(p, expected),
             syntax::Expression::Loop(k) => self.repetition(k, expected),
-            syntax::Expression::Function { .. } => self.lambda(node),
+            syntax::Expression::Function { .. } => match expected {
+                Some(Type::Trait(cname)) => self.sam((None, (0, 0)), node, cname),
+                Some(Type::Pointer(_)) => {
+                    self.engine.record(simplex::Code::Coercion, (1, 1));
+                    self.lambda(node)
+                }
+                _ => self.lambda(node),
+            },
         }
     }
 
@@ -153,6 +163,16 @@ impl<'b, 'a> Frame<'b, 'a> {
                 self.consume(text);
             }
             return (Expression::Local(text.to_owned(), kind.clone()), kind);
+        }
+        if let Some((ptr, kind)) = self.indirect.get(text).cloned() {
+            let pkind = Type::Pointer(Box::new(kind.clone()));
+            return (
+                Expression::Load {
+                    pointer: Box::new(Expression::Local(ptr, pkind)),
+                    kind: kind.clone(),
+                },
+                kind,
+            );
         }
         let stem = self.stem.clone();
         self.functionref(&stem, text)
@@ -234,10 +254,20 @@ impl<'b, 'a> Frame<'b, 'a> {
 
     fn borrowed(
         &mut self,
-        mutable: bool,
+        origin: (bool, (usize, usize)),
         target: &syntax::Expression,
         expected: Option<&Type>,
     ) -> (Expression, Type) {
+        let (mutable, pos) = origin;
+        let peeled = crate::lower::sam::peel(target);
+        if matches!(peeled, syntax::Expression::Function { .. }) {
+            if let Some(Type::Trait(cname)) = expected {
+                return self.sam((Some(mutable), pos), peeled, cname);
+            }
+            if matches!(expected, Some(Type::Pointer(_))) {
+                self.engine.record(simplex::Code::Coercion, pos);
+            }
+        }
         if let syntax::Expression::Index {
             base,
             start,

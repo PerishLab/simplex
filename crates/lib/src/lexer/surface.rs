@@ -25,7 +25,7 @@ impl<'a> Surface<'a> {
             {
                 return Err(token.fault(Code::Macro));
             }
-            if token.kind == Kind::Word && token.text == "as" && !self.dotted(index) {
+            if alias(token) && !self.dotted(index) && !self.directive(index) {
                 return Err(token.fault(Code::Cast));
             }
             if token.kind == Kind::Symbol && token.text == "::" && self.symbol(index + 1, "<") {
@@ -43,6 +43,21 @@ impl<'a> Surface<'a> {
 
     fn dotted(&self, index: usize) -> bool {
         index > 0 && self.symbol(index - 1, ".")
+    }
+
+    fn directive(&self, index: usize) -> bool {
+        let mut start = index;
+        while start > 0 && self.tokens[start - 1].kind != Kind::Newline {
+            start -= 1;
+        }
+        let head = &self.tokens[start];
+        if head.word("import") || head.word("dylib") {
+            return true;
+        }
+        head.word("pub")
+            && self
+                .get(start + 1)
+                .is_some_and(|next| next.word("import") || next.word("dylib"))
     }
 
     fn symbol(&self, index: usize, text: &str) -> bool {
@@ -181,6 +196,10 @@ impl<'a> Surface<'a> {
         }
         continuation(&token.text)
     }
+}
+
+fn alias(token: &Token) -> bool {
+    token.kind == Kind::Word && token.text == "as"
 }
 
 fn step(token: &Token, depth: usize) -> usize {
