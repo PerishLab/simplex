@@ -1,5 +1,6 @@
 mod decl;
 mod expr;
+mod prologue;
 
 use crate::code::{Code, Finding};
 use crate::tree::{
@@ -12,7 +13,7 @@ pub fn render(program: &Program) -> String {
         out: String::new(),
         indent: 0,
     };
-    printer.items(&program.items);
+    printer.program(&program.items);
     if !printer.out.is_empty() {
         printer.out.push('\n');
     }

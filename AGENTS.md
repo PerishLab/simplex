@@ -41,8 +41,10 @@ Simplex owns the `.sx` general-purpose language specification, golden `pass / re
 The Rust workspace forms a strict zero-cycle DAG across seven crates (`ir`, `object`, and `target` have zero dependency on `.sx` syntax):
 
 - `crates/lib` (`simplex`): Zero-backtracking lexer, parser, canonical
-  formatter, local semantic/borrow/`comptime`/`dylib`/`meta` checker and 9-domain
-  golden verifier (`38 pass, 140 reject`).
+  formatter (including prologue-only sorted `import`/`dylib` directives), local
+  semantic/borrow/`comptime`/`dylib`/`meta` checker (including multi-interface
+  method ambiguity refusal and 4A stack SAM closures) and 9-domain golden
+  verifier (`42 pass, 154 reject`).
 - `crates/package` (`simplex-package`, depends on `simplex`): Two-level
   `Coordinate` / `Version` (`model`), `simplex.lemma/v1` &
   `simplex.workspace/v1` (`manifest`), deterministic UStar `source.tar`

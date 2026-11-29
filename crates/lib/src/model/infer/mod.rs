@@ -1,8 +1,14 @@
 mod call;
+mod kind;
+pub(crate) mod sam;
 
-use super::check::{Scope, Type, compatible, unify};
+pub(crate) use self::kind::{compatible, forbidden, scalar};
+
+use self::kind::{substitute, unify};
+use super::check::{Scope, Type};
 use crate::code::{Code, Finding};
-use crate::tree::{Expression, Spec};
+use crate::tree::{Contract, Expression, Spec};
+use std::collections::BTreeMap;
 
 impl<'a> Scope<'a> {
     pub(crate) fn infer(&mut self, expr: &Expression) -> Result<Type, Finding> {
@@ -40,12 +46,7 @@ impl<'a> Scope<'a> {
                 base, start, limit, ..
             } => self.indexed(base, start, limit.as_deref()),
             Expression::Binary { .. } => self.binary(expr),
-            Expression::Member {
-                base,
-                field,
-                generics,
-                ..
-            } => self.member(base, field, generics),
+            Expression::Member { .. } => self.member(expr),
             Expression::Call { .. } => self.call(expr),
             Expression::Meta(block) => self.block(block),
             Expression::Record {
@@ -65,7 +66,7 @@ impl<'a> Scope<'a> {
             Expression::Switch(dispatch) => self.dispatch(dispatch),
             Expression::Bucket(partition) => self.partition(partition),
             Expression::Loop(kind) => self.repetition(kind),
-            Expression::Function { .. } => self.callable(expr),
+            Expression::Function { .. } => self.validate(expr, (None, false), (1, 1)),
         }
     }
 
@@ -158,13 +159,19 @@ impl<'a> Scope<'a> {
         Ok(unify(lhs, rhs))
     }
 
-    fn member(
-        &mut self,
-        base: &Expression,
-        field: &str,
-        generics: &[Spec],
-    ) -> Result<Type, Finding> {
-        if let Expression::Word { text, .. } = base
+    fn member(&mut self, expr: &Expression) -> Result<Type, Finding> {
+        let Expression::Member {
+            base,
+            field,
+            generics,
+            line,
+            column,
+            ..
+        } = expr
+        else {
+            return Ok(Type::Unknown);
+        };
+        if let Expression::Word { text, .. } = base.as_ref()
             && text
                 .chars()
                 .next()
@@ -179,7 +186,7 @@ impl<'a> Scope<'a> {
                 _ => Type::Unknown,
             });
         }
-        if matches!(field, "all" | "race")
+        if matches!(field.as_str(), "all" | "race")
             && let Type::List(elem) = &owner
             && let Type::Fiber(inner) = elem.as_ref()
         {
@@ -189,11 +196,83 @@ impl<'a> Scope<'a> {
                 Type::Fiber(inner.clone())
             });
         }
-        if matches!(field, "into" | "as")
-            && let [target] = generics
+        if matches!(field.as_str(), "into" | "as")
+            && let [target] = generics.as_slice()
         {
             return Ok(self.from(target));
         }
-        self.projected(owner, field)
+        self.projected(owner, field, (*line, *column))
+    }
+
+    pub(super) fn instantiate(&self, spec: &Spec, map: &BTreeMap<&str, &Type>) -> Type {
+        match spec {
+            Spec::Named {
+                module: None,
+                name,
+                arguments,
+            } if arguments.is_empty() => map
+                .get(name.as_str())
+                .map_or_else(|| self.from(spec), |bound| (*bound).clone()),
+            Spec::Named {
+                module: None,
+                name,
+                arguments,
+            } if name == "Fiber" && arguments.len() == 1 => {
+                Type::Fiber(Box::new(self.instantiate(&arguments[0], map)))
+            }
+            Spec::Named {
+                module: None,
+                name,
+                arguments,
+            } if name == "List" && arguments.len() == 1 => {
+                Type::List(Box::new(self.instantiate(&arguments[0], map)))
+            }
+            Spec::Borrow { mutable, target } => Type::Borrow {
+                mutable: *mutable,
+                inner: Box::new(self.instantiate(target, map)),
+            },
+            Spec::Slice(inner) => Type::Slice(Box::new(self.instantiate(inner, map))),
+            _ => self.from(spec),
+        }
+    }
+
+    pub(super) fn inputs(
+        &self,
+        base: &Expression,
+        contract: &Contract,
+        field: &str,
+    ) -> Vec<Option<Spec>> {
+        let Some(req) = contract.methods.iter().find(|m| m.name == field) else {
+            return Vec::new();
+        };
+        let args = self.args(base);
+        let map: BTreeMap<&str, &Spec> = contract
+            .generics
+            .iter()
+            .map(|g| g.name.as_str())
+            .zip(args)
+            .collect();
+        let skip = usize::from(req.inputs.first().is_some_and(|p| p.name == "self"));
+        req.inputs
+            .iter()
+            .skip(skip)
+            .map(|p| p.annotation.as_ref().map(|s| substitute(s, &map)))
+            .collect()
+    }
+
+    fn args(&self, base: &Expression) -> &[Spec] {
+        let Expression::Word { text, .. } = base else {
+            return &[];
+        };
+        let Some(mut spec) = self.specs.get(text) else {
+            return &[];
+        };
+        while let Spec::Borrow { target, .. } = spec {
+            spec = target;
+        }
+        match spec {
+            Spec::Named { arguments, .. } => arguments,
+            _ => &[],
+        }
     }
 }

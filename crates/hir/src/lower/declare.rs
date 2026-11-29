@@ -59,6 +59,9 @@ impl<'a> Engine<'a> {
         if self.globals.contains_key(&key) || self.embedded.contains_key(&key) {
             return true;
         }
+        if b.annotation.is_some() && !matches!(b.annotation, Some(syntax::Spec::Callable { .. })) {
+            return false;
+        }
         let syntax::Expression::Function {
             generics, inputs, ..
         } = &b.value

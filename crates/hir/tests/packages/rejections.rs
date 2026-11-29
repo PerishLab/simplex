@@ -22,10 +22,10 @@ fn visibility() {
         ),
     );
     let cases = [
-        "parse := import dep.parse\n\npub main := () -> i64 {\n    parse.internal()\n}\n",
-        "parse := import dep.parse\n\nHolder := struct {\n    item: parse.Hidden\n}\n\npub main := () -> i64 {\n    0\n}\n",
-        "parse := import dep.parse\n\npub main := () -> i64 {\n    var p := parse.Partial { open: 1, secret: 2 }\n    p.open\n}\n",
-        "parse := import dep.parse\n\npub main := () -> i64 {\n    var p := parse.make(4)\n    p.secret\n}\n",
+        "import dep.parse\n\npub main := () -> i64 {\n    parse.internal()\n}\n",
+        "import dep.parse\n\nHolder := struct {\n    item: parse.Hidden\n}\n\npub main := () -> i64 {\n    0\n}\n",
+        "import dep.parse\n\npub main := () -> i64 {\n    var p := parse.Partial { open: 1, secret: 2 }\n    p.open\n}\n",
+        "import dep.parse\n\npub main := () -> i64 {\n    var p := parse.make(4)\n    p.secret\n}\n",
     ];
     for (index, source) in cases.iter().enumerate() {
         let appdir = scratch.path().join(format!("vis{index}"));
@@ -56,9 +56,9 @@ fn boundaries() {
         ),
     );
     let cases = [
-        "format := dylib dep.format\n\npub main := () -> i64 {\n    format.helper(1)\n}\n",
-        "format := dylib dep.format\n\nWrap := struct {\n    inner: format.Exposed\n}\n\npub main := () -> i64 {\n    0\n}\n",
-        "format := dylib dep.format\n\npub main := () -> i64 {\n    var s := format.Exposed { tag: 3 }\n    s.tag\n}\n",
+        "dylib dep.format\n\npub main := () -> i64 {\n    format.helper(1)\n}\n",
+        "dylib dep.format\n\nWrap := struct {\n    inner: format.Exposed\n}\n\npub main := () -> i64 {\n    0\n}\n",
+        "dylib dep.format\n\npub main := () -> i64 {\n    var s := format.Exposed { tag: 3 }\n    s.tag\n}\n",
     ];
     for (index, source) in cases.iter().enumerate() {
         let appdir = scratch.path().join(format!("bnd{index}"));
@@ -86,12 +86,12 @@ fn topology() {
     write(
         &adir,
         "main.sx",
-        "node := import b.node\n\npub main := () -> i64 {\n    0\n}\n",
+        "import b.node\n\npub main := () -> i64 {\n    0\n}\n",
     );
     write(
         &bdir,
         "node.sx",
-        "main := import a.main\n\npub ping := () -> i64 {\n    1\n}\n",
+        "import a.main\n\npub ping := () -> i64 {\n    1\n}\n",
     );
     let apkg = node(
         "perish/a/1.0.0/stable",
@@ -116,12 +116,12 @@ fn topology() {
     write(
         &cdir,
         "main.sx",
-        "node := dylib d.node\n\npub main := () -> i64 {\n    0\n}\n",
+        "dylib d.node\n\npub main := () -> i64 {\n    0\n}\n",
     );
     write(
         &ddir,
         "node.sx",
-        "main := dylib c.main\n\npub dylib ping := () -> u64 {\n    1\n}\n",
+        "dylib c.main\n\npub dylib ping := () -> u64 {\n    1\n}\n",
     );
     let cpkg = node(
         "perish/c/1.0.0/stable",
@@ -146,7 +146,7 @@ fn topology() {
     write(
         &missdir,
         "main.sx",
-        "node := import ghost.node\n\npub main := () -> i64 {\n    0\n}\n",
+        "import ghost.node\n\npub main := () -> i64 {\n    0\n}\n",
     );
     let orphan = node(
         "perish/app/1.0.0/stable",
@@ -178,7 +178,7 @@ fn morphology() {
     write(
         &single,
         "main.sx",
-        "json := import json\n\npub main := () -> i64 {\n    0\n}\n",
+        "import json\n\npub main := () -> i64 {\n    0\n}\n",
     );
     let mut packages = BTreeMap::new();
     packages.insert(json.coordinate.clone(), json.clone());
@@ -198,7 +198,7 @@ fn morphology() {
     write(
         &singledyn,
         "main.sx",
-        "json := dylib json\n\npub main := () -> i64 {\n    0\n}\n",
+        "dylib json\n\npub main := () -> i64 {\n    0\n}\n",
     );
     expectcode(
         &Graph {
@@ -217,7 +217,7 @@ fn morphology() {
     write(
         &shadowfile,
         "main.sx",
-        "parse := import json.parse\n\npub main := () -> i64 {\n    parse.parse()\n}\n",
+        "import json.parse\n\npub main := () -> i64 {\n    parse.parse()\n}\n",
     );
     expectcode(
         &Graph {
@@ -240,7 +240,7 @@ fn morphology() {
     write(
         &shadowdir,
         "main.sx",
-        "parse := import json.parse\n\npub main := () -> i64 {\n    parse.parse()\n}\n",
+        "import json.parse\n\npub main := () -> i64 {\n    parse.parse()\n}\n",
     );
     expectcode(
         &Graph {

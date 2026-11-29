@@ -1,11 +1,24 @@
-use super::Signature;
+mod breaks;
+mod capture;
+mod closure;
+mod dispatch;
+mod shape;
+mod yields;
+
+pub(crate) use closure::unwrap;
+
+use self::capture::reads;
 use super::borrow::root;
 use super::flow::Flow;
 use crate::code::{Code, Finding};
-use crate::tree::{Branch, Dispatch, Expression, Loop, Outcome, Partition, Spec};
+use crate::tree::{Expression, Spec};
 
 impl<'a> Flow<'a> {
     pub(crate) fn read(&mut self, expr: &Expression) -> Result<(), Finding> {
+        if let Some((_, _, pos)) = unwrap(expr) {
+            self.closure(expr, None, pos)?;
+            return Ok(());
+        }
         match expr {
             Expression::Word { text, line, column } => self.inspect(text, (*line, *column)),
             Expression::Group(inner) | Expression::Try(inner) => self.consume(inner),
@@ -142,45 +155,23 @@ impl<'a> Flow<'a> {
         Ok(())
     }
 
-    fn receiver(
-        &mut self,
-        callee: &Expression,
-        pos: (usize, usize),
-        active: &mut Vec<(String, bool)>,
-    ) -> Result<(Option<Signature>, usize), Finding> {
-        if let Expression::Word { text, .. } = callee {
-            let sig = self.table.functions.get(text).map(clone);
-            return Ok((sig, 0));
-        }
-        if let Expression::Member { base, field, .. } = callee
-            && let Some(name) = root(base)
-            && let Some(owner) = self.vars.get(&name).and_then(|e| e.nominal.clone())
-            && let Some(found) = self.table.method(&owner, field).map(clone)
-        {
-            match found.inputs.first().and_then(Option::as_ref) {
-                Some(Spec::Borrow { mutable, .. }) => {
-                    self.borrow(*mutable, base, pos)?;
-                    self.overlap(active, &name, *mutable, pos)?;
-                    active.push((name, *mutable));
-                }
-                _ => {
-                    self.overlap(active, &name, true, pos)?;
-                    self.transfer(&name, pos)?;
-                    active.push((name, true));
-                }
-            }
-            return Ok((Some(found), 1));
-        }
-        self.read(callee)?;
-        Ok((None, 0))
-    }
-
     fn argument(
         &mut self,
-        arg: &Expression,
+        mut arg: &Expression,
         expected: Option<&Spec>,
         active: &mut Vec<(String, bool)>,
     ) -> Result<(), Finding> {
+        while let Expression::Group(inner) = arg {
+            arg = inner;
+        }
+        if let Some((_, _, pos)) = unwrap(arg) {
+            let found = self.closure(arg, expected, pos)?;
+            for (name, mutates) in found {
+                self.overlap(active, &name, mutates, pos)?;
+                active.push((name, mutates));
+            }
+            return Ok(());
+        }
         if let Expression::Borrow {
             mutable,
             target,
@@ -188,20 +179,7 @@ impl<'a> Flow<'a> {
             column,
         } = arg
         {
-            let pos = (*line, *column);
-            if matches!(expected, Some(Spec::Borrow { mutable: true, .. })) && !*mutable {
-                return Err(Finding {
-                    code: Code::Mutable,
-                    line: pos.0,
-                    column: pos.1,
-                });
-            }
-            self.borrow(*mutable, target, pos)?;
-            if let Some(name) = root(target) {
-                self.overlap(active, &name, *mutable, pos)?;
-                active.push((name, *mutable));
-            }
-            return Ok(());
+            return self.borrowed((*mutable, target, (*line, *column)), expected, active);
         }
         if let Expression::Word { text, line, column } = arg
             && let Some(Spec::Borrow { mutable, .. }) = expected
@@ -212,15 +190,77 @@ impl<'a> Flow<'a> {
             self.conflict(text, *mutable, pos)?;
             self.overlap(active, text, *mutable, pos)?;
             active.push((text.clone(), *mutable));
+            self.carry(text, pos, active)?;
             return Ok(());
         }
+        self.direct(arg, active)
+    }
+
+    fn carry(
+        &self,
+        holder: &str,
+        pos: (usize, usize),
+        active: &mut Vec<(String, bool)>,
+    ) -> Result<(), Finding> {
+        for (target, mutable) in self.held(holder) {
+            self.overlap(active, &target, mutable, pos)?;
+            active.push((target, mutable));
+        }
+        Ok(())
+    }
+
+    fn borrowed(
+        &mut self,
+        item: (bool, &Expression, (usize, usize)),
+        expected: Option<&Spec>,
+        active: &mut Vec<(String, bool)>,
+    ) -> Result<(), Finding> {
+        let (mutable, target, pos) = item;
+        if matches!(expected, Some(Spec::Borrow { mutable: true, .. })) && !mutable {
+            return Err(Finding {
+                code: Code::Mutable,
+                line: pos.0,
+                column: pos.1,
+            });
+        }
+        self.borrow(mutable, target, pos)?;
+        if let Some(name) = root(target) {
+            self.overlap(active, &name, mutable, pos)?;
+            active.push((name, mutable));
+        }
+        Ok(())
+    }
+
+    fn direct(
+        &mut self,
+        arg: &Expression,
+        active: &mut Vec<(String, bool)>,
+    ) -> Result<(), Finding> {
         if let Expression::Word { text, line, column } = arg {
-            self.overlap(active, text, true, (*line, *column))?;
+            let moving = self.vars.get(text).is_some_and(|e| !e.copyable);
+            if self.vars.get(text).is_some_and(|e| e.moved) {
+                return Err(Finding {
+                    code: Code::Moved,
+                    line: *line,
+                    column: *column,
+                });
+            }
+            self.overlap(active, text, moving, (*line, *column))?;
+            self.carry(text, (*line, *column), active)?;
+            self.consume(arg)?;
+            active.push((text.clone(), moving));
+            return Ok(());
+        }
+        for (name, pos) in reads(arg) {
+            if self.vars.contains_key(&name) {
+                self.overlap(active, &name, false, pos)?;
+                active.push((name, false));
+            }
         }
         self.consume(arg)
     }
 
-    fn overlap(
+    pub(super) fn overlap(
         &self,
         active: &[(String, bool)],
         target: &str,
@@ -238,57 +278,5 @@ impl<'a> Flow<'a> {
             });
         }
         Ok(())
-    }
-
-    pub(crate) fn repetition(&mut self, kind: &Loop) -> Result<(), Finding> {
-        match kind {
-            Loop::Block(block) => self.block(block),
-            Loop::Switch(dispatch) => self.dispatch(dispatch),
-            Loop::Bucket(partition) => self.partition(partition),
-        }
-    }
-
-    pub(crate) fn dispatch(&mut self, dispatch: &Dispatch) -> Result<(), Finding> {
-        self.read(&dispatch.subject)?;
-        self.arms(&dispatch.arms)
-    }
-
-    pub(crate) fn partition(&mut self, partition: &Partition) -> Result<(), Finding> {
-        if let Some(subject) = &partition.subject {
-            self.read(subject)?;
-        }
-        self.arms(&partition.arms)
-    }
-
-    fn arms(&mut self, arms: &[Branch]) -> Result<(), Finding> {
-        let before = self.vars.clone();
-        let mut merged = before.clone();
-        for arm in arms {
-            let mut branch = self.clone();
-            branch.vars.clone_from(&before);
-            match &arm.outcome {
-                Outcome::Value(expr) | Outcome::Break(Some(expr)) => branch.consume(expr)?,
-                Outcome::Block(block) => branch.block(block)?,
-                Outcome::Break(None) | Outcome::Continue => {}
-            }
-            for (name, state) in &branch.vars {
-                if state.moved
-                    && let Some(slot) = merged.get_mut(name)
-                {
-                    slot.moved = true;
-                }
-            }
-        }
-        self.vars = merged;
-        Ok(())
-    }
-}
-
-fn clone(sig: &Signature) -> Signature {
-    Signature {
-        asynchronous: sig.asynchronous,
-        generics: sig.generics.clone(),
-        inputs: sig.inputs.clone(),
-        output: sig.output.clone(),
     }
 }

@@ -218,7 +218,8 @@ pub dylib transcode := (engine: &Codec, value: u64) -> u64 { engine.encode(value
     let entry = sandbox.stage(
         "main.sx",
         "\
-codec := dylib codec
+dylib codec
+
 Cipher := struct {
     key: u64
 }

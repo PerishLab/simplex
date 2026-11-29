@@ -1,11 +1,9 @@
+mod escape;
+
 use super::Table;
 use super::flow;
 use crate::code::{Code, Finding};
-use crate::tree::{
-    Body, Branch, Enumeration, Expression, Item, Outcome, Parameter, Program, Spec, Statement,
-    Structure,
-};
-use std::collections::BTreeSet;
+use crate::tree::{Enumeration, Expression, Item, Program, Spec, Statement, Structure};
 
 impl Table {
     pub(crate) fn verify(&self, program: &Program) -> Result<(), Finding> {
@@ -104,7 +102,7 @@ impl Table {
             return Ok(());
         };
         if output.as_ref().is_some_and(contains) {
-            escape(inputs, body, pos)?;
+            escape::check(self, inputs, body, pos)?;
         }
         flow::verify(self, *asynchronous, inputs, body)
     }
@@ -162,72 +160,6 @@ pub(crate) fn contains(spec: &Spec) -> bool {
             inputs.iter().any(contains) || output.as_deref().is_some_and(contains)
         }
     }
-}
-
-fn escape(inputs: &[Parameter], body: &Body, pos: (usize, usize)) -> Result<(), Finding> {
-    let sources: BTreeSet<String> = inputs
-        .iter()
-        .filter(|param| param.annotation.as_ref().is_some_and(contains))
-        .map(|param| param.name.clone())
-        .collect();
-    if sources.is_empty() {
-        return Err(Finding {
-            code: Code::Escape,
-            line: pos.0,
-            column: pos.1,
-        });
-    }
-    returned(body, &sources)
-}
-
-fn returned(body: &Body, sources: &BTreeSet<String>) -> Result<(), Finding> {
-    match body {
-        Body::Block(block) => tail(&block.items, sources),
-        Body::Switch(dispatch) => branches(&dispatch.arms, sources),
-        Body::Bucket(partition) => branches(&partition.arms, sources),
-        Body::Loop(_) => Ok(()),
-    }
-}
-
-fn tail(items: &[Item], sources: &BTreeSet<String>) -> Result<(), Finding> {
-    if let Some(last) = items.last()
-        && let Statement::Evaluate(expr) = &last.statement
-    {
-        rooted(expr, sources, (last.line, last.column))?;
-    }
-    Ok(())
-}
-
-fn branches(arms: &[Branch], sources: &BTreeSet<String>) -> Result<(), Finding> {
-    for arm in arms {
-        outcome(&arm.outcome, sources, (arm.line, arm.column))?;
-    }
-    Ok(())
-}
-
-fn outcome(out: &Outcome, sources: &BTreeSet<String>, pos: (usize, usize)) -> Result<(), Finding> {
-    match out {
-        Outcome::Value(expr) | Outcome::Break(Some(expr)) => rooted(expr, sources, pos),
-        Outcome::Block(block) => tail(&block.items, sources),
-        Outcome::Break(None) | Outcome::Continue => Ok(()),
-    }
-}
-
-fn rooted(
-    expr: &Expression,
-    sources: &BTreeSet<String>,
-    pos: (usize, usize),
-) -> Result<(), Finding> {
-    if let Some(origin) = source(expr)
-        && !sources.contains(&origin)
-    {
-        return Err(Finding {
-            code: Code::Escape,
-            line: pos.0,
-            column: pos.1,
-        });
-    }
-    Ok(())
 }
 
 pub(crate) fn source(expr: &Expression) -> Option<String> {

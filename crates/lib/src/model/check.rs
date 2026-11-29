@@ -1,8 +1,9 @@
 use super::Table;
+use super::infer::{compatible, forbidden, scalar};
 use crate::code::{Code, Finding};
 use crate::tree::{
-    Binding, Block, Body, Branch, Dispatch, Item, Loop, Outcome, Partition, Program, Spec,
-    Statement,
+    Binding, Block, Body, Branch, Dispatch, Expression, Item, Loop, Outcome, Partition, Program,
+    Spec, Statement,
 };
 use std::collections::BTreeMap;
 
@@ -12,6 +13,7 @@ pub(crate) enum Type {
     Float,
     Scalar(String),
     Nominal(String),
+    Applied(String, Vec<Type>),
     Generic(String),
     Borrow { mutable: bool, inner: Box<Type> },
     Slice(Box<Type>),
@@ -24,6 +26,7 @@ pub(crate) fn verify(table: &Table, program: &Program) -> Result<(), Finding> {
     let mut scope = Scope {
         table,
         locals: BTreeMap::new(),
+        specs: BTreeMap::new(),
         generics: BTreeMap::new(),
     };
     scope.items(&program.items)?;
@@ -33,6 +36,7 @@ pub(crate) fn verify(table: &Table, program: &Program) -> Result<(), Finding> {
 pub(crate) struct Scope<'a> {
     pub(crate) table: &'a Table,
     pub(crate) locals: BTreeMap<String, Type>,
+    pub(crate) specs: BTreeMap<String, Spec>,
     pub(crate) generics: BTreeMap<String, Vec<String>>,
 }
 
@@ -41,6 +45,7 @@ impl<'a> Scope<'a> {
         Self {
             table: self.table,
             locals: self.locals.clone(),
+            specs: self.specs.clone(),
             generics: self.generics.clone(),
         }
     }
@@ -71,7 +76,12 @@ impl<'a> Scope<'a> {
                 if scalar(name) {
                     return Type::Scalar(name.clone());
                 }
-                Type::Nominal(self.table.resolve(name))
+                let resolved = self.table.resolve(name);
+                if arguments.is_empty() {
+                    Type::Nominal(resolved)
+                } else {
+                    Type::Applied(resolved, arguments.iter().map(|a| self.from(a)).collect())
+                }
             }
             Spec::Borrow { mutable, target } => Type::Borrow {
                 mutable: *mutable,
@@ -101,7 +111,8 @@ impl<'a> Scope<'a> {
             }
             Statement::Assign { target, value, .. } => {
                 let lhs = self.infer(target)?;
-                let rhs = self.infer(value)?;
+                let expected = self.target(target);
+                let rhs = self.expect(value, expected.as_ref(), (item.line, item.column))?;
                 if !compatible(&lhs, &rhs) {
                     return Err(Finding {
                         code: Code::Coercion,
@@ -135,7 +146,7 @@ impl<'a> Scope<'a> {
     }
 
     fn bind(&mut self, binding: &Binding, pos: (usize, usize)) -> Result<Type, Finding> {
-        let actual = self.infer(&binding.value)?;
+        let actual = self.expect(&binding.value, binding.annotation.as_ref(), pos)?;
         let chosen = if let Some(spec) = &binding.annotation {
             let expected = self.from(spec);
             if !compatible(&expected, &actual) {
@@ -145,12 +156,23 @@ impl<'a> Scope<'a> {
                     column: pos.1,
                 });
             }
+            self.specs.insert(binding.name.clone(), spec.clone());
             expected
         } else {
+            if let Some(spec) = self.target(&binding.value) {
+                self.specs.insert(binding.name.clone(), spec);
+            }
             actual
         };
         self.locals.insert(binding.name.clone(), chosen);
         Ok(Type::Unknown)
+    }
+
+    fn target(&self, expr: &Expression) -> Option<Spec> {
+        if let Expression::Word { text, .. } = expr {
+            return self.specs.get(text).cloned();
+        }
+        None
     }
 
     pub(crate) fn block(&mut self, block: &Block) -> Result<Type, Finding> {
@@ -167,7 +189,7 @@ impl<'a> Scope<'a> {
 
     pub(crate) fn dispatch(&mut self, dispatch: &Dispatch) -> Result<Type, Finding> {
         let subject = self.infer(&dispatch.subject)?;
-        if let Type::Nominal(name) = &subject
+        if let Type::Nominal(name) | Type::Applied(name, _) = &subject
             && self.table.structs.contains_key(name)
         {
             return Err(Finding {
@@ -218,79 +240,5 @@ impl<'a> Scope<'a> {
             Body::Bucket(partition) => self.partition(partition),
             Body::Loop(kind) => self.repetition(kind),
         }
-    }
-}
-
-pub(crate) fn scalar(name: &str) -> bool {
-    matches!(
-        name,
-        "u8" | "u16"
-            | "u32"
-            | "u64"
-            | "usize"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "isize"
-            | "f32"
-            | "f64"
-            | "bool"
-            | "Text"
-            | "Bytes"
-    )
-}
-
-pub(crate) fn integer(name: &str) -> bool {
-    matches!(
-        name,
-        "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize"
-    )
-}
-
-pub(crate) fn compatible(expected: &Type, actual: &Type) -> bool {
-    match (expected, actual) {
-        (Type::Unknown, _) | (_, Type::Unknown) => true,
-        (a, b) if a == b => true,
-        (
-            Type::Borrow {
-                mutable: em,
-                inner: ei,
-            },
-            Type::Borrow {
-                mutable: am,
-                inner: ai,
-            },
-        ) => (!*em || *am) && compatible(ei, ai),
-        (Type::Slice(ei), Type::Slice(ai))
-        | (Type::List(ei), Type::List(ai))
-        | (Type::Fiber(ei), Type::Fiber(ai)) => compatible(ei, ai),
-        (Type::Scalar(name), Type::Integer) | (Type::Integer, Type::Scalar(name)) => integer(name),
-        (Type::Scalar(name), Type::Float) | (Type::Float, Type::Scalar(name)) => {
-            matches!(name.as_str(), "f32" | "f64")
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn unify(left: Type, right: Type) -> Type {
-    match (left, right) {
-        (Type::Scalar(name), _) | (_, Type::Scalar(name)) => Type::Scalar(name),
-        (Type::Nominal(name), _) | (_, Type::Nominal(name)) => Type::Nominal(name),
-        (a, _) => a,
-    }
-}
-
-fn forbidden(kind: &Type, table: &Table) -> bool {
-    match kind {
-        Type::Integer
-        | Type::Float
-        | Type::Scalar(_)
-        | Type::Borrow { .. }
-        | Type::Slice(_)
-        | Type::List(_)
-        | Type::Fiber(_) => true,
-        Type::Nominal(name) => table.structs.contains_key(name),
-        _ => false,
     }
 }

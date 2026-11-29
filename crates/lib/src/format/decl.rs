@@ -59,12 +59,8 @@ impl Printer {
     }
 
     pub(crate) fn imported(&mut self, item: &Import) {
-        self.out.push_str(&item.name);
-        self.out.push_str(if item.dynamic {
-            " := dylib "
-        } else {
-            " := import "
-        });
+        self.out
+            .push_str(if item.dynamic { "dylib " } else { "import " });
         for (index, part) in item.path.iter().enumerate() {
             if index > 0 {
                 self.out.push('.');

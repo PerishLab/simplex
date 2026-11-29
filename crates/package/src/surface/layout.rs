@@ -224,7 +224,7 @@ impl<'a> Catalog<'a> {
         )
     }
 
-    fn parameters(&mut self, owner: &str, list: &[Parameter], subst: &Subst) -> String {
+    pub(super) fn parameters(&mut self, owner: &str, list: &[Parameter], subst: &Subst) -> String {
         let parts: Vec<String> = list
             .iter()
             .filter(|param| !param.constant)

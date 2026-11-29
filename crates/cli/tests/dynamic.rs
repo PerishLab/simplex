@@ -127,7 +127,8 @@ fn shared() {
     let entry = sandbox.stage(
         "main.sx",
         "\
-codec := dylib codec
+dylib codec
+
 Cipher := struct {
     key: u8
 }

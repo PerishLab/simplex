@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 pub struct Local {
     pub name: String,
     pub kind: Type,
+    pub mutable: bool,
     pub dropper: Option<(String, bool)>,
     pub moved: bool,
 }
@@ -27,6 +28,7 @@ pub struct Frame<'b, 'a> {
     pub subst: Map,
     pub constants: BTreeMap<String, Value>,
     pub scopes: Vec<Vec<Local>>,
+    pub indirect: BTreeMap<String, (String, Type)>,
     pub loops: Vec<usize>,
     pub breaks: Vec<Option<Type>>,
     pub targets: Vec<Option<Type>>,
@@ -56,6 +58,7 @@ impl<'b, 'a> Frame<'b, 'a> {
             subst: ctx.1,
             constants,
             scopes: vec![Vec::new()],
+            indirect: BTreeMap::new(),
             loops: Vec::new(),
             breaks: Vec::new(),
             targets: Vec::new(),

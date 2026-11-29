@@ -254,7 +254,7 @@ impl<'b, 'a> Frame<'b, 'a> {
             let expected = param
                 .annotation
                 .as_ref()
-                .filter(|s| !crate::flow::method::parametric(s, generics))
+                .filter(|s| !crate::flow::method::unbound(s, generics, subst))
                 .map(|s| self.engine.typing.resolve(stem, s, subst));
             let (val, ak) = self.expr(arg, expected.as_ref());
             if let Some(spec) = &param.annotation {

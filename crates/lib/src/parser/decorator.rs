@@ -10,7 +10,7 @@ impl<'a> Stream<'a> {
         let list = self.decorators()?;
         let first = &list[0];
         let pos = (first.line, first.column);
-        let stmt = self.statement(false)?;
+        let stmt = self.statement(false, true)?;
         attach(stmt, list, pos)
     }
 

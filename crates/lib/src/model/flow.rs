@@ -1,7 +1,8 @@
 use super::Table;
-use super::borrow::{contains, root, source};
+use super::borrow::root;
+use super::call::unwrap;
 use super::count::Counter;
-use super::fiber::{mentions, spawns};
+use super::fiber::mentions;
 use crate::code::{Code, Finding};
 use crate::tree::{Binding, Block, Body, Expression, Item, Parameter, Spec, Statement};
 use std::collections::BTreeMap;
@@ -14,9 +15,10 @@ pub(crate) struct Entry {
     pub(crate) lent: bool,
     pub(crate) nominal: Option<String>,
     pub(crate) moved: bool,
+    pub(crate) depth: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Loan {
     pub(crate) holder: String,
     pub(crate) target: String,
@@ -29,6 +31,7 @@ pub(crate) struct Flow<'a> {
     pub(crate) asynchronous: bool,
     pub(crate) vars: BTreeMap<String, Entry>,
     pub(crate) loans: Vec<Loan>,
+    pub(crate) depth: usize,
 }
 
 pub(crate) fn verify(
@@ -46,6 +49,7 @@ pub(crate) fn verify(
         asynchronous,
         vars,
         loans: Vec::new(),
+        depth: 0,
     };
     state.body(body)
 }
@@ -76,7 +80,7 @@ impl<'a> Flow<'a> {
         }
     }
 
-    fn body(&mut self, body: &Body) -> Result<(), Finding> {
+    pub(crate) fn body(&mut self, body: &Body) -> Result<(), Finding> {
         match body {
             Body::Block(block) => self.items(&block.items, self.loans.len()),
             Body::Switch(dispatch) => self.dispatch(dispatch),
@@ -87,6 +91,7 @@ impl<'a> Flow<'a> {
 
     pub(crate) fn block(&mut self, block: &Block) -> Result<(), Finding> {
         let mut inner = self.clone();
+        inner.depth = self.depth + 1;
         let pinned = inner.loans.len();
         inner.items(&block.items, pinned)?;
         for (name, entry) in &mut self.vars {
@@ -94,139 +99,109 @@ impl<'a> Flow<'a> {
                 entry.moved = updated.moved;
             }
         }
+        for loan in inner.loans.into_iter().skip(pinned) {
+            if self.vars.contains_key(&loan.holder) && !self.loans.contains(&loan) {
+                self.loans.push(loan);
+            }
+        }
         Ok(())
     }
 
-    fn items(&mut self, list: &[Item], pinned: usize) -> Result<(), Finding> {
+    pub(crate) fn items(&mut self, list: &[Item], pinned: usize) -> Result<(), Finding> {
         for (index, item) in list.iter().enumerate() {
-            let tail = &list[index..];
-            let mut slot = 0usize;
-            self.loans.retain(|loan| {
-                let keep = slot < pinned || Counter::new(&loan.holder).items(tail) > 0;
-                slot += 1;
-                keep
-            });
+            self.prune(&list[index..], pinned);
             self.statement(item)?;
         }
         Ok(())
     }
 
-    fn statement(&mut self, item: &Item) -> Result<(), Finding> {
+    pub(crate) fn prune(&mut self, tail: &[Item], pinned: usize) {
+        let mut slot = 0usize;
+        self.loans.retain(|loan| {
+            let keep = slot < pinned || Counter::new(&loan.holder).items(tail) > 0;
+            slot += 1;
+            keep
+        });
+    }
+
+    pub(crate) fn statement(&mut self, item: &Item) -> Result<(), Finding> {
         let pos = (item.line, item.column);
         match &item.statement {
-            Statement::Bind(binding) => self.bind(binding),
-            Statement::Assign { target, value, .. } => {
-                self.consume(value)?;
-                self.mutate(target, pos)
-            }
+            Statement::Bind(binding) => self.bind(binding, pos),
+            Statement::Assign { target, value, .. } => self.assign(target, value, pos),
             Statement::For {
                 item: name,
                 source,
                 body,
                 ..
-            } => {
-                self.read(source)?;
-                let mut inner = self.clone();
-                let slot = Entry {
-                    copyable: true,
-                    ..Entry::default()
-                };
-                inner.vars.insert(name.clone(), slot);
-                inner.block(body)
-            }
+            } => self.iterate(name, source, body),
             Statement::Loop(kind) => self.repetition(kind),
             Statement::Evaluate(expr) => self.consume(expr),
             _ => Ok(()),
         }
     }
 
-    fn bind(&mut self, binding: &Binding) -> Result<(), Finding> {
-        self.consume(&binding.value)?;
-        if let Some((target, mutable)) = self.loaned(&binding.value) {
-            self.loans.push(Loan {
-                holder: binding.name.clone(),
-                target,
-                mutable,
-            });
+    fn iterate(&mut self, name: &str, source: &Expression, body: &Block) -> Result<(), Finding> {
+        self.read(source)?;
+        let mut inner = self.clone();
+        inner.depth = self.depth + 1;
+        let pinned = inner.loans.len();
+        let slot = Entry {
+            copyable: true,
+            depth: inner.depth,
+            ..Entry::default()
+        };
+        inner.vars.insert(name.to_owned(), slot);
+        inner.block(body)?;
+        for loan in inner.loans.into_iter().skip(pinned) {
+            if self.vars.contains_key(&loan.holder) && !self.loans.contains(&loan) {
+                self.loans.push(loan);
+            }
         }
+        Ok(())
+    }
+
+    fn bind(&mut self, binding: &Binding, pos: (usize, usize)) -> Result<(), Finding> {
+        let inherited = self.inherited(&binding.value);
+        let lent = matches!(binding.annotation, Some(Spec::Borrow { mutable: true, .. }))
+            || matches!(binding.value, Expression::Borrow { mutable: true, .. })
+            || inherited;
         let (copyable, nominal) = self.describe(binding);
+        if unwrap(&binding.value).is_some() {
+            let found = self.closure(&binding.value, binding.annotation.as_ref(), pos)?;
+            for (target, mutable) in found {
+                self.loans.push(Loan {
+                    holder: binding.name.clone(),
+                    target,
+                    mutable,
+                });
+            }
+        } else {
+            let carried = self.evaluate(&binding.value, (self.depth, lent), pos)?;
+            for (target, mutable) in carried {
+                self.loans.push(Loan {
+                    holder: binding.name.clone(),
+                    target,
+                    mutable,
+                });
+            }
+        }
         self.vars.insert(
             binding.name.clone(),
             Entry {
                 mutable: binding.mutable,
-                writable: binding.mutable,
+                writable: binding.mutable || lent,
                 copyable,
+                lent,
                 nominal,
+                depth: self.depth,
                 ..Entry::default()
             },
         );
         Ok(())
     }
 
-    fn describe(&self, binding: &Binding) -> (bool, Option<String>) {
-        if let Some(spec) = &binding.annotation {
-            return (
-                !mentions(spec) && self.table.copyable(spec),
-                self.table.nominal(spec),
-            );
-        }
-        if spawns(self.table, &binding.value) {
-            return (false, None);
-        }
-        match &binding.value {
-            Expression::Record {
-                module: None, name, ..
-            } => {
-                let resolved = self.table.resolve(name);
-                (self.table.copies.contains(&resolved), Some(resolved))
-            }
-            Expression::Borrow {
-                mutable, target, ..
-            } => {
-                let owner = root(target).and_then(|r| self.vars.get(&r)?.nominal.clone());
-                (!*mutable, owner)
-            }
-            _ => (true, None),
-        }
-    }
-
-    fn loaned(&self, expr: &Expression) -> Option<(String, bool)> {
-        match expr {
-            Expression::Borrow {
-                mutable, target, ..
-            } => Some((root(target)?, *mutable)),
-            Expression::Call {
-                callee, arguments, ..
-            } => Some((arguments.iter().find_map(source)?, self.retained(callee)?)),
-            _ => None,
-        }
-    }
-
-    fn retained(&self, callee: &Expression) -> Option<bool> {
-        let sig = match callee {
-            Expression::Word { text, .. } => self.table.functions.get(text)?,
-            Expression::Member { base, field, .. } => {
-                let owner = root(base).and_then(|r| self.vars.get(&r)?.nominal.as_deref())?;
-                self.table.method(owner, field)?
-            }
-            _ => return None,
-        };
-        if sig.asynchronous {
-            return Some(
-                sig.inputs
-                    .iter()
-                    .flatten()
-                    .any(|s| matches!(s, Spec::Borrow { mutable: true, .. })),
-            );
-        }
-        match sig.output.as_ref()? {
-            Spec::Borrow { mutable, .. } => Some(*mutable),
-            spec if contains(spec) => Some(false),
-            _ => None,
-        }
-    }
-
-    fn mutate(&self, target: &Expression, pos: (usize, usize)) -> Result<(), Finding> {
+    pub(crate) fn mutate(&self, target: &Expression, pos: (usize, usize)) -> Result<(), Finding> {
         let Some((name, entry)) = root(target).and_then(|n| self.vars.get(&n).map(|e| (n, e)))
         else {
             return Ok(());

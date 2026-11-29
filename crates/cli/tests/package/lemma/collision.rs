@@ -4,7 +4,8 @@ use crate::server::Server;
 use std::fs;
 
 const MAIN: &str = "\
-metric := dylib math.metric
+dylib math.metric
+
 Flat := struct {
     weight: u64
 }
@@ -21,7 +22,8 @@ pub main := () -> i64 {
 ";
 
 const BRIDGE: &str = "\
-metric := dylib math.metric
+dylib math.metric
+
 Flat := struct {
     weight: u64
 }

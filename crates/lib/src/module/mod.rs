@@ -1,5 +1,6 @@
 mod access;
 mod graph;
+mod prologue;
 mod shared;
 
 use crate::code::{Code, Finding};
@@ -22,6 +23,7 @@ pub fn check(file: Option<&str>, dir: Option<&Path>, program: &Program) -> Resul
             column: 1,
         });
     }
+    prologue::verify(program)?;
     Topology.items(&program.items)?;
     shared::verify(program)?;
     if let (Some(name), Some(folder)) = (file, dir) {

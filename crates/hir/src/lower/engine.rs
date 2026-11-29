@@ -82,6 +82,16 @@ pub fn compile(ns: &str, bundle: &Bundle, shared: bool) -> Result<Unit, Fault> {
 }
 
 impl<'a> Engine<'a> {
+    pub fn record(&mut self, code: simplex::Code, pos: (usize, usize)) {
+        if self.fault.is_none() {
+            self.fault = Some(Fault::Frontend(simplex::Finding {
+                code,
+                line: pos.0,
+                column: pos.1,
+            }));
+        }
+    }
+
     pub fn fresh(&mut self, prefix: &str) -> String {
         let id = self.counter;
         self.counter += 1;

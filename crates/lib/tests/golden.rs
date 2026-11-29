@@ -7,8 +7,90 @@ fn repository() {
     let root = Path::new("../../cases");
     let report = verify(root).expect("golden suite clean");
     assert_eq!(report.domains, 9);
-    assert_eq!(report.passed, 38);
-    assert_eq!(report.rejected, 140);
+    assert_eq!(report.passed, 42);
+    assert_eq!(report.rejected, 154);
+}
+
+#[test]
+fn prologue() {
+    let raw = "dylib zeta.store\nimport beta.net\nimport alpha\ndylib core.cache\nbase := 1\n";
+    let tokens = simplex::tokenize(raw).expect("tokens");
+    let parsed = simplex::parser::parse(&tokens).expect("parse");
+    let expected =
+        "import alpha\nimport beta.net\ndylib core.cache\ndylib zeta.store\n\nbase := 1\n";
+    assert_eq!(render(&parsed), expected);
+    let roundtrip = check(expected).expect("canonical prologue");
+    assert_eq!(render(&roundtrip), expected);
+    assert_eq!(scan(raw).unwrap_err().code, Code::Format);
+    assert_eq!(scan("import span\n").expect("prologue only").len(), 3);
+    assert_eq!(
+        scan("run := () -> u64 {\n    import span\n    1\n}\n")
+            .unwrap_err()
+            .code,
+        Code::Import
+    );
+    assert_eq!(
+        scan("run := () -> u64 {\n    dylib codec\n    1\n}\n")
+            .unwrap_err()
+            .code,
+        Code::Boundary
+    );
+}
+
+#[test]
+fn closures() {
+    let looped = "\
+Step := interface {
+    next: (self: &Self, limit: u64) -> u64
+}
+
+run := (step: &Step, limit: u64) -> u64 {
+    step.next(limit)
+}
+
+climb := (limit: u64) -> u64 {
+    run((n) loop switch n == 0 {
+        true => break 1
+        false => break n + 1
+    }, limit)
+}
+";
+    check(looped).expect("loop sam");
+    let reversed = "\
+Accum := interface {
+    add: (self: &var Self, value: u64) -> u64
+}
+
+run := (value: u64, accum: &var Accum) -> u64 {
+    accum.add(value)
+}
+
+broken := (base: u64) -> u64 {
+    var total := base
+    run(total, &var (x) {
+        total = total + x
+        total
+    })
+}
+";
+    assert_eq!(check(reversed).unwrap_err().code, Code::Conflict);
+    let stored = "\
+Mapper := interface {
+    apply: (self: &Self, value: u64) -> u64
+}
+
+Boxed := struct {
+    mapper: &Mapper
+}
+";
+    assert_eq!(check(stored).unwrap_err().code, Code::Storage);
+    let empty = "\
+Empty := interface {
+}
+
+broken: &Empty = () { 1 }
+";
+    assert_eq!(check(empty).unwrap_err().code, Code::Conformance);
 }
 
 #[test]

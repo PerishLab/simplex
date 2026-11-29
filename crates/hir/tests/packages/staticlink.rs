@@ -16,7 +16,7 @@ fn staticlink() {
         &coredir,
         "core.sx",
         concat!(
-            "util := import util\n\n",
+            "import util\n\n",
             "pub banner := embed(\"assets/banner.bin\")\n\n",
             "pub Drop := interface {\n    drop: (self: &var Self)\n}\n\n",
             "pub Metric := interface {\n    score: (self: &Self) -> i64\n}\n\n",
@@ -40,8 +40,8 @@ fn staticlink() {
         &appdir,
         "main.sx",
         concat!(
-            "core := import core.core\n",
-            "util := import util\n\n",
+            "import core.core\n",
+            "import util\n\n",
             "local := embed(\"assets/banner.bin\")\n\n",
             "pub main := async () -> i64 {\n",
             "    var guard := core.Guard { code: 7 }\n",

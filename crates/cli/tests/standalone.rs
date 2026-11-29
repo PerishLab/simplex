@@ -198,7 +198,8 @@ pub measure := (window: &Span) -> i64 { secret(window.offset + window.length) }
     sandbox.stage(
         "gate.sx",
         "\
-span := import span
+import span
+
 pub eval := (start: i64, width: i64) -> i64 {
     window := span.Span { offset: start, length: width }
     span.measure(&window) + window.offset
@@ -206,9 +207,10 @@ pub eval := (start: i64, width: i64) -> i64 {
 ",
     );
     let source = "\
-span := import span
-gate := import gate
-leaf := import nested.leaf
+import gate
+import nested.leaf
+import span
+
 pub main := () -> i64 {
     base := span.Span { offset: 5, length: 12 }
     first := span.measure(&base) + base.length

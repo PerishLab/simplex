@@ -1,5 +1,7 @@
 #[path = "packages/channels.rs"]
 mod channels;
+#[path = "packages/conformances.rs"]
+mod conformances;
 #[path = "packages/dynamics.rs"]
 mod dynamics;
 #[path = "packages/rejections.rs"]

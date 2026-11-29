@@ -26,7 +26,7 @@ fn specimens() {
             total += 1;
         }
     }
-    assert_eq!(total, 38);
+    assert_eq!(total, 42);
 }
 
 #[test]

@@ -8,6 +8,7 @@ pub fn expected() -> Vec<Record> {
         record("gather", 93, b"ABCD"),
         record("cancellation", 77, b"abW4321"),
         record("recycling", 128, b""),
+        record("closures", 118, b""),
         record("initial", 94, b""),
         record("swapped", 130, b""),
     ]
@@ -18,6 +19,7 @@ pub fn stage(workspace: &Workspace) -> Vec<Case> {
     let second = workspace.stage("gather.sx", gather());
     let third = workspace.stage("cancellation.sx", cancellation());
     let fourth = workspace.stage("recycling.sx", recycling());
+    let fifth = workspace.stage("closures.sx", crate::closures::source());
     vec![
         Case {
             label: "sequential",
@@ -38,6 +40,11 @@ pub fn stage(workspace: &Workspace) -> Vec<Case> {
             label: "recycling",
             entry: fourth,
             expected: record("recycling", 128, b""),
+        },
+        Case {
+            label: "closures",
+            entry: fifth,
+            expected: record("closures", 118, b""),
         },
     ]
 }
@@ -72,7 +79,8 @@ pub dylib transcode := (engine: &Codec, input: &[u8], output: &var [u8]) -> usiz
 
 pub fn caller() -> &'static str {
     "\
-codec := dylib codec
+dylib codec
+
 Cipher := struct {
     key: u8
 }

@@ -1,4 +1,5 @@
 mod armor;
+mod closures;
 mod late;
 mod memory;
 mod runner;
@@ -25,13 +26,15 @@ fn corpus() {
     let mut items = standalone::stage(&workspace);
     items.extend(memory::stage(&workspace));
     items.extend(late::stage(&workspace));
-    assert_eq!(items.len(), 14);
+    assert_eq!(items.len(), 15);
     workspace.stage("codec.sx", &late::library(10, 3));
     workspace.stage("main.sx", late::caller());
     workspace.stage("codec.sx", &late::library(30, 11));
     assert_eq!(armor::wide("ok"), "bwBrAA==");
     let parsed = armor::parse("cleanup:16:343321\n");
     assert_eq!(parsed[0].output, b"43!");
+    let baseline = runner::linux();
+    assert_eq!(baseline.len(), 17);
 }
 
 #[test]
