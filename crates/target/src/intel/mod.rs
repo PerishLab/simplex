@@ -1,5 +1,6 @@
 pub mod alu;
 pub mod encode;
+pub(crate) mod host;
 pub(crate) mod link;
 mod lower;
 pub mod media;

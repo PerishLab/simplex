@@ -111,6 +111,19 @@ impl Linker {
         }
     }
 
+    pub(crate) fn reserve(&mut self, name: &str, size: usize) {
+        Self::pad(&mut self.data, 8, 0);
+        let offset = self.data.len() as u64;
+        self.data.resize(self.data.len() + size, 0);
+        self.symbols.push(Symbol {
+            name: name.to_owned(),
+            offset,
+            size: size as u64,
+            code: false,
+            exported: false,
+        });
+    }
+
     pub(crate) fn append(
         &mut self,
         name: &str,

@@ -185,6 +185,33 @@ accumulate.
      `LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_EXPORTS_TRIE`
      (`@executable_path/<stem>.dylib`), `/usr/lib/libSystem.B.dylib` and
      built-in SHA-256 `CodeDirectory` (`LC_CODE_SIGNATURE`).
+   - **Host process runtime**: An executable that references `sx$rt$count`,
+     `sx$rt$span`, `sx$rt$load`, `sx$rt$file`, `sx$rt$open`, `sx$rt$read`, `sx$rt$write`, or
+     `sx$rt$close` receives those symbols as a local runtime. Linux captures
+     `argc`/`argv` from the entry stack and performs `openat`/`read`/`write`/
+     `close` with raw syscalls, so the image stays standalone. Windows calls
+     msvcrt `__getmainargs` (ucrtbase does not export it) and ucrt
+     `_open`/`_read`/`_write`/`_close` with binary flags. A negative handle
+     returns `-1` without entering the CRT. The command line is the process
+     ANSI code page, not UTF-16. Callers pass those bytes unchanged into
+     `open`. The measured page was 936, where `样例 输入.sx` is the 12 bytes
+     `d1 f9 c0 fd 20 ca e4 c8 eb 2e 73 78`. The 16-byte UTF-8 spelling is
+     kept as-is and `_open` fails. Linux and Darwin pass argv bytes through,
+     so the same name arrives as that UTF-8 sequence. On Windows a directory
+     fails inside `_open`; Linux and Darwin open it and the following read
+     fails.
+     Darwin reads `LC_MAIN`'s `x0`/`x1` and calls libSystem. `main` remains
+     `() -> i64`, and `simplex build` grows no switch. The language still
+     cannot form a slice from a raw pointer, so `sx$rt$load` still fills a
+     caller buffer and appends a NUL. `import host` is the consumer surface:
+     `count`, `span`, `argument(index, dest)`, `open(path, kind)`,
+     `read(handle, dest)`, `write(handle, src)` and `close(handle)`. Slice
+     length is the caller's capacity. `open` copies the slice into a
+     4096-byte routine buffer and appends the NUL; a longer path returns
+     `-1`. Darwin passes `open`'s mode on the stack because the libSystem
+     argument is variadic. `sx$rt$open` keeps a frame across its call to
+     `sx$rt$file`; returning without that frame loops on the link register.
+     A shared library that references the runtime is refused.
 
 ## Library identity, mechanical seal and S3 distribution
 

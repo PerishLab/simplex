@@ -1,3 +1,4 @@
+pub(crate) mod host;
 pub mod integer;
 pub mod lower;
 pub mod memory;

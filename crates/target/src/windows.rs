@@ -1,5 +1,7 @@
 use crate::Fault;
+use crate::host;
 use crate::intel::encode::Encoder;
+use crate::intel::host as bridge;
 use crate::intel::link::{Catalog, Linker, referenced, signature, status};
 use crate::intel::{Flavor, Register};
 use simplex_ir::{Linkage, Module};
@@ -11,6 +13,7 @@ const EXIT: &str = "ExitProcess";
 const MODE: &str = "_setmode";
 
 pub fn compile(name: &str, module: &Module) -> Result<Artifact, Fault> {
+    host::guard(module)?;
     let mode = match module.shared {
         true => Mode::Shared,
         false => Mode::Dynamic,
@@ -18,11 +21,17 @@ pub fn compile(name: &str, module: &Module) -> Result<Artifact, Fault> {
     let catalog = catalog(module);
     let mut linker = Linker::default();
     linker.populate(module, &catalog);
+    if host::wanted(module) {
+        bridge::reserve(&mut linker, Flavor::Windows);
+    }
     let entry = match module.shared {
         true => 0,
         false => startup(&mut linker, module, &catalog)?,
     };
     linker.functions(Flavor::Windows, module, &catalog)?;
+    if host::wanted(module) {
+        bridge::install(&mut linker, Flavor::Windows)?;
+    }
     if linker.code.is_empty() {
         let mut stub = Encoder::new();
         stub.constant(Register::Rax, 1);
@@ -45,6 +54,7 @@ pub fn compile(name: &str, module: &Module) -> Result<Artifact, Fault> {
 fn catalog(module: &Module) -> Catalog {
     let mut out = Catalog::default();
     out.seed(module);
+    bridge::claim(&mut out, module);
     if !module.shared {
         out.mapped.insert(
             EXIT.to_owned(),
@@ -72,6 +82,9 @@ fn catalog(module: &Module) -> Catalog {
             _ => (system(&ext.symbol), "ucrtbase.dll".to_owned()),
         };
         out.mapped.insert(ext.symbol.clone(), (target, lib));
+    }
+    if host::wanted(module) {
+        bridge::imports(&mut out);
     }
     if !module.shared && binary(&out) {
         out.mapped.insert(
@@ -114,6 +127,9 @@ fn startup(linker: &mut Linker, module: &Module, catalog: &Catalog) -> Result<u6
     let (target, _) = catalog.resolve(entry);
     let mut enc = Encoder::new();
     enc.adjust(Register::Rsp, -40);
+    if host::wanted(module) {
+        bridge::prelude(&mut enc);
+    }
     if catalog.mapped.contains_key(MODE) {
         for handle in [1i64, 2] {
             enc.constant(Register::Rcx, handle);

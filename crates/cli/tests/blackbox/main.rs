@@ -1,5 +1,6 @@
 mod corpus;
 mod digest;
+mod host;
 mod modules;
 mod scanner;
 
