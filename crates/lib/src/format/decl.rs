@@ -1,7 +1,7 @@
 use super::Printer;
 use crate::tree::{
-    Alias, Conformance, Contract, Decorator, Enumeration, External, Generic, Import, Parameter,
-    Structure,
+    Alias, Binding, Body, Conformance, Contract, Decorator, Enumeration, Expression, External,
+    Generic, Import, Parameter, Spec, Structure,
 };
 
 impl Printer {
@@ -71,12 +71,12 @@ impl Printer {
 
     pub(crate) fn external(&mut self, item: &External) {
         self.visibility(item.public, item.dynamic);
-        self.out.push_str(&item.name);
-        self.out.push_str(" := extern ");
+        self.out.push_str("extern ");
         self.out.push_str(&item.abi);
         self.out.push(' ');
         self.out.push_str(&item.symbol);
-        self.out.push_str(" fn");
+        self.out.push_str(" fn ");
+        self.out.push_str(&item.name);
         self.parameters(&item.inputs);
         if let Some(output) = &item.output {
             self.out.push_str(" -> ");
@@ -114,13 +114,14 @@ impl Printer {
     pub(crate) fn structure(&mut self, item: &Structure) {
         self.decorators(&item.decorators);
         self.visibility(item.public, item.dynamic);
+        self.out.push_str("struct ");
         self.out.push_str(&item.name);
         self.clauses(&item.generics);
         if item.fields.is_empty() {
-            self.out.push_str(" := struct {}");
+            self.out.push_str(" {}");
             return;
         }
-        self.out.push_str(" := struct {\n");
+        self.out.push_str(" {\n");
         self.indent += 1;
         for (index, field) in item.fields.iter().enumerate() {
             if index > 0 {
@@ -144,9 +145,10 @@ impl Printer {
     pub(crate) fn enumeration(&mut self, item: &Enumeration) {
         self.decorators(&item.decorators);
         self.visibility(item.public, item.dynamic);
+        self.out.push_str("enum ");
         self.out.push_str(&item.name);
         self.clauses(&item.generics);
-        self.out.push_str(" := enum {\n");
+        self.out.push_str(" {\n");
         self.indent += 1;
         for (index, variant) in item.variants.iter().enumerate() {
             if index > 0 {
@@ -169,25 +171,18 @@ impl Printer {
 
     pub(crate) fn contract(&mut self, item: &Contract) {
         self.visibility(item.public, item.dynamic);
+        self.out.push_str("interface ");
         self.out.push_str(&item.name);
         self.clauses(&item.generics);
-        self.out.push_str(" := interface {\n");
+        self.out.push_str(" {\n");
         self.indent += 1;
         for (index, req) in item.methods.iter().enumerate() {
             if index > 0 {
                 self.out.push('\n');
             }
             self.margin();
-            self.out.push_str(&req.name);
-            self.out.push_str(": ");
-            if req.asynchronous {
-                self.out.push_str("async ");
-            }
-            self.parameters(&req.inputs);
-            if let Some(output) = &req.output {
-                self.out.push_str(" -> ");
-                self.spec(output);
-            }
+            self.head(req.asynchronous, false, &req.name);
+            self.finish(&req.inputs, req.output.as_ref());
         }
         self.indent -= 1;
         self.out.push('\n');
@@ -197,9 +192,10 @@ impl Printer {
 
     pub(crate) fn alias(&mut self, item: &Alias) {
         self.visibility(item.public, item.dynamic);
+        self.out.push_str("type ");
         self.out.push_str(&item.name);
         self.clauses(&item.generics);
-        self.out.push_str(" := ");
+        self.out.push_str(" = ");
         self.spec(&item.target);
     }
 
@@ -218,13 +214,77 @@ impl Printer {
                 self.out.push('\n');
             }
             self.margin();
-            self.out.push_str(&entry.name);
-            self.out.push_str(": ");
-            self.expression(&entry.value);
+            self.method(&entry.name, &entry.value);
         }
         self.indent -= 1;
         self.out.push('\n');
         self.margin();
         self.out.push('}');
+    }
+
+    pub(crate) fn binding(&mut self, binding: &Binding) {
+        self.decorators(&binding.decorators);
+        self.visibility(binding.public, binding.dynamic);
+        if binding.named && self.named(&binding.name, &binding.value) {
+            return;
+        }
+        self.out
+            .push_str(if binding.mutable { "let " } else { "const " });
+        self.out.push_str(&binding.name);
+        if let Some(spec) = &binding.annotation {
+            self.out.push_str(": ");
+            self.spec(spec);
+        }
+        self.out.push_str(" = ");
+        self.expression(&binding.value);
+    }
+
+    fn method(&mut self, name: &str, value: &Expression) {
+        if self.named(name, value) {
+            return;
+        }
+        self.out.push_str(name);
+        self.out.push_str(": ");
+        self.expression(value);
+    }
+
+    fn named(&mut self, name: &str, value: &Expression) -> bool {
+        let Expression::Function {
+            asynchronous,
+            generics,
+            inputs,
+            output,
+            body,
+        } = value
+        else {
+            return false;
+        };
+        self.head(*asynchronous, !matches!(body, Body::Block(_)), name);
+        self.clauses(generics);
+        self.finish(inputs, output.as_ref());
+        self.out.push(' ');
+        match body {
+            Body::Block(block) => self.block(block),
+            Body::Switch(dispatch) => self.dispatch(dispatch),
+            Body::Bucket(partition) => self.partition(partition),
+            Body::Loop(kind) => self.repetition(kind),
+        }
+        true
+    }
+
+    fn head(&mut self, asynchronous: bool, inline: bool, name: &str) {
+        if asynchronous {
+            self.out.push_str("async ");
+        }
+        self.out.push_str(if inline { "inline " } else { "fn " });
+        self.out.push_str(name);
+    }
+
+    fn finish(&mut self, inputs: &[Parameter], output: Option<&Spec>) {
+        self.parameters(inputs);
+        if let Some(spec) = output {
+            self.out.push_str(" -> ");
+            self.spec(spec);
+        }
     }
 }

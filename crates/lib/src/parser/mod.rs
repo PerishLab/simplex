@@ -1,3 +1,4 @@
+mod binding;
 mod control;
 mod decl;
 mod decorator;
@@ -6,7 +7,7 @@ mod imports;
 mod postfix;
 
 use crate::code::{Code, Finding, Kind, Token};
-use crate::tree::{Binding, Expression, Item, Program, Statement};
+use crate::tree::{Expression, Item, Program, Statement};
 
 pub fn parse(tokens: &[Token]) -> Result<Program, Finding> {
     let mut stream = Stream { tokens, index: 0 };
@@ -125,9 +126,6 @@ impl<'a> Stream<'a> {
         if let Some(code) = banned(token, self.ahead(1)) {
             return Err(token.fault(code));
         }
-        if token.word("var") {
-            return self.variable();
-        }
         if token.word("comptime") && self.ahead(1).is_some_and(|next| next.word("for")) {
             self.bump();
             return self.iteration(true);
@@ -139,14 +137,14 @@ impl<'a> Stream<'a> {
             let start = self.bump().unwrap();
             return Ok(Statement::Loop(self.repetition(start)?));
         }
-        if token.kind == Kind::Word
-            && capitalized(&token.text)
-            && let Some(model) = self.nominal((false, false))?
-        {
-            return Ok(model);
+        if let Some(stmt) = self.declaration((false, false))? {
+            return Ok(stmt);
         }
-        if token.kind == Kind::Word && self.declaration() {
-            return self.declared((false, false));
+        if capitalized(&token.text) && self.ahead(1).is_some_and(|tok| tok.symbol(":")) {
+            return self.implementation();
+        }
+        if let Some(fault) = self.retired() {
+            return Err(fault);
         }
         self.action()
     }
@@ -164,48 +162,6 @@ impl<'a> Stream<'a> {
             });
         }
         Ok(Statement::Evaluate(left))
-    }
-
-    pub(crate) fn declaration(&self) -> bool {
-        self.ahead(1)
-            .is_some_and(|tok| tok.symbol(":=") || tok.symbol(":"))
-    }
-
-    fn variable(&mut self) -> Result<Statement, Finding> {
-        self.bump();
-        let mut binding = self.binding((false, false))?;
-        binding.mutable = true;
-        Ok(Statement::Bind(binding))
-    }
-
-    pub(crate) fn binding(&mut self, exposure: (bool, bool)) -> Result<Binding, Finding> {
-        let name = self.word()?.text.clone();
-        if self.peek().is_some_and(|tok| tok.symbol(":=")) {
-            self.bump();
-            let value = self.expression(0)?;
-            return Ok(Binding {
-                decorators: Vec::new(),
-                public: exposure.0,
-                dynamic: exposure.1,
-                mutable: false,
-                name,
-                annotation: None,
-                value,
-            });
-        }
-        self.expect(":")?;
-        let annotation = Some(self.spec()?);
-        self.expect("=")?;
-        let value = self.expression(0)?;
-        Ok(Binding {
-            decorators: Vec::new(),
-            public: exposure.0,
-            dynamic: exposure.1,
-            mutable: false,
-            name,
-            annotation,
-            value,
-        })
     }
 
     fn iteration(&mut self, constant: bool) -> Result<Statement, Finding> {
@@ -246,12 +202,7 @@ fn banned(token: &Token, second: Option<&Token>) -> Option<Code> {
         return None;
     }
     match token.text.as_str() {
-        "fn" if second.is_some_and(|next| next.kind == Kind::Word) => Some(Code::Signature),
-        "async" if second.is_some_and(|next| next.word("fn")) => Some(Code::Signature),
-        "struct" | "enum" | "interface" | "impl" | "type" => Some(Code::Model),
-        "import" => Some(Code::Import),
-        "dylib" => Some(Code::Boundary),
-        "extern" => Some(Code::Extern),
+        "impl" => Some(Code::Model),
         "test" if second.is_some_and(|next| next.kind == Kind::Text || next.symbol("{")) => {
             Some(Code::Test)
         }

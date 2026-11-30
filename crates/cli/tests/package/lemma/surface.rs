@@ -5,18 +5,18 @@ use crate::server::Server;
 use std::fs;
 
 const PARSE: &str = "\
-table := embed(\"assets/table.bin\")
-pub Token := struct {
+const table = embed(\"assets/table.bin\")
+pub struct Token {
     pub kind: u8
     pub size: u64
 }
-pub scan := (token: &Token) -> u64 {
+pub fn scan(token: &Token) -> u64 {
     token.kind.into<u64>() + token.size + table.len().into<u64>()
 }
 ";
 
 const STREAM: &str = "\
-pub drain := (value: u64) -> u64 {
+pub fn drain(value: u64) -> u64 {
     value * 3
 }
 ";

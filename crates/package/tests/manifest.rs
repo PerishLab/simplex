@@ -12,7 +12,7 @@ fn seed(folder: &Path, name: &str, extra: &str) {
         "schema = \"{LEMMA}\"\n\n[lemma]\nscope = \"perish\"\nname = \"{name}\"\nversion = \"1.0.0\"\nchannel = \"stable\"\n{extra}"
     );
     fs::write(folder.join("simplex.toml"), body).expect("write manifest");
-    fs::write(folder.join("parse.sx"), "pub answer := 42\n").expect("write sx");
+    fs::write(folder.join("parse.sx"), "pub const answer = 42\n").expect("write sx");
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::fs;
 const CONTROL: &str = "\
 import json.parse
 
-pub main := () -> i64 {
+pub fn main() -> i64 {
     (parse.scan(1) + 2).as<i64>()
 }
 ";
@@ -16,19 +16,19 @@ const MAIN: &str = "\
 import json.parse
 dylib json.format
 
-emit := extern \"c\" \"write\" fn(handle: i32, buffer: &u8, count: usize) -> isize
-Scale := struct {
+extern \"c\" \"write\" fn emit(handle: i32, buffer: &u8, count: usize) -> isize
+struct Scale {
     factor: u64
 }
 Scale : format.Metric {
-    weigh: (self: &Scale, pair: &format.Pair) -> u64 {
+    fn weigh(self: &Scale, pair: &format.Pair) -> u64 {
         (pair.left + pair.right) * self.factor
     }
 }
-pub main := () -> i64 {
-    var banner: List<u8> = [79, 75]
-    scale := Scale { factor: 2 }
-    pair := format.Pair { left: 6, right: 9 }
+pub fn main() -> i64 {
+    let banner: List<u8> = [79, 75]
+    const scale = Scale { factor: 2 }
+    const pair = format.Pair { left: 6, right: 9 }
     emit(1, &banner[0], 2).as<i64>() + (parse.scan(10) + format.combine(&scale, &pair) + scale.factor + pair.left).as<i64>()
 }
 ";
@@ -140,7 +140,7 @@ fn barrel() {
         &fixture::manifest("barrel", "1.0.0", "stable", ""),
     );
     sandbox.write("barrel/unit.sx", UNIT);
-    let control = "pub other := () -> u64 { 2 }\n";
+    let control = "pub fn other() -> u64 { 2 }\n";
     for barrel in [
         "index.sx",
         "mod.sx",

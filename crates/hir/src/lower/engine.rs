@@ -2,7 +2,7 @@ use crate::Fault;
 use crate::eval::asset::Pool;
 use crate::eval::constant::Evaluator;
 use crate::front::loader::Bundle;
-use crate::front::numeric::{Value, retype};
+use crate::front::numeric::{Value, digits, retype};
 use crate::front::types::{Map, Typing};
 use crate::front::world::World;
 use crate::layout::Type;
@@ -145,6 +145,9 @@ impl<'a> Engine<'a> {
     }
 
     fn constant(&mut self, stem: &str, b: &syntax::Binding) -> Result<(), Fault> {
+        if b.mutable {
+            return Ok(());
+        }
         let (ns, module) = self.world.coords(&self.ns, stem);
         if let syntax::Expression::Text(raw) = &b.value {
             let bytes = crate::eval::asset::unescape(raw);
@@ -163,15 +166,33 @@ impl<'a> Engine<'a> {
             self.embedded.insert((stem.to_owned(), b.name.clone()), sym);
             return Ok(());
         }
-        if let syntax::Expression::Meta(block) = &b.value {
-            let mut eval = self.evaluator(stem, Map::new());
-            let mut val = eval.block(block);
-            if let Some(spec) = &b.annotation {
-                let kind = self.typing.resolve(stem, spec, &Map::new());
-                val = retype(val, kind);
+        let val = match &b.value {
+            syntax::Expression::Meta(block) => self.evaluator(stem, Map::new()).block(block),
+            syntax::Expression::Number(raw) if !raw.contains('.') => {
+                Value::Int(digits(raw), Type::Signed(8))
             }
-            self.globals.insert((stem.to_owned(), b.name.clone()), val);
-        }
+            syntax::Expression::Unary { operator, operand } if operator == "-" => {
+                let syntax::Expression::Number(raw) = operand.as_ref() else {
+                    return Ok(());
+                };
+                if raw.contains('.') {
+                    return Ok(());
+                }
+                Value::Int(digits(raw).wrapping_neg(), Type::Signed(8))
+            }
+            syntax::Expression::Word { text, .. } if text == "true" || text == "false" => {
+                Value::Bool(text == "true")
+            }
+            syntax::Expression::Byte(raw) => {
+                Value::Int(crate::eval::asset::byte(raw) as i128, Type::Unsigned(1))
+            }
+            _ => return Ok(()),
+        };
+        let val = match &b.annotation {
+            Some(spec) => retype(val, self.typing.resolve(stem, spec, &Map::new())),
+            None => val,
+        };
+        self.globals.insert((stem.to_owned(), b.name.clone()), val);
         Ok(())
     }
 

@@ -10,14 +10,14 @@ fn manifest(version: &str) -> String {
 fn baseline(bias: u64) -> String {
     format!(
         "\
-pub Frame := struct {{
+pub struct Frame {{
     pub code: u64
     pub size: u64
 }}
-bias := () -> u64 {{
+fn bias() -> u64 {{
     {bias}
 }}
-pub compute := (frame: &Frame) -> u64 {{
+pub fn compute(frame: &Frame) -> u64 {{
     frame.code + frame.size + bias()
 }}
 "
@@ -26,17 +26,17 @@ pub compute := (frame: &Frame) -> u64 {{
 
 fn additive() -> &'static str {
     "\
-pub Frame := struct {
+pub struct Frame {
     pub code: u64
     pub size: u64
 }
-bias := () -> u64 {
+fn bias() -> u64 {
     9
 }
-pub compute := (frame: &Frame) -> u64 {
+pub fn compute(frame: &Frame) -> u64 {
     frame.code + frame.size + bias()
 }
-pub expand := (value: u64) -> u64 {
+pub fn expand(value: u64) -> u64 {
     value * 2
 }
 "
@@ -44,14 +44,14 @@ pub expand := (value: u64) -> u64 {
 
 fn broken() -> &'static str {
     "\
-pub Frame := struct {
+pub struct Frame {
     pub code: u64
     pub size: u64
 }
-pub compute := (frame: &Frame, factor: u64) -> u64 {
+pub fn compute(frame: &Frame, factor: u64) -> u64 {
     (frame.code + frame.size) * factor
 }
-pub expand := (value: u64) -> u64 {
+pub fn expand(value: u64) -> u64 {
     value * 2
 }
 "
@@ -59,14 +59,14 @@ pub expand := (value: u64) -> u64 {
 
 fn reshaped() -> &'static str {
     "\
-pub Frame := struct {
+pub struct Frame {
     pub code: u32
     pub size: u64
 }
-pub compute := (frame: &Frame) -> u64 {
+pub fn compute(frame: &Frame) -> u64 {
     frame.code.into<u64>() + frame.size
 }
-pub expand := (value: u64) -> u64 {
+pub fn expand(value: u64) -> u64 {
     value * 2
 }
 "
@@ -156,7 +156,7 @@ fn evolution() {
     sandbox.write("gate/simplex.toml", &manifest("2.0.0"));
     sandbox.write(
         "gate/gate.sx",
-        "pub epochal := (seed: u64) -> u64 { seed + 100 }\n",
+        "pub fn epochal(seed: u64) -> u64 { seed + 100 }\n",
     );
     assert!(!sandbox.run(&["publish", "gate"], Some(&client)).passed);
     assert!(

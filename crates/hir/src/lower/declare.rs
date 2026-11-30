@@ -1,4 +1,4 @@
-use crate::front::numeric::{Value, digits, encode};
+use crate::front::numeric::encode;
 use crate::front::types::Map;
 use crate::layout::Type;
 use crate::lower::engine::{Engine, Spec, Task};
@@ -59,23 +59,16 @@ impl<'a> Engine<'a> {
         if self.globals.contains_key(&key) || self.embedded.contains_key(&key) {
             return true;
         }
-        if b.annotation.is_some() && !matches!(b.annotation, Some(syntax::Spec::Callable { .. })) {
+        if b.mutable
+            || (b.annotation.is_some()
+                && !matches!(b.annotation, Some(syntax::Spec::Callable { .. })))
+        {
             return false;
         }
         let syntax::Expression::Function {
             generics, inputs, ..
         } = &b.value
         else {
-            if let syntax::Expression::Number(n) = &b.value {
-                let raw = self
-                    .typing
-                    .optional(stem, b.annotation.as_ref(), &Map::new());
-                let kind = match raw {
-                    Type::Void => Type::Signed(8),
-                    other => other,
-                };
-                self.globals.insert(key, Value::Int(digits(n), kind));
-            }
             return false;
         };
         if !generics.is_empty() || inputs.iter().any(|p| p.constant) {

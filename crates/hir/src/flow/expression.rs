@@ -1,5 +1,4 @@
 use crate::eval::asset::{byte, unescape};
-use crate::front::numeric::{digits, float, narrow};
 use crate::layout::Type;
 use crate::lower::frame::Frame;
 use crate::tree::Expression;
@@ -26,7 +25,9 @@ impl<'b, 'a> Frame<'b, 'a> {
                 Expression::Int(byte(raw) as i128, Type::Unsigned(1)),
                 Type::Unsigned(1),
             ),
-            syntax::Expression::Word { text, .. } => self.word(text, true),
+            syntax::Expression::Word { text, line, column } => {
+                self.word(text, true, (*line, *column))
+            }
             syntax::Expression::Group(inner) => self.expr(inner, expected),
             syntax::Expression::Try(inner) => self.question(inner),
             syntax::Expression::Unary { operator, operand } => {
@@ -90,7 +91,9 @@ impl<'b, 'a> Frame<'b, 'a> {
 
     pub fn place(&mut self, node: &syntax::Expression) -> (Expression, Type) {
         match node {
-            syntax::Expression::Word { text, .. } => self.word(text, false),
+            syntax::Expression::Word { text, line, column } => {
+                self.word(text, false, (*line, *column))
+            }
             syntax::Expression::Group(inner) => self.place(inner),
             syntax::Expression::Member {
                 base,
@@ -105,26 +108,12 @@ impl<'b, 'a> Frame<'b, 'a> {
         }
     }
 
-    fn number(&self, text: &str, expected: Option<&Type>) -> (Expression, Type) {
-        if text.contains('.') {
-            let kind = match expected {
-                Some(Type::Float(n)) => Type::Float(*n),
-                _ => Type::Float(8),
-            };
-            return (Expression::Float(float(text, &kind), kind.clone()), kind);
-        }
-        let kind = match expected {
-            Some(Type::Signed(n)) => Type::Signed(*n),
-            Some(Type::Unsigned(n)) => Type::Unsigned(*n),
-            _ => Type::Signed(8),
-        };
-        (
-            Expression::Int(narrow(digits(text), &kind), kind.clone()),
-            kind,
-        )
+    pub(super) fn storage(&mut self, pos: (usize, usize)) -> (Expression, Type) {
+        self.engine.record(simplex::Code::Global, pos);
+        (Expression::Void, Type::Void)
     }
 
-    fn word(&mut self, text: &str, consume: bool) -> (Expression, Type) {
+    fn word(&mut self, text: &str, consume: bool, pos: (usize, usize)) -> (Expression, Type) {
         match text {
             "true" => return (Expression::Bool(true), Type::Bool),
             "false" => return (Expression::Bool(false), Type::Bool),
@@ -142,22 +131,6 @@ impl<'b, 'a> Frame<'b, 'a> {
             }
             _ => {}
         }
-        let globals = &self.engine.globals;
-        if let Some(val) = self
-            .constants
-            .get(text)
-            .or_else(|| globals.get(&(self.stem.clone(), text.to_owned())))
-            .cloned()
-        {
-            return val.into();
-        }
-        let embedded = &self.engine.embedded;
-        if let Some(sym) = embedded.get(&(self.stem.clone(), text.to_owned())).cloned() {
-            return (
-                Expression::Bytes(sym),
-                Type::Slice(Box::new(Type::Unsigned(1))),
-            );
-        }
         if let Some(kind) = self.lookup(text) {
             if consume {
                 self.consume(text);
@@ -174,20 +147,46 @@ impl<'b, 'a> Frame<'b, 'a> {
                 kind,
             );
         }
+        let globals = &self.engine.globals;
+        if let Some(val) = self
+            .constants
+            .get(text)
+            .or_else(|| globals.get(&(self.stem.clone(), text.to_owned())))
+            .cloned()
+        {
+            return val.into();
+        }
+        let embedded = &self.engine.embedded;
+        if let Some(sym) = embedded.get(&(self.stem.clone(), text.to_owned())).cloned() {
+            return (
+                Expression::Bytes(sym),
+                Type::Slice(Box::new(Type::Unsigned(1))),
+            );
+        }
         let stem = self.stem.clone();
-        self.functionref(&stem, text)
+        self.functionref(&stem, text, pos)
     }
 
-    pub fn functionref(&mut self, owner: &str, text: &str) -> (Expression, Type) {
+    pub fn functionref(
+        &mut self,
+        owner: &str,
+        text: &str,
+        pos: (usize, usize),
+    ) -> (Expression, Type) {
         let bindings = &self.engine.world.bindings;
-        if let Some(b) = bindings.get(&(owner.to_owned(), text.to_owned())).cloned()
-            && let syntax::Expression::Function {
+        if let Some(b) = bindings.get(&(owner.to_owned(), text.to_owned())).cloned() {
+            let syntax::Expression::Function {
                 asynchronous,
                 inputs,
                 output,
                 ..
             } = &b.value
-        {
+            else {
+                return self.storage(pos);
+            };
+            if b.mutable {
+                return self.storage(pos);
+            }
             let ins = inputs
                 .iter()
                 .map(|p| {
@@ -216,7 +215,6 @@ impl<'b, 'a> Frame<'b, 'a> {
             Type::Signed(8),
         )
     }
-
     fn binary(
         &mut self,
         op: &str,

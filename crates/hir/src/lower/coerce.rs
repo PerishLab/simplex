@@ -1,4 +1,4 @@
-use crate::front::numeric::{encode, narrow};
+use crate::front::numeric::{digits, encode, float, narrow};
 use crate::front::world::Claim;
 use crate::layout::Type;
 use crate::lower::frame::Frame;
@@ -7,6 +7,25 @@ use simplex::Code;
 use simplex::tree as syntax;
 
 impl<'b, 'a> Frame<'b, 'a> {
+    pub fn number(&self, text: &str, expected: Option<&Type>) -> (Expression, Type) {
+        if text.contains('.') {
+            let kind = match expected {
+                Some(Type::Float(n)) => Type::Float(*n),
+                _ => Type::Float(8),
+            };
+            return (Expression::Float(float(text, &kind), kind.clone()), kind);
+        }
+        let kind = match expected {
+            Some(Type::Signed(n)) => Type::Signed(*n),
+            Some(Type::Unsigned(n)) => Type::Unsigned(*n),
+            _ => Type::Signed(8),
+        };
+        (
+            Expression::Int(narrow(digits(text), &kind), kind.clone()),
+            kind,
+        )
+    }
+
     pub fn coerce(&mut self, expr: Expression, actual: &Type, expected: &Type) -> Expression {
         if actual == expected || matches!(expected, Type::Void) {
             return expr;

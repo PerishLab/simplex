@@ -3,14 +3,14 @@ use simplex::{Code, check};
 #[test]
 fn grouped() {
     let escape = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-escape := (seed: &Mapper, value: u64) -> u64 {
-    var saved := seed
+fn escape(seed: &Mapper, value: u64) -> u64 {
+    let saved = seed
     saved = loop {
-        var local := value
+        let local = value
         (switch value == 0 {
             true => break &(x: u64) { x + local }
             false => break seed
@@ -22,12 +22,12 @@ escape := (seed: &Mapper, value: u64) -> u64 {
     assert_eq!(check(escape).unwrap_err().code, Code::Escape);
 
     let control = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-escape := (seed: &Mapper, value: u64) -> u64 {
-    var saved := seed
+fn escape(seed: &Mapper, value: u64) -> u64 {
+    let saved = seed
     saved = loop {
         (switch value == 0 {
             true => break seed
@@ -40,15 +40,15 @@ escape := (seed: &Mapper, value: u64) -> u64 {
     check(control).expect("grouped block loop yielding outer seed");
 
     let bound = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-escape := (seed: &Mapper, value: u64) -> u64 {
-    var saved := seed
+fn escape(seed: &Mapper, value: u64) -> u64 {
+    let saved = seed
     saved = loop {
-        var local := value
-        var chosen := switch value == 0 {
+        let local = value
+        let chosen = switch value == 0 {
             true => break &(x: u64) { x + local }
             false => seed
         }
@@ -63,11 +63,11 @@ escape := (seed: &Mapper, value: u64) -> u64 {
     assert_eq!(check(bound).unwrap_err().code, Code::Escape);
 
     let returned = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-escape := (seed: &Mapper, value: u64) -> &Mapper loop {
+inline escape(seed: &Mapper, value: u64) -> &Mapper loop {
     (switch value == 0 {
         true => break &(x: u64) { x + value }
         false => break seed
@@ -80,31 +80,31 @@ escape := (seed: &Mapper, value: u64) -> &Mapper loop {
 #[test]
 fn aliases() {
     let loan = "\
-Accum := interface {
-    add: async (self: &var Self, value: u64) -> u64
+interface Accum {
+    async fn add(self: &var Self, value: u64) -> u64
 }
 
-clash := async (base: u64) -> u64 {
-    var total := base
-    var action: &var Accum = async (x) {
+async fn clash(base: u64) -> u64 {
+    let total = base
+    let action: &var Accum = async (x) {
         total += x
         total
     }
-    var saved := switch base == 0 {
+    let saved = switch base == 0 {
         true => {
-            var alias := action
-            var step := base
+            let alias = action
+            let step = base
             step += 1
             alias
         }
         false => {
-            var alias := action
-            var step := base
+            let alias = action
+            let step = base
             step += 1
             alias
         }
     }
-    task := saved.add(base)
+    const task = saved.add(base)
     total = base
     task.await + total
 }
@@ -112,32 +112,32 @@ clash := async (base: u64) -> u64 {
     assert_eq!(check(loan).unwrap_err().code, Code::Concurrent);
 
     let awaited = "\
-Accum := interface {
-    add: async (self: &var Self, value: u64) -> u64
+interface Accum {
+    async fn add(self: &var Self, value: u64) -> u64
 }
 
-clash := async (base: u64) -> u64 {
-    var total := base
-    var action: &var Accum = async (x) {
+async fn clash(base: u64) -> u64 {
+    let total = base
+    let action: &var Accum = async (x) {
         total += x
         total
     }
-    var saved := switch base == 0 {
+    let saved = switch base == 0 {
         true => {
-            var alias := action
-            var step := base
+            let alias = action
+            let step = base
             step += 1
             alias
         }
         false => {
-            var alias := action
-            var step := base
+            let alias = action
+            let step = base
             step += 1
             alias
         }
     }
-    task := saved.add(base)
-    var count := task.await
+    const task = saved.add(base)
+    let count = task.await
     total = base
     count + total
 }

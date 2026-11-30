@@ -84,17 +84,17 @@ fn arithmetic() {
     let entry = sandbox.stage(
         "calc.sx",
         "\
-step := (base: i64, shift: i64) -> i64 {
-    wide := (base * 7 - 3) / 2
-    masked := (wide << shift) ^ 15
+fn step(base: i64, shift: i64) -> i64 {
+    const wide = (base * 7 - 3) / 2
+    const masked = (wide << shift) ^ 15
     (masked & 255) + (masked >> 4) + (wide % 5)
 }
-pub main := () -> i64 {
-    port: u16 = 12
-    lifted := port.into<i64>() + (port - port).into<i64>()
-    first := step(lifted, 1)
-    second := step(first + lifted, 0)
-    bonus := switch second > first {
+pub fn main() -> i64 {
+    const port: u16 = 12
+    const lifted = port.into<i64>() + (port - port).into<i64>()
+    const first = step(lifted, 1)
+    const second = step(first + lifted, 0)
+    const bonus = switch second > first {
         true => 6
         false => 19
     }
@@ -102,7 +102,7 @@ pub main := () -> i64 {
 }
 ",
     );
-    let minimal = sandbox.stage("zero.sx", "pub main := () -> i64 { 0 }\n");
+    let minimal = sandbox.stage("zero.sx", "pub fn main() -> i64 { 0 }\n");
     let binary = sandbox.join("calc.out");
     sandbox.compile(&entry, Some(&binary));
     check(&binary);
@@ -117,46 +117,46 @@ pub main := () -> i64 {
 fn control() {
     let sandbox = Sandbox::open();
     let source = "\
-Stage := enum {
+enum Stage {
     base
     step
 }
-Tier := enum {
+enum Tier {
     low
     mid
     high
 }
-Step := enum {
+enum Step {
     done
     skip
     keep
 }
-phase := (count: i64) bucket {
+inline phase(count: i64) bucket {
     count <= 1 => Stage.base
     _ => Stage.step
 }
-series := (count: i64) -> i64 switch phase(count) {
+inline series(count: i64) -> i64 switch phase(count) {
     Stage.base => count
     Stage.step => series(count - 1) + series(count - 2)
 }
-grade := (score: i64) bucket score {
+inline grade(score: i64) bucket score {
     0..20 => Tier.low
     20..60 => Tier.mid
     _ => Tier.high
 }
-weight := (tier: Tier) switch tier {
+inline weight(tier: Tier) switch tier {
     Tier.low => 3
     Tier.mid => 7
     Tier.high => 11
 }
-next := (cursor: i64, limit: i64) bucket {
+inline next(cursor: i64, limit: i64) bucket {
     cursor >= limit => Step.done
     cursor == 2 => Step.skip
     _ => Step.keep
 }
-scan := (limit: i64) -> i64 {
-    var cursor: i64 = 0
-    var total: i64 = 0
+fn scan(limit: i64) -> i64 {
+    let cursor: i64 = 0
+    let total: i64 = 0
     loop switch next(cursor, limit) {
         Step.done => break total
         Step.skip => {
@@ -169,9 +169,9 @@ scan := (limit: i64) -> i64 {
         }
     }
 }
-pub main := () -> i64 {
-    tenth := series(10)
-    var range: i64 = 0
+pub fn main() -> i64 {
+    const tenth = series(10)
+    let range: i64 = 0
     for item in 1..5 { range += item }
     (tenth + scan(5) + range) - (tenth - 55)
 }
@@ -182,17 +182,17 @@ pub main := () -> i64 {
 #[test]
 fn modules() {
     let sandbox = Sandbox::open();
-    let leaf = "pub scale := (value: i64) -> i64 { value * 3 }\n";
+    let leaf = "pub fn scale(value: i64) -> i64 { value * 3 }\n";
     sandbox.stage("nested/leaf.sx", leaf);
     sandbox.stage(
         "span.sx",
         "\
-pub Span := struct {
+pub struct Span {
     pub offset: i64
     pub length: i64
 }
-secret := (raw: i64) -> i64 { raw + 4 }
-pub measure := (window: &Span) -> i64 { secret(window.offset + window.length) }
+fn secret(raw: i64) -> i64 { raw + 4 }
+pub fn measure(window: &Span) -> i64 { secret(window.offset + window.length) }
 ",
     );
     sandbox.stage(
@@ -200,8 +200,8 @@ pub measure := (window: &Span) -> i64 { secret(window.offset + window.length) }
         "\
 import span
 
-pub eval := (start: i64, width: i64) -> i64 {
-    window := span.Span { offset: start, length: width }
+pub fn eval(start: i64, width: i64) -> i64 {
+    const window = span.Span { offset: start, length: width }
     span.measure(&window) + window.offset
 }
 ",
@@ -211,10 +211,10 @@ import gate
 import nested.leaf
 import span
 
-pub main := () -> i64 {
-    base := span.Span { offset: 5, length: 12 }
-    first := span.measure(&base) + base.length
-    second := gate.eval(7, 9)
+pub fn main() -> i64 {
+    const base = span.Span { offset: 5, length: 12 }
+    const first = span.measure(&base) + base.length
+    const second = gate.eval(7, 9)
     (leaf.scale(first) + second) - (second / 9) - first
 }
 ";
@@ -225,22 +225,22 @@ pub main := () -> i64 {
 fn metaprogramming() {
     let sandbox = Sandbox::open();
     let source = "\
-Mode := enum {
+enum Mode {
     idle
     active
     done
 }
-Equal := interface {
-    same: (self: &Self, other: &Self) -> bool
+interface Equal {
+    fn same(self: &Self, other: &Self) -> bool
 }
 @derive(Equal)
-Point := struct {
+struct Point {
     x: u64
     @secret
     y: u64
 }
-mask := comptime {
-    var total: u64 = 0
+const mask = comptime {
+    let total: u64 = 0
     for bit in 0..4 { total = (total << 1) | 1 }
     total
 }
@@ -250,17 +250,17 @@ comptime {
     assert(variants<Mode>().len() == 3)
     assert(size<Point>() == 16)
 }
-align := (value: u64, comptime stride: u64) -> u64 {
+fn align(value: u64, comptime stride: u64) -> u64 {
     comptime { assert(stride == 8) }
     (value + stride - 1) / stride * stride
 }
-sum := <T>(target: &T) -> u64 {
-    var total: u64 = 0
+fn sum<T>(target: &T) -> u64 {
+    let total: u64 = 0
     comptime for field in fields<T>() { total += get(target, field).into<u64>() }
     total
 }
-hidden := () -> u64 {
-    var count: u64 = 0
+fn hidden() -> u64 {
+    let count: u64 = 0
     comptime for field in fields<Point>() {
         count += switch has(field, secret) {
             true => 1
@@ -270,20 +270,20 @@ hidden := () -> u64 {
     count
 }
 @caller
-stamp := (seed: u64) -> u64 {
-    site := caller()
+fn stamp(seed: u64) -> u64 {
+    const site = caller()
     seed + site.line + (site.column - site.column)
 }
-pub main := () -> i64 {
-    origin := Point { x: 10, y: 20 }
-    twin := Point { x: 10, y: 20 }
-    other := Point { x: 10, y: 99 }
-    matched := switch origin.same(&twin) && !origin.same(&other) {
+pub fn main() -> i64 {
+    const origin = Point { x: 10, y: 20 }
+    const twin = Point { x: 10, y: 20 }
+    const other = Point { x: 10, y: 99 }
+    const matched = switch origin.same(&twin) && !origin.same(&other) {
         true => sum(&origin)
         false => 0
     }
-    first := stamp(0)
-    second := stamp(0)
+    const first = stamp(0)
+    const second = stamp(0)
     (matched + (matched / 10) + align(13, 8) + mask + hidden() + (second - first) + (second - first) + (sum(&other) - sum(&twin))).as<i64>()
 }
 ";

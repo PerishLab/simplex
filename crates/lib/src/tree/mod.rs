@@ -151,6 +151,7 @@ pub struct Conformance {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
+    pub named: bool,
     pub decorators: Vec<Decorator>,
     pub public: bool,
     pub dynamic: bool,

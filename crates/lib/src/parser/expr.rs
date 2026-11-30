@@ -2,6 +2,12 @@ use super::{Stream, capitalized};
 use crate::code::{Code, Finding, Kind, Token};
 use crate::tree::{Body, Expression, Generic};
 
+pub(super) enum Form {
+    Anonymous,
+    Block,
+    Inline,
+}
+
 impl<'a> Stream<'a> {
     pub(crate) fn expression(&mut self, minimum: u8) -> Result<Expression, Finding> {
         let mut left = self.prefix()?;
@@ -85,18 +91,18 @@ impl<'a> Stream<'a> {
             } else {
                 Vec::new()
             };
-            return self.function(true, generics);
+            return self.function(true, generics, Form::Anonymous);
         }
         if tok.symbol("[") {
             return self.list();
         }
         if tok.symbol("<") {
             let generics = self.clauses()?;
-            return self.function(false, generics);
+            return self.function(false, generics, Form::Anonymous);
         }
         if tok.symbol("(") {
             return if self.callable() {
-                self.function(false, Vec::new())
+                self.function(false, Vec::new(), Form::Anonymous)
             } else {
                 self.grouped()
             };
@@ -188,10 +194,11 @@ impl<'a> Stream<'a> {
         Ok(Expression::Group(Box::new(inner)))
     }
 
-    fn function(
+    pub(super) fn function(
         &mut self,
         asynchronous: bool,
         generics: Vec<Generic>,
+        form: Form,
     ) -> Result<Expression, Finding> {
         let inputs = self.parameters()?;
         let output = if self.peek().is_some_and(|tok| tok.symbol("->")) {
@@ -203,6 +210,11 @@ impl<'a> Stream<'a> {
         let Some(next) = self.peek() else {
             return Err(self.fault(Code::Inline));
         };
+        match form {
+            Form::Block if !next.symbol("{") => return Err(next.fault(Code::Inline)),
+            Form::Inline if next.symbol("{") => return Err(next.fault(Code::Inline)),
+            _ => {}
+        }
         let body = match next.text.as_str() {
             "{" if next.kind == Kind::Symbol => Body::Block(self.block()?),
             "switch" if next.kind == Kind::Word => {

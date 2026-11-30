@@ -94,12 +94,12 @@ fn zeroprefix() {
     let scratch = tempdir().expect("tempdir");
     fs::write(
         scratch.path().join("libwrap.sx"),
-        "pub dylib ping := (x: i64) -> i64 {\n    x + 1\n}\n",
+        "pub dylib fn ping(x: i64) -> i64 {\n    x + 1\n}\n",
     )
     .expect("write libwrap");
     fs::write(
         scratch.path().join("app.sx"),
-        "dylib libwrap\n\npub main := () -> i64 {\n    libwrap.ping(2)\n}\n",
+        "dylib libwrap\n\npub fn main() -> i64 {\n    libwrap.ping(2)\n}\n",
     )
     .expect("write app");
     let unit = lower("app", &scratch.path().join("app.sx"), false).expect("lower app");

@@ -24,17 +24,17 @@ fn check(code: Code, dir: &Path, name: &str, source: &str) {
 fn sam() {
     let scratch = tempdir().expect("tempdir");
     let source = concat!(
-        "Grade := enum {\n    low\n    high\n}\n\n",
-        "Mapper<A, B> := interface {\n    apply: (self: &Self, item: A) -> B\n}\n\n",
-        "Accum := interface {\n    add: (self: &var Self, item: u64) -> u64\n}\n\n",
-        "run := (mapper: &Mapper<u64, u64>, item: u64) -> u64 {\n    mapper.apply(item)\n}\n\n",
-        "classify := (grader: &Mapper<u64, Grade>, item: u64) -> u64 switch grader.apply(item) {\n    Grade.low => 1\n    Grade.high => 7\n}\n\n",
-        "drive := (accum: &var Accum, item: u64) -> u64 {\n    accum.add(item)\n}\n\n",
-        "invoke := (func: fn(u64) -> u64, item: u64) -> u64 {\n    func(item)\n}\n\n",
-        "sync := (seed: u64) -> i64 {\n",
-        "    var total: u64 = seed\n",
-        "    var acc: &var Accum = (x) {\n        total += x\n        total\n    }\n",
-        "    var out: u64 = invoke((x: u64) -> u64 { x + 1 }, 4)\n",
+        "enum Grade {\n    low\n    high\n}\n\n",
+        "interface Mapper<A, B> {\n    fn apply(self: &Self, item: A) -> B\n}\n\n",
+        "interface Accum {\n    fn add(self: &var Self, item: u64) -> u64\n}\n\n",
+        "fn run(mapper: &Mapper<u64, u64>, item: u64) -> u64 {\n    mapper.apply(item)\n}\n\n",
+        "inline classify(grader: &Mapper<u64, Grade>, item: u64) -> u64 switch grader.apply(item) {\n    Grade.low => 1\n    Grade.high => 7\n}\n\n",
+        "fn drive(accum: &var Accum, item: u64) -> u64 {\n    accum.add(item)\n}\n\n",
+        "fn invoke(func: fn(u64) -> u64, item: u64) -> u64 {\n    func(item)\n}\n\n",
+        "fn sync(seed: u64) -> i64 {\n",
+        "    let total: u64 = seed\n",
+        "    let acc: &var Accum = (x) {\n        total += x\n        total\n    }\n",
+        "    let out: u64 = invoke((x: u64) -> u64 { x + 1 }, 4)\n",
         "    out += run((x) { x + 2 }, 3)\n",
         "    out += run((x) { x + seed }, 5)\n",
         "    out += classify((x) bucket x {\n        0..5 => Grade.low\n        _ => Grade.high\n    }, 9)\n",
@@ -43,7 +43,7 @@ fn sam() {
         "    out += drive(acc, 8)\n",
         "    (out + total).as<i64>()\n",
         "}\n\n",
-        "pub main := () -> i64 {\n    sync(10)\n}\n",
+        "pub fn main() -> i64 {\n    sync(10)\n}\n",
     );
     let entry = stage(scratch.path(), "sam.sx", source);
     let mut module = translate("app", &entry, false).expect("translate sam");
@@ -79,18 +79,18 @@ fn sam() {
 fn coroutines() {
     let scratch = tempdir().expect("tempdir");
     let source = concat!(
-        "Async := interface {\n    step: async (self: &var Self, item: u64) -> u64\n}\n\n",
-        "pump := async (worker: &var Async, item: u64) -> u64 {\n",
+        "interface Async {\n    async fn step(self: &var Self, item: u64) -> u64\n}\n\n",
+        "async fn pump(worker: &var Async, item: u64) -> u64 {\n",
         "    worker.step(item).await\n",
         "}\n\n",
-        "pub main := async () -> i64 {\n",
-        "    var total: u64 = 4\n",
-        "    var worker: &var Async = async (x) {\n",
+        "pub async fn main() -> i64 {\n",
+        "    let total: u64 = 4\n",
+        "    let worker: &var Async = async (x) {\n",
         "        yield()\n",
         "        total += x\n",
         "        total\n",
         "    }\n",
-        "    var got := pump(worker, 6).await\n",
+        "    let got = pump(worker, 6).await\n",
         "    (got + total).as<i64>()\n",
         "}\n",
     );
@@ -119,24 +119,24 @@ fn rejections() {
         scratch.path(),
         "iface.sx",
         concat!(
-            "pub Mapper := interface {\n    apply: (self: &Self, item: u64) -> u64\n}\n\n",
-            "pub Accum := interface {\n    add: (self: &var Self, item: u64) -> u64\n}\n\n",
-            "pub Action := interface {\n    fire: (self: &Self, item: u64)\n}\n\n",
-            "pub Dual := interface {\n",
-            "    first: (self: &Self, item: u64) -> u64\n",
-            "    second: (self: &Self, item: u64) -> u64\n",
+            "pub interface Mapper {\n    fn apply(self: &Self, item: u64) -> u64\n}\n\n",
+            "pub interface Accum {\n    fn add(self: &var Self, item: u64) -> u64\n}\n\n",
+            "pub interface Action {\n    fn fire(self: &Self, item: u64)\n}\n\n",
+            "pub interface Dual {\n",
+            "    fn first(self: &Self, item: u64) -> u64\n",
+            "    fn second(self: &Self, item: u64) -> u64\n",
             "}\n\n",
-            "pub Generic<A> := interface {\n    parse: (self: &Self, item: A) -> u64\n}\n\n",
-            "pub map := (mapper: &Mapper, item: u64) -> u64 {\n    mapper.apply(item)\n}\n\n",
-            "pub gen := (parser: &Generic<u64>, item: u64) -> u64 {\n    parser.parse(item)\n}\n\n",
-            "pub dual := (pair: &Dual, item: u64) -> u64 {\n    pair.first(item)\n}\n",
+            "pub interface Generic<A> {\n    fn parse(self: &Self, item: A) -> u64\n}\n\n",
+            "pub fn map(mapper: &Mapper, item: u64) -> u64 {\n    mapper.apply(item)\n}\n\n",
+            "pub fn gen(parser: &Generic<u64>, item: u64) -> u64 {\n    parser.parse(item)\n}\n\n",
+            "pub fn dual(pair: &Dual, item: u64) -> u64 {\n    pair.first(item)\n}\n",
         ),
     );
     check(
         Code::Conformance,
         scratch.path(),
         "nonsam.sx",
-        "import iface\n\nbad: &iface.Dual = (x) { x + 1 }\n\npub main := () -> i64 {\n    0\n}\n",
+        "import iface\n\nconst bad: &iface.Dual = (x) { x + 1 }\n\npub fn main() -> i64 {\n    0\n}\n",
     );
     check(
         Code::Mutable,
@@ -144,9 +144,9 @@ fn rejections() {
         "readonly.sx",
         concat!(
             "import iface\n\n",
-            "pub main := () -> i64 {\n",
-            "    var total: u64 = 1\n",
-            "    var bad: &iface.Mapper = (x) {\n        total += x\n        total\n    }\n",
+            "pub fn main() -> i64 {\n",
+            "    let total: u64 = 1\n",
+            "    let bad: &iface.Mapper = (x) {\n        total += x\n        total\n    }\n",
             "    iface.map(bad, 3).as<i64>()\n",
             "}\n",
         ),
@@ -155,7 +155,7 @@ fn rejections() {
         Code::Mutable,
         scratch.path(),
         "needmut.sx",
-        "import iface\n\nbad: &iface.Accum = (x) { x + 1 }\n\npub main := () -> i64 {\n    0\n}\n",
+        "import iface\n\nconst bad: &iface.Accum = (x) { x + 1 }\n\npub fn main() -> i64 {\n    0\n}\n",
     );
     check(
         Code::Escape,
@@ -163,8 +163,8 @@ fn rejections() {
         "escape.sx",
         concat!(
             "import iface\n\n",
-            "leak := (seed: u64) -> &iface.Mapper {\n    (x) { x + seed }\n}\n\n",
-            "pub main := () -> i64 {\n    0\n}\n",
+            "fn leak(seed: u64) -> &iface.Mapper {\n    (x) { x + seed }\n}\n\n",
+            "pub fn main() -> i64 {\n    0\n}\n",
         ),
     );
     check(
@@ -173,10 +173,10 @@ fn rejections() {
         "conflict.sx",
         concat!(
             "import iface\n\n",
-            "step := (acc: &var iface.Accum, v: u64) -> u64 {\n    acc.add(v)\n}\n\n",
-            "pub main := () -> i64 {\n",
-            "    var total: u64 = 1\n",
-            "    var acc: &var iface.Accum = (x) {\n        total += x\n        total\n    }\n",
+            "fn step(acc: &var iface.Accum, v: u64) -> u64 {\n    acc.add(v)\n}\n\n",
+            "pub fn main() -> i64 {\n",
+            "    let total: u64 = 1\n",
+            "    let acc: &var iface.Accum = (x) {\n        total += x\n        total\n    }\n",
             "    total += 2\n",
             "    (step(acc, 3) + 0).as<i64>()\n",
             "}\n",
@@ -186,7 +186,7 @@ fn rejections() {
         Code::Storage,
         scratch.path(),
         "storage.sx",
-        "import iface\n\nBad := struct {\n    slot: &iface.Mapper\n}\n\npub main := () -> i64 {\n    0\n}\n",
+        "import iface\n\nstruct Bad {\n    slot: &iface.Mapper\n}\n\npub fn main() -> i64 {\n    0\n}\n",
     );
     check(
         Code::Coercion,
@@ -194,7 +194,7 @@ fn rejections() {
         "badparam.sx",
         concat!(
             "import iface\n\n",
-            "pub main := () -> i64 {\n",
+            "pub fn main() -> i64 {\n",
             "    (iface.map((x: bool) -> u64 {\n",
             "        switch x {\n            true => 3\n            false => 4\n        }\n",
             "    }, 3) + 0).as<i64>()\n",
@@ -205,19 +205,19 @@ fn rejections() {
         Code::Coercion,
         scratch.path(),
         "badsize.sx",
-        "import iface\n\npub main := () -> i64 {\n    (iface.map((x: usize) -> u64 { x.into<u64>() }, 3) + 0).as<i64>()\n}\n",
+        "import iface\n\npub fn main() -> i64 {\n    (iface.map((x: usize) -> u64 { x.into<u64>() }, 3) + 0).as<i64>()\n}\n",
     );
     check(
         Code::Coercion,
         scratch.path(),
         "badret.sx",
-        "import iface\n\npub main := () -> i64 {\n    (iface.map((x: u64) -> bool { x == 0 }, 3) + 0).as<i64>()\n}\n",
+        "import iface\n\npub fn main() -> i64 {\n    (iface.map((x: u64) -> bool { x == 0 }, 3) + 0).as<i64>()\n}\n",
     );
     check(
         Code::Coercion,
         scratch.path(),
         "badbody.sx",
-        "import iface\n\npub main := () -> i64 {\n    (iface.map((x: u64) { x == 0 }, 3) + 0).as<i64>()\n}\n",
+        "import iface\n\npub fn main() -> i64 {\n    (iface.map((x: u64) { x == 0 }, 3) + 0).as<i64>()\n}\n",
     );
     check(
         Code::Coercion,
@@ -225,8 +225,8 @@ fn rejections() {
         "badswitch.sx",
         concat!(
             "import iface\n\n",
-            "pub main := () -> i64 {\n",
-            "    var bad: &iface.Mapper = (x) switch x == 0 {\n        true => false\n        false => true\n    }\n",
+            "pub fn main() -> i64 {\n",
+            "    let bad: &iface.Mapper = (x) switch x == 0 {\n        true => false\n        false => true\n    }\n",
             "    (iface.map(bad, 3) + 0).as<i64>()\n",
             "}\n",
         ),
@@ -235,22 +235,22 @@ fn rejections() {
         Code::Conformance,
         scratch.path(),
         "voidret.sx",
-        "import iface\n\nbad: &iface.Action = (x: u64) -> u64 { x }\n\npub main := () -> i64 {\n    0\n}\n",
+        "import iface\n\nconst bad: &iface.Action = (x: u64) -> u64 { x }\n\npub fn main() -> i64 {\n    0\n}\n",
     );
     check(
         Code::Coercion,
         scratch.path(),
         "localgen.sx",
         concat!(
-            "Generic<A> := interface {\n    parse: (self: &Self, item: A) -> u64\n}\n\n",
-            "gen := (parser: &Generic<u64>, item: u64) -> u64 {\n    parser.parse(item)\n}\n\n",
-            "pub main := () -> i64 {\n    (gen((x: usize) -> u64 { x.into<u64>() }, 3) + 0).as<i64>()\n}\n",
+            "interface Generic<A> {\n    fn parse(self: &Self, item: A) -> u64\n}\n\n",
+            "fn gen(parser: &Generic<u64>, item: u64) -> u64 {\n    parser.parse(item)\n}\n\n",
+            "pub fn main() -> i64 {\n    (gen((x: usize) -> u64 { x.into<u64>() }, 3) + 0).as<i64>()\n}\n",
         ),
     );
     check(
         Code::Coercion,
         scratch.path(),
         "impgen.sx",
-        "import iface\n\npub main := () -> i64 {\n    (iface.gen((x: usize) -> u64 { x.into<u64>() }, 3) + 0).as<i64>()\n}\n",
+        "import iface\n\npub fn main() -> i64 {\n    (iface.gen((x: usize) -> u64 { x.into<u64>() }, 3) + 0).as<i64>()\n}\n",
     );
 }

@@ -61,7 +61,7 @@ The Rust workspace forms a strict zero-cycle DAG across seven crates (`ir`, `obj
   formatter (including prologue-only sorted `import`/`dylib` directives), local
   semantic/borrow/`comptime`/`dylib`/`meta` checker (including multi-interface
   method ambiguity refusal and 4A stack SAM closures) and 9-domain golden
-  verifier (`42 pass, 154 reject`).
+  verifier (`42 pass, 157 reject`).
 - `crates/package` (`simplex-package`, depends on `simplex`): Two-level
   `Coordinate` / `Version` (`model`), `simplex.lemma/v1` &
   `simplex.workspace/v1` (`manifest`), deterministic UStar `source.tar`
@@ -107,6 +107,12 @@ The Rust workspace forms a strict zero-cycle DAG across seven crates (`ir`, `obj
   `Fixup` relocation bundle targeting `Elf`, `Portable`, or `Mach`.
 
 ## Invariants
+
+Named declarations begin with their kind. Use `const` for a binding assigned
+once and `let` for one that can be reassigned. Local initializers may use
+runtime values. The seed resolves integral module constants across static
+imports. A function that needs mutable or runtime-initialized module storage,
+or reads a data binding across a dylib, reports `module.storage`.
 
 - **Truth over intention**: Keep implemented truth in `AGENTS.md` and target
   architecture in [DESIGN.md](DESIGN.md) and native Issues.

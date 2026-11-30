@@ -1,79 +1,44 @@
-use super::Stream;
-use crate::code::{Code, Finding, Kind, Token};
+use super::{Stream, capitalized};
+use crate::code::{Code, Finding, Token};
 use crate::tree::{
     Alias, Conformance, Contract, Entry, Enumeration, Generic, Requirement, Slot, Spec, Statement,
     Structure, Variant,
 };
 
 impl<'a> Stream<'a> {
-    pub(crate) fn nominal(&mut self, exposure: (bool, bool)) -> Result<Option<Statement>, Finding> {
-        if self.ahead(1).is_some_and(|tok| tok.symbol("."))
-            && self.ahead(2).is_some_and(|tok| tok.kind == Kind::Word)
-            && self.ahead(3).is_some_and(|tok| tok.symbol(":="))
-        {
-            return Err(self.peek().unwrap().fault(Code::Model));
+    pub(crate) fn nominal(&mut self, exposure: (bool, bool)) -> Result<Statement, Finding> {
+        let kind = self.bump().unwrap();
+        let word = self.word()?;
+        if !capitalized(&word.text) {
+            return Err(word.fault(Code::Model));
         }
-        let saved = self.index;
-        let name = self.word()?.text.clone();
-        let generics = if self
-            .peek()
-            .is_some_and(|tok| tok.symbol("<") && !tok.spaced)
-        {
-            self.clauses()?
-        } else {
-            Vec::new()
-        };
-        if !exposure.0 && self.peek().is_some_and(|tok| tok.symbol(":")) && generics.is_empty() {
-            self.bump();
-            let contract = self.spec()?;
-            if !self.peek().is_some_and(|tok| tok.symbol("=")) {
-                return self.conformance(name, contract).map(Some);
-            }
-            self.index = saved;
-            return Ok(None);
-        }
-        if !self.peek().is_some_and(|tok| tok.symbol(":=")) {
-            self.index = saved;
-            return Ok(None);
-        }
-        self.bump();
-        self.definition(exposure, name, generics)
-    }
-
-    fn definition(
-        &mut self,
-        exposure: (bool, bool),
-        name: String,
-        generics: Vec<Generic>,
-    ) -> Result<Option<Statement>, Finding> {
-        match self.peek() {
-            Some(tok) if tok.word("struct") => self.structure(exposure, name, generics).map(Some),
-            Some(tok) if tok.word("enum") => self.enumeration(exposure, name, generics).map(Some),
-            Some(tok) if tok.word("interface") => self.contract(exposure, name, generics).map(Some),
-            Some(tok) if tok.kind == Kind::Word && self.aliased() => {
-                let target = self.spec()?;
-                Ok(Some(Statement::Alias(Alias {
+        let name = word.text.clone();
+        let generics = self.formals()?;
+        match kind.text.as_str() {
+            "struct" => self.structure(exposure, name, generics),
+            "enum" => self.enumeration(exposure, name, generics),
+            "interface" => self.contract(exposure, name, generics),
+            _ => {
+                self.expect("=")?;
+                Ok(Statement::Alias(Alias {
                     public: exposure.0,
                     dynamic: exposure.1,
                     name,
                     generics,
-                    target,
-                })))
+                    target: self.spec()?,
+                }))
             }
-            _ => Err(self.fault(Code::Model)),
         }
     }
 
-    fn aliased(&self) -> bool {
-        let start = if self.ahead(1).is_some_and(|tok| tok.symbol(".")) {
-            self.index + 3
-        } else {
-            self.index + 1
-        };
-        let look = skip(self.tokens, start);
-        self.tokens
-            .get(look)
-            .is_none_or(|tok| tok.kind == Kind::Newline)
+    pub(crate) fn implementation(&mut self) -> Result<Statement, Finding> {
+        let name = self.word()?.text.clone();
+        let colon = self.expect(":")?;
+        let contract = self.spec()?;
+        if self.peek().is_some_and(|tok| tok.symbol("=")) {
+            return Err(colon.fault(Code::Declaration));
+        }
+        self.conformance(name, contract)
     }
 
     fn conformance(&mut self, subject: String, contract: Spec) -> Result<Statement, Finding> {
@@ -91,9 +56,7 @@ impl<'a> Stream<'a> {
             return Err(open.fault(Code::Format));
         }
         while self.peek().is_some_and(|tok| !tok.symbol("}")) {
-            let name = self.word()?.text.clone();
-            self.expect(":")?;
-            let value = self.expression(0)?;
+            let (name, value) = self.named()?;
             self.delimit()?;
             methods.push(Entry { name, value });
         }
@@ -111,7 +74,6 @@ impl<'a> Stream<'a> {
         name: String,
         generics: Vec<Generic>,
     ) -> Result<Statement, Finding> {
-        self.bump();
         if self.peek().is_some_and(|tok| tok.word("extends")) {
             return Err(self.peek().unwrap().fault(Code::Inheritance));
         }
@@ -167,7 +129,6 @@ impl<'a> Stream<'a> {
         name: String,
         generics: Vec<Generic>,
     ) -> Result<Statement, Finding> {
-        self.bump();
         let open = self.expect("{")?;
         if self.newlines() == 0 {
             return Err(open.fault(Code::Format));
@@ -208,21 +169,17 @@ impl<'a> Stream<'a> {
         name: String,
         generics: Vec<Generic>,
     ) -> Result<Statement, Finding> {
-        self.bump();
         let open = self.expect("{")?;
         if self.newlines() == 0 {
             return Err(open.fault(Code::Format));
         }
         let mut methods = Vec::new();
         while self.peek().is_some_and(|tok| !tok.symbol("}")) {
+            let asynchronous = self.take("async");
+            if !self.take("fn") {
+                return Err(self.fault(Code::Signature));
+            }
             let method = self.word()?.text.clone();
-            self.expect(":")?;
-            let asynchronous = if self.peek().is_some_and(|tok| tok.word("async")) {
-                self.bump();
-                true
-            } else {
-                false
-            };
             let inputs = self.parameters()?;
             let output = if self.peek().is_some_and(|tok| tok.symbol("->")) {
                 self.bump();
@@ -261,22 +218,4 @@ impl<'a> Stream<'a> {
 
 fn closes(tok: &Token) -> bool {
     tok.symbol("}")
-}
-
-fn skip(tokens: &[Token], start: usize) -> usize {
-    if !tokens.get(start).is_some_and(|tok| tok.symbol("<")) {
-        return start;
-    }
-    let mut depth = 0usize;
-    for (offset, tok) in tokens[start..].iter().enumerate() {
-        if tok.symbol("<") {
-            depth += 1;
-        } else if tok.symbol(">") {
-            depth -= 1;
-            if depth == 0 {
-                return start + offset + 1;
-            }
-        }
-    }
-    tokens.len()
 }

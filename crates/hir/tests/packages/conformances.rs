@@ -13,9 +13,9 @@ fn stage(root: &std::path::Path) -> (Coordinate, BTreeMap<Coordinate, simplex_hi
         &ifacedir,
         "contract.sx",
         concat!(
-            "pub Parser := interface {\n    parse: (self: &Self, payload: &[u8]) -> u64\n}\n\n",
-            "pub Equal := interface {\n    same: (self: &Self, other: &Self) -> bool\n}\n\n",
-            "pub Summary := interface {\n    digest: (self: &Self) -> u64\n}\n",
+            "pub interface Parser {\n    fn parse(self: &Self, payload: &[u8]) -> u64\n}\n\n",
+            "pub interface Equal {\n    fn same(self: &Self, other: &Self) -> bool\n}\n\n",
+            "pub interface Summary {\n    fn digest(self: &Self) -> u64\n}\n",
         ),
     );
     write(
@@ -24,9 +24,9 @@ fn stage(root: &std::path::Path) -> (Coordinate, BTreeMap<Coordinate, simplex_hi
         concat!(
             "import iface.contract\n\n",
             "@derive(contract.Equal, contract.Summary)\n",
-            "pub dylib Decoder := struct {\n    pub seed: u64\n}\n\n",
+            "pub dylib struct Decoder {\n    pub seed: u64\n}\n\n",
             "Decoder : contract.Parser {\n",
-            "    parse: (self: &Decoder, payload: &[u8]) -> u64 {\n",
+            "    fn parse(self: &Decoder, payload: &[u8]) -> u64 {\n",
             "        self.seed + payload.len().into<u64>()\n",
             "    }\n",
             "}\n",
@@ -55,9 +55,9 @@ fn direct() {
         "main.sx",
         concat!(
             "dylib json.json\n\n",
-            "pub main := () -> i64 {\n",
-            "    first := json.Decoder { seed: 7 }\n",
-            "    twin := json.Decoder { seed: 7 }\n",
+            "pub fn main() -> i64 {\n",
+            "    const first = json.Decoder { seed: 7 }\n",
+            "    const twin = json.Decoder { seed: 7 }\n",
             "    (first.parse(\"abc\") + switch first.same(&twin) {\n",
             "        true => first.digest() - twin.digest() + 3\n",
             "        false => 0\n",
@@ -120,14 +120,14 @@ fn vtable() {
         concat!(
             "import iface.contract\n",
             "dylib json.json\n\n",
-            "invoke := (parser: &contract.Parser, data: &[u8]) -> u64 {\n",
+            "fn invoke(parser: &contract.Parser, data: &[u8]) -> u64 {\n",
             "    parser.parse(data)\n",
             "}\n\n",
-            "hash := (item: &contract.Summary) -> u64 {\n",
+            "fn hash(item: &contract.Summary) -> u64 {\n",
             "    item.digest()\n",
             "}\n\n",
-            "pub main := () -> i64 {\n",
-            "    decoder := json.Decoder { seed: 11 }\n",
+            "pub fn main() -> i64 {\n",
+            "    const decoder = json.Decoder { seed: 11 }\n",
             "    (invoke(&decoder, \"xy\") + hash(&decoder) - hash(&decoder)).as<i64>()\n",
             "}\n",
         ),
@@ -167,11 +167,11 @@ fn ambiguous() {
         &depdir,
         "codec.sx",
         concat!(
-            "pub Alpha := interface {\n    score: (self: &Self) -> u64\n}\n\n",
-            "pub Beta := interface {\n    score: (self: &Self) -> u64\n}\n\n",
-            "pub dylib Item := struct {\n    pub code: u64\n}\n\n",
-            "Item : Alpha {\n    score: (self: &Item) -> u64 {\n        self.code + 1\n    }\n}\n\n",
-            "Item : Beta {\n    score: (self: &Item) -> u64 {\n        self.code + 2\n    }\n}\n",
+            "pub interface Alpha {\n    fn score(self: &Self) -> u64\n}\n\n",
+            "pub interface Beta {\n    fn score(self: &Self) -> u64\n}\n\n",
+            "pub dylib struct Item {\n    pub code: u64\n}\n\n",
+            "Item : Alpha {\n    fn score(self: &Item) -> u64 {\n        self.code + 1\n    }\n}\n\n",
+            "Item : Beta {\n    fn score(self: &Item) -> u64 {\n        self.code + 2\n    }\n}\n",
         ),
     );
     write(
@@ -179,8 +179,8 @@ fn ambiguous() {
         "main.sx",
         concat!(
             "dylib dep.codec\n\n",
-            "pub main := () -> i64 {\n",
-            "    item := codec.Item { code: 5 }\n",
+            "pub fn main() -> i64 {\n",
+            "    const item = codec.Item { code: 5 }\n",
             "    (item.score() + item.code).as<i64>()\n",
             "}\n",
         ),
@@ -206,12 +206,12 @@ fn qualified() {
     write(
         &alphadir,
         "alpha.sx",
-        "pub Parser := interface {\n    parse: (self: &Self, x: u64) -> u64\n}\n",
+        "pub interface Parser {\n    fn parse(self: &Self, x: u64) -> u64\n}\n",
     );
     write(
         &betadir,
         "beta.sx",
-        "pub Parser := interface {\n    parse: (self: &Self, x: u64) -> u64\n}\n",
+        "pub interface Parser {\n    fn parse(self: &Self, x: u64) -> u64\n}\n",
     );
     write(
         &jsondir,
@@ -219,9 +219,9 @@ fn qualified() {
         concat!(
             "import alpha.alpha\n",
             "import beta.beta\n\n",
-            "pub dylib Decoder := struct {\n    pub seed: u64\n}\n\n",
-            "Decoder : alpha.Parser {\n    parse: (self: &Decoder, x: u64) -> u64 {\n        self.seed + x + 1\n    }\n}\n\n",
-            "Decoder : beta.Parser {\n    parse: (self: &Decoder, x: u64) -> u64 {\n        self.seed + x + 2\n    }\n}\n",
+            "pub dylib struct Decoder {\n    pub seed: u64\n}\n\n",
+            "Decoder : alpha.Parser {\n    fn parse(self: &Decoder, x: u64) -> u64 {\n        self.seed + x + 1\n    }\n}\n\n",
+            "Decoder : beta.Parser {\n    fn parse(self: &Decoder, x: u64) -> u64 {\n        self.seed + x + 2\n    }\n}\n",
         ),
     );
     write(
@@ -231,10 +231,10 @@ fn qualified() {
             "import alpha.alpha\n",
             "import beta.beta\n",
             "dylib json.json\n\n",
-            "first := (p: &alpha.Parser, x: u64) -> u64 {\n    p.parse(x)\n}\n\n",
-            "second := (p: &beta.Parser, x: u64) -> u64 {\n    p.parse(x)\n}\n\n",
-            "pub main := () -> i64 {\n",
-            "    decoder := json.Decoder { seed: 10 }\n",
+            "fn first(p: &alpha.Parser, x: u64) -> u64 {\n    p.parse(x)\n}\n\n",
+            "fn second(p: &beta.Parser, x: u64) -> u64 {\n    p.parse(x)\n}\n\n",
+            "pub fn main() -> i64 {\n",
+            "    const decoder = json.Decoder { seed: 10 }\n",
             "    (first(&decoder, 2) + second(&decoder, 2)).as<i64>()\n",
             "}\n",
         ),

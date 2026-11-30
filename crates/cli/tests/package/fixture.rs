@@ -4,11 +4,11 @@ use std::fs;
 use std::path::Path;
 
 pub const PACKET: &str = "\
-pub Packet := struct {
+pub struct Packet {
     pub tag: u8
     pub base: u64
 }
-pub lift := (packet: &Packet) -> u64 {
+pub fn lift(packet: &Packet) -> u64 {
     packet.tag.into<u64>() + packet.base
 }
 ";
@@ -16,18 +16,18 @@ pub lift := (packet: &Packet) -> u64 {
 pub const PARSE: &str = "\
 import wire.packet
 
-table := embed(\"assets/table.bin\")
-pub scan := (seed: u64) -> u64 {
-    frame := packet.Packet { tag: table[1], base: seed + table[3].into<u64>() }
+const table = embed(\"assets/table.bin\")
+pub fn scan(seed: u64) -> u64 {
+    const frame = packet.Packet { tag: table[1], base: seed + table[3].into<u64>() }
     packet.lift(&frame) + frame.tag.into<u64>() + table.len().into<u64>() + table[0].into<u64>()
 }
 ";
 
 pub const INTERNAL: &str = "\
-seed := () -> u64 {
+fn seed() -> u64 {
     3
 }
-spread := (value: u64) -> u64 {
+fn spread(value: u64) -> u64 {
     value + seed()
 }
 ";
@@ -36,8 +36,8 @@ pub const BRIDGE: &str = "\
 import json.parse
 import wire.packet
 
-pub relay := (seed: u64) -> u64 {
-    frame := packet.Packet { tag: 1, base: seed }
+pub fn relay(seed: u64) -> u64 {
+    const frame = packet.Packet { tag: 1, base: seed }
     packet.lift(&frame) + frame.base + parse.scan(seed)
 }
 ";
@@ -74,14 +74,14 @@ pub fn stem(name: &str, version: &str, channel: &str) -> String {
 pub fn metric(bonus: u64) -> String {
     format!(
         "\
-pub dylib Pair := struct {{
+pub dylib struct Pair {{
     pub left: u64
     pub right: u64
 }}
-pub dylib Metric := interface {{
-    weigh: (self: &Self, pair: &Pair) -> u64
+pub dylib interface Metric {{
+    fn weigh(self: &Self, pair: &Pair) -> u64
 }}
-pub dylib combine := (metric: &Metric, pair: &Pair) -> u64 {{
+pub dylib fn combine(metric: &Metric, pair: &Pair) -> u64 {{
     metric.weigh(pair) + pair.left + pair.right + {bonus}
 }}
 "

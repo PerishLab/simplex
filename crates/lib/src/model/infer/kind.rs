@@ -1,6 +1,7 @@
+use crate::code::{Code, Finding};
 use crate::model::Table;
-use crate::model::check::Type;
-use crate::tree::Spec;
+use crate::model::check::{Scope, Type};
+use crate::tree::{Expression, Spec};
 use std::collections::BTreeMap;
 
 pub(crate) fn scalar(name: &str) -> bool {
@@ -144,5 +145,47 @@ pub(crate) fn substitute(spec: &Spec, map: &BTreeMap<&str, &Spec>) -> Spec {
             inputs: inputs.iter().map(|i| substitute(i, map)).collect(),
             output: output.as_deref().map(|o| Box::new(substitute(o, map))),
         },
+    }
+}
+
+impl Scope<'_> {
+    pub(crate) fn writable(
+        &self,
+        target: &Expression,
+        rebind: bool,
+        pos: (usize, usize),
+    ) -> Result<(), Finding> {
+        let mut place = target;
+        let mut direct = rebind;
+        let name = loop {
+            match place {
+                Expression::Word { text, .. } => break text,
+                Expression::Group(inner) => place = inner,
+                Expression::Member { base, .. } | Expression::Index { base, .. } => {
+                    place = base;
+                    direct = false;
+                }
+                _ => return Ok(()),
+            }
+        };
+        if self.table.imports.contains(name) && !self.locals.contains_key(name) {
+            return Err(Finding {
+                code: Code::Global,
+                line: pos.0,
+                column: pos.1,
+            });
+        }
+        let borrowed = matches!(
+            self.locals.get(name),
+            Some(Type::Borrow { mutable: true, .. })
+        );
+        if self.fixed.contains(name) && (direct || !borrowed) {
+            return Err(Finding {
+                code: Code::Mutable,
+                line: pos.0,
+                column: pos.1,
+            });
+        }
+        Ok(())
     }
 }

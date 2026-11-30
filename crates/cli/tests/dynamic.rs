@@ -92,24 +92,24 @@ fn execute(binary: &Path, directory: &Path) -> Output {
 fn library(bias: u64, salt: u8) -> String {
     format!(
         "\
-pub dylib Header := struct {{
+pub dylib struct Header {{
     pub magic: u32
     pub scale: u32
 }}
-pub dylib Codec := interface {{
-    encode: (self: &Self, input: &[u8], output: &var [u8]) -> usize
+pub dylib interface Codec {{
+    fn encode(self: &Self, input: &[u8], output: &var [u8]) -> usize
 }}
-bias := () -> u64 {{
+fn bias() -> u64 {{
     {bias}
 }}
-salt := () -> u8 {{
+fn salt() -> u8 {{
     {salt}
 }}
-pub dylib digest := (header: &Header) -> u64 {{
+pub dylib fn digest(header: &Header) -> u64 {{
     header.magic.into<u64>() * header.scale.into<u64>() + bias()
 }}
-pub dylib transcode := (engine: &Codec, input: &[u8], output: &var [u8]) -> usize {{
-    written := engine.encode(input, &var output[0..2])
+pub dylib fn transcode(engine: &Codec, input: &[u8], output: &var [u8]) -> usize {{
+    const written = engine.encode(input, &var output[0..2])
     output[0] = output[0] + salt()
     written + (written - written)
 }}
@@ -129,22 +129,22 @@ fn shared() {
         "\
 dylib codec
 
-Cipher := struct {
+struct Cipher {
     key: u8
 }
 Cipher : codec.Codec {
-    encode: (self: &Cipher, input: &[u8], output: &var [u8]) -> usize {
+    fn encode(self: &Cipher, input: &[u8], output: &var [u8]) -> usize {
         output[0] = input[0] ^ self.key
         output[1] = input[1] ^ self.key
         2
     }
 }
-pub main := () -> i64 {
-    header := codec.Header { magic: 6, scale: 7 }
-    cipher := Cipher { key: 5 }
-    var input: List<u8> = [12, 9, 4, 1]
-    var output: List<u8> = [0, 0, 0, 0]
-    var count: usize = codec.transcode(&cipher, &input[0..2], &var output[0..2])
+pub fn main() -> i64 {
+    const header = codec.Header { magic: 6, scale: 7 }
+    const cipher = Cipher { key: 5 }
+    let input: List<u8> = [12, 9, 4, 1]
+    let output: List<u8> = [0, 0, 0, 0]
+    let count: usize = codec.transcode(&cipher, &input[0..2], &var output[0..2])
     count += codec.transcode(&cipher, &input[2..4], &var output[2..4])
     (codec.digest(&header) + header.magic.into<u64>() + count.into<u64>() + output[0].into<u64>() + output[1].into<u64>() + output[2].into<u64>() + output[3].into<u64>()).as<i64>()
 }

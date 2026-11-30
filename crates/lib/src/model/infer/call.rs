@@ -242,6 +242,7 @@ impl<'a> Scope<'a> {
         };
         let mut inner = self.child();
         if let Some(first) = inputs.first() {
+            inner.fixed.remove(&first.name);
             inner.locals.insert(first.name.clone(), item);
         }
         Ok(Some(Type::List(Box::new(inner.body(body)?))))
