@@ -117,6 +117,9 @@ impl<'a> Scope<'a> {
             return Ok(Type::Unknown);
         };
         let pos = (*line, *column);
+        if let Some(list) = self.filled(callee, arguments, pos)? {
+            return Ok(list);
+        }
         if let Some(mapped) = self.mapped(callee, arguments)? {
             return Ok(mapped);
         }

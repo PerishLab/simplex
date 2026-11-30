@@ -191,24 +191,376 @@ pub fn body(words: &[u64], bytes: &var [u8]) {
     }
 }
 
-pub fn routine(words: &[u64], bytes: &var [u8]) -> usize {
-    let verdict = ir.check(words)
-    switch verdict.live && ir.callable(words) {
-        false => 0
-        true => callable(words, bytes, verdict.entry)
+fn cwidth(opcode: u64) -> usize {
+    switch opcode == 1 {
+        true => 15
+        false => switch opcode == 16 {
+            true => 5
+            false => grown(opcode)
+        }
     }
 }
 
-fn callable(words: &[u64], bytes: &var [u8], entry: u64) -> usize {
-    let size = span(words, words.len() - 2) + 9
-    switch size <= bytes.len() {
+fn grown(opcode: u64) -> usize {
+    switch opcode == 27 || opcode == 30 || opcode == 31 {
+        true => 6
+        false => switch opcode == 28 || opcode == 35 {
+            true => 7
+            false => wider(opcode)
+        }
+    }
+}
+
+fn wider(opcode: u64) -> usize {
+    switch opcode == 32 {
+        true => 11
+        false => switch opcode == 33 {
+            true => 20
+            false => narrow(opcode)
+        }
+    }
+}
+
+fn narrow(opcode: u64) -> usize {
+    switch opcode == 36 {
+        true => 1
+        false => switch opcode == 37 {
+            true => 14
+            false => zero(opcode)
+        }
+    }
+}
+
+fn zero(opcode: u64) -> usize {
+    switch opcode == 44 || opcode == 45 {
+        true => 0
+        false => width(opcode)
+    }
+}
+
+fn cspan(words: &[u64], limit: usize) -> usize {
+    let total: usize = 0
+    let index: usize = 0
+    loop {
+        switch index == limit {
+            true => break total
+            false => {}
+        }
+        total += cwidth(words[index])
+        index += 2
+    }
+}
+
+fn cslot(words: &[u64], ordinal: u64) -> usize { cspan(words, ir.site(words, ordinal).index) }
+
+fn disp(slot: u64) -> u8 { (256 - (slot + 1) * 8).as<u8>() }
+
+fn prepare(words: &[u64], index: usize, arity: u64) -> u64 {
+    let opcode = words[index]
+    let operand = words[index + 1]
+    switch opcode == ir.oparg {
+        true => arity - 1 - operand
+        false => adjust(words, opcode, operand, arity)
+    }
+}
+
+fn adjust(words: &[u64], opcode: u64, operand: u64, arity: u64) -> u64 {
+    switch opcode == ir.opcall || opcode == ir.opcall2 {
+        true => cslot(words, operand).into<u64>()
+        false => switch opcode == ir.opret || opcode == ir.opix || opcode == ir.oppair {
+            true => arity
+            false => locate(words, opcode, operand, arity)
+        }
+    }
+}
+
+fn locate(words: &[u64], opcode: u64, operand: u64, arity: u64) -> u64 {
+    switch opcode >= ir.opjz && opcode <= ir.opjnz {
+        true => cspan(words, operand.as<usize>()).into<u64>()
+        false => switch opcode == ir.opat {
+            true => pack(arity, operand)
+            false => operand
+        }
+    }
+}
+
+fn pack(arity: u64, arg: u64) -> u64 {
+    let len = 16 + (arity - arg - 2) * 8
+    let ptr = 16 + (arity - 1 - arg) * 8
+    len | (ptr << 8)
+}
+
+enum Extra {
+    store
+    load
+    iadd
+    pair
+    pick
+    sub
+    add
+    not
+    at
+    call2
+    drop
+    text
+    none
+}
+
+inline extra(opcode: u64) bucket opcode {
+    16 => Extra.store
+    17 => Extra.load
+    18 => Extra.iadd
+    27 => Extra.pair
+    28 => Extra.pick
+    30 => Extra.sub
+    31 => Extra.add
+    32 => Extra.not
+    33 => Extra.at
+    35 => Extra.call2
+    36 => Extra.drop
+    37 => Extra.text
+    _ => Extra.none
+}
+
+fn plant(bytes: &var [u8], pos: usize, opcode: u64, arg: u64) {
+    switch extra(opcode) {
+        Extra.store => code(bytes, pos, [0x58, 0x48, 0x89, 0x45, disp(arg)])
+        Extra.load => code(bytes, pos, [0xff, 0x75, disp(arg)])
+        Extra.iadd => code(bytes, pos, [0x58, 0x48, 0x01, 0x45, disp(arg)])
+        Extra.pair => {
+            code(bytes, pos, [0x5a, 0x58, 0xc9, 0xc2])
+            little(bytes, pos + 4, 2, arg * 8)
+        }
+        Extra.pick => {
+            code(bytes, pos, [0xff, 0xb4, 0x24])
+            little(bytes, pos + 3, 4, arg * 8)
+        }
+        Extra.sub => code(bytes, pos, [0x59, 0x58, 0x48, 0x29, 0xc8, 0x50])
+        Extra.add => code(bytes, pos, [0x59, 0x58, 0x48, 0x01, 0xc8, 0x50])
+        Extra.not => {
+            code(bytes, pos, [0x58, 0x48, 0x85, 0xc0, 0x0f, 0x94, 0xc0])
+            code(bytes, pos + 7, [0x0f, 0xb6, 0xc0, 0x50])
+        }
+        Extra.at => {
+            let len = arg.as<u8>()
+            let ptr = (arg >> 8).as<u8>()
+            code(bytes, pos, [0x58, 0x48, 0x3b, 0x45, len, 0x73, 0x0a])
+            code(bytes, pos + 7, [0x48, 0x8b, 0x4d, ptr, 0x0f, 0xb6, 0x04, 0x01])
+            code(bytes, pos + 15, [0xeb, 0x02, 0x31, 0xc0, 0x50])
+        }
+        Extra.call2 => {
+            branch(bytes, pos, arg.as<usize>(), false)
+            bytes[pos + 6] = 0x52
+        }
+        Extra.drop => { bytes[pos] = 0x58 }
+        Extra.text => {}
+        Extra.none => {}
+    }
+}
+
+fn textop(bytes: &var [u8], pos: usize, arg: u64, room: usize) {
+    let length = arg >> 32
+    let offset = (arg & 4294967295).as<usize>()
+    let delta = (room + offset).into<u64>() - (pos + 7).into<u64>()
+    code(bytes, pos, [0x48, 0x8d, 0x05])
+    little(bytes, pos + 3, 4, delta)
+    bytes[pos + 7] = 0x50
+    code(bytes, pos + 8, [0xb8])
+    little(bytes, pos + 9, 4, length)
+    bytes[pos + 13] = 0x50
+}
+
+fn special(opcode: u64) -> bool {
+    opcode == 16 || opcode == 17 || opcode == 18 || opcode == 27 || opcode == 28 || opcode == 30 ||
+        opcode == 31 || opcode == 32 || opcode == 33 || opcode == 35 || opcode == 36 || opcode == 37
+}
+
+fn emitop(bytes: &var [u8], pos: usize, opcode: u64, arg: u64) {
+    switch opcode == ir.optext {
+        true => {}
+        false => switch special(opcode) {
+            true => plant(bytes, pos, opcode, arg)
+            false => instruction(bytes, pos, opcode, arg)
+        }
+    }
+    switch opcode == 1 {
+        true => {
+            code(bytes, pos + 4, [0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00])
+            code(bytes, pos + 11, [0x48, 0x83, 0xe4, 0xf0])
+        }
+        false => {}
+    }
+    switch opcode == 14 {
+        true => { bytes[pos + 1] = 0xc9 }
+        false => {}
+    }
+}
+
+struct Cursor {
+    index: usize
+    pos: usize
+    arity: u64
+}
+
+Cursor : Copy {}
+
+fn stepop(words: &[u64], bytes: &var [u8], cursor: Cursor, room: usize) -> Cursor {
+    let opcode = words[cursor.index]
+    let arity = switch opcode == ir.opframe {
+        true => words[cursor.index + 1]
+        false => cursor.arity
+    }
+    let arg = prepare(words, cursor.index, arity)
+    switch opcode == ir.optext {
+        true => textop(bytes, cursor.pos, arg, room)
+        false => emitop(bytes, cursor.pos, opcode, arg)
+    }
+    Cursor { index: cursor.index + 2, pos: cursor.pos + cwidth(opcode), arity: arity }
+}
+
+fn wide(words: &[u64], bytes: &var [u8]) {
+    let end = ir.mark(words)
+    let room = cspan(words, end)
+    let cursor = Cursor { index: 0, pos: 0, arity: 0 }
+    loop switch cursor.index < end {
+        false => break
+        true => { cursor = stepop(words, bytes, cursor, room) }
+    }
+}
+
+fn lead(arity: u64) -> usize {
+    let count = arity.as<usize>()
+    switch count > 4 {
+        true => 4 + (count - 4) * 2
+        false => count
+    }
+}
+
+fn prefix(arity: u64) -> usize {
+    let pad = switch arity % 2 == 0 {
+        true => 4
+        false => 0
+    }
+    lead(arity) + 6 + pad * 2
+}
+
+enum Reg {
+    rdi
+    rsi
+    rdx
+    rcx
+    r8
+    r9
+}
+
+inline reg(index: usize) bucket index {
+    0 => Reg.rdi
+    1 => Reg.rsi
+    2 => Reg.rdx
+    3 => Reg.rcx
+    4 => Reg.r8
+    _ => Reg.r9
+}
+
+fn pushreg(bytes: &var [u8], pos: usize, index: usize) -> usize {
+    switch reg(index) {
+        Reg.rdi => {
+            bytes[pos] = 0x57
+            pos + 1
+        }
+        Reg.rsi => {
+            bytes[pos] = 0x56
+            pos + 1
+        }
+        Reg.rdx => {
+            bytes[pos] = 0x52
+            pos + 1
+        }
+        Reg.rcx => {
+            bytes[pos] = 0x51
+            pos + 1
+        }
+        Reg.r8 => {
+            bytes[pos] = 0x41
+            bytes[pos + 1] = 0x50
+            pos + 2
+        }
+        Reg.r9 => {
+            bytes[pos] = 0x41
+            bytes[pos + 1] = 0x51
+            pos + 2
+        }
+    }
+}
+
+fn pushall(bytes: &var [u8], pos: usize, arity: u64) -> usize {
+    let at = pos
+    for index in 0..arity.as<usize>() { at = pushreg(bytes, at, index) }
+    at
+}
+
+fn trampoline(bytes: &var [u8], arity: u64, slot: usize) {
+    let pad = switch arity % 2 == 0 {
+        true => 4
+        false => 0
+    }
+    switch pad == 4 {
+        true => code(bytes, 0, [0x48, 0x83, 0xec, 0x08])
+        false => {}
+    }
+    let at = pushall(bytes, pad, arity)
+    bytes[at] = 0xe8
+    little(bytes, at + 1, 4, (slot + pad + 1).into<u64>())
+    let rest = at + 5
+    switch pad == 4 {
+        true => {
+            code(bytes, rest, [0x48, 0x83, 0xc4, 0x08])
+            bytes[rest + 4] = 0xc3
+        }
+        false => { bytes[rest] = 0xc3 }
+    }
+}
+
+fn poolsize(words: &[u64], end: usize) -> u64 {
+    switch end + 3 < words.len() && words[end + 2] == ir.oppool {
+        true => words[end + 3]
+        false => 0
+    }
+}
+
+fn pour(words: &[u64], bytes: &var [u8], end: usize) {
+    let count = poolsize(words, end).as<usize>()
+    let base = end + 4
+    for index in 0..count {
+        let word = words[base + index / 8]
+        bytes[index] = (word >> ((index % 8) * 8).into<u64>()).as<u8>()
+    }
+}
+
+fn lower(words: &[u64], bytes: &var [u8], entry: u64) -> usize {
+    let end = ir.mark(words)
+    let bulk = cspan(words, end)
+    let place = ir.site(words, entry)
+    let lead = prefix(place.arity)
+    let data = poolsize(words, end).as<usize>()
+    let size = lead + bulk + data
+    switch size <= bytes.len() && size > 0 {
         false => 0
         true => {
-            code(bytes, 0, [0x57, 0x56, 0x52, 0xe8])
-            little(bytes, 4, 4, (slot(words, entry) + 1).into<u64>())
-            bytes[8] = 0xc3
-            body(words, &var bytes[9..size])
+            trampoline(bytes, place.arity, cslot(words, entry))
+            wide(words, &var bytes[lead..lead + bulk])
+            pour(words, &var bytes[lead + bulk..size], end)
             size
         }
+    }
+}
+
+pub fn routine(words: &[u64], bytes: &var [u8]) -> usize { image(words, bytes) }
+
+pub fn image(words: &[u64], bytes: &var [u8]) -> usize {
+    let verdict = ir.check(words)
+    switch verdict.live && ir.callable(words) {
+        false => 0
+        true => lower(words, bytes, verdict.entry)
     }
 }

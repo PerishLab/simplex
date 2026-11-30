@@ -1,0 +1,503 @@
+import frame
+import modules
+import scan
+
+extern "c" "sx$rt$free" fn release(base: &usize, size: usize)
+
+struct Span {
+    start: usize
+    end: usize
+}
+
+fn token(mem: &var [u64], span: Span, kind: usize) -> bool {
+    const at = frame.header + 3 * mem[frame.tokens].as<usize>()
+    switch at > mem.len() || mem.len() - at < 3 {
+        true => false
+        false => {
+            mem[at] = span.start.as<u64>()
+            mem[at + 1] = span.end.as<u64>()
+            mem[at + 2] = kind.as<u64>()
+            mem[frame.tokens] += 1
+            true
+        }
+    }
+}
+
+fn lex(data: &[u8], file: modules.File, mem: &var [u64]) -> bool {
+    const source = &data[file.source..file.end]
+    let offset: usize = 0
+    let spaced: bool = true
+    loop {
+        const lexeme = scan.scan(source, offset, spaced)
+        const kind = lexeme.kind.into<usize>()
+        spaced = kind == 1 || kind == 2
+        switch kind >= 8 || lexeme.end > source.len() || (kind > 0 && lexeme.end <= offset) {
+            true => break false
+            false => {}
+        }
+        switch !spaced && !token(mem, Span { start: file.source + offset, end: file.source + lexeme.end }, kind) {
+            true => break false
+            false => {}
+        }
+        switch kind == 0 {
+            true => break true
+            false => { offset = lexeme.end }
+        }
+    }
+}
+
+struct Symbol {
+    form: usize
+    name: usize
+    parent: usize
+    exposed: bool
+}
+
+fn insert(data: &[u8], mem: &var [u64], row: Symbol) -> usize {
+    const item = mem[frame.ceiling].as<usize>()
+    const owner = mem[frame.owner].as<usize>()
+    let domain = frame.Domain { module: owner, parent: row.parent }
+    let unique = frame.resolve(data, &var mem[0..mem.len()], domain, row.name) == 0
+    switch !frame.good(&var mem[0..mem.len()]) || mem.len() - item < frame.stride || !unique {
+        true => frame.fail(&var mem[0..mem.len()])
+        false => {
+            for index in item..item + frame.stride { mem[index] = 0 }
+            mem[item] = row.form.as<u64>()
+            mem[item + 1] = owner.as<u64>()
+            mem[item + 2] = row.name.as<u64>()
+            mem[item + 7] = row.parent.as<u64>()
+            mem[item + 8] = switch row.exposed {
+                true => 1
+                false => 0
+            }
+            mem[frame.ceiling] += frame.stride.as<u64>()
+            item
+        }
+    }
+}
+
+fn imported(data: &[u8], files: &[modules.File], mem: &var [u64]) {
+    const first = frame.name(&var mem[0..mem.len()])
+    let last = first
+    loop switch frame.take(data, &var mem[0..mem.len()], ".") {
+        true => { last = frame.name(&var mem[0..mem.len()]) }
+        false => break
+    }
+    switch frame.good(&var mem[0..mem.len()]) {
+        true => { link(data, files, mem, Span { start: first, end: last }) }
+        false => {}
+    }
+}
+
+fn link(data: &[u8], files: &[modules.File], mem: &var [u64], path: Span) {
+    let owner = mem[frame.owner].as<usize>()
+    let start = frame.start(&var mem[0..mem.len()], path.start)
+    let end = frame.end(&var mem[0..mem.len()], path.end)
+    const target = modules.locate(data, files, modules.Route { owner: owner, entry: 0 }, &data[start..end])
+    const item = insert(data, mem, Symbol { form: 1, name: path.end, parent: 0, exposed: false })
+    switch item > 0 && target < files.len() {
+        true => { mem[item + 4] = target.as<u64>() }
+        false => { frame.fail(&var mem[0..mem.len()]) }
+    }
+}
+
+fn spec(data: &[u8], mem: &var [u64], item: usize) {
+    let at = frame.pos(&var mem[0..mem.len()])
+    switch frame.take(data, &var mem[0..mem.len()], "&") {
+        true => {
+            frame.need(data, &var mem[0..mem.len()], "[")
+            frame.need(data, &var mem[0..mem.len()], "u8")
+            frame.need(data, &var mem[0..mem.len()], "]")
+        }
+        false => { frame.name(&var mem[0..mem.len()]) }
+    }
+    mem[item + 3] = at.as<u64>()
+}
+
+fn part(data: &[u8], mem: &var [u64], parent: usize, form: usize) {
+    let exposed = (form == 3 && mem[parent + 8] > 0) || (form == 4 && frame.take(data, &var mem[0..mem.len()], "pub"))
+    let name = frame.name(&var mem[0..mem.len()])
+    let class: usize = switch form == 2 {
+        true => 6
+        false => 5
+    }
+    const item = insert(data, mem, Symbol { form: class, name: name, parent: parent, exposed: exposed })
+    switch item > 0 {
+        true => { payload(data, mem, item, form) }
+        false => {}
+    }
+}
+
+fn payload(data: &[u8], mem: &var [u64], item: usize, form: usize) {
+    switch form == 3 {
+        true => switch frame.take(data, &var mem[0..mem.len()], "(") {
+            true => {
+                spec(data, mem, item)
+                frame.need(data, &var mem[0..mem.len()], ")")
+            }
+            false => {}
+        }
+        false => {
+            frame.need(data, &var mem[0..mem.len()], ":")
+            spec(data, mem, item)
+        }
+    }
+}
+
+fn block(data: &[u8], mem: &var [u64]) {
+    frame.need(data, &var mem[0..mem.len()], "{")
+    let depth: usize = 1
+    loop switch depth > 0 && frame.good(&var mem[0..mem.len()]) {
+        false => break
+        true => {
+            let at = frame.next(&var mem[0..mem.len()])
+            depth = nesting(data, mem, at, depth)
+        }
+    }
+}
+
+fn nesting(data: &[u8], mem: &var [u64], at: usize, depth: usize) -> usize {
+    switch frame.tag(&var mem[0..mem.len()], at) == 0 {
+        true => frame.fail(&var mem[0..mem.len()])
+        false => switch frame.spells(data, &var mem[0..mem.len()], at, "{") {
+            true => depth + 1
+            false => switch frame.spells(data, &var mem[0..mem.len()], at, "}") {
+                true => depth - 1
+                false => depth
+            }
+        }
+    }
+}
+
+fn routine(data: &[u8], mem: &var [u64], item: usize, inferred: bool) {
+    frame.need(data, &var mem[0..mem.len()], "(")
+    let more: bool = true
+    loop switch more && frame.good(&var mem[0..mem.len()]) && !frame.at(data, &var mem[0..mem.len()], ")") {
+        false => break
+        true => {
+            part(data, mem, item, 2)
+            more = frame.take(data, &var mem[0..mem.len()], ",")
+        }
+    }
+    frame.need(data, &var mem[0..mem.len()], ")")
+    switch inferred {
+        false => {
+            frame.need(data, &var mem[0..mem.len()], "->")
+            spec(data, mem, item)
+        }
+        true => {}
+    }
+    mem[item + 5] = mem[frame.position]
+    switch inferred {
+        true => { subject(data, mem) }
+        false => {}
+    }
+    block(data, mem)
+    mem[item + 6] = mem[frame.position]
+}
+
+fn subject(data: &[u8], mem: &var [u64]) {
+    switch frame.take(data, &var mem[0..mem.len()], "bucket") || frame.take(data, &var mem[0..mem.len()], "switch") {
+        true => {}
+        false => { frame.fail(&var mem[0..mem.len()]) }
+    }
+    loop switch current(mem) > 0 && frame.good(&var mem[0..mem.len()]) && !frame.at(data, &var mem[0..mem.len()], "{") {
+        false => break
+        true => { frame.next(&var mem[0..mem.len()]) }
+    }
+}
+
+fn aggregate(data: &[u8], mem: &var [u64], item: usize, form: usize) {
+    mem[item + 5] = mem[frame.position]
+    frame.need(data, &var mem[0..mem.len()], "{")
+    loop switch frame.good(&var mem[0..mem.len()]) && !frame.take(data, &var mem[0..mem.len()], "}") {
+        false => break
+        true => { part(data, mem, item, form) }
+    }
+    mem[item + 6] = mem[frame.position]
+}
+
+fn form(data: &[u8], mem: &var [u64]) -> usize {
+    loop {
+        switch frame.take(data, &var mem[0..mem.len()], "fn") {
+            true => break 2
+            false => {}
+        }
+        switch frame.take(data, &var mem[0..mem.len()], "enum") {
+            true => break 3
+            false => {}
+        }
+        switch frame.take(data, &var mem[0..mem.len()], "struct") {
+            true => break 4
+            false => break frame.fail(&var mem[0..mem.len()])
+        }
+    }
+}
+
+fn declare(data: &[u8], mem: &var [u64]) {
+    const exposed = frame.take(data, &var mem[0..mem.len()], "pub")
+    let dynamic = exposed && frame.take(data, &var mem[0..mem.len()], "dylib")
+    const inferred = frame.take(data, &var mem[0..mem.len()], "inline")
+    const class: usize = switch inferred {
+        true => 2
+        false => form(data, mem)
+    }
+    let name = frame.name(&var mem[0..mem.len()])
+    const item = insert(data, mem, Symbol { form: class, name: name, parent: 0, exposed: exposed })
+    switch item == 0 {
+        true => {}
+        false => switch class == 2 {
+            true => {
+                expose(mem, item, dynamic && !inferred)
+                routine(data, mem, item, inferred)
+            }
+            false => { aggregate(data, mem, item, class) }
+        }
+    }
+}
+
+fn expose(mem: &var [u64], item: usize, dynamic: bool) {
+    switch dynamic && mem[frame.owner] == 0 {
+        true => switch mem[frame.exported] == 0 {
+            true => { mem[frame.exported] = item.as<u64>() }
+            false => { frame.fail(&var mem[0..mem.len()]) }
+        }
+        false => {}
+    }
+}
+
+fn current(mem: &var [u64]) -> usize {
+    let at = mem[frame.position].as<usize>()
+    frame.tag(&var mem[0..mem.len()], at)
+}
+
+fn module(data: &[u8], files: &[modules.File], mem: &var [u64], owner: usize) {
+    mem[frame.owner] = owner.as<u64>()
+    loop switch frame.good(&var mem[0..mem.len()]) && frame.take(data, &var mem[0..mem.len()], "import") {
+        false => break
+        true => { imported(data, files, mem) }
+    }
+    loop switch frame.good(&var mem[0..mem.len()]) && current(mem) > 0 {
+        false => break
+        true => { declare(data, mem) }
+    }
+    frame.next(&var mem[0..mem.len()])
+}
+
+fn resolve(data: &[u8], mem: &var [u64]) {
+    let item = mem[frame.symbols].as<usize>()
+    loop switch frame.good(&var mem[0..mem.len()]) && item < mem[frame.ceiling].as<usize>() {
+        false => break
+        true => {
+            bind(data, mem, item)
+            item += frame.stride
+        }
+    }
+}
+
+fn assign(mem: &var [u64], item: usize) {
+    mem[item + 4] = mem[frame.routines]
+    mem[frame.routines] += 1
+}
+
+fn bind(data: &[u8], mem: &var [u64], item: usize) {
+    const at = mem[item + 3].as<usize>()
+    switch at > 0 {
+        true => {
+            mem[frame.owner] = mem[item + 1]
+            frame.seek(&var mem[0..mem.len()], at)
+            let kind = frame.annotation(data, &var mem[0..mem.len()])
+            mem[item + 3] = kind.as<u64>()
+        }
+        false => switch mem[item] == 2 {
+            true => { assign(mem, item) }
+            false => {}
+        }
+    }
+}
+
+fn layout(mem: &var [u64], parent: usize) -> usize {
+    const choice = mem[parent] == 3
+    let width: usize = switch choice {
+        true => 1
+        false => 0
+    }
+    let ready: bool = true
+    let count: usize = 0
+    let item = parent + frame.stride
+    loop switch item < mem[frame.ceiling].as<usize>() && mem[item + 7].as<usize>() == parent {
+        false => break switch ready {
+            true => width
+            false => 0
+        }
+        true => {
+            const kind = mem[item + 3].as<usize>()
+            const size = frame.width(&var mem[0..mem.len()], kind)
+            ready = ready && (kind == 0 || size > 0)
+            mem[item + 4] = switch choice {
+                true => count.as<u64>()
+                false => width.as<u64>()
+            }
+            width = extend(mem, choice, width, size)
+            count += 1
+            item += frame.stride
+        }
+    }
+}
+
+fn extend(mem: &var [u64], choice: bool, width: usize, size: usize) -> usize {
+    const next = switch choice {
+        true => switch size >= width {
+            true => size + 1
+            false => width
+        }
+        false => width + size
+    }
+    switch next < width || next < size {
+        true => frame.fail(&var mem[0..mem.len()])
+        false => next
+    }
+}
+
+enum Measure {
+    skip
+    pending
+    ready
+}
+
+fn widths(mem: &var [u64]) -> bool {
+    loop {
+        let progress: bool = false
+        let pending: bool = false
+        let item = mem[frame.symbols].as<usize>()
+        loop switch item < mem[frame.ceiling].as<usize>() && frame.good(&var mem[0..mem.len()]) {
+            false => break
+            true => {
+                const result = measure(mem, item)
+                pending = pending || result == Measure.pending
+                progress = progress || result == Measure.ready
+                item += frame.stride
+            }
+        }
+        switch pending && progress && frame.good(&var mem[0..mem.len()]) {
+            false => break !pending && frame.good(&var mem[0..mem.len()])
+            true => {}
+        }
+    }
+}
+
+fn measure(mem: &var [u64], item: usize) -> Measure {
+    switch (mem[item] == 3 || mem[item] == 4) && mem[item + 4] == 0 {
+        false => Measure.skip
+        true => {
+            const size = layout(mem, item)
+            mem[item + 4] = size.as<u64>()
+            switch size == 0 {
+                true => Measure.pending
+                false => Measure.ready
+            }
+        }
+    }
+}
+
+fn number(mem: &var [u64]) {
+    let item = mem[frame.symbols].as<usize>()
+    loop switch item < mem[frame.ceiling].as<usize>() && frame.good(&var mem[0..mem.len()]) {
+        false => break
+        true => {
+            finish(mem, item)
+            item += frame.stride
+        }
+    }
+}
+
+fn finish(mem: &var [u64], item: usize) {
+    loop {
+        switch mem[item] == 2 {
+            true => { layout(mem, item) }
+            false => break
+        }
+        switch mem[item + 3] > 0 {
+            true => break assign(mem, item)
+            false => break
+        }
+    }
+}
+
+fn collect(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
+    for index in 0..frame.header { mem[index] = 0 }
+    token(mem, Span { start: 0, end: 0 }, 0)
+    let index: usize = 0
+    let ok: bool = true
+    loop switch index < order.len() && ok {
+        false => break
+        true => {
+            ok = lex(data, files[order[index]], mem)
+            index += 1
+        }
+    }
+    mem[frame.symbols] = frame.header.as<u64>() + 3 * mem[frame.tokens]
+    mem[frame.ceiling] = mem[frame.symbols]
+    frame.seek(&var mem[0..mem.len()], 1)
+    index = 0
+    loop switch ok && frame.good(&var mem[0..mem.len()]) && index < order.len() {
+        false => break
+        true => {
+            module(data, files, mem, order[index])
+            index += 1
+        }
+    }
+    switch ok && frame.good(&var mem[0..mem.len()]) && mem[frame.exported] > 0 {
+        false => false
+        true => {
+            resolve(data, mem)
+            complete(mem)
+        }
+    }
+}
+
+fn complete(mem: &var [u64]) -> bool {
+    switch frame.good(&var mem[0..mem.len()]) && widths(mem) {
+        false => false
+        true => {
+            number(mem)
+            mem[frame.origin] = mem[frame.ceiling]
+            frame.good(&var mem[0..mem.len()])
+        }
+    }
+}
+
+const zero: usize = comptime { 0 }
+const bound: usize = comptime { 288230376151711615 }
+
+fn dispose(work: List<usize>) {
+    switch work.len() > 0 {
+        true => { release(&work[0], work.len() * 8) }
+        false => {}
+    }
+}
+
+fn ranked(data: &[u8], files: &[modules.File], mem: &var [u64], work: &var [usize]) -> bool {
+    let status = modules.walk(data, files, 0, &var work[0..work.len()])
+    const start = 3 + 3 * files.len()
+    switch status == 0 {
+        true => collect(data, files, mem, &work[start..start + work[0]])
+        false => false
+    }
+}
+
+pub fn survey(data: &[u8], files: &[modules.File], mem: &var [u64]) -> bool {
+    switch mem.len() < frame.header + 3 || files.len() > bound {
+        true => false
+        false => {
+            const size = 3 + 4 * files.len()
+            let work = List.filled(size, zero)
+            let result: bool = switch work.len() == size {
+                true => ranked(data, files, mem, &var work[0..size])
+                false => false
+            }
+            dispose(work)
+            result
+        }
+    }
+}

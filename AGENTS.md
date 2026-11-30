@@ -63,6 +63,18 @@ the output length on success or zero on rejection. Run
 x86_64 to build this compiler and execute programs using the scanner's real
 `ascii.escape` implementation.
 
+`compile.image(data, files, words, bytes)` takes four slices. The file table
+indexes paths and source ranges in `data`, with the entry file at `files[0]`.
+On success it writes the IR to `words` and Linux x86_64 position-independent
+code to `bytes`. The return value is the image length in bytes, and execution
+starts at byte zero. A rejected input or a short output buffer returns zero
+and preserves both output buffers.
+
+The seed constructs a contiguous scalar list with `List.filled(count, value)`.
+The count has type `usize`. A zero count, an unrepresentable allocation size,
+or an allocation failure produces an empty list. The image compiler and its
+module survey each release their private list after its final use.
+
 The Rust workspace forms a strict zero-cycle DAG across seven crates (`ir`, `object`, and `target` have zero dependency on `.sx` syntax):
 
 - `crates/lib` (`simplex`): Zero-backtracking lexer, parser, canonical

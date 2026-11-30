@@ -1,5 +1,6 @@
 mod call;
 mod data;
+mod filled;
 mod place;
 
 use super::builder::Builder;
@@ -83,7 +84,18 @@ impl Builder<'_, '_> {
                 kind,
             } => self.variant((choice, arm, *tag), payloads, kind),
             Expression::List { items, element, .. } => self.list(items, element),
-            Expression::Buffer { count, element, .. } => self.buffer(count, element),
+            Expression::Buffer {
+                count,
+                initial: Some(value),
+                element,
+                ..
+            } => self.filled(count, value, element),
+            Expression::Buffer {
+                count,
+                initial: None,
+                element,
+                ..
+            } => self.buffer(count, element),
             Expression::Coerce { value, table, .. } => self.coerce(value, table),
             Expression::Call {
                 symbol,

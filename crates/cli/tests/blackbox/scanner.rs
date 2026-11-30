@@ -123,28 +123,76 @@ pub(super) fn records(directory: &Path, files: &[PathBuf]) -> String {
     )
 }
 
-fn scan(directory: &Path, source: &str) -> Result<Vec<Token>, (Finding, usize)> {
-    let input = directory.join("input.sx");
-    fs::write(&input, source).unwrap();
-    let batch = records(directory, &[input]);
-    tokens(source, batch.strip_suffix("done\n").unwrap())
-}
-
 pub(super) fn build(directory: &Path) {
+    let root = Path::new("../..");
+    fs::copy(root.join("compiler/scan.sx"), directory.join("scan.sx")).unwrap();
+    fs::copy(root.join("compiler/ascii.sx"), directory.join("ascii.sx")).unwrap();
     output(
         Command::new(env!("CARGO_BIN_EXE_simplex"))
-            .current_dir("../..")
-            .args(["build", "compiler/scan.sx", "--dylib", "-o"])
-            .arg(directory.join("scan.so")),
+            .current_dir(directory)
+            .args(["build", "scan.sx", "--dylib", "-o", "scan.so"]),
     );
+}
+
+struct Trial {
+    home: tempfile::TempDir,
+}
+
+impl Trial {
+    fn open() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        build(home.path());
+        Self { home }
+    }
+
+    fn swap() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let root = Path::new("../..");
+        fs::copy(root.join("compiler/scan.sx"), home.path().join("scan.sx")).unwrap();
+        let ascii = fs::read_to_string(root.join("compiler/ascii.sx")).unwrap();
+        let next = ascii.replacen("value == 'n'", "value == 'q'", 1);
+        assert_ne!(next, ascii);
+        fs::write(home.path().join("ascii.sx"), next).unwrap();
+        output(
+            Command::new(env!("CARGO_BIN_EXE_simplex"))
+                .current_dir(home.path())
+                .args(["build", "scan.sx", "--dylib", "-o", "scan.so"]),
+        );
+        Self { home }
+    }
+
+    fn scan(&self, source: &str) -> Result<Vec<Token>, (Finding, usize)> {
+        let input = self.home.path().join("input.sx");
+        fs::write(&input, source).unwrap();
+        let batch = records(self.home.path(), &[input]);
+        tokens(source, batch.strip_suffix("done\n").unwrap())
+    }
+
+    fn rows(&self, source: &str) -> Vec<(usize, usize, usize)> {
+        let input = self.home.path().join("probe.sx");
+        fs::write(&input, source).unwrap();
+        records(self.home.path(), &[input])
+            .strip_suffix("done\n")
+            .unwrap()
+            .lines()
+            .map(|record| {
+                let fields: Vec<usize> = record
+                    .split_whitespace()
+                    .map(|field| field.parse().unwrap())
+                    .collect();
+                let &[kind, end, spaced] = fields.as_slice() else {
+                    panic!("invalid scanner record {record}");
+                };
+                (kind, end, spaced)
+            })
+            .collect()
+    }
 }
 
 #[test]
 fn bootstrap() {
     let root = Path::new("../..");
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
-    build(path);
+    let trial = Trial::open();
     let source = fs::read_to_string(root.join("compiler/scan.sx")).unwrap();
     for input in [
         source.as_str(),
@@ -152,7 +200,7 @@ fn bootstrap() {
         "const one = 1\n\n\tconst two = one << 2\nconst mark = '\\n'\nconst name = \"λ\\\"\"",
         "const nested: Box<Box<Item>> = item",
     ] {
-        let native = scan(path, input).unwrap();
+        let native = trial.scan(input).unwrap();
         let seed = tokenize(input).unwrap();
         assert_eq!(native, seed);
         assert_eq!(
@@ -167,8 +215,45 @@ fn bootstrap() {
         ("export", Code::Visibility),
     ] {
         let broken = format!("{source}\n\t\"λ\" {tail}");
-        let (finding, end) = scan(path, &broken).unwrap_err();
+        let (finding, end) = trial.scan(&broken).unwrap_err();
         assert_eq!(finding, tokenize(&broken).unwrap_err());
         assert_eq!((finding.code, finding.column, end), (code, 7, broken.len()));
     }
+}
+
+#[test]
+fn escape() {
+    let root = Path::new("../..");
+    let original = Trial::open();
+    let swapped = Trial::swap();
+
+    assert!(original.rows("").is_empty());
+    assert_eq!(original.rows("\"\\q\""), [(9, 2, 1)]);
+    assert_eq!(original.rows("\"\\n\""), [(6, 4, 1)]);
+    assert_eq!(original.rows(" \"\\q\""), [(1, 1, 1), (9, 3, 1)]);
+    assert_eq!(original.rows("\"\\q\"x"), [(9, 2, 1)]);
+    assert_eq!(original.rows("a b"), [(3, 1, 1), (1, 2, 0), (3, 3, 1)]);
+    assert_eq!(
+        original.scan("\"\\n\"").unwrap(),
+        tokenize("\"\\n\"").unwrap()
+    );
+    assert_eq!(
+        original.scan("\"\\q\"").unwrap_err().0,
+        tokenize("\"\\q\"").unwrap_err()
+    );
+    assert_eq!(original.scan("a b").unwrap(), tokenize("a b").unwrap());
+
+    assert_eq!(swapped.rows("\"\\q\""), [(6, 4, 1)]);
+    assert_eq!(swapped.rows("\"\\n\""), [(9, 2, 1)]);
+    assert_eq!(swapped.rows("\"\\n\"x"), [(9, 2, 1)]);
+    assert_eq!(original.rows("\"\\q\""), [(9, 2, 1)]);
+    assert!(original.scan("\"\\q\"").is_err());
+    assert!(swapped.scan("\"\\q\"").is_ok());
+    assert!(tokenize("\"\\q\"").is_err());
+    assert!(swapped.scan("\"\\n\"").is_err());
+    assert!(tokenize("\"\\n\"").is_ok());
+    assert_eq!(
+        fs::read(swapped.home.path().join("scan.sx")).unwrap(),
+        fs::read(root.join("compiler/scan.sx")).unwrap()
+    );
 }

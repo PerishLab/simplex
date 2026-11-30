@@ -100,6 +100,7 @@ pub enum Expression {
     },
     Buffer {
         count: Box<Expression>,
+        initial: Option<Box<Expression>>,
         element: Type,
         kind: Type,
     },
