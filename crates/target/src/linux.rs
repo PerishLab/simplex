@@ -7,6 +7,7 @@ use crate::intel::{Condition, Flavor, Register};
 use simplex_ir::{Linkage, Module};
 use simplex_object::{Artifact, Format, Mode, Relocation};
 
+const FINISH: &str = "sx$rt$finish";
 const ALLOC: &str = "sx$rt$alloc";
 const FREE: &str = "sx$rt$free";
 
@@ -29,6 +30,14 @@ pub fn compile(name: &str, module: &Module) -> Result<Artifact, Fault> {
     }
     if host::wanted(module) {
         bridge::install(&mut linker, Flavor::Linux)?;
+    }
+    if referenced(module, FINISH) {
+        if module.shared {
+            return Err(Fault::Unsupported(
+                "host runtime requires a process".to_owned(),
+            ));
+        }
+        linker.append(FINISH, false, crate::intel::publish::body()?);
     }
     if linker.code.is_empty() {
         let mut stub = Encoder::new();
@@ -54,7 +63,9 @@ fn select(module: &Module) -> Mode {
     }
     let dynamic = module.externals.iter().any(|ext| match &ext.linkage {
         Linkage::Dynamic(_) => true,
-        Linkage::System => ext.symbol != ALLOC && ext.symbol != FREE && !host::native(&ext.symbol),
+        Linkage::System => {
+            !matches!(ext.symbol.as_str(), ALLOC | FREE | FINISH) && !host::native(&ext.symbol)
+        }
         _ => false,
     });
     match dynamic {
@@ -67,6 +78,7 @@ fn catalog(module: &Module, mode: Mode) -> Catalog {
     let mut out = Catalog::default();
     out.seed(module);
     bridge::claim(&mut out, module);
+    out.defined.insert(FINISH.to_owned());
     if mode == Mode::Standalone {
         out.defined.insert(ALLOC.to_owned());
         out.defined.insert(FREE.to_owned());

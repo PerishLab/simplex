@@ -1,6 +1,6 @@
 use super::encode::Encoder;
 use super::link::{Catalog, Linker};
-use super::{Address, Condition, Flavor, Register, Width};
+use super::{Address, Condition, Flavor, Label, Register, Width};
 use crate::Fault;
 use crate::host::{self, ARGC, ARGV, ENVP, INFO};
 use simplex_ir::Module;
@@ -231,12 +231,20 @@ fn transfer(
 fn linuxfile() -> Result<(Vec<u8>, Vec<simplex_object::Relocation>), Fault> {
     let mut enc = Encoder::new();
     let fail = enc.fresh();
+    let executable = enc.fresh();
+    let directory = enc.fresh();
     let write = enc.fresh();
     let ready = enc.fresh();
     let done = enc.fresh();
     enc.test(Register::Rdi);
     enc.branch(Condition::Equal, fail);
     enc.copy(Register::R10, Register::Rdi);
+    enc.constant(Register::Rax, 2);
+    enc.compare(Register::Rsi, Register::Rax);
+    enc.branch(Condition::Equal, executable);
+    enc.constant(Register::Rax, 3);
+    enc.compare(Register::Rsi, Register::Rax);
+    enc.branch(Condition::Equal, directory);
     enc.test(Register::Rsi);
     enc.branch(Condition::Distinct, write);
     enc.constant(Register::Rdx, 0);
@@ -257,7 +265,51 @@ fn linuxfile() -> Result<(Vec<u8>, Vec<simplex_object::Relocation>), Fault> {
     enc.constant(Register::Rax, -1);
     enc.bind(done);
     enc.leave();
+    enc.bind(executable);
+    replace(&mut enc, fail);
+    enc.bind(directory);
+    enc.constant(Register::Rdx, 0x210000);
+    enc.constant(Register::R8, 0);
+    enc.jump(ready);
     enc.finish()
+}
+
+fn replace(enc: &mut Encoder, fail: Label) {
+    let create = enc.fresh();
+    enc.copy(Register::Rsi, Register::Rdi);
+    enc.constant(Register::Rdi, -100);
+    enc.constant(Register::Rdx, 0);
+    enc.constant(Register::Rax, 263);
+    enc.kernel();
+    enc.test(Register::Rax);
+    enc.branch(Condition::Positive, create);
+    enc.constant(Register::Rcx, -2);
+    enc.compare(Register::Rax, Register::Rcx);
+    enc.branch(Condition::Distinct, fail);
+    enc.bind(create);
+    enc.constant(Register::Rdx, 193);
+    enc.constant(Register::R10, 0o600);
+    enc.constant(Register::Rax, 257);
+    enc.kernel();
+    enc.test(Register::Rax);
+    enc.branch(Condition::Sign, fail);
+    permissions(enc, fail);
+}
+
+fn permissions(enc: &mut Encoder, fail: Label) {
+    let close = enc.fresh();
+    enc.copy(Register::Rdi, Register::Rax);
+    enc.constant(Register::Rsi, 0o755);
+    enc.constant(Register::Rax, 91);
+    enc.kernel();
+    enc.test(Register::Rax);
+    enc.branch(Condition::Sign, close);
+    enc.copy(Register::Rax, Register::Rdi);
+    enc.leave();
+    enc.bind(close);
+    enc.constant(Register::Rax, 3);
+    enc.kernel();
+    enc.jump(fail);
 }
 
 fn windowsfile() -> Result<(Vec<u8>, Vec<simplex_object::Relocation>), Fault> {

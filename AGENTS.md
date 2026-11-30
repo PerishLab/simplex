@@ -87,6 +87,15 @@ In fresh processes the first image builds the second, and the second builds the
 third from the same sources. The test compares all three images byte for byte.
 Each generation also builds and runs the scanner, parser and ELF emitter.
 
+On Linux x86_64, the seed CLI builds the standalone compiler with
+`simplex build compiler/process.sx -o ./sxc`. Run
+`./sxc build compiler/process.sx -o ./next` from the repository root to
+rebuild it from disk. The compiler resolves transitive imports and publishes
+a complete executable after a successful write and close. The
+`frontend::process::generations` blackbox runs two successive rebuilds,
+compares their ELF bytes, and uses the second compiler to build a program
+whose result changes when an imported source changes.
+
 The seed constructs a contiguous scalar list with `List.filled(count, value)`.
 The count has type `usize`. A zero count, an unrepresentable allocation size,
 or an allocation failure produces an empty list. The image compiler and its
