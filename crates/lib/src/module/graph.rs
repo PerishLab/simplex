@@ -1,6 +1,7 @@
 use super::access::Access;
+use crate::Scanner;
 use crate::code::{Code, Finding};
-use crate::lexer::{surface, tokenize};
+use crate::lexer::surface;
 use crate::parser;
 use crate::tree::{Import, Program, Statement, Structure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,14 +94,20 @@ impl Exports {
     }
 }
 
-pub(crate) fn verify(file: &str, dir: &Path, program: &Program) -> Result<(), Finding> {
+pub(crate) fn verify(
+    scanner: Scanner,
+    file: &str,
+    dir: &Path,
+    program: &Program,
+) -> Result<(), Finding> {
     let mut stack = BTreeSet::new();
     stack.insert(dir.join(file));
-    let modules = load(dir, program, &mut stack)?;
+    let modules = load(scanner, dir, program, &mut stack)?;
     Access::new(&modules).items(&program.items)
 }
 
 fn load(
+    scanner: Scanner,
     dir: &Path,
     program: &Program,
     stack: &mut BTreeSet<PathBuf>,
@@ -118,9 +125,9 @@ fn load(
                     column: item.column,
                 });
             }
-            let parsed = read(&target, (item.line, item.column))?;
+            let parsed = read(scanner, &target, (item.line, item.column))?;
             let folder = target.parent().unwrap_or(dir);
-            load(folder, &parsed, stack)?;
+            load(scanner, folder, &parsed, stack)?;
             stack.remove(&target);
             let mut summary = summarize(&parsed);
             summary.linked = imp.dynamic;
@@ -144,7 +151,7 @@ fn locate(dir: &Path, imp: &Import) -> Option<PathBuf> {
     sibling.is_file().then_some(sibling)
 }
 
-fn read(path: &Path, pos: (usize, usize)) -> Result<Program, Finding> {
+fn read(scanner: Scanner, path: &Path, pos: (usize, usize)) -> Result<Program, Finding> {
     let Ok(source) = fs::read_to_string(path) else {
         return Err(Finding {
             code: Code::Import,
@@ -152,7 +159,7 @@ fn read(path: &Path, pos: (usize, usize)) -> Result<Program, Finding> {
             column: pos.1,
         });
     };
-    let tokens = tokenize(&source)?;
+    let tokens = scanner(&source)?;
     surface::check(&tokens)?;
     parser::parse(&tokens)
 }

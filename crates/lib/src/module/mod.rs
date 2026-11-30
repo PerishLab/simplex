@@ -3,6 +3,7 @@ mod graph;
 mod prologue;
 mod shared;
 
+use crate::Scanner;
 use crate::code::{Code, Finding};
 use crate::tree::{
     Block, Body, Branch, Dispatch, Expression, Item, Loop, Outcome, Parameter, Partition, Program,
@@ -14,6 +15,15 @@ const ARITY: usize = 4;
 const CHAIN: usize = 3;
 
 pub fn check(file: Option<&str>, dir: Option<&Path>, program: &Program) -> Result<(), Finding> {
+    audit(crate::tokenize, file, dir, program)
+}
+
+pub(crate) fn audit(
+    scanner: Scanner,
+    file: Option<&str>,
+    dir: Option<&Path>,
+    program: &Program,
+) -> Result<(), Finding> {
     if let Some(name) = file
         && matches!(name, "mod.sx" | "index.sx" | "lib.sx")
     {
@@ -27,7 +37,7 @@ pub fn check(file: Option<&str>, dir: Option<&Path>, program: &Program) -> Resul
     Topology.items(&program.items)?;
     shared::verify(program)?;
     if let (Some(name), Some(folder)) = (file, dir) {
-        graph::verify(name, folder, program)?;
+        graph::verify(scanner, name, folder, program)?;
     }
     Ok(())
 }

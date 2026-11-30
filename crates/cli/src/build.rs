@@ -1,3 +1,5 @@
+mod scanner;
+
 use crate::remote::{Context, locate, parent};
 use simplex_hir::{Graph, Linked};
 use simplex_package::{Coordinate, Dependency, Manifest, Store, Workspace};
@@ -58,7 +60,8 @@ fn standalone(request: &Request<'_>, platform: Platform) -> Result<(), String> {
         || destination(&name, platform, request.shared),
         Path::to_path_buf,
     );
-    let mut module = simplex_hir::translate("app", request.entry, request.shared)
+    let mut module = simplex_hir::Compiler::new(scanner::tokens)
+        .translate("app", request.entry, request.shared)
         .map_err(|error| error.to_string())?;
     simplex_ir::prepare(&mut module).map_err(|error| error.to_string())?;
     let artifact =
@@ -76,7 +79,9 @@ fn package(request: &Request<'_>, platform: Platform, root: &Path) -> Result<(),
         workspace: workspace.as_ref(),
     };
     let graph = loader.graph(root, &manifest)?;
-    let plan = simplex_hir::build(&graph, request.shared).map_err(|error| error.to_string())?;
+    let plan = simplex_hir::Compiler::new(scanner::tokens)
+        .build(&graph, request.shared)
+        .map_err(|error| error.to_string())?;
     let path = request.output.map_or_else(
         || destination(&plan.stem, platform, request.shared),
         Path::to_path_buf,

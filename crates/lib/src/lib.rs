@@ -16,11 +16,22 @@ pub use tree::Program;
 
 use std::path::Path;
 
+pub type Scanner = fn(&str) -> Result<Vec<Token>, Finding>;
+
 pub fn check(source: &str) -> Result<Program, Finding> {
     inspect(None, None, source)
 }
 
 pub fn inspect(file: Option<&str>, dir: Option<&Path>, source: &str) -> Result<Program, Finding> {
+    read(tokenize, file, dir, source)
+}
+
+pub fn read(
+    scanner: Scanner,
+    file: Option<&str>,
+    dir: Option<&Path>,
+    source: &str,
+) -> Result<Program, Finding> {
     if let Some(name) = file
         && matches!(name, "mod.sx" | "index.sx" | "lib.sx")
     {
@@ -30,14 +41,14 @@ pub fn inspect(file: Option<&str>, dir: Option<&Path>, source: &str) -> Result<P
             column: 1,
         });
     }
-    let tokens = tokenize(source)?;
+    let tokens = scanner(source)?;
     surface::check(&tokens)?;
     let program = parser::parse(&tokens)?;
     control::check(&program)?;
-    module::check(file, dir, &program)?;
+    module::audit(scanner, file, dir, &program)?;
     model::check(&program)?;
     let formatted = format::verify(source, &program)?;
-    let reparsed = parser::parse(&tokenize(&formatted)?)?;
+    let reparsed = parser::parse(&scanner(&formatted)?)?;
     if reparsed != program {
         return Err(Finding {
             code: Code::Format,

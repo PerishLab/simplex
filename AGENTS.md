@@ -38,16 +38,22 @@ Simplex owns the `.sx` general-purpose language specification, golden `pass / re
 
 ## Workspace topology
 
-The self-hosting frontend starts in `compiler/scan.sx`. On Linux x86_64,
-`simplex build compiler/scan.sx --dylib -o target/scan.so` builds the scanner
-with the seed compiler. Its input is a borrowed byte slice, the next offset
-and whether whitespace precedes it. A lexeme carries its kind and exclusive end.
-The caller tracks line and column and retains the original source for token text.
-The scanner classifies lexical refusals, including reserved words, invalid
-names and malformed literals. Its caller reports the first refusal at the
-starting line and byte column of the lexeme. The integration trial parses the
-scanner's own source and compares its tokens or first lexical finding across
-the golden corpus. Normal CLI compilation still uses the Rust frontend.
+The lexical frontend for `simplex build` lives in `compiler/scan.sx`.
+From a clean checkout, `cargo build --locked -p simplex-cli` uses the Rust seed
+frontend to compile that source into a relocatable object and links it into the
+CLI. To install it from the repository, run `cargo install --locked --path crates/cli`.
+The single executable is `simplex` (`simplex.exe` on Windows).
+The scanner follows the platform of that executable. The user's `build --target`
+selects the generated program's platform independently.
+
+Every ordinary build uses the linked scanner for standalone and Lemma sources,
+recursive imports and the formatted text used for parse verification. The Rust
+frontend remains the bootstrap implementation and supplies the other CLI
+commands. The native call borrows the UTF-8 bytes for one call and receives
+the lexeme kind and exclusive byte end. The host retains the source, advances
+from the returned boundary, and reports the first lexical error at the starting
+line and byte column. The Linux corpus trial also builds the scanner through
+the ordinary CLI and compares its output with the seed.
 
 The Rust workspace forms a strict zero-cycle DAG across seven crates (`ir`, `object`, and `target` have zero dependency on `.sx` syntax):
 
