@@ -1,4 +1,5 @@
 mod corpus;
+mod digest;
 mod scanner;
 
 use std::process::Command;
