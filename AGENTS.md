@@ -75,6 +75,10 @@ On Linux x86_64, `frontend::parser` builds a callable parser from the repository
 generated parser accepts source bytes and a writable `u64` slice. It returns the
 number of IR words written, or zero on rejection or short capacity. The blackbox
 test feeds those words to the scalar emitter and executes the resulting ELF.
+The `frontend::pipeline::runtime` blackbox also compiles `emit.sx` and its
+dependencies into a callable emitter. A fresh process loads both generated
+images, parses runtime source and executes the emitted ELF. A separate seed
+run supplies the reference IR and ELF bytes.
 
 The seed constructs a contiguous scalar list with `List.filled(count, value)`.
 The count has type `usize`. A zero count, an unrepresentable allocation size,

@@ -122,9 +122,13 @@ fn dotted(data: &[u8], mem: &var [u64]) {
 
 fn slice(data: &[u8], mem: &var [u64]) {
     frame.take(data, &var mem[0..mem.len()], "var")
-    frame.need(data, &var mem[0..mem.len()], "[")
-    frame.name(&var mem[0..mem.len()])
-    frame.need(data, &var mem[0..mem.len()], "]")
+    switch frame.take(data, &var mem[0..mem.len()], "[") {
+        true => {
+            frame.name(&var mem[0..mem.len()])
+            frame.need(data, &var mem[0..mem.len()], "]")
+        }
+        false => { frame.name(&var mem[0..mem.len()]) }
+    }
 }
 
 fn skim(data: &[u8], mem: &var [u64]) {
@@ -288,9 +292,73 @@ fn adopt(data: &[u8], mem: &var [u64]) {
     frame.need(data, &var mem[0..mem.len()], "}")
 }
 
-fn declare(data: &[u8], mem: &var [u64]) {
-    const exposed = frame.take(data, &var mem[0..mem.len()], "pub")
-    let dynamic = exposed && frame.take(data, &var mem[0..mem.len()], "dylib")
+fn quoted(data: &[u8], mem: &var [u64], spelling: Text) -> bool {
+    let token = frame.next(&var mem[0..mem.len()])
+    frame.tag(&var mem[0..mem.len()], token) == 6 &&
+        frame.spells(data, &var mem[0..mem.len()], token, spelling)
+}
+
+fn frozen(data: &[u8], mem: &var [u64]) -> u64 {
+    frame.need(data, &var mem[0..mem.len()], "comptime")
+    frame.need(data, &var mem[0..mem.len()], "{")
+    let token = frame.next(&var mem[0..mem.len()])
+    let bits = switch frame.tag(&var mem[0..mem.len()], token) == 4 {
+        true => frame.number(data, &var mem[0..mem.len()], token)
+        false => frame.fail(&var mem[0..mem.len()]).as<u64>()
+    }
+    frame.need(data, &var mem[0..mem.len()], "}")
+    bits
+}
+
+fn constant(data: &[u8], mem: &var [u64], exposed: bool) {
+    let name = frame.name(&var mem[0..mem.len()])
+    let item = insert(data, mem, Symbol { form: 8, name: name, parent: 0, exposed: exposed })
+    switch item > 0 {
+        true => {
+            frame.need(data, &var mem[0..mem.len()], ":")
+            spec(data, mem, item)
+            frame.need(data, &var mem[0..mem.len()], "=")
+            mem[item + 4] = frozen(data, mem)
+        }
+        false => {}
+    }
+}
+
+fn signature(data: &[u8], mem: &var [u64], item: usize) {
+    frame.need(data, &var mem[0..mem.len()], "(")
+    let more: bool = true
+    loop switch more && frame.good(&var mem[0..mem.len()]) && !frame.at(data, &var mem[0..mem.len()], ")") {
+        false => break
+        true => {
+            part(data, mem, item, 2)
+            more = frame.take(data, &var mem[0..mem.len()], ",")
+        }
+    }
+    frame.need(data, &var mem[0..mem.len()], ")")
+    arrow(data, mem, item)
+}
+
+fn anchor(data: &[u8], mem: &var [u64], exposed: bool) {
+    frame.need(data, &var mem[0..mem.len()], "fn")
+    let name = frame.name(&var mem[0..mem.len()])
+    let item = insert(data, mem, Symbol { form: 9, name: name, parent: 0, exposed: exposed })
+    switch item > 0 {
+        true => {
+            signature(data, mem, item)
+            mem[item + 4] = 1
+        }
+        false => {}
+    }
+}
+
+fn external(data: &[u8], mem: &var [u64], exposed: bool) {
+    switch quoted(data, mem, "\"c\"") && quoted(data, mem, "\"sx$rt$free\"") {
+        true => { anchor(data, mem, exposed) }
+        false => { frame.fail(&var mem[0..mem.len()]) }
+    }
+}
+
+fn ordinary(data: &[u8], mem: &var [u64], exposed: bool, dynamic: bool) {
     const inferred = frame.take(data, &var mem[0..mem.len()], "inline")
     const class: usize = switch inferred {
         true => 2
@@ -307,6 +375,22 @@ fn declare(data: &[u8], mem: &var [u64]) {
             }
             false => { attach(data, mem, item, class) }
         }
+    }
+}
+
+fn declared(data: &[u8], mem: &var [u64], exposed: bool) {
+    let dynamic = exposed && frame.take(data, &var mem[0..mem.len()], "dylib")
+    switch frame.take(data, &var mem[0..mem.len()], "extern") {
+        true => { external(data, mem, exposed) }
+        false => { ordinary(data, mem, exposed, dynamic) }
+    }
+}
+
+fn declare(data: &[u8], mem: &var [u64]) {
+    const exposed = frame.take(data, &var mem[0..mem.len()], "pub")
+    switch frame.take(data, &var mem[0..mem.len()], "const") {
+        true => { constant(data, mem, exposed) }
+        false => { declared(data, mem, exposed) }
     }
 }
 
@@ -477,11 +561,11 @@ fn number(mem: &var [u64]) {
 
 fn finish(mem: &var [u64], item: usize) {
     loop {
-        switch mem[item] == 2 {
+        switch mem[item] == 2 || mem[item] == 9 {
             true => { layout(mem, item) }
             false => break
         }
-        switch mem[item + 3] > 0 {
+        switch mem[item] == 2 && mem[item + 3] > 0 {
             true => break assign(mem, item)
             false => break
         }

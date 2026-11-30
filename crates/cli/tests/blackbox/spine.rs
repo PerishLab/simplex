@@ -112,6 +112,13 @@ fn forward() -> &'static str {
     "pub fn main() -> i64 {\n    first()\n}\n\nfn first() -> i64 {\n    10\n}\n\nfn last() -> i64 {\n    20\n}\n"
 }
 
+pub(super) fn escaped() -> String {
+    let ascii = fs::read_to_string("../../compiler/ascii.sx").unwrap();
+    format!(
+        "{ascii}\npub fn main() -> i64 {{\n    switch escape('n') {{\n        true => 37\n        false => 11\n    }}\n}}\n"
+    )
+}
+
 fn refuse(source: &str) {
     let folder = tempfile::tempdir().unwrap();
     let input = folder.path().join("main.sx");
@@ -188,10 +195,7 @@ fn native() {
     let broken = condition.replace("||\n        false", "\n        || false");
     refuse(&broken);
     assert_eq!(compile(dir, &broken), None);
-    let ascii = fs::read_to_string(home.join("compiler/ascii.sx")).unwrap();
-    let source = format!(
-        "{ascii}\npub fn main() -> i64 {{\n    switch escape('n') {{\n        true => 37\n        false => 11\n    }}\n}}\n"
-    );
+    let source = escaped();
     assert_eq!(compile(dir, &source), Some(37));
     assert_eq!(
         compile(dir, &source.replace("escape('n')", "escape('z')")),
