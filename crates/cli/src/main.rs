@@ -126,7 +126,7 @@ fn main() {
 }
 
 fn run(cases: &Path) -> Result<(), String> {
-    match simplex::verify(cases) {
+    match simplex::suite::examine(build::scanner::tokens, cases) {
         Ok(report) => {
             println!(
                 "verified {} domains ({} pass, {} reject)",
