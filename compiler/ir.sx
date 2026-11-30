@@ -1,3 +1,5 @@
+const bound: usize = comptime { 512 }
+
 pub struct Site {
     pub index: usize
     pub arity: u64
@@ -129,7 +131,146 @@ fn walk(words: &[u64]) -> Verdict {
 
 pub fn check(words: &[u64]) -> Verdict {
     switch words.len() % 2 == 0 {
-        true => walk(words)
+        true => switch callable(words) {
+            true => switch words.len() <= 256 {
+                true => extended(words)
+                false => Verdict { entry: 0, live: false }
+            }
+            false => walk(words)
+        }
         false => Verdict { entry: 0, live: false }
     }
+}
+
+pub fn callable(words: &[u64]) -> bool {
+    words.len() >= 2 && words[words.len() - 2] == 26
+}
+
+fn join(levels: &var [usize], index: usize, level: usize) -> bool {
+    switch levels[index] == 0 || levels[index] == level {
+        true => {
+            levels[index] = level
+            true
+        }
+        false => false
+    }
+}
+
+struct Block {
+    begin: usize
+    end: usize
+    arity: u64
+}
+
+Block : Copy {}
+
+struct Edge {
+    opcode: u64
+    dest: usize
+    level: usize
+}
+
+Edge : Copy {}
+
+fn branch(edge: Edge, block: Block, levels: &var [usize]) -> usize {
+    let jump = edge.opcode == 21
+    let valid = edge.dest >= block.begin && edge.dest <= block.end && edge.dest % 2 == 0
+    let next = switch jump {
+        true => edge.level
+        false => edge.level - 1
+    }
+    switch valid && (jump || edge.level % bound > 1) && join(levels, edge.dest / 2, next) {
+        true => next
+        false => 0
+    }
+}
+
+enum Action {
+    bind
+    read
+    add
+    index
+    jump
+    scalar
+    invalid
+}
+
+inline action(op: u64, arg: u64, level: usize, arity: u64) bucket {
+    level == 0 => Action.invalid
+    op == 16 && level == 2 && arg == 0 => Action.bind
+    op == 17 && level >= bound && arg == 0 => Action.read
+    op == 18 && level >= bound && level % bound > 1 && arg == 0 => Action.add
+    op == 19 && level % bound > 1 && arity >= 2 && arg == 0 => Action.index
+    op >= 20 && op <= 22 => Action.jump
+    op >= 2 && op <= 13 => Action.scalar
+    _ => Action.invalid
+}
+
+fn scalar(words: &[u64], index: usize, arity: u64, level: usize) -> usize {
+    let depth = level % bound
+    let value = height(words, index, arity, depth - 1)
+    switch value == 0 {
+        true => 0
+        false => level - depth + value + 1
+    }
+}
+
+fn step(words: &[u64], index: usize, block: Block, levels: &var [usize]) -> bool {
+    let op = words[index]
+    let arg = words[index + 1]
+    let level = levels[index / 2]
+    let next: usize = switch action(op, arg, level, block.arity) {
+        Action.invalid => 0
+        Action.bind => bound + 1
+        Action.read => level + 1
+        Action.add => level - 1
+        Action.index => level
+        Action.jump => branch(Edge { opcode: op, dest: arg.as<usize>(), level: level }, block, levels)
+        Action.scalar => scalar(words, index, block.arity, level)
+    }
+    next != 0 && (op == 21 || join(levels, index / 2 + 1, next))
+}
+
+fn function(words: &[u64], block: Block, levels: &var [usize]) -> bool {
+    levels[block.begin / 2] = 1
+    let index = block.begin
+    let valid = true
+    loop switch valid && index < block.end {
+        true => {
+            valid = step(words, index, block, levels)
+            index += 2
+        }
+        false => break valid && levels[block.end / 2] % bound == 2 && words[block.end + 1] == 0
+    }
+}
+
+fn finish(words: &[u64], begin: usize) -> usize {
+    let index = begin
+    loop switch index < words.len() - 2 && words[index] != 14 {
+        true => { index += 2 }
+        false => break index
+    }
+}
+
+fn functions(words: &[u64], levels: &var [usize]) -> bool {
+    let index: usize = 0
+    let valid = true
+    loop switch valid && index < words.len() - 2 {
+        false => break valid && index == words.len() - 2
+        true => {
+            let begin = index + 2
+            let arity = words[index + 1]
+            valid = words[index] == 1 && arity <= 3
+            index = finish(words, begin)
+            valid = valid && index < words.len() - 2 && function(words, Block { begin: begin, end: index, arity: arity }, levels)
+            index += 2
+        }
+    }
+}
+
+fn extended(words: &[u64]) -> Verdict {
+    let entry = words[words.len() - 1]
+    let place = site(words, entry)
+    let levels = words.map((word) { word.as<usize>() * 0 })
+    Verdict { entry: entry, live: place.live && place.arity == 3 && functions(words, &var levels[0..levels.len()]) }
 }

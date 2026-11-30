@@ -10,6 +10,12 @@ enum Operation {
     select
     finish
     entry
+    bind
+    local
+    update
+    index
+    jump
+    test
     invalid
 }
 
@@ -29,6 +35,13 @@ inline decode(opcode: u64) bucket opcode {
     13 => Operation.select
     14 => Operation.finish
     15 => Operation.entry
+    16 => Operation.bind
+    17 => Operation.local
+    18 => Operation.update
+    19 => Operation.index
+    20 => Operation.test
+    21 => Operation.jump
+    22 => Operation.test
     _ => Operation.invalid
 }
 
@@ -43,6 +56,12 @@ pub fn width(opcode: u64) -> usize {
         Operation.select => 11
         Operation.finish => 5
         Operation.entry => 14
+        Operation.bind => 1
+        Operation.local => 3
+        Operation.update => 5
+        Operation.index => 18
+        Operation.jump => 5
+        Operation.test => 10
         Operation.invalid => 0
     }
 }
@@ -96,7 +115,7 @@ pub fn instruction(bytes: &var [u8], pos: usize, opcode: u64, operand: u64) {
             little(bytes, pos + 2, 8, operand)
             bytes[pos + 10] = 0x50
         }
-        Operation.argument => code(bytes, pos, [0xff, 0x75, 0x10])
+        Operation.argument => code(bytes, pos, [0xff, 0x75, (16 + operand * 8).as<u8>()])
         Operation.compare(condition) => {
             code(bytes, pos, [0x59, 0x58, 0x48, 0x39, 0xc8])
             code(bytes, pos + 5, [0x0f, condition, 0xc0, 0x0f, 0xb6, 0xc0, 0x50])
@@ -112,6 +131,26 @@ pub fn instruction(bytes: &var [u8], pos: usize, opcode: u64, operand: u64) {
             code(bytes, pos, [0x58, 0x5d, 0xc2])
             little(bytes, pos + 3, 2, operand * 8)
         }
+        Operation.bind => { bytes[pos] = 0x90 }
+        Operation.local => code(bytes, pos, [0xff, 0x75, 0xf8])
+        Operation.update => code(bytes, pos, [0x58, 0x48, 0x01, 0x45, 0xf8])
+        Operation.index => {
+            let length = (16 + (operand - 2) * 8).as<u8>()
+            code(bytes, pos, [0x58, 0x48, 0x3b, 0x45, length, 0x72, 0x02, 0x0f, 0x0b])
+            code(bytes, pos + 9, [0x48, 0x8b, 0x4d, length + 8, 0x0f, 0xb6, 0x04, 0x01, 0x50])
+        }
+        Operation.jump => {
+            bytes[pos] = 0xe9
+            little(bytes, pos + 1, 4, operand - (pos + 5).into<u64>())
+        }
+        Operation.test => {
+            let condition: u8 = switch opcode == 20 {
+                true => 0x84
+                false => 0x85
+            }
+            code(bytes, pos, [0x58, 0x48, 0x85, 0xc0, 0x0f, condition])
+            little(bytes, pos + 6, 4, operand - (pos + 10).into<u64>())
+        }
         Operation.invalid => {}
     }
 }
@@ -126,13 +165,50 @@ pub fn body(words: &[u64], bytes: &var [u8]) {
             true => { arity = operand }
             false => {}
         }
-        instruction(&var bytes[0..bytes.len()], pos, opcode, switch opcode == 12 {
-            true => slot(words, operand).into<u64>()
-            false => switch opcode == 14 {
-                true => arity
-                false => operand
-            }
-        })
+        let arg = operand
+        switch opcode == 3 {
+            true => { arg = arity - 1 - operand }
+            false => {}
+        }
+        switch opcode == 12 {
+            true => { arg = slot(words, operand).into<u64>() }
+            false => {}
+        }
+        switch opcode == 14 || opcode == 19 {
+            true => { arg = arity }
+            false => {}
+        }
+        switch opcode >= 20 && opcode <= 22 {
+            true => { arg = span(words, operand.as<usize>()).into<u64>() }
+            false => {}
+        }
+        instruction(&var bytes[0..bytes.len()], pos, opcode, arg)
+        switch opcode == 14 && ir.callable(words) {
+            true => { bytes[pos + 1] = 0xc9 }
+            false => {}
+        }
         pos += width(opcode)
+    }
+}
+
+pub fn routine(words: &[u64], bytes: &var [u8]) -> usize {
+    let verdict = ir.check(words)
+    switch verdict.live && ir.callable(words) {
+        false => 0
+        true => callable(words, bytes, verdict.entry)
+    }
+}
+
+fn callable(words: &[u64], bytes: &var [u8], entry: u64) -> usize {
+    let size = span(words, words.len() - 2) + 9
+    switch size <= bytes.len() {
+        false => 0
+        true => {
+            code(bytes, 0, [0x57, 0x56, 0x52, 0xe8])
+            little(bytes, 4, 4, (slot(words, entry) + 1).into<u64>())
+            bytes[8] = 0xc3
+            body(words, &var bytes[9..size])
+            size
+        }
     }
 }
