@@ -61,14 +61,20 @@ fn specimens() {
     let files = cases.keys().cloned().collect::<Vec<_>>();
     let batch = scanner::records(directory.path(), &files);
     let mut records = batch.split_terminator("done\n");
+    let mut refused = 0;
+    let mut scanned = 0;
     for (path, code) in cases {
         let source = fs::read_to_string(&path).unwrap();
         let native =
             scanner::tokens(&source, records.next().unwrap()).map_err(|(finding, _)| finding);
         if let Err(finding) = &native {
             assert_eq!(Some(finding.code), code, "manifest for {path:?}");
+            refused += 1;
+        } else {
+            scanned += 1;
         }
         assert_eq!(native, tokenize(&source), "{path:?}");
     }
     assert!(records.next().is_none());
+    assert_eq!((refused, scanned), (27, 172));
 }

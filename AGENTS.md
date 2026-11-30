@@ -38,7 +38,7 @@ Simplex owns the `.sx` general-purpose language specification, golden `pass / re
 
 ## Workspace topology
 
-The lexical frontend for `simplex build` lives in `compiler/scan.sx`.
+The lexical frontend for the seed CLI commands `build` and `check` lives in `compiler/scan.sx`.
 From a clean checkout, `cargo build --locked -p simplex-cli` uses the Rust seed
 frontend to compile that source into a relocatable object and links it into the
 CLI. To install it from the repository, run `cargo install --locked --path crates/cli`.
@@ -47,9 +47,8 @@ The scanner follows the platform of that executable. The user's `build --target`
 selects the generated program's platform independently.
 
 Every ordinary build uses the linked scanner for standalone and Lemma sources,
-recursive imports and the formatted text used for parse verification. The Rust
-frontend remains the bootstrap implementation and supplies the other CLI
-commands. The native call borrows the UTF-8 bytes for one call and receives
+recursive imports and the formatted text used for parse verification. The seed CLI uses the same scanner when checking the specimen suites,
+including their recursive imports and formatted text. The native call borrows the UTF-8 bytes for one call and receives
 the lexeme kind and exclusive byte end. The host retains the source, advances
 from the returned boundary, and reports the first lexical error at the starting
 line and byte column. The Linux corpus trial also builds the scanner through
@@ -91,7 +90,9 @@ On Linux x86_64, the seed CLI builds the standalone compiler with
 `simplex build compiler/process.sx -o ./sxc`. Run
 `./sxc build compiler/process.sx -o ./next` from the repository root to
 rebuild it from disk. The compiler resolves transitive imports and publishes
-a complete executable after a successful write and close. The
+a complete executable after a successful write and close. On a lexical error it
+exits with status 7 and writes the file path, one-based line and byte column,
+and rule name to stderr. An existing output file is preserved. The
 `frontend::process::generations` blackbox runs two successive rebuilds,
 compares their ELF bytes, and uses the second compiler to build a program
 whose result changes when an imported source changes.

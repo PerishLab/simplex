@@ -1,3 +1,5 @@
+mod diagnostic;
+
 use super::super::host::interpreter;
 use simplex_package::archive::digest;
 use std::fs;
@@ -292,5 +294,6 @@ fn generations() {
     let changed = trial.sample("changed", 37);
     assert!(original != changed);
     trial.preserve(&changed);
+    diagnostic::verify(&trial);
     trial.errors();
 }

@@ -2,6 +2,7 @@ import directives
 import front.bundle
 import host
 import modules
+import notice
 import output
 import paths
 
@@ -713,12 +714,28 @@ fn apply(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, edge:
     }
 }
 
+fn blame(data: &[u8], table: &[modules.File], cursor: &Cursor, edge: directives.Edge) {
+    let file = table[cursor.owner]
+    let source = file.source
+    let end = file.end
+    let span = bounds(file, cursor.rooted)
+    switch span.start < span.end && span.end <= data.len() && source < end && end <= data.len() {
+        true => notice.report(&data[span.start..span.end], &data[source..end], edge.kind, edge.start)
+        false => {}
+    }
+}
+
 fn react(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, offset: usize) -> Move {
     let edge = edgeof(data, table[cursor.owner], offset)
-    switch edge.kind != 0 && edge.next <= offset {
+    let step = switch edge.kind != 0 && edge.next <= offset {
         true => moved(7, offset, true)
         false => apply(data, table, cursor, edge)
     }
+    switch step.code == 7 && edge.kind >= 8 && edge.kind <= 23 {
+        true => blame(data, &table[0..table.len()], cursor, edge)
+        false => {}
+    }
+    step
 }
 
 fn scan(data: &var [u8], table: &var [modules.File], cursor: &var Cursor) -> i64 {
@@ -819,7 +836,44 @@ fn gather(data: &var [u8], table: &var [modules.File], entry: &[u8]) -> Loaded {
 }
 
 fn emit(data: &[u8], table: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
-    bundle.process(data, table, words, bytes)
+    bundle.commit(data, table, words, bytes)
+}
+
+fn relative(data: &[u8]) -> bool {
+    data.len() > room && data[room] != 0 && data[room] != '/'
+}
+
+fn point(data: &[u8], file: modules.File, kind: usize, at: usize) {
+    let source = file.source
+    let end = file.end
+    let span = bounds(file, relative(data))
+    switch span.start < span.end && span.end <= data.len() && source < end && end <= data.len() {
+        true => notice.report(&data[span.start..span.end], &data[source..end], kind, at)
+        false => {}
+    }
+}
+
+fn explain(data: &[u8], table: &[modules.File], words: &[u64]) {
+    let index = words[5].as<usize>()
+    switch index < table.len() {
+        true => point(data, table[index], words[4].as<usize>(), words[6].as<usize>())
+        false => {}
+    }
+}
+
+fn deliver(path: &[u8], bytes: &[u8], size: usize) -> i64 {
+    switch size > bytes.len() {
+        true => 7
+        false => output.publish(path, &bytes[0..size])
+    }
+}
+
+fn refuse(data: &[u8], table: &[modules.File], words: &[u64]) -> i64 {
+    switch words.len() >= 7 && words[3] == bundle.mark && words[4] >= 8 && words[4] <= 23 {
+        true => explain(data, table, words)
+        false => {}
+    }
+    7
 }
 
 fn ship(data: &var [u8], table: &[modules.File], words: &var [u64], bytes: &var [u8]) -> i64 {
@@ -831,9 +885,9 @@ fn ship(data: &var [u8], table: &[modules.File], words: &var [u64], bytes: &var 
         true => {
             copyinto(&data[room + limit..room + limit + olen], &var path[0..limit])
             let size = emit(&data[0..used], table, words, bytes)
-            switch size == 0 || size > bytes.len() {
-                true => 7
-                false => output.publish(&path[0..olen], &bytes[0..size])
+            switch size == 0 {
+                true => refuse(data, table, words)
+                false => deliver(&path[0..olen], bytes, size)
             }
         }
     }

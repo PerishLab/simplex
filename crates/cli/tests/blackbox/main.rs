@@ -13,13 +13,15 @@ use std::process::Command;
 #[test]
 fn cli() {
     let out = Command::new(env!("CARGO_BIN_EXE_simplex"))
+        .current_dir("../..")
         .arg("check")
-        .arg("../../cases")
+        .arg("cases")
         .output()
         .expect("spawn simplex");
-    assert!(out.status.success());
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("verified 9 domains (42 pass, 157 reject)"));
+    assert_eq!(text.trim_end(), "verified 9 domains (42 pass, 157 reject)");
 }
 
 #[test]

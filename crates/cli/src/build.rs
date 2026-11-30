@@ -1,4 +1,4 @@
-mod scanner;
+pub(crate) mod scanner;
 
 use crate::remote::{Context, locate, parent};
 use simplex_hir::{Graph, Linked};

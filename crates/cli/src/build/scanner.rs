@@ -46,7 +46,7 @@ fn classify(tag: usize) -> Result<Option<Kind>, Code> {
     }
 }
 
-pub(super) fn tokens(source: &str) -> Result<Vec<Token>, Finding> {
+pub(crate) fn tokens(source: &str) -> Result<Vec<Token>, Finding> {
     let (mut offset, mut line, mut column) = (0, 1, 1);
     let mut spaced = true;
     let mut tokens = Vec::new();
