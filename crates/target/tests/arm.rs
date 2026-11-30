@@ -95,6 +95,31 @@ fn encoding() {
 }
 
 #[test]
+fn transfer() {
+    for source in 14..=17 {
+        for destination in 14..=17 {
+            let mut enc = Encoder::new();
+            enc.transfer(destination, source, 105);
+            let (raw, _) = enc.finish().expect("encode");
+            if source == destination {
+                assert!(raw.is_empty());
+                continue;
+            }
+            let code = words(&raw);
+            let count = code[0] & 31;
+            let data = code[1] & 31;
+            assert_ne!(count, data);
+            for temp in [count, data] {
+                assert_ne!(temp, u32::from(source));
+                assert_ne!(temp, u32::from(destination));
+            }
+            assert_eq!(code[1], 0xf940_0000 | (u32::from(source) << 5) | data);
+            assert_eq!(code[2], 0xf900_0000 | (u32::from(destination) << 5) | data);
+        }
+    }
+}
+
+#[test]
 fn conventions() {
     let big = Type::Aggregate {
         size: 24,

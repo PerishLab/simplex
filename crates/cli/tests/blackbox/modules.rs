@@ -61,11 +61,11 @@ def trial(sources, entry, expected, status=0, offset=0):
 
 
 def compiler():
-    names = ["paths", "modules", "scan", "directives"]
+    names = ["paths", "modules", "scan", "directives", "ascii"]
     files = {"/" + n + ".sx": Path("compiler", n + ".sx").read_bytes() for n in names}
-    trial(files, "/modules.sx", ["/scan.sx", "/directives.sx", "/paths.sx", "/modules.sx"])
-    trial(files, "/directives.sx", ["/scan.sx", "/directives.sx"])
-    trial(files, "/scan.sx", ["/scan.sx"])
+    trial(files, "/modules.sx", ["/ascii.sx", "/scan.sx", "/directives.sx", "/paths.sx", "/modules.sx"])
+    trial(files, "/directives.sx", ["/ascii.sx", "/scan.sx", "/directives.sx"])
+    trial(files, "/scan.sx", ["/ascii.sx", "/scan.sx"])
 
 
 def diamond():
