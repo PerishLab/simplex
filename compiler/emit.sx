@@ -1,156 +1,27 @@
 import elf
+import intel
+import ir
 
-struct Function {
-    offset: usize
-    arity: u64
-}
-
-fn lookup(words: &[u64], ordinal: u64) -> Function {
-    let index: usize = 0
-    let offset: usize = elf.header()
-    let seen: u64 = 0
-    loop {
-        switch index == words.len() {
-            true => break Function { offset: 0, arity: 0 }
-            false => {}
+fn write(words: &[u64], bytes: &var [u8], entry: u64) -> usize {
+    const start = elf.header()
+    const body = intel.span(words, words.len() - 2)
+    const size = start + body + intel.width(15)
+    switch size > bytes.len() || size > 0x7fffffff {
+        true => 0
+        false => {
+            elf.image(&var bytes[0..start], size, start + body)
+            intel.body(words, &var bytes[start..start + body])
+            let target = intel.slot(words, entry)
+            intel.instruction(&var bytes[start..size], body, 15, target.into<u64>())
+            size
         }
-        const opcode = words[index]
-        switch opcode == 1 && seen == ordinal {
-            true => break Function { offset: offset, arity: words[index + 1] }
-            false => {}
-        }
-        seen += switch opcode == 1 {
-            true => 1
-            false => 0
-        }
-        offset += elf.width(opcode)
-        index += 2
-    }
-}
-
-enum Effect {
-    push
-    call
-    binary
-    select
-    invalid
-}
-
-inline effect(opcode: u64, operand: u64, arity: u64, depth: usize) bucket {
-    opcode == 2 || (opcode == 3 && operand < arity) => Effect.push
-    opcode == 12 => Effect.call
-    operand != 0 => Effect.invalid
-    opcode >= 4 && opcode <= 11 && depth >= 2 => Effect.binary
-    opcode == 13 && depth >= 3 => Effect.select
-    _ => Effect.invalid
-}
-
-fn height(words: &[u64], index: usize, arity: u64, depth: usize) -> usize {
-    const operand = words[index + 1]
-    switch effect(words[index], operand, arity, depth) {
-        Effect.push => depth + 1
-        Effect.call => {
-            const callee = lookup(words, operand)
-            switch callee.offset > 0 && callee.arity <= depth.into<u64>() {
-                true => depth + 1 - callee.arity.as<usize>()
-                false => 0
-            }
-        }
-        Effect.binary => depth - 1
-        Effect.select => depth - 2
-        Effect.invalid => 0
-    }
-}
-
-fn checked(words: &[u64], index: usize, ordinal: u64, offset: usize) -> usize {
-    const callee = lookup(words, ordinal)
-    switch index == words.len() && callee.offset > 0 && callee.arity == 0 {
-        true => offset
-        false => 0
-    }
-}
-
-enum Stage {
-    begin
-    end
-    entry
-    expression
-    invalid
-}
-
-inline stage(opcode: u64, operand: u64, arity: u64, depth: usize) bucket {
-    opcode == 1 && arity == 2 && operand <= 1 => Stage.begin
-    opcode == 14 && arity < 2 && operand == 0 && depth == 1 => Stage.end
-    opcode == 15 && arity == 2 => Stage.entry
-    opcode >= 2 && opcode <= 13 && arity < 2 => Stage.expression
-    _ => Stage.invalid
-}
-
-fn measure(words: &[u64], capacity: usize) -> usize {
-    let index: usize = 0
-    let offset: usize = elf.header()
-    let arity: u64 = 2
-    let depth: usize = 0
-    loop {
-        switch index == words.len() {
-            true => break 0
-            false => {}
-        }
-        const opcode = words[index]
-        const operand = words[index + 1]
-        offset += elf.width(opcode)
-        index += 2
-        switch offset > capacity || offset > 0x7fffffff {
-            true => break 0
-            false => {}
-        }
-        switch stage(opcode, operand, arity, depth) {
-            Stage.begin => {
-                arity = operand
-                depth = 0
-            }
-            Stage.end => { arity = 2 }
-            Stage.entry => break checked(words, index, operand, offset)
-            Stage.expression => { depth = height(words, index - 2, arity, depth) }
-            Stage.invalid => break 0
-        }
-        switch opcode != 1 && arity < 2 && depth == 0 {
-            true => break 0
-            false => {}
-        }
-    }
-}
-
-fn write(words: &[u64], bytes: &var [u8], size: usize) {
-    elf.image(&var bytes[0..elf.header()], size, size - elf.width(15))
-    let pos: usize = elf.header()
-    let arity: u64 = 0
-    for pair in 0..(words.len() / 2) {
-        const opcode = words[pair * 2]
-        const operand = words[pair * 2 + 1]
-        switch opcode == 1 {
-            true => { arity = operand }
-            false => {}
-        }
-        elf.instruction(&var bytes[0..size], pos, opcode, switch opcode == 12 || opcode == 15 {
-            true => lookup(words, operand).offset.into<u64>()
-            false => switch opcode == 14 {
-                true => arity
-                false => operand
-            }
-        })
-        pos += elf.width(opcode)
     }
 }
 
 pub dylib fn emit(words: &[u64], bytes: &var [u8]) -> usize {
-    const size = switch words.len() % 2 == 0 {
-        true => measure(words, bytes.len())
+    const verdict = ir.check(words)
+    switch verdict.live {
+        true => write(words, bytes, verdict.entry)
         false => 0
     }
-    switch size > 0 {
-        true => write(words, bytes, size)
-        false => {}
-    }
-    size
 }

@@ -1,3 +1,8 @@
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+))]
+mod emit;
 mod sandbox;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod writer;
