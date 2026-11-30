@@ -1,0 +1,208 @@
+pub dylib Kind := enum {
+    eof
+    space
+    newline
+    word
+    number
+    symbol
+    text
+    byte
+    invalid
+    literal
+}
+
+pub dylib Lexeme := struct {
+    pub kind: Kind
+    pub end: usize
+}
+
+Rule := enum {
+    unit(Kind)
+    word
+    number
+    symbol
+    quote(Kind)
+}
+
+classify := (value: u8) bucket value {
+    '\t' | ' ' => Rule.unit(Kind.space)
+    '\n' => Rule.unit(Kind.newline)
+    '_' => Rule.word
+    '"' => Rule.quote(Kind.text)
+    '\'' => Rule.quote(Kind.byte)
+    '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ':' => Rule.symbol
+    '=' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' => Rule.symbol
+    '!' | '<' | '>' | '?' | '@' => Rule.symbol
+    'A'..'[' => Rule.word
+    'a'..'{' => Rule.word
+    '0'..':' => Rule.number
+    _ => Rule.unit(Kind.invalid)
+}
+
+peek := (source: &[u8], offset: usize) -> u8 {
+    switch offset < source.len() {
+        true => source[offset]
+        false => 0
+    }
+}
+
+alnum := (value: u8) -> bool {
+    (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
+        (value >= '0' && value <= '9') || value == '_'
+}
+
+tail := (source: &[u8], start: usize) -> usize {
+    var end: usize = start
+    loop switch alnum(peek(source, end)) {
+        true => { end += 1 }
+        false => break end
+    }
+}
+
+escape := (value: u8) -> bool {
+    value == 'n' || value == 'r' || value == 't' || value == '0' ||
+        value == '\\' || value == '"' || value == '\''
+}
+
+Step := enum {
+    stop
+    close
+    slash
+    take
+}
+
+step := (source: &[u8], start: usize, end: usize) bucket {
+    end >= source.len() => Step.stop
+    source[end] == source[start] => Step.close
+    source[end] == '\n' || source[end] == '\r' => Step.stop
+    source[end] == '\\' => Step.slash
+    _ => Step.take
+}
+
+quoted := (source: &[u8], start: usize, kind: Kind) -> Lexeme {
+    var end: usize = start + 1
+    var count: usize = 0
+    loop switch step(source, start, end) {
+        Step.stop => break Lexeme { kind: Kind.literal, end: end }
+        Step.close => break switch source[start] == '\'' && count != 1 {
+            true => Lexeme { kind: Kind.literal, end: end + 1 }
+            false => Lexeme { kind: kind, end: end + 1 }
+        }
+        Step.slash => switch escape(peek(source, end + 1)) {
+            true => {
+                end += 2
+                count += 1
+            }
+            false => break Lexeme { kind: Kind.literal, end: end + 1 }
+        }
+        Step.take => {
+            end += 1
+            count += 1
+        }
+    }
+}
+
+width := (first: u8, second: u8, third: u8, spaced: bool) -> usize {
+    switch spaced && first == second && (first == '<' || first == '>') {
+        true => switch third == '=' {
+            true => 3
+            false => 2
+        }
+        false => switch pair(first, second) {
+            true => 2
+            false => 1
+        }
+    }
+}
+
+pair := (first: u8, second: u8) -> bool {
+    switch second == '=' {
+        true => first == '!' || first == '%' || first == '&' || first == '*' ||
+            first == '+' || first == '-' || first == '/' || first == ':' ||
+            first == '<' || first == '=' || first == '>' || first == '^' || first == '|'
+        false => (second == '>' && (first == '-' || first == '=')) ||
+            (first == second && (first == '&' || first == '.' || first == ':' || first == '|'))
+    }
+}
+
+symbol := (source: &[u8], offset: usize, spaced: bool) -> Lexeme {
+    first := source[offset]
+    second := peek(source, offset + 1)
+    switch first == '.' && digit(second, 10) {
+        true => Lexeme { kind: Kind.literal, end: offset + 1 }
+        false => switch (first == '/' && (second == '/' || second == '*')) ||
+            (first == second && (first == '+' || first == '-')) {
+            true => Lexeme { kind: Kind.invalid, end: offset + 2 }
+            false => Lexeme { kind: Kind.symbol, end: offset + width(first, second, peek(source, offset + 2), spaced) }
+        }
+    }
+}
+
+radix := (source: &[u8], offset: usize) -> usize {
+    switch source[offset] == '0' {
+        true => prefix(peek(source, offset + 1))
+        false => 10
+    }
+}
+
+prefix := (value: u8) -> usize {
+    switch value == 'x' {
+        true => 16
+        false => switch value == 'b' {
+            true => 2
+            false => switch value == 'o' {
+                true => 8
+                false => 10
+            }
+        }
+    }
+}
+
+digit := (value: u8, base: usize) -> bool {
+    switch value >= '0' && value <= '9' {
+        true => (value - '0').into<usize>() < base
+        false => base == 16 && ((value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F'))
+    }
+}
+
+digits := (source: &[u8], start: usize, base: usize) -> usize {
+    var end: usize = start
+    loop switch digit(peek(source, end), base) {
+        true => { end += 1 }
+        false => break end
+    }
+}
+
+numeric := (source: &[u8], offset: usize) -> Lexeme {
+    base := radix(source, offset)
+    start := switch base == 10 {
+        true => offset
+        false => offset + 2
+    }
+    whole := digits(source, start, base)
+    point := peek(source, whole) == '.' && peek(source, whole + 1) != '.'
+    end := switch point && base == 10 {
+        true => digits(source, whole + 1, base)
+        false => whole
+    }
+    switch whole == start || alnum(peek(source, end)) ||
+        (base == 10 && source[offset] == '0' && whole > start + 1) ||
+        (point && peek(source, end) == '.' && peek(source, end + 1) != '.') ||
+        (point && (base != 10 || end == whole + 1)) {
+        true => Lexeme { kind: Kind.literal, end: end }
+        false => Lexeme { kind: Kind.number, end: end }
+    }
+}
+
+pub dylib scan := (source: &[u8], offset: usize, spaced: bool) -> Lexeme {
+    switch offset < source.len() {
+        false => Lexeme { kind: Kind.eof, end: source.len() }
+        true => switch classify(source[offset]) {
+            Rule.unit(kind) => Lexeme { kind: kind, end: offset + 1 }
+            Rule.word => Lexeme { kind: Kind.word, end: tail(source, offset + 1) }
+            Rule.number => numeric(source, offset)
+            Rule.symbol => symbol(source, offset, spaced)
+            Rule.quote(kind) => quoted(source, offset, kind)
+        }
+    }
+}

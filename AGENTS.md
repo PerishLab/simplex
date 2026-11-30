@@ -38,6 +38,15 @@ Simplex owns the `.sx` general-purpose language specification, golden `pass / re
 
 ## Workspace topology
 
+The self-hosting frontend starts in `compiler/scan.sx`. On Linux x86_64,
+`simplex build compiler/scan.sx --dylib -o target/scan.so` builds the scanner
+with the seed compiler. Its input is a borrowed byte slice, the next offset
+and whether whitespace precedes it. A lexeme carries its kind and exclusive end.
+The caller tracks line and column and retains the original source for token text.
+The integration trial parses the scanner's own source from those lexemes.
+Normal CLI compilation still uses the Rust frontend, including its vocabulary
+and naming diagnostics.
+
 The Rust workspace forms a strict zero-cycle DAG across seven crates (`ir`, `object`, and `target` have zero dependency on `.sx` syntax):
 
 - `crates/lib` (`simplex`): Zero-backtracking lexer, parser, canonical
