@@ -2,7 +2,7 @@ use crate::Fault;
 use crate::bridge::bridge;
 use crate::front::package::load;
 use crate::lower::engine::compile;
-use simplex::{Code, Finding};
+use simplex::{Code, Finding, Scanner};
 use simplex_ir::Module;
 use simplex_package::Coordinate;
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +39,7 @@ pub struct Plan {
 }
 
 struct Assembler<'a> {
+    scanner: Scanner,
     graph: &'a Graph,
     building: BTreeSet<Coordinate>,
     built: BTreeSet<Coordinate>,
@@ -63,6 +64,10 @@ pub fn register(
 }
 
 pub fn build(graph: &Graph, shared: bool) -> Result<Plan, Fault> {
+    assemble(simplex::tokenize, graph, shared)
+}
+
+pub(crate) fn assemble(scanner: Scanner, graph: &Graph, shared: bool) -> Result<Plan, Fault> {
     let mut seen = BTreeMap::new();
     register(
         &mut seen,
@@ -73,6 +78,7 @@ pub fn build(graph: &Graph, shared: bool) -> Result<Plan, Fault> {
         register(&mut seen, &coordinate.stem(), coordinate)?;
     }
     let mut assembler = Assembler {
+        scanner,
         graph,
         building: BTreeSet::new(),
         built: BTreeSet::new(),
@@ -106,7 +112,7 @@ impl<'a> Assembler<'a> {
                 column: pos.1,
             }));
         }
-        let (bundle, requested) = load(self.graph, target, shared, &self.building)?;
+        let (bundle, requested) = load(self.scanner, target, shared, (self.graph, &self.building))?;
         for (coordinate, site) in requested {
             self.dependency(&coordinate, site)?;
         }

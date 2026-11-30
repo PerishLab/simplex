@@ -4,7 +4,7 @@ pub use folder::{Folder, canonicalize, filename, stemname};
 
 use crate::Fault;
 use simplex::tree::{Import, Program, Statement};
-use simplex::{Code, Finding};
+use simplex::{Code, Finding, Scanner};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,38 +43,41 @@ pub struct Bundle {
 }
 
 struct Walk {
+    scanner: Scanner,
     ns: String,
-    root: PathBuf,
     active: BTreeSet<PathBuf>,
     seen: BTreeSet<PathBuf>,
-    units: Vec<Source>,
-    shared: BTreeMap<String, Dynamic>,
+    bundle: Bundle,
 }
 
-pub fn load(ns: &str, entry: &Path) -> Result<Bundle, Fault> {
+pub fn load(scanner: Scanner, ns: &str, entry: &Path) -> Result<Bundle, Fault> {
     if !entry.is_file() {
         return Err(Fault::Io(entry.display().to_string()));
     }
     let canonical = canonicalize(entry);
     let root = anchor(&canonical);
-    walk(ns, &root, &canonical, (1, 1))
+    Walk::start(scanner, ns, &root).bundle(&canonical, (1, 1))
 }
 
-fn walk(ns: &str, root: &Path, entry: &Path, pos: (usize, usize)) -> Result<Bundle, Fault> {
-    let mut state = Walk {
-        ns: ns.to_owned(),
-        root: root.to_path_buf(),
-        active: BTreeSet::new(),
-        seen: BTreeSet::new(),
-        units: Vec::new(),
-        shared: BTreeMap::new(),
-    };
-    state.visit(entry, pos)?;
-    Ok(Bundle {
-        root: root.to_path_buf(),
-        units: state.units,
-        shared: state.shared,
-    })
+impl Walk {
+    fn start(scanner: Scanner, ns: &str, root: &Path) -> Self {
+        Self {
+            scanner,
+            ns: ns.to_owned(),
+            active: BTreeSet::new(),
+            seen: BTreeSet::new(),
+            bundle: Bundle {
+                root: root.to_path_buf(),
+                units: Vec::new(),
+                shared: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn bundle(mut self, entry: &Path, pos: (usize, usize)) -> Result<Bundle, Fault> {
+        self.visit(entry, pos)?;
+        Ok(self.bundle)
+    }
 }
 
 impl Walk {
@@ -91,13 +94,13 @@ impl Walk {
                 column: pos.1,
             }));
         }
-        let mut parsed = parse(&self.ns, &self.root, &key)?;
-        let fallback = self.root.clone();
+        let mut parsed = parse(self.scanner, &self.ns, &self.bundle.root, &key)?;
+        let fallback = self.bundle.root.clone();
         let dir = key.parent().unwrap_or(&fallback);
         self.dependencies(dir, &mut parsed)?;
         self.active.remove(&key);
         self.seen.insert(key);
-        self.units.push(parsed);
+        self.bundle.units.push(parsed);
         Ok(stem)
     }
 
@@ -129,14 +132,14 @@ impl Walk {
             }));
         }
         let name = stemname(&key);
-        if self.shared.contains_key(&name) {
+        if self.bundle.shared.contains_key(&name) {
             return Ok(name);
         }
         self.active.insert(key.clone());
-        let sub = walk(&self.ns, &self.root, &key, pos)?;
+        let sub = Walk::start(self.scanner, &self.ns, &self.bundle.root).bundle(&key, pos)?;
         self.active.remove(&key);
         for (dep, item) in sub.shared {
-            self.shared.entry(dep).or_insert(item);
+            self.bundle.shared.entry(dep).or_insert(item);
         }
         let mut units = sub.units;
         let Some(mut entry) = units.pop() else {
@@ -151,7 +154,7 @@ impl Walk {
             sup.meta.local = false;
         }
         let library = format!("{name}.so");
-        self.shared.insert(
+        self.bundle.shared.insert(
             name.clone(),
             Dynamic {
                 library,
@@ -172,7 +175,7 @@ impl Walk {
         if direct.is_file() {
             return Ok(direct);
         }
-        let rooted = self.root.join(&rel);
+        let rooted = self.bundle.root.join(&rel);
         if rooted.is_file() {
             return Ok(rooted);
         }
@@ -190,11 +193,12 @@ impl Walk {
     }
 }
 
-fn parse(ns: &str, root: &Path, path: &Path) -> Result<Source, Fault> {
+fn parse(scanner: Scanner, ns: &str, root: &Path, path: &Path) -> Result<Source, Fault> {
     let text = fs::read_to_string(path).map_err(|_| Fault::Io(path.display().to_string()))?;
     let file = filename(path);
     let stem = stemname(path);
-    let program = simplex::inspect(Some(&file), path.parent(), &text).map_err(Fault::Frontend)?;
+    let program =
+        simplex::read(scanner, Some(&file), path.parent(), &text).map_err(Fault::Frontend)?;
     Ok(Source {
         key: stem.clone(),
         file,

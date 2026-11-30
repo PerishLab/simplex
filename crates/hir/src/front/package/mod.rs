@@ -1,17 +1,20 @@
+mod source;
+
 use crate::Fault;
 use crate::front::access::{Exports, summarize, verify};
-use crate::front::loader::{Bundle, Dynamic, Folder, Meta, Source, canonicalize, filename};
+use crate::front::loader::{Bundle, Dynamic, Folder, Source, canonicalize};
 use crate::plan::{Graph, Linked};
 use simplex::tree::{Import, Statement};
-use simplex::{Code, Finding};
+use simplex::{Code, Scanner};
 use simplex_package::Coordinate;
+use source::{fault, locate};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub type Requested = Vec<(Coordinate, (usize, usize))>;
 
 struct Linker<'a> {
+    scanner: Scanner,
     graph: &'a Graph,
     root: Coordinate,
     building: &'a BTreeSet<Coordinate>,
@@ -24,28 +27,33 @@ struct Linker<'a> {
 }
 
 pub fn load(
-    graph: &Graph,
+    scanner: Scanner,
     target: &Linked,
     shared: bool,
-    building: &BTreeSet<Coordinate>,
+    anchor: (&Graph, &BTreeSet<Coordinate>),
 ) -> Result<(Bundle, Requested), Fault> {
-    if shared {
-        return walkfiles(graph, target, &Folder(&target.root).discover()?, building);
-    }
-    let entry = target.root.join("main.sx");
-    if !entry.is_file() {
-        return Err(Fault::Io(entry.display().to_string()));
-    }
-    walkfiles(graph, target, &[entry], building)
+    let files = match shared {
+        true => Folder(&target.root).discover()?,
+        false => {
+            let entry = target.root.join("main.sx");
+            if !entry.is_file() {
+                return Err(Fault::Io(entry.display().to_string()));
+            }
+            vec![entry]
+        }
+    };
+    walkfiles(scanner, target, &files, anchor)
 }
 
 fn walkfiles(
-    graph: &Graph,
+    scanner: Scanner,
     target: &Linked,
     files: &[PathBuf],
-    building: &BTreeSet<Coordinate>,
+    anchor: (&Graph, &BTreeSet<Coordinate>),
 ) -> Result<(Bundle, Requested), Fault> {
+    let (graph, building) = anchor;
     let mut linker = Linker {
+        scanner,
         graph,
         root: target.coordinate.clone(),
         building,
@@ -94,7 +102,7 @@ impl<'a> Linker<'a> {
         if !self.active.insert(token.clone()) {
             return Err(fault(Code::Cycle, pos));
         }
-        let mut parsed = read(package, &canonical, package.coordinate == self.root, pos)?;
+        let mut parsed = self.read(package, &canonical, package.coordinate == self.root, pos)?;
         let dir = canonical.parent().unwrap_or(&package.root);
         let modules = self.dependencies(package, dir, &mut parsed)?;
         verify(&modules, &parsed.program).map_err(Fault::Frontend)?;
@@ -222,10 +230,10 @@ impl<'a> Linker<'a> {
             return Ok((key, summarize(&existing.entry.program, true)));
         }
         let (sub, _) = walkfiles(
-            self.graph,
+            self.scanner,
             target,
             &[canonical.to_path_buf()],
-            self.building,
+            (self.graph, self.building),
         )?;
         let mut units = sub.units;
         let Some(mut main) = units.pop() else {
@@ -247,52 +255,4 @@ impl<'a> Linker<'a> {
         );
         Ok((key, exports))
     }
-}
-
-fn locate(
-    package: &Linked,
-    dir: &Path,
-    imp: &Import,
-    pos: (usize, usize),
-) -> Result<PathBuf, Fault> {
-    let direct = Folder(dir).resolve(&imp.path);
-    if direct.is_file() {
-        return Ok(direct);
-    }
-    let rooted = Folder(&package.root).resolve(&imp.path);
-    if rooted.is_file() {
-        return Ok(rooted);
-    }
-    Err(fault(Code::Import, pos))
-}
-
-fn read(package: &Linked, path: &Path, local: bool, pos: (usize, usize)) -> Result<Source, Fault> {
-    let text = fs::read_to_string(path).map_err(|_| fault(Code::Import, pos))?;
-    let file = filename(path);
-    let program = simplex::inspect(Some(&file), None, &text).map_err(Fault::Frontend)?;
-    let ns = package.coordinate.namespace();
-    let module = Folder(&package.root).module(path);
-    let key = format!("{ns}${module}");
-    Ok(Source {
-        key,
-        file,
-        meta: Meta {
-            ns,
-            module,
-            root: package.root.clone(),
-            strict: true,
-            local,
-            qualified: true,
-        },
-        imports: BTreeMap::new(),
-        program,
-    })
-}
-
-fn fault(code: Code, pos: (usize, usize)) -> Fault {
-    Fault::Frontend(Finding {
-        code,
-        line: pos.0,
-        column: pos.1,
-    })
 }
