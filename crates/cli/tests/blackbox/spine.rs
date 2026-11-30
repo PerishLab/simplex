@@ -83,7 +83,11 @@ fn emit(dir: &Path, words: &[u64]) -> Option<i32> {
     let payload = folder.path().join("words.bin");
     let output = folder.path().join("program");
     packed(&payload, words);
-    launch(&dir.join("emit.so"), "emit", &payload, &output)
+    execute(&dir.join("emit.so"), &payload, &output)
+}
+
+pub(super) fn execute(lib: &Path, payload: &Path, output: &Path) -> Option<i32> {
+    launch(lib, "emit", payload, output)
 }
 
 fn compile(dir: &Path, source: &str) -> Option<i32> {
