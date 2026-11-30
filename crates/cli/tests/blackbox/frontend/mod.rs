@@ -2,6 +2,7 @@
 
 mod generations;
 mod pipeline;
+mod process;
 
 use super::{image, spine};
 use std::fs;

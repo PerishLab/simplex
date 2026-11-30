@@ -66,7 +66,7 @@ pub fn width(opcode: u64) -> usize {
     }
 }
 
-fn little(bytes: &var [u8], offset: usize, count: usize, value: u64) {
+pub fn little(bytes: &var [u8], offset: usize, count: usize, value: u64) {
     let rest: u64 = value
     for index in 0..count {
         bytes[offset + index] = rest.as<u8>()
@@ -76,7 +76,7 @@ fn little(bytes: &var [u8], offset: usize, count: usize, value: u64) {
 
 extern "c" "sx$rt$free" fn dispose(base: &u8, size: usize)
 
-fn code(bytes: &var [u8], pos: usize, sequence: List<u8>) {
+pub fn code(bytes: &var [u8], pos: usize, sequence: List<u8>) {
     for index in 0..sequence.len() { bytes[pos + index] = sequence[index] }
     dispose(&sequence[0], sequence.len())
 }
@@ -222,9 +222,12 @@ fn cwidth(op: u64) -> usize {
         Extra.shift => 6
         Extra.divide => 8
         Extra.fill => 94
+        Extra.host => 9
         Extra.free => 61
         Extra.address => 15
         Extra.record => 33
+        Extra.span => 37
+        Extra.row => 76
         Extra.local => 8
         Extra.none => width(op)
     }
@@ -234,6 +237,7 @@ struct Layout {
     room: usize
     entry: u64
     heap: bool
+    host: bool
 }
 
 Layout : Copy {}
@@ -242,6 +246,7 @@ fn layout(words: &[u64], offsets: &var [usize], end: usize) -> Layout {
     let room: usize = 0
     let frames: usize = 0
     let heap = false
+    let host = false
     for pair in 0..(end / 2) {
         let op = words[pair * 2]
         offsets[pair] = room
@@ -252,10 +257,11 @@ fn layout(words: &[u64], offsets: &var [usize], end: usize) -> Layout {
             }
             false => {}
         }
+        host = host || op == ir.ophost
         heap = heap || op == ir.opalloc || op == ir.opfill || op == ir.opfree
         room += cwidth(op)
     }
-    Layout { room: room, entry: words[end + 1], heap: heap }
+    Layout { room: room, entry: words[end + 1], heap: heap, host: host }
 }
 
 fn argument(bytes: &var [u8], pos: usize, offset: u64) {
@@ -308,8 +314,11 @@ enum Extra {
     divide(u8)
     fill
     free
+    host
     address
     record
+    span
+    row
     local
     none
 }
@@ -346,6 +355,9 @@ inline extra(opcode: u64) bucket opcode {
     59 => Extra.free
     60 => Extra.address
     62 => Extra.record
+    64 => Extra.host
+    65 => Extra.span
+    66 => Extra.row
     63 => Extra.local
     _ => Extra.none
 }
@@ -415,6 +427,32 @@ fn write(bytes: &var [u8], pos: usize, size: u64) {
         true => code(bytes, pos + 12, [0x4c, 0x89, 0x04, 0xc8])
         false => code(bytes, pos + 12, [0x44, 0x88, 0x04, 0x08])
     }
+}
+
+fn subset(bytes: &var [u8], pos: usize, width: u64) {
+    code(bytes, pos, [0x41, 0x58, 0x59, 0x5a, 0x58, 0x49, 0x39, 0xd0, 0x77, 0x05])
+    code(bytes, pos + 10, [0x4c, 0x39, 0xc1, 0x76, 0x02, 0x0f, 0x0b, 0x49, 0x29, 0xc8])
+    bytes[pos + 20] = 0x41
+    bytes[pos + 21] = 0xba
+    little(bytes, pos + 22, 4, width)
+    code(bytes, pos + 26, [0x49, 0x0f, 0xaf, 0xca, 0x48, 0x8d, 0x04, 0xc8, 0x50, 0x41, 0x50])
+}
+
+fn putrow(bytes: &var [u8], pos: usize, width: u64) {
+    bytes[pos] = 0x41
+    bytes[pos + 1] = 0xba
+    little(bytes, pos + 2, 4, width)
+    code(bytes, pos + 6, [0x48, 0x8b, 0x8c, 0x24])
+    little(bytes, pos + 10, 4, width * 8)
+    code(bytes, pos + 14, [0x48, 0x8b, 0x94, 0x24])
+    little(bytes, pos + 18, 4, width * 8 + 8)
+    code(bytes, pos + 22, [0x48, 0x39, 0xd1, 0x72, 0x02, 0x0f, 0x0b, 0x48, 0x8b, 0x84, 0x24])
+    little(bytes, pos + 33, 4, width * 8 + 16)
+    code(bytes, pos + 37, [0x49, 0x0f, 0xaf, 0xca, 0x48, 0x8d, 0x3c, 0xc8])
+    code(bytes, pos + 45, [0x4a, 0x8d, 0x74, 0xd4, 0xf8, 0x44, 0x89, 0xd1])
+    code(bytes, pos + 53, [0x48, 0x8b, 0x06, 0x48, 0x89, 0x07, 0x48, 0x83, 0xee, 0x08])
+    code(bytes, pos + 63, [0x48, 0x83, 0xc7, 0x08, 0xff, 0xc9, 0x75, 0xee])
+    code(bytes, pos + 71, [0x4a, 0x8d, 0x64, 0xd4, 0x18])
 }
 
 fn slice(bytes: &var [u8], pos: usize, size: u64) {
@@ -511,6 +549,8 @@ fn plant(bytes: &var [u8], pos: usize, opcode: u64, arg: u64) {
         Extra.read => read(bytes, pos, arg, false)
         Extra.address => read(bytes, pos, arg, true)
         Extra.record => record(bytes, pos, arg)
+        Extra.span => subset(bytes, pos, arg)
+        Extra.row => putrow(bytes, pos, arg)
         Extra.write => write(bytes, pos, arg)
         Extra.slice => slice(bytes, pos, arg)
         Extra.allocate => allocate(bytes, pos, arg)
@@ -523,6 +563,7 @@ fn plant(bytes: &var [u8], pos: usize, opcode: u64, arg: u64) {
             bytes[pos + 6] = 0x52
         }
         Extra.drop => { bytes[pos] = 0x58 }
+        Extra.host => {}
         Extra.text => {}
         Extra.none => instruction(bytes, pos, opcode, arg)
     }
@@ -602,7 +643,27 @@ fn operand(op: u64, arg: u64, cursor: Cursor, offsets: &[usize]) -> u64 {
     }
 }
 
-fn wide(words: &[u64], bytes: &var [u8], offsets: &[usize], end: usize) {
+fn hostcall(bytes: &var [u8], pos: usize, symbol: u64, distance: u64) {
+    const count = ir.hostarity(symbol)
+    bytes[pos] = switch count == 3 {
+        true => 0x5a
+        false => 0x90
+    }
+    bytes[pos + 1] = switch count == 3 {
+        true => 0x5e
+        false => 0x90
+    }
+    bytes[pos + 2] = switch count > 0 {
+        true => 0x5f
+        false => 0x90
+    }
+    bytes[pos + 3] = 0xe8
+    little(bytes, pos + 4, 4, 0 - distance - (pos + 8).into<u64>())
+    bytes[pos + 8] = 0x50
+}
+
+fn wide(words: &[u64], bytes: &var [u8], offsets: &[usize], hosts: &[u64]) {
+    let end = offsets.len()
     let room: usize = bytes.len()
     let cursor = Cursor { slots: 0, arity: 0, rets: 0 }
     for pair in 0..(end / 2) {
@@ -622,9 +683,9 @@ fn wide(words: &[u64], bytes: &var [u8], offsets: &[usize], end: usize) {
         const pos = offsets[pair]
         switch op == ir.optext {
             true => textop(bytes, pos, arg, room)
-            false => {
-                let value: u64 = operand(op, arg, cursor, offsets)
-                plant(bytes, pos, op, value)
+            false => switch op == ir.ophost {
+                true => hostcall(bytes, pos, arg, hosts[arg.as<usize>() - 1] + 5)
+                false => plant(bytes, pos, op, operand(op, arg, cursor, offsets))
             }
         }
         switch op == ir.opret {
@@ -801,18 +862,35 @@ fn pour(words: &[u64], bytes: &var [u8], end: usize) {
     }
 }
 
-fn render(words: &[u64], bytes: &var [u8], offsets: &[usize], plan: Layout) -> usize {
+fn redirect(bytes: &var [u8], slot: usize) {
+    bytes[0] = 0xe9
+    little(bytes, 1, 4, slot.into<u64>())
+}
+
+fn render(words: &[u64], bytes: &var [u8], offsets: &var [usize], hosts: &[u64]) -> usize {
+    const end = offsets.len()
+    const plan = layout(words, &var offsets[0..end], end)
     let entry = plan.entry
-    let end = offsets.len()
     let place = ir.site(words, entry)
     let abi = Entry { arity: place.arity, registers: ir.registers(words, place, end), heap: plan.heap }
-    let lead = prefix(abi)
+    let lead: usize = switch hosts.len() == 8 {
+        true => 5
+        false => prefix(abi)
+    }
     let size = lead + plan.room + poolsize(words, end).as<usize>()
-    switch size <= bytes.len() && size <= 0x7fffffff {
+    let valid: bool = switch hosts.len() == 8 {
+        true => place.arity == 0 && ir.retwidth(words, place.index, end) == 1
+        false => !plan.host
+    }
+    switch valid && size <= bytes.len() && size <= 0x7fffffff {
         false => 0
         true => {
-            trampoline(bytes, abi, offsets[end / 2 + entry.as<usize>()])
-            wide(words, &var bytes[lead..lead + plan.room], offsets, end)
+            const slot = offsets[end / 2 + entry.as<usize>()]
+            switch hosts.len() == 8 {
+                true => redirect(bytes, slot)
+                false => trampoline(bytes, abi, slot)
+            }
+            wide(words, &var bytes[lead..lead + plan.room], &offsets[0..end], hosts)
             pour(words, &var bytes[lead + plan.room..size], end)
             size
         }
@@ -821,14 +899,13 @@ fn render(words: &[u64], bytes: &var [u8], offsets: &[usize], plan: Layout) -> u
 
 extern "c" "sx$rt$free" fn release(base: &usize, size: usize)
 
-fn lower(words: &[u64], bytes: &var [u8]) -> usize {
+fn lower(words: &[u64], bytes: &var [u8], hosts: &[u64]) -> usize {
     let end = ir.mark(words)
     let offsets = List.filled(end, 0)
     switch end > 0 && offsets.len() == end {
         false => 0
         true => {
-            let plan = layout(words, &var offsets[0..end], end)
-            let size = render(words, bytes, &offsets[0..end], plan)
+            let size = render(words, bytes, &var offsets[0..end], hosts)
             release(&offsets[0], end * 8)
             size
         }
@@ -838,9 +915,13 @@ fn lower(words: &[u64], bytes: &var [u8]) -> usize {
 pub fn routine(words: &[u64], bytes: &var [u8]) -> usize { image(words, bytes) }
 
 pub fn image(words: &[u64], bytes: &var [u8]) -> usize {
+    linked(words, bytes, &words[0..0])
+}
+
+pub fn linked(words: &[u64], bytes: &var [u8], hosts: &[u64]) -> usize {
     let verdict = ir.check(words)
-    switch verdict.live && ir.callable(words) {
+    switch verdict.live && ir.callable(words) && (hosts.len() == 0 || hosts.len() == 8) {
         false => 0
-        true => lower(words, bytes)
+        true => lower(words, bytes, hosts)
     }
 }

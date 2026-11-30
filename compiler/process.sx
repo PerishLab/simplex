@@ -1,0 +1,926 @@
+import directives
+import front.bundle
+import host
+import modules
+import output
+import paths
+
+const blank: u8 = comptime { 0 }
+const zero: u64 = comptime { 0 }
+const ceiling: usize = comptime { 128 }
+const storage: usize = comptime { 2097152 }
+const terms: usize = comptime { 262144 }
+const extent: usize = comptime { 8388608 }
+const limit: usize = comptime { 4096 }
+const reserve: usize = comptime { 12288 }
+const room: usize = comptime { 2084864 }
+
+struct Lens {
+    code: i64
+    entry: usize
+    output: usize
+    index: i64
+    skip: usize
+}
+
+struct Cursor {
+    count: usize
+    used: usize
+    rooted: bool
+    mark: usize
+    owner: usize
+    path: usize
+    end: usize
+}
+
+struct Loaded {
+    code: i64
+    count: usize
+    used: usize
+}
+
+struct Span {
+    start: usize
+    end: usize
+}
+
+fn spells(word: &[u8], spelling: Text) -> bool {
+    let index: usize = 0
+    loop switch index < word.len() && index < spelling.len() {
+        false => break word.len() == spelling.len()
+        true => switch word[index] == spelling[index] {
+            false => break false
+            true => { index += 1 }
+        }
+    }
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+    let index: usize = 0
+    loop switch index < left.len() && index < right.len() {
+        false => break left.len() == right.len()
+        true => switch left[index] == right[index] {
+            false => break false
+            true => { index += 1 }
+        }
+    }
+}
+
+fn copyinto(src: &[u8], dest: &var [u8]) {
+    let index: usize = 0
+    loop switch index < src.len() && index < dest.len() {
+        false => break
+        true => {
+            dest[index] = src[index]
+            index += 1
+        }
+    }
+}
+
+fn take(index: i64, dest: &var [u8]) -> i64 {
+    let span = host.span(index)
+    switch span < 0 || span >= dest.len().as<i64>() {
+        true => -1
+        false => host.argument(index, &var dest[0..dest.len()])
+    }
+}
+
+fn fits(index: i64, dest: &var [u8], spelling: Text) -> bool {
+    let got = take(index, dest)
+    switch got < 0 {
+        true => false
+        false => spells(&dest[0..got.as<usize>()], spelling)
+    }
+}
+
+fn dashed(word: &[u8]) -> bool {
+    word.len() > 0 && word[0] == '-'
+}
+
+fn leaf(path: &[u8], dest: &var [u8]) -> usize {
+    let start = paths.directory(path)
+    let end = path.len()
+    let stop = switch end >= start + 3 && path[end - 3] == '.' && path[end - 2] == 's' && path[end - 1] == 'x' {
+        true => end - 3
+        false => end
+    }
+    switch stop > start && stop - start <= dest.len() {
+        false => 0
+        true => {
+            copyinto(&path[start..stop], &var dest[0..dest.len()])
+            stop - start
+        }
+    }
+}
+
+fn kept(code: i64, entry: usize, output: usize, skip: usize) -> Lens {
+    Lens { code: code, entry: entry, output: output, index: 0, skip: skip }
+}
+
+fn step(base: Lens, index: i64) -> Lens {
+    Lens { code: base.code, entry: base.entry, output: base.output, index: index, skip: base.skip }
+}
+
+fn taken(output: &var [u8], base: Lens, index: i64) -> Lens {
+    let got = take(index, output)
+    switch got <= 0 {
+        true => kept(2, base.entry, base.output, 2)
+        false => kept(0, base.entry, got.as<usize>(), 2)
+    }
+}
+
+fn flag(output: &var [u8], base: Lens) -> Lens {
+    let index = base.index + 1
+    let total = host.count()
+    switch index >= total {
+        true => kept(2, base.entry, base.output, 2)
+        false => taken(output, base, index)
+    }
+}
+
+fn named(token: &var [u8], base: Lens, index: i64) -> Lens {
+    switch fits(index, token, "linux-x86_64") {
+        true => kept(0, base.entry, base.output, 2)
+        false => kept(2, base.entry, base.output, 2)
+    }
+}
+
+fn target(token: &var [u8], base: Lens) -> Lens {
+    let index = base.index + 1
+    let total = host.count()
+    switch index >= total {
+        true => kept(2, base.entry, base.output, 2)
+        false => named(token, base, index)
+    }
+}
+
+fn planted(token: &[u8], entry: &var [u8], base: Lens) -> Lens {
+    copyinto(token, entry)
+    kept(0, token.len(), base.output, 1)
+}
+
+fn place(token: &[u8], entry: &var [u8], base: Lens) -> Lens {
+    switch base.entry != 0 || token.len() == 0 || token.len() > entry.len() {
+        true => kept(2, base.entry, base.output, 1)
+        false => planted(token, entry, base)
+    }
+}
+
+fn textual(token: &var [u8], entry: &var [u8], base: Lens, count: i64) -> Lens {
+    switch dashed(&token[0..count.as<usize>()]) {
+        true => kept(2, base.entry, base.output, 1)
+        false => place(&token[0..count.as<usize>()], entry, base)
+    }
+}
+
+fn plain(token: &var [u8], entry: &var [u8], base: Lens) -> Lens {
+    let count = take(base.index, token)
+    switch count < 0 {
+        true => kept(2, base.entry, base.output, 1)
+        false => textual(token, entry, base, count)
+    }
+}
+
+fn outputof(output: &var [u8], base: Lens) -> Lens {
+    switch base.output == 0 {
+        false => kept(2, base.entry, base.output, 1)
+        true => flag(output, base)
+    }
+}
+
+fn aimed(token: &var [u8], entry: &var [u8], base: Lens) -> Lens {
+    switch fits(base.index, token, "--target") {
+        true => target(token, base)
+        false => plain(token, entry, base)
+    }
+}
+
+fn option(token: &var [u8], entry: &var [u8], output: &var [u8], base: Lens) -> Lens {
+    switch fits(base.index, token, "-o") || fits(base.index, token, "--output") {
+        true => outputof(output, base)
+        false => aimed(token, entry, base)
+    }
+}
+
+fn parse(token: &var [u8], entry: &var [u8], output: &var [u8]) -> Lens {
+    let index: i64 = 2
+    let total = host.count()
+    let choice = kept(0, 0, 0, 1)
+    loop switch choice.code == 0 && index < total {
+        false => break choice
+        true => {
+            choice = option(token, entry, output, step(choice, index))
+            index += choice.skip.as<i64>()
+        }
+    }
+}
+
+fn finish(choice: Lens, entry: &[u8], output: &var [u8]) -> Lens {
+    let olen = switch choice.code == 0 && choice.entry > 0 && choice.output == 0 {
+        true => leaf(&entry[0..choice.entry], output)
+        false => choice.output
+    }
+    switch choice.code == 0 && (choice.entry == 0 || olen == 0) {
+        true => kept(2, choice.entry, olen, 1)
+        false => kept(choice.code, choice.entry, olen, 1)
+    }
+}
+
+fn failed(got: i64, missing: i64) -> i64 {
+    switch got == -2 {
+        true => 8
+        false => switch got == -3 {
+            true => missing
+            false => 5
+        }
+    }
+}
+
+struct Step {
+    done: bool
+    used: usize
+    code: i64
+}
+
+fn ended(used: usize, code: i64) -> Step {
+    Step { done: true, used: used, code: code }
+}
+
+fn poked(handle: i64, probe: &var [u8], used: usize, at: usize) -> Step {
+    let got = host.read(handle, probe)
+    switch got < 0 {
+        true => ended(used, -1)
+        false => switch got == 0 {
+            true => ended(used, (used - at).as<i64>())
+            false => ended(used, -2)
+        }
+    }
+}
+
+fn rest(handle: i64, used: usize, at: usize) -> Step {
+    let probe = List.filled(1, blank)
+    switch probe.len() == 1 {
+        false => ended(used, -2)
+        true => poked(handle, &var probe[0..1], used, at)
+    }
+}
+
+fn more(handle: i64, dest: &var [u8], used: usize, at: usize) -> Step {
+    let got = host.read(handle, &var dest[used..dest.len()])
+    switch got < 0 {
+        true => ended(used, -1)
+        false => switch got == 0 {
+            true => ended(used, (used - at).as<i64>())
+            false => Step { done: false, used: used + got.as<usize>(), code: 0 }
+        }
+    }
+}
+
+fn fill(handle: i64, dest: &var [u8], at: usize) -> i64 {
+    let step = Step { done: false, used: at, code: 0 }
+    loop switch step.done {
+        true => break step.code
+        false => {
+            step = switch step.used < dest.len() {
+                true => more(handle, dest, step.used, at)
+                false => rest(handle, step.used, at)
+            }
+        }
+    }
+}
+
+fn cap(len: usize) -> usize {
+    switch len > reserve {
+        true => len - reserve
+        false => 0
+    }
+}
+
+fn zone(len: usize) -> usize {
+    switch len > limit {
+        true => len - limit
+        false => 0
+    }
+}
+
+fn readin(handle: i64, data: &var [u8], at: usize) -> i64 {
+    let bound = cap(data.len())
+    let got = fill(handle, &var data[0..bound], at)
+    host.close(handle)
+    got
+}
+
+fn consume(path: &[u8], data: &var [u8], at: usize) -> i64 {
+    let handle = host.open(path, 0)
+    switch handle < 0 {
+        true => -3
+        false => readin(handle, data, at)
+    }
+}
+
+fn slash(data: &var [u8], at: usize) -> usize {
+    data[at] = '/'
+    at + 1
+}
+
+fn fitsin(bound: usize, at: usize, fs: &[u8], extra: usize) -> bool {
+    switch fs.len() <= bound - at {
+        false => false
+        true => extra <= bound - at - fs.len()
+    }
+}
+
+fn layfit(data: &var [u8], at: usize, fs: &[u8], rooted: bool) -> usize {
+    let extra: usize = switch rooted {
+        true => 1
+        false => 0
+    }
+    let bound = cap(data.len())
+    switch fitsin(bound, at, fs, extra) {
+        false => data.len() + 1
+        true => lay(data, at, fs, rooted)
+    }
+}
+
+fn deposit(data: &var [u8], at: usize, fs: &[u8], rooted: bool) -> usize {
+    switch at <= cap(data.len()) {
+        false => data.len() + 1
+        true => layfit(data, at, fs, rooted)
+    }
+}
+
+fn lay(data: &var [u8], at: usize, fs: &[u8], rooted: bool) -> usize {
+    let origin = switch rooted {
+        true => slash(data, at)
+        false => at
+    }
+    copyinto(fs, &var data[origin..data.len()])
+    origin + fs.len()
+}
+
+fn bounds(file: modules.File, rooted: bool) -> Span {
+    switch rooted && file.path < file.start {
+        true => Span { start: file.path + 1, end: file.start }
+        false => Span { start: file.path, end: file.start }
+    }
+}
+
+fn identity(data: &[u8], file: modules.File, rooted: bool, fs: &[u8]) -> bool {
+    let span = bounds(file, rooted)
+    switch span.start <= span.end && span.end <= data.len() {
+        false => false
+        true => same(&data[span.start..span.end], fs)
+    }
+}
+
+fn known(data: &[u8], table: &[modules.File], cursor: &Cursor, fs: &[u8]) -> bool {
+    let index: usize = 0
+    let found: bool = false
+    loop switch found || index == cursor.count {
+        true => break found
+        false => {
+            found = identity(data, table[index], cursor.rooted, fs)
+            index += 1
+        }
+    }
+}
+
+fn record(table: &var [modules.File], cursor: &var Cursor) -> i64 {
+    let index = cursor.count
+    table[index] = modules.File { path: cursor.path, start: cursor.mark, source: cursor.mark, end: cursor.end }
+    cursor.count = index + 1
+    cursor.used = cursor.end
+    0
+}
+
+fn note(table: &var [modules.File], cursor: &var Cursor, got: i64) -> i64 {
+    cursor.end = cursor.mark + got.as<usize>()
+    record(table, cursor)
+}
+
+fn stored(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, fs: &[u8]) -> i64 {
+    let got = consume(fs, data, cursor.mark)
+    switch got < 0 {
+        true => failed(got, 9)
+        false => note(table, cursor, got)
+    }
+}
+
+fn keep(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, fs: &[u8]) -> i64 {
+    cursor.path = cursor.used
+    let mark = deposit(data, cursor.path, fs, cursor.rooted)
+    switch mark > cap(data.len()) {
+        true => 8
+        false => {
+            cursor.mark = mark
+            stored(data, table, cursor, fs)
+        }
+    }
+}
+
+fn attach(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, fs: &[u8]) -> i64 {
+    switch cursor.count >= table.len() || fs.len() == 0 || fs.len() >= limit {
+        true => 8
+        false => keep(data, table, cursor, fs)
+    }
+}
+
+fn link(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, fs: &[u8]) -> i64 {
+    switch known(data, &table[0..table.len()], cursor, fs) {
+        true => 0
+        false => attach(data, table, cursor, fs)
+    }
+}
+
+fn copied(data: &[u8], span: Span, dest: &var [u8]) -> usize {
+    let dir = paths.directory(&data[span.start..span.end])
+    switch dir <= dest.len() {
+        false => 0
+        true => {
+            copyinto(&data[span.start..span.start + dir], dest)
+            dir
+        }
+    }
+}
+
+fn folder(data: &[u8], file: modules.File, rooted: bool, dest: &var [u8]) -> usize {
+    let span = bounds(file, rooted)
+    switch span.start <= span.end && span.end <= data.len() {
+        false => 0
+        true => copied(data, span, dest)
+    }
+}
+
+fn keptfile(data: &var [u8], scratch: &[u8], handle: i64, total: usize) -> i64 {
+    host.close(handle)
+    let at = zone(data.len())
+    switch total < limit && at + total <= data.len() {
+        false => -8
+        true => {
+            copyinto(&scratch[0..total], &var data[at..data.len()])
+            total.as<i64>()
+        }
+    }
+}
+
+fn opened(data: &var [u8], dir: &[u8], rel: &[u8], scratch: &var [u8]) -> i64 {
+    let total = dir.len() + rel.len()
+    copyinto(dir, scratch)
+    copyinto(rel, &var scratch[dir.len()..scratch.len()])
+    let handle = host.open(&scratch[0..total], 0)
+    switch handle < 0 {
+        true => 0
+        false => keptfile(data, scratch, handle, total)
+    }
+}
+
+fn joined(data: &var [u8], dir: &[u8], rel: &[u8]) -> i64 {
+    let scratch = List.filled(limit, blank)
+    switch scratch.len() == limit {
+        false => -8
+        true => opened(data, dir, rel, &var scratch[0..limit])
+    }
+}
+
+fn within(dir: &[u8], rel: &[u8]) -> bool {
+    switch rel.len() < limit {
+        false => false
+        true => dir.len() < limit - rel.len()
+    }
+}
+
+fn trial(data: &var [u8], dir: &[u8], rel: &[u8]) -> i64 {
+    switch within(dir, rel) {
+        false => -8
+        true => joined(data, dir, rel)
+    }
+}
+
+fn near(data: &var [u8], table: &[modules.File], cursor: &var Cursor) -> i64 {
+    let fold = List.filled(limit, blank)
+    let rel = List.filled(limit, blank)
+    switch fold.len() == limit && rel.len() == limit && cursor.mark < limit {
+        false => -8
+        true => {
+            let at = zone(data.len())
+            copyinto(&data[at..at + cursor.mark], &var rel[0..limit])
+            let dir = folder(data, table[cursor.owner], cursor.rooted, &var fold[0..limit])
+            trial(data, &fold[0..dir], &rel[0..cursor.mark])
+        }
+    }
+}
+
+fn parentof(fold: &[u8], dir: usize) -> usize {
+    switch dir == 0 {
+        true => 0
+        false => paths.directory(&fold[0..dir - 1])
+    }
+}
+
+fn stamp(data: &var [u8], fold: &var [u8], rel: &[u8], cursor: &Cursor) -> i64 {
+    let base = cursor.path
+    fold[base] = 'p'
+    fold[base + 1] = 'a'
+    fold[base + 2] = 's'
+    fold[base + 3] = 's'
+    fold[base + 4] = '/'
+    trial(data, &fold[0..base + 5], rel)
+}
+
+fn pass(data: &var [u8], table: &[modules.File], cursor: &var Cursor) -> i64 {
+    let fold = List.filled(limit, blank)
+    let rel = List.filled(limit, blank)
+    switch fold.len() == limit && rel.len() == limit && cursor.mark < limit {
+        false => -8
+        true => {
+            let at = zone(data.len())
+            copyinto(&data[at..at + cursor.mark], &var rel[0..limit])
+            let dir = folder(data, table[cursor.owner], cursor.rooted, &var fold[0..limit])
+            cursor.path = parentof(&fold[0..dir], dir)
+            switch cursor.path + 5 <= fold.len() {
+                false => -8
+                true => stamp(data, &var fold[0..limit], &rel[0..cursor.mark], cursor)
+            }
+        }
+    }
+}
+
+fn wider(data: &var [u8], table: &[modules.File], cursor: &var Cursor) -> i64 {
+    let saved = cursor.owner
+    cursor.owner = 0
+    let second = near(data, table, cursor)
+    cursor.owner = saved
+    switch second == 0 {
+        false => second
+        true => pass(data, table, cursor)
+    }
+}
+
+fn search(data: &var [u8], table: &[modules.File], cursor: &var Cursor) -> i64 {
+    let first = near(data, table, cursor)
+    switch first == 0 {
+        false => first
+        true => wider(data, table, cursor)
+    }
+}
+
+fn bind(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, found: i64) -> i64 {
+    let fs = List.filled(limit, blank)
+    let size = found.as<usize>()
+    switch fs.len() == limit && size < limit {
+        false => 8
+        true => {
+            let at = zone(data.len())
+            copyinto(&data[at..at + size], &var fs[0..limit])
+            link(data, table, cursor, &fs[0..size])
+        }
+    }
+}
+
+fn verdict(found: i64, data: &var [u8], table: &var [modules.File], cursor: &var Cursor) -> i64 {
+    switch found < 0 {
+        true => 8
+        false => switch found == 0 {
+            true => 9
+            false => bind(data, table, cursor, found)
+        }
+    }
+}
+
+fn follow(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, scratch: &[u8]) -> i64 {
+    let at = zone(data.len())
+    switch cursor.mark == 0 || cursor.mark > limit || at + cursor.mark > data.len() {
+        true => 8
+        false => {
+            copyinto(&scratch[0..cursor.mark], &var data[at..data.len()])
+            let found = search(data, table, cursor)
+            verdict(found, data, table, cursor)
+        }
+    }
+}
+
+fn suffix(dest: &var [u8], out: usize, bad: bool) -> usize {
+    switch bad || out == 0 || out + 3 > dest.len() {
+        true => 0
+        false => {
+            dest[out] = '.'
+            dest[out + 1] = 's'
+            dest[out + 2] = 'x'
+            out + 3
+        }
+    }
+}
+
+struct Feed {
+    out: usize
+    index: usize
+    bad: bool
+}
+
+fn feed(out: usize, index: usize, bad: bool) -> Feed {
+    Feed { out: out, index: index, bad: bad }
+}
+
+fn written(dest: &var [u8], byte: u8, out: usize, index: usize) -> Feed {
+    switch byte == '.' {
+        true => { dest[out] = '/' }
+        false => { dest[out] = byte }
+    }
+    feed(out + 1, index + 1, false)
+}
+
+fn push(dest: &var [u8], byte: u8, out: usize, index: usize) -> Feed {
+    switch byte == ' ' || byte == '\t' {
+        true => feed(out, index + 1, false)
+        false => switch out + 4 <= dest.len() {
+            false => feed(out, index, true)
+            true => written(dest, byte, out, index)
+        }
+    }
+}
+
+fn convert(dotted: &[u8], dest: &var [u8]) -> usize {
+    let index: usize = 0
+    let out: usize = 0
+    let bad: bool = false
+    loop switch bad || index == dotted.len() {
+        true => break
+        false => {
+            let step = push(dest, dotted[index], out, index)
+            out = step.out
+            index = step.index
+            bad = step.bad
+        }
+    }
+    suffix(dest, out, bad)
+}
+
+fn snippet(data: &[u8], file: modules.File, edge: directives.Edge, dest: &var [u8]) -> usize {
+    let start = file.source + edge.start
+    let end = file.source + edge.end
+    switch file.source <= start && start <= end && end <= file.end && end - start <= dest.len() {
+        false => 0
+        true => {
+            copyinto(&data[start..end], dest)
+            end - start
+        }
+    }
+}
+
+fn edgeof(data: &[u8], file: modules.File, offset: usize) -> directives.Edge {
+    directives.next(&data[file.source..file.end], offset)
+}
+
+fn chase(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, edge: directives.Edge) -> i64 {
+    let rel = List.filled(limit, blank)
+    let scratch = List.filled(limit, blank)
+    switch rel.len() == limit && scratch.len() == limit {
+        false => 8
+        true => {
+            let have = snippet(data, table[cursor.owner], edge, &var rel[0..limit])
+            let path = convert(&rel[0..have], &var scratch[0..limit])
+            cursor.mark = path
+            switch have == 0 || path == 0 {
+                true => 7
+                false => follow(data, table, cursor, &scratch[0..path])
+            }
+        }
+    }
+}
+
+struct Move {
+    code: i64
+    offset: usize
+    stop: bool
+}
+
+fn moved(code: i64, offset: usize, stop: bool) -> Move {
+    Move { code: code, offset: offset, stop: stop }
+}
+
+fn apply(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, edge: directives.Edge) -> Move {
+    let kind = edge.kind
+    let next = edge.next
+    switch kind == 0 {
+        true => moved(0, next, true)
+        false => switch kind == 4 {
+            true => moved(0, next, false)
+            false => switch kind == 1 {
+                true => moved(chase(data, table, cursor, edge), next, false)
+                false => moved(7, next, true)
+            }
+        }
+    }
+}
+
+fn react(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, offset: usize) -> Move {
+    let edge = edgeof(data, table[cursor.owner], offset)
+    switch edge.kind != 0 && edge.next <= offset {
+        true => moved(7, offset, true)
+        false => apply(data, table, cursor, edge)
+    }
+}
+
+fn scan(data: &var [u8], table: &var [modules.File], cursor: &var Cursor) -> i64 {
+    let offset: usize = 0
+    let code: i64 = 0
+    let stop: bool = false
+    loop switch code != 0 || stop {
+        true => break code
+        false => {
+            let step = react(data, table, cursor, offset)
+            code = step.code
+            offset = step.offset
+            stop = step.stop
+        }
+    }
+}
+
+fn nextfile(data: &var [u8], table: &var [modules.File], cursor: &var Cursor) -> i64 {
+    cursor.owner = cursor.owner + 1
+    advance(data, table, cursor)
+}
+
+fn followfile(data: &var [u8], table: &var [modules.File], cursor: &var Cursor) -> i64 {
+    let code = scan(data, table, cursor)
+    switch code == 0 {
+        false => code
+        true => nextfile(data, table, cursor)
+    }
+}
+
+fn advance(data: &var [u8], table: &var [modules.File], cursor: &var Cursor) -> i64 {
+    switch cursor.owner < cursor.count {
+        false => 0
+        true => followfile(data, table, cursor)
+    }
+}
+
+fn walkfiles(data: &var [u8], table: &var [modules.File], cursor: &var Cursor) -> i64 {
+    cursor.owner = 0
+    advance(data, table, cursor)
+}
+
+fn accept(table: &var [modules.File], cursor: &var Cursor, got: i64) -> i64 {
+    cursor.end = cursor.mark + got.as<usize>()
+    table[0] = modules.File { path: 0, start: cursor.mark, source: cursor.mark, end: cursor.end }
+    cursor.count = 1
+    cursor.used = cursor.end
+    cursor.path = 0
+    0
+}
+
+fn admit(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, entry: &[u8]) -> i64 {
+    let got = consume(entry, data, cursor.mark)
+    switch got < 0 {
+        true => failed(got, 3)
+        false => accept(table, cursor, got)
+    }
+}
+
+fn prime(data: &var [u8], table: &var [modules.File], cursor: &var Cursor, entry: &[u8]) -> i64 {
+    let mark = deposit(data, 0, entry, cursor.rooted)
+    switch mark > cap(data.len()) {
+        true => 8
+        false => {
+            cursor.mark = mark
+            admit(data, table, cursor, entry)
+        }
+    }
+}
+
+fn saved(data: &var [u8], table: &var [modules.File], cursor: &var Cursor) -> Loaded {
+    let code = walkfiles(data, table, cursor)
+    Loaded { code: code, count: cursor.count, used: cursor.used }
+}
+
+fn begin(data: &var [u8], table: &var [modules.File], entry: &[u8]) -> Loaded {
+    let cursor = Cursor {
+        count: 0,
+        used: 0,
+        rooted: entry[0] != '/',
+        mark: 0,
+        owner: 0,
+        path: 0,
+        end: 0,
+    }
+    let code = prime(data, table, &var cursor, entry)
+    switch code == 0 {
+        false => Loaded { code: code, count: 0, used: 0 }
+        true => saved(data, table, &var cursor)
+    }
+}
+
+fn gather(data: &var [u8], table: &var [modules.File], entry: &[u8]) -> Loaded {
+    switch entry.len() == 0 || entry.len() >= limit {
+        true => Loaded { code: 2, count: 0, used: 0 }
+        false => begin(data, table, entry)
+    }
+}
+
+fn emit(data: &[u8], table: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
+    bundle.process(data, table, words, bytes)
+}
+
+fn ship(data: &var [u8], table: &[modules.File], words: &var [u64], bytes: &var [u8]) -> i64 {
+    let used = words[0].as<usize>()
+    let olen = words[1].as<usize>()
+    let path = List.filled(limit, blank)
+    switch path.len() == limit && olen < limit && used <= room {
+        false => 8
+        true => {
+            copyinto(&data[room + limit..room + limit + olen], &var path[0..limit])
+            let size = emit(&data[0..used], table, words, bytes)
+            switch size == 0 || size > bytes.len() {
+                true => 7
+                false => output.publish(&path[0..olen], &bytes[0..size])
+            }
+        }
+    }
+}
+
+fn remember(words: &var [u64], got: Loaded) -> i64 {
+    words[0] = got.used.as<u64>()
+    words[2] = got.count.as<u64>()
+    0
+}
+
+fn loaded(data: &var [u8], table: &var [modules.File], words: &var [u64], entry: &var [u8]) -> i64 {
+    let elen = words[0].as<usize>()
+    copyinto(&data[room..room + elen], entry)
+    let got = gather(data, table, &entry[0..elen])
+    switch got.code == 0 && got.count > 0 && got.used <= room {
+        false => got.code
+        true => remember(words, got)
+    }
+}
+
+fn perform(data: &var [u8], table: &var [modules.File], words: &var [u64], bytes: &var [u8]) -> i64 {
+    let entry = List.filled(limit, blank)
+    switch entry.len() == limit {
+        false => 8
+        true => {
+            let code = loaded(data, table, words, &var entry[0..limit])
+            switch code == 0 {
+                false => code
+                true => ship(data, &table[0..words[2].as<usize>()], words, bytes)
+            }
+        }
+    }
+}
+
+fn rows(raw: &[usize]) -> List<modules.File> {
+    raw.map((word) {
+        word
+        modules.File { path: 0, start: 0, source: 0, end: 0 }
+    })
+}
+
+fn drive(entry: &[u8], dest: &[u8]) -> i64 {
+    let data = List.filled(storage, blank)
+    let raw = List.filled(ceiling, 0)
+    let table = rows(&raw[0..raw.len()])
+    let words = List.filled(terms, zero)
+    let bytes = List.filled(extent, blank)
+    switch data.len() == storage && raw.len() == ceiling && table.len() == ceiling && words.len() == terms && bytes.len() == extent {
+        false => 8
+        true => {
+            copyinto(entry, &var data[room..data.len()])
+            copyinto(dest, &var data[room + limit..data.len()])
+            words[0] = entry.len().as<u64>()
+            words[1] = dest.len().as<u64>()
+            perform(
+                &var data[0..storage],
+                &var table[0..ceiling],
+                &var words[0..terms],
+                &var bytes[0..extent],
+            )
+        }
+    }
+}
+
+fn invoke(token: &var [u8], entry: &var [u8], output: &var [u8]) -> i64 {
+    let parsed = parse(token, entry, output)
+    let choice = finish(parsed, entry, output)
+    switch choice.code == 0 {
+        false => choice.code
+        true => drive(&entry[0..choice.entry], &output[0..choice.output])
+    }
+}
+
+fn launch() -> i64 {
+    let token = List.filled(limit, blank)
+    let entry = List.filled(limit, blank)
+    let dest = List.filled(limit, blank)
+    switch token.len() == limit && entry.len() == limit && dest.len() == limit {
+        false => 8
+        true => switch host.count() < 2 || !fits(1, &var token[0..limit], "build") {
+            true => 2
+            false => invoke(&var token[0..limit], &var entry[0..limit], &var dest[0..limit])
+        }
+    }
+}
+
+pub fn main() -> i64 {
+    launch()
+}

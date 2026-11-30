@@ -111,7 +111,7 @@ fn literal(mem: &var [u64], bits: u64, kind: usize) -> usize {
 }
 
 fn numeric(kind: usize) -> bool {
-    kind == 2 || kind == 3 || kind == 6 || kind == 7 || kind == 9
+    kind == 2 || kind == 3 || kind == 6 || kind == 7 || kind == 9 || kind == 11
 }
 
 fn sense(data: &[u8], mem: &var [u64]) -> usize {
@@ -251,6 +251,26 @@ fn zeroes(data: &[u8], mem: &var [u64]) -> usize {
     8
 }
 
+fn bytefill(mem: &var [u64]) -> usize {
+    frame.emit(&var mem[0..mem.len()], ir.opfill, 1)
+    4
+}
+
+fn wordfill(mem: &var [u64], init: usize) -> usize {
+    frame.emit(&var mem[0..mem.len()], ir.opfill, 8)
+    switch init == 7 {
+        true => 8
+        false => 10
+    }
+}
+
+fn stock(mem: &var [u64], init: usize) -> usize {
+    switch init == 2 {
+        true => bytefill(&var mem[0..mem.len()])
+        false => wordfill(&var mem[0..mem.len()], init)
+    }
+}
+
 fn listcall(data: &[u8], mem: &var [u64]) -> usize {
     frame.need(data, &var mem[0..mem.len()], ".")
     frame.need(data, &var mem[0..mem.len()], "filled")
@@ -261,13 +281,7 @@ fn listcall(data: &[u8], mem: &var [u64]) -> usize {
     frame.need(data, &var mem[0..mem.len()], ")")
     switch frame.compatible(count, 3) && frame.width(&var mem[0..mem.len()], count) == 1 &&
         numeric(init) && frame.width(&var mem[0..mem.len()], init) == 1 {
-        true => {
-            frame.emit(&var mem[0..mem.len()], ir.opfill, 8)
-            switch init == 7 {
-                true => 8
-                false => 10
-            }
-        }
+        true => stock(&var mem[0..mem.len()], init)
         false => frame.fail(&var mem[0..mem.len()])
     }
 }
@@ -755,13 +769,40 @@ fn call(data: &[u8], mem: &var [u64], item: usize) -> usize {
     }
 }
 
-fn freeing(mem: &var [u64], item: usize) -> usize {
-    switch frame.valueof(&var mem[0..mem.len()], item) == 1 {
+fn demand(mem: &var [u64], item: usize) -> usize {
+    let offset: usize = 0
+    loop {
+        const member = frame.member(&var mem[0..mem.len()], item, offset)
+        switch member == 0 || !frame.good(&var mem[0..mem.len()]) {
+            true => break offset
+            false => {
+                let kind = frame.typeof(&var mem[0..mem.len()], member)
+                offset += frame.width(&var mem[0..mem.len()], kind)
+            }
+        }
+    }
+}
+
+fn admit(mem: &var [u64], item: usize, symbol: usize) -> usize {
+    let words = demand(&var mem[0..mem.len()], item)
+    let kind = frame.typeof(&var mem[0..mem.len()], item)
+    switch symbol <= 8 && words == ir.hostarity(symbol.as<u64>()) && kind == 11 {
+        true => {
+            frame.emit(&var mem[0..mem.len()], ir.ophost, symbol.as<u64>())
+            11
+        }
+        false => frame.fail(&var mem[0..mem.len()])
+    }
+}
+
+fn hosting(mem: &var [u64], item: usize) -> usize {
+    let symbol = frame.valueof(&var mem[0..mem.len()], item)
+    switch symbol == 0 {
         true => {
             frame.emit(&var mem[0..mem.len()], ir.opfree, 0)
             0
         }
-        false => frame.fail(&var mem[0..mem.len()])
+        false => admit(&var mem[0..mem.len()], item, symbol)
     }
 }
 
@@ -775,7 +816,7 @@ fn direct(mem: &var [u64], item: usize) -> usize {
 
 fn invoke(mem: &var [u64], item: usize) -> usize {
     switch frame.cell(&var mem[0..mem.len()], item) == 9 {
-        true => freeing(mem, item)
+        true => hosting(&var mem[0..mem.len()], item)
         false => direct(mem, item)
     }
 }
@@ -950,6 +991,16 @@ fn branch(data: &[u8], mem: &var [u64], left: usize, op: Operator) -> usize {
     }
 }
 
+fn relate(mem: &var [u64], left: usize, right: usize, op: Operator) -> usize {
+    switch op.rank == 4 && (left == 11 || right == 11) {
+        true => ordered(&var mem[0..mem.len()], op.code)
+        false => {
+            frame.emit(&var mem[0..mem.len()], op.code, 0)
+            1
+        }
+    }
+}
+
 fn combine(data: &[u8], mem: &var [u64], left: usize, op: Operator) -> usize {
     const right = binary(data, mem, op.rank + 1)
     let leftw = frame.width(&var mem[0..mem.len()], left)
@@ -960,10 +1011,7 @@ fn combine(data: &[u8], mem: &var [u64], left: usize, op: Operator) -> usize {
         false => frame.fail(&var mem[0..mem.len()])
         true => switch op.rank >= 5 {
             true => arithmetic(mem, left, right, op.code)
-            false => {
-                frame.emit(&var mem[0..mem.len()], op.code, 0)
-                1
-            }
+            false => relate(&var mem[0..mem.len()], left, right, op)
         }
     }
 }
@@ -993,21 +1041,78 @@ pub fn value(data: &[u8], mem: &var [u64]) -> usize {
     binary(data, mem, 1)
 }
 
+fn minus(data: &[u8], mem: &var [u64]) -> usize {
+    let kind = atom(data, mem)
+    switch numeric(kind) && frame.width(&var mem[0..mem.len()], kind) == 1 {
+        false => frame.fail(&var mem[0..mem.len()])
+        true => {
+            let level = frame.scope(&var mem[0..mem.len()])
+            let slot = frame.local(&var mem[0..mem.len()], 0, 3)
+            frame.store(&var mem[0..mem.len()], slot, 3)
+            frame.emit(&var mem[0..mem.len()], ir.oplit, 0)
+            frame.load(&var mem[0..mem.len()], slot, 3)
+            frame.emit(&var mem[0..mem.len()], ir.opsub, 0)
+            frame.restore(&var mem[0..mem.len()], level)
+            11
+        }
+    }
+}
+
+fn park(mem: &var [u64]) -> usize {
+    let slot = frame.local(&var mem[0..mem.len()], 0, 3)
+    frame.store(&var mem[0..mem.len()], slot, 3)
+    slot
+}
+
+fn sign(mem: &var [u64], slot: usize) {
+    frame.load(&var mem[0..mem.len()], slot, 3)
+    frame.emit(&var mem[0..mem.len()], ir.oplit, 63)
+    frame.emit(&var mem[0..mem.len()], ir.opshr, 0)
+}
+
+fn ordered(mem: &var [u64], op: u64) -> usize {
+    let level = frame.scope(&var mem[0..mem.len()])
+    let right = park(&var mem[0..mem.len()])
+    let left = park(&var mem[0..mem.len()])
+    sign(&var mem[0..mem.len()], left)
+    sign(&var mem[0..mem.len()], right)
+    frame.emit(&var mem[0..mem.len()], ir.opeq, 0)
+    frame.load(&var mem[0..mem.len()], left, 3)
+    frame.load(&var mem[0..mem.len()], right, 3)
+    frame.emit(&var mem[0..mem.len()], op, 0)
+    switch op == ir.oplt || op == ir.ople {
+        true => { sign(&var mem[0..mem.len()], left) }
+        false => { sign(&var mem[0..mem.len()], right) }
+    }
+    frame.emit(&var mem[0..mem.len()], ir.opsel, 0)
+    frame.restore(&var mem[0..mem.len()], level)
+    1
+}
+
+fn invert(data: &[u8], mem: &var [u64]) -> usize {
+    switch atom(data, mem) == 1 {
+        true => {
+            frame.emit(&var mem[0..mem.len()], ir.opnot, 0)
+            1
+        }
+        false => frame.fail(&var mem[0..mem.len()])
+    }
+}
+
+fn prefix(data: &[u8], mem: &var [u64]) -> usize {
+    let kind = switch frame.take(data, &var mem[0..mem.len()], "&") {
+        true => borrowed(data, mem)
+        false => operand(data, mem)
+    }
+    postfix(data, mem, kind)
+}
+
 pub fn atom(data: &[u8], mem: &var [u64]) -> usize {
     switch frame.take(data, &var mem[0..mem.len()], "!") {
-        true => switch atom(data, mem) == 1 {
-            true => {
-                frame.emit(&var mem[0..mem.len()], ir.opnot, 0)
-                1
-            }
-            false => frame.fail(&var mem[0..mem.len()])
-        }
-        false => {
-            let kind = switch frame.take(data, &var mem[0..mem.len()], "&") {
-                true => borrowed(data, mem)
-                false => operand(data, mem)
-            }
-            postfix(data, mem, kind)
+        true => invert(data, mem)
+        false => switch frame.take(data, &var mem[0..mem.len()], "-") {
+            true => minus(data, mem)
+            false => prefix(data, mem)
         }
     }
 }
@@ -1070,7 +1175,10 @@ fn method(data: &[u8], mem: &var [u64], kind: usize) -> usize {
         }
         false => switch frame.take(data, &var mem[0..mem.len()], "into") || frame.take(data, &var mem[0..mem.len()], "as") {
             true => cast(data, mem, kind)
-            false => project(data, mem, kind)
+            false => switch frame.take(data, &var mem[0..mem.len()], "map") {
+                true => mapping(data, mem, kind)
+                false => project(data, mem, kind)
+            }
         }
     }
 }
@@ -1179,7 +1287,7 @@ fn plusat(data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
 
 fn access(data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
     switch frame.take(data, &var mem[0..mem.len()], "=") {
-        true => inscribe(data, mem, slot, kind)
+        true => deposit(data, mem, slot, kind)
         false => switch frame.take(data, &var mem[0..mem.len()], "+=") {
             true => plusat(data, mem, slot, kind)
             false => fetch(mem, slot, kind)
@@ -1262,13 +1370,330 @@ fn inscribe(data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
     0
 }
 
+fn itemof(mem: &var [u64], kind: usize) -> usize {
+    let out: usize = 0
+    switch kind == 4 {
+        true => { out = 2 }
+        false => {}
+    }
+    switch out == 0 && kind == 8 {
+        true => { out = 7 }
+        false => {}
+    }
+    switch out == 0 && kind == 10 {
+        true => { out = 3 }
+        false => {}
+    }
+    switch out == 0 && recordslice(&var mem[0..mem.len()], kind) {
+        true => { out = frame.valueof(&var mem[0..mem.len()], kind - 32) + 32 }
+        false => {}
+    }
+    out
+}
+
+fn listof(mem: &var [u64], kind: usize) -> usize {
+    let out: usize = 0
+    switch kind == 2 {
+        true => { out = 4 }
+        false => {}
+    }
+    switch out == 0 && kind == 7 {
+        true => { out = 8 }
+        false => {}
+    }
+    switch out == 0 && kind == 3 {
+        true => { out = 10 }
+        false => {}
+    }
+    switch out == 0 && structure(&var mem[0..mem.len()], kind) {
+        true => { out = frame.series(&var mem[0..mem.len()], kind) }
+        false => {}
+    }
+    out
+}
+
+fn sameish(mem: &var [u64], left: usize, right: usize) -> bool {
+    let leftw = frame.width(&var mem[0..mem.len()], left)
+    let rightw = frame.width(&var mem[0..mem.len()], right)
+    left == right || (frame.compatible(left, right) && leftw == 1 && rightw == 1)
+}
+
+fn grain(elem: usize) -> u64 {
+    switch elem == 2 {
+        true => 1
+        false => 8
+    }
+}
+
+fn shed(mem: &var [u64], kind: usize) {
+    let count = frame.width(&var mem[0..mem.len()], kind)
+    let index: usize = 0
+    loop switch index < count {
+        false => break
+        true => {
+            frame.emit(&var mem[0..mem.len()], ir.opdrop, 0)
+            index += 1
+        }
+    }
+}
+
+fn advance(data: &[u8], mem: &var [u64], kind: usize, seen: bool) -> usize {
+    switch seen {
+        true => { shed(&var mem[0..mem.len()], kind) }
+        false => {}
+    }
+    value(data, mem)
+}
+
+fn suite(data: &[u8], mem: &var [u64]) -> usize {
+    frame.need(data, &var mem[0..mem.len()], "{")
+    let level = frame.scope(&var mem[0..mem.len()])
+    let kind: usize = 0
+    let seen = false
+    loop switch !frame.at(data, &var mem[0..mem.len()], "}") && frame.good(&var mem[0..mem.len()]) {
+        false => break
+        true => {
+            kind = advance(data, mem, kind, seen)
+            seen = true
+        }
+    }
+    frame.need(data, &var mem[0..mem.len()], "}")
+    frame.restore(&var mem[0..mem.len()], level)
+    switch seen && frame.good(&var mem[0..mem.len()]) {
+        true => kind
+        false => frame.fail(&var mem[0..mem.len()])
+    }
+}
+
+struct Place {
+    base: usize
+    index: usize
+}
+
+Place : Copy {}
+
+fn bury(mem: &var [u64], place: Place, saved: usize, elem: usize) -> usize {
+    let slot = place.base
+    let held = place.index
+    let words = frame.width(&var mem[0..mem.len()], elem)
+    frame.load(&var mem[0..mem.len()], slot, 3)
+    frame.load(&var mem[0..mem.len()], slot + 1, 3)
+    frame.load(&var mem[0..mem.len()], held, 3)
+    let offset: usize = 0
+    loop switch offset < words && frame.good(&var mem[0..mem.len()]) {
+        false => break
+        true => {
+            frame.load(&var mem[0..mem.len()], saved + offset, 3)
+            offset += 1
+        }
+    }
+    frame.emit(&var mem[0..mem.len()], ir.oprow, words.as<u64>())
+    0
+}
+
+fn engrave(data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    let held = frame.local(&var mem[0..mem.len()], 0, 3)
+    frame.store(&var mem[0..mem.len()], held, 3)
+    let elem = itemof(&var mem[0..mem.len()], kind)
+    let got = value(data, mem)
+    let fit = sameish(&var mem[0..mem.len()], elem, got)
+    switch fit && elem != 0 {
+        true => {
+            let saved = frame.local(&var mem[0..mem.len()], 0, elem)
+            frame.store(&var mem[0..mem.len()], saved, elem)
+            bury(&var mem[0..mem.len()], Place { base: slot, index: held }, saved, elem)
+        }
+        false => {
+            shed(&var mem[0..mem.len()], got)
+            frame.fail(&var mem[0..mem.len()])
+        }
+    }
+}
+
+fn deposit(data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    switch recordslice(&var mem[0..mem.len()], kind) {
+        true => engrave(data, mem, slot, kind)
+        false => inscribe(data, mem, slot, kind)
+    }
+}
+
+fn single(mem: &var [u64], kind: usize) -> bool {
+    let row = recordslice(&var mem[0..mem.len()], kind)
+    let elem = itemof(&var mem[0..mem.len()], kind)
+    let words = frame.width(&var mem[0..mem.len()], elem)
+    row && words == 1
+}
+
+fn region(mem: &var [u64], spec: Borrow, high: usize) {
+    let elem = itemof(&var mem[0..mem.len()], spec.kind)
+    let words = frame.width(&var mem[0..mem.len()], elem)
+    frame.load(&var mem[0..mem.len()], spec.base, 3)
+    frame.load(&var mem[0..mem.len()], spec.base + 1, 3)
+    frame.load(&var mem[0..mem.len()], spec.low, 3)
+    frame.load(&var mem[0..mem.len()], high, 3)
+    frame.emit(&var mem[0..mem.len()], ir.opspan, words.as<u64>())
+}
+
+fn narrow(mem: &var [u64], spec: Borrow, high: usize) {
+    switch recordslice(&var mem[0..mem.len()], spec.kind) {
+        true => { region(&var mem[0..mem.len()], spec, high) }
+        false => { bounds(&var mem[0..mem.len()], spec.base, spec.low, high) }
+    }
+}
+
+fn bring(mem: &var [u64], src: usize, idx: usize, elem: usize) {
+    frame.load(&var mem[0..mem.len()], src, 3)
+    frame.load(&var mem[0..mem.len()], src + 1, 3)
+    frame.load(&var mem[0..mem.len()], idx, 3)
+    switch structure(&var mem[0..mem.len()], elem) {
+        true => {
+            let wide = frame.width(&var mem[0..mem.len()], elem)
+            frame.emit(&var mem[0..mem.len()], ir.oprecord, wide.as<u64>())
+        }
+        false => { frame.emit(&var mem[0..mem.len()], ir.opread, grain(elem)) }
+    }
+}
+
+fn sink(mem: &var [u64], dest: usize, idx: usize, elem: usize) {
+    let saved = frame.local(&var mem[0..mem.len()], 0, elem)
+    frame.store(&var mem[0..mem.len()], saved, elem)
+    switch structure(&var mem[0..mem.len()], elem) {
+        true => { bury(&var mem[0..mem.len()], Place { base: dest, index: idx }, saved, elem) }
+        false => {
+            frame.load(&var mem[0..mem.len()], dest, 3)
+            frame.load(&var mem[0..mem.len()], dest + 1, 3)
+            frame.load(&var mem[0..mem.len()], idx, 3)
+            frame.load(&var mem[0..mem.len()], saved, 3)
+            frame.emit(&var mem[0..mem.len()], ir.opwrite, grain(elem))
+        }
+    }
+}
+
+fn bytebuf(mem: &var [u64], slot: usize) {
+    frame.emit(&var mem[0..mem.len()], ir.oplit, 0)
+    frame.emit(&var mem[0..mem.len()], ir.opfill, 1)
+    frame.store(&var mem[0..mem.len()], slot, 4)
+}
+
+fn wordbuf(mem: &var [u64], src: usize, packed: usize, listkind: usize) {
+    let slot = packed & 65535
+    let words = packed >> 16
+    switch words <= 1 {
+        true => {
+            frame.emit(&var mem[0..mem.len()], ir.oplit, 0)
+            frame.emit(&var mem[0..mem.len()], ir.opfill, 8)
+            frame.store(&var mem[0..mem.len()], slot, listkind)
+        }
+        false => {
+            frame.emit(&var mem[0..mem.len()], ir.oplit, words.as<u64>())
+            frame.emit(&var mem[0..mem.len()], ir.opmul, 0)
+            frame.emit(&var mem[0..mem.len()], ir.oplit, 0)
+            frame.emit(&var mem[0..mem.len()], ir.opfill, 8)
+            frame.emit(&var mem[0..mem.len()], ir.opdrop, 0)
+            frame.load(&var mem[0..mem.len()], src + 1, 3)
+            frame.store(&var mem[0..mem.len()], slot, listkind)
+        }
+    }
+}
+
+fn reserve(mem: &var [u64], src: usize, listkind: usize, words: usize) -> usize {
+    let slot = frame.local(&var mem[0..mem.len()], 0, listkind)
+    frame.load(&var mem[0..mem.len()], src + 1, 3)
+    switch listkind == 4 {
+        true => { bytebuf(&var mem[0..mem.len()], slot) }
+        false => { wordbuf(&var mem[0..mem.len()], src, slot | (words << 16), listkind) }
+    }
+    slot
+}
+
+fn laymap(data: &[u8], mem: &var [u64], packed: usize, list: usize) -> usize {
+    let src = packed & 65535
+    let param = packed >> 16
+    let srckind = frame.bound(&var mem[0..mem.len()], src)
+    let elem = itemof(&var mem[0..mem.len()], srckind)
+    let out = itemof(&var mem[0..mem.len()], list)
+    let words = frame.width(&var mem[0..mem.len()], out)
+    let idx = frame.local(&var mem[0..mem.len()], 0, 3)
+    frame.emit(&var mem[0..mem.len()], ir.oplit, 0)
+    frame.store(&var mem[0..mem.len()], idx, 3)
+    let dest = reserve(&var mem[0..mem.len()], src, list, words)
+    let head = frame.here(&var mem[0..mem.len()])
+    frame.load(&var mem[0..mem.len()], idx, 3)
+    frame.load(&var mem[0..mem.len()], src + 1, 3)
+    frame.emit(&var mem[0..mem.len()], ir.opge, 0)
+    let leave = frame.emit(&var mem[0..mem.len()], ir.opjnz, 0)
+    bring(&var mem[0..mem.len()], src, idx, elem)
+    frame.store(&var mem[0..mem.len()], param, elem)
+    let got = suite(data, mem)
+    let fit = sameish(&var mem[0..mem.len()], got, out)
+    switch fit {
+        true => { sink(&var mem[0..mem.len()], dest, idx, out) }
+        false => {
+            shed(&var mem[0..mem.len()], got)
+            frame.fail(&var mem[0..mem.len()])
+        }
+    }
+    frame.load(&var mem[0..mem.len()], idx, 3)
+    frame.emit(&var mem[0..mem.len()], ir.oplit, 1)
+    frame.emit(&var mem[0..mem.len()], ir.opadd, 0)
+    frame.store(&var mem[0..mem.len()], idx, 3)
+    frame.emit(&var mem[0..mem.len()], ir.opjmp, head.as<u64>())
+    let landat = frame.here(&var mem[0..mem.len()])
+    frame.patch(&var mem[0..mem.len()], leave, landat)
+    frame.load(&var mem[0..mem.len()], dest, list)
+    list
+}
+
+fn emitmap(data: &[u8], mem: &var [u64], packed: usize) -> usize {
+    let start = frame.pos(&var mem[0..mem.len()])
+    let site = frame.here(&var mem[0..mem.len()])
+    let depth = frame.scope(&var mem[0..mem.len()])
+    let top = frame.cell(&var mem[0..mem.len()], frame.slots)
+    let probed = suite(data, mem)
+    let list = listof(&var mem[0..mem.len()], probed)
+    frame.set(&var mem[0..mem.len()], frame.used, site)
+    frame.set(&var mem[0..mem.len()], frame.names, depth)
+    frame.set(&var mem[0..mem.len()], frame.slots, top)
+    frame.seek(&var mem[0..mem.len()], start)
+    switch list == 0 || !frame.good(&var mem[0..mem.len()]) {
+        true => frame.fail(&var mem[0..mem.len()])
+        false => laymap(data, mem, packed, list)
+    }
+}
+
+fn capture(data: &[u8], mem: &var [u64], kind: usize) -> usize {
+    let level = frame.scope(&var mem[0..mem.len()])
+    let src = frame.local(&var mem[0..mem.len()], 0, kind)
+    frame.store(&var mem[0..mem.len()], src, kind)
+    frame.need(data, &var mem[0..mem.len()], "(")
+    frame.need(data, &var mem[0..mem.len()], "(")
+    let token = frame.name(&var mem[0..mem.len()])
+    frame.need(data, &var mem[0..mem.len()], ")")
+    let elem = itemof(&var mem[0..mem.len()], kind)
+    let param = frame.local(&var mem[0..mem.len()], token, elem)
+    let out = emitmap(data, mem, src | (param << 16))
+    frame.need(data, &var mem[0..mem.len()], ")")
+    frame.restore(&var mem[0..mem.len()], level)
+    out
+}
+
+fn mapping(data: &[u8], mem: &var [u64], kind: usize) -> usize {
+    switch rows(&var mem[0..mem.len()], kind) {
+        true => capture(data, mem, kind)
+        false => {
+            shed(&var mem[0..mem.len()], kind)
+            frame.fail(&var mem[0..mem.len()])
+        }
+    }
+}
+
 fn spanned(data: &[u8], mem: &var [u64], spec: Borrow) -> usize {
     const high = frame.local(&var mem[0..mem.len()], 0, 3)
     bound(data, mem, high)
     frame.need(data, &var mem[0..mem.len()], "]")
-    switch spec.kind == 8 || spec.kind == 10 {
+    switch spec.kind == 8 || spec.kind == 10 || single(&var mem[0..mem.len()], spec.kind) {
         true => { wide(mem, spec.base, spec.low, high) }
-        false => { bounds(mem, spec.base, spec.low, high) }
+        false => { narrow(&var mem[0..mem.len()], spec, high) }
     }
     spec.kind
 }
@@ -1312,7 +1737,7 @@ fn residing(mem: &var [u64], slot: usize, kind: usize) -> usize {
 }
 
 fn sliceat(data: &[u8], mem: &var [u64], base: usize, kind: usize) -> usize {
-    switch kind == 4 || kind == 8 || kind == 10 {
+    switch kind == 4 || kind == 8 || kind == 10 || recordslice(&var mem[0..mem.len()], kind) {
         true => orient(data, mem, base, kind)
         false => frame.fail(&var mem[0..mem.len()])
     }

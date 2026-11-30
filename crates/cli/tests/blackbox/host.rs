@@ -91,7 +91,7 @@ fn status(binary: &Path, dir: &Path, args: &[&str]) -> i32 {
     launch(binary, dir, args).status.code().expect("exit code")
 }
 
-fn interpreter(bytes: &[u8]) -> bool {
+pub(super) fn interpreter(bytes: &[u8]) -> bool {
     let table = u64::from_le_bytes(bytes[32..40].try_into().expect("table")) as usize;
     let stride = u16::from_le_bytes([bytes[54], bytes[55]]) as usize;
     let count = u16::from_le_bytes([bytes[56], bytes[57]]) as usize;
