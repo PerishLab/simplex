@@ -2,6 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod layout;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod writer;
+
 struct Entry {
     kind: u32,
     offset: usize,
