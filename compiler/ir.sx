@@ -37,9 +37,17 @@ pub const optext: u64 = comptime { 37 }
 pub const oppool: u64 = comptime { 40 }
 pub const oprets: u64 = comptime { 44 }
 pub const oplocals: u64 = comptime { 45 }
+pub const opmany: u64 = comptime { 46 }
+pub const opcalln: u64 = comptime { 47 }
+pub const opmul: u64 = comptime { 48 }
+pub const opmask: u64 = comptime { 49 }
+pub const opread: u64 = comptime { 50 }
+pub const opwrite: u64 = comptime { 51 }
+pub const opslice: u64 = comptime { 52 }
+pub const opalloc: u64 = comptime { 53 }
 pub const limitwords: usize = comptime { 65536 }
-pub const limitparams: u64 = comptime { 6 }
-pub const limitslots: u64 = comptime { 16 }
+pub const limitparams: u64 = comptime { 128 }
+pub const limitslots: u64 = comptime { 512 }
 pub const limitpool: u64 = comptime { 4096 }
 
 pub struct Site {
@@ -267,6 +275,7 @@ struct Block {
     begin: usize
     end: usize
     arity: u64
+    base: u64
     slots: u64
     rets: u64
     shaped: bool
@@ -350,7 +359,7 @@ inline action(op: u64, arg: u64, level: usize, arity: u64) bucket {
 fn scalar(words: &[u64], index: usize, arity: u64, level: usize) -> usize {
     let depth = level % bound
     let value = height(words, index, arity, depth - 1)
-    switch value == 0 {
+    switch value == 0 || value + 1 >= bound {
         true => 0
         false => level - depth + value + 1
     }
@@ -394,32 +403,43 @@ fn legacy(words: &[u64], index: usize, block: Block, levels: &var [usize]) -> Ou
         Action.add => land(levels, index, level - 1)
         Action.index => land(levels, index, level)
         Action.jump => jump(words, index, block, levels)
-        Action.scalar => land(levels, index, scalar(words, index, block.arity, level))
+        Action.scalar => switch op == opcall {
+            true => invoke(words, block, index, levels)
+            false => land(levels, index, scalar(words, index, block.arity, level))
+        }
     }
 }
 
-fn kept(mask: usize, slot: u64) -> bool { (mask & (1 << slot.as<usize>())) != 0 }
-
-fn store(level: usize, arg: u64, slots: u64) -> usize {
-    let depth = level % bound
-    switch arg < slots && depth >= 2 {
-        true => (((level / bound) | (1 << arg.as<usize>())) * bound + depth) - 1
+fn bit(slot: u64, base: u64) -> usize {
+    switch slot >= base && slot < base + 48 {
+        true => 1 << (slot - base).as<usize>()
         false => 0
     }
 }
 
-fn load(level: usize, arg: u64, slots: u64) -> usize {
+fn kept(level: usize, slot: u64, base: u64) -> bool {
+    let flag = bit(slot, base)
+    flag == 0 || ((level / bound) & flag) != 0
+}
+
+fn store(level: usize, arg: u64, block: Block) -> usize {
     let depth = level % bound
-    switch arg < slots && kept(level / bound, arg) && depth + 1 < bound {
-        true => (level / bound) * bound + depth + 1
+    switch arg < block.slots && depth >= 2 {
+        true => (((level / bound) | bit(arg, block.base)) * bound + depth) - 1
         false => 0
     }
 }
 
-fn iadd(level: usize, arg: u64, slots: u64) -> usize {
-    let depth = level % bound
-    switch arg < slots && kept(level / bound, arg) && depth >= 2 {
-        true => (level / bound) * bound + depth - 1
+fn load(level: usize, arg: u64, block: Block) -> usize {
+    switch arg < block.slots && kept(level, arg, block.base) && level % bound + 1 < bound {
+        true => level + 1
+        false => 0
+    }
+}
+
+fn iadd(level: usize, arg: u64, block: Block) -> usize {
+    switch arg < block.slots && kept(level, arg, block.base) && level % bound >= 2 {
+        true => level - 1
         false => 0
     }
 }
@@ -507,21 +527,52 @@ fn retwidth(words: &[u64], index: usize, end: usize) -> u64 {
     }
 }
 
-struct Query {
-    ordinal: u64
-    level: usize
-    expect: u64
+fn returns(op: u64, count: u64) -> bool {
+    switch op == opcall {
+        true => count == 1
+        false => switch op == opcall2 {
+            true => count == 2
+            false => count == 0 || count > 2
+        }
+    }
 }
 
-Query : Copy {}
+fn invoke(words: &[u64], block: Block, index: usize, levels: &var [usize]) -> Outcome {
+    let ordinal = words[index + 1]
+    let base = block.limit / 2
+    switch ordinal < base.into<u64>() && levels[base + ordinal.as<usize>()] != 0 {
+        false => Outcome { live: false, shrunk: false }
+        true => {
+            let start = levels[base + ordinal.as<usize>()] - 1
+            let count = retwidth(words, start, block.limit)
+            let level = levels[index / 2]
+            let next: usize = switch count <= limitparams && returns(words[index], count) {
+                true => stack(level, words[start + 1].as<usize>(), count.as<usize>())
+                false => 0
+            }
+            land(levels, index, next)
+        }
+    }
+}
 
-fn invoke(words: &[u64], block: Block, query: Query) -> usize {
-    let place = site(words, query.ordinal)
-    let depth = query.level % bound
-    let need = place.arity.as<usize>()
-    switch place.live && depth > need && retwidth(words, place.index, block.limit) == query.expect {
-        true => (query.level / bound) * bound + depth - need + query.expect.as<usize>()
+fn stack(level: usize, take: usize, give: usize) -> usize {
+    let depth = level % bound
+    switch depth > take && depth - take + give < bound {
+        true => level - take + give
         false => 0
+    }
+}
+
+fn memory(op: u64, arg: u64, level: usize) -> usize {
+    switch arg == 1 || arg == 8 {
+        false => 0
+        true => switch op == opread {
+            true => stack(level, 3, 1)
+            false => switch op == opwrite {
+                true => stack(level, 4, 0)
+                false => stack(level, 4, 2)
+            }
+        }
     }
 }
 
@@ -546,7 +597,10 @@ enum Kind {
     text
     at
     call
-    call2
+    memory
+    alloc
+    mask
+    product
     other
 }
 
@@ -563,9 +617,16 @@ inline kind(op: u64) bucket op {
     31 => Kind.binary
     32 => Kind.unary
     33 => Kind.at
-    35 => Kind.call2
+    35 => Kind.call
     36 => Kind.drop
     37 => Kind.text
+    47 => Kind.call
+    48 => Kind.product
+    49 => Kind.mask
+    50 => Kind.memory
+    51 => Kind.memory
+    52 => Kind.memory
+    53 => Kind.alloc
     12 => Kind.call
     _ => Kind.other
 }
@@ -575,9 +636,9 @@ fn shaped(words: &[u64], index: usize, block: Block, levels: &var [usize]) -> Ou
     let arg = words[index + 1]
     let level = levels[index / 2]
     switch kind(op) {
-        Kind.store => land(levels, index, store(level, arg, block.slots))
-        Kind.load => land(levels, index, load(level, arg, block.slots))
-        Kind.iadd => land(levels, index, iadd(level, arg, block.slots))
+        Kind.store => land(levels, index, store(level, arg, block))
+        Kind.load => land(levels, index, load(level, arg, block))
+        Kind.iadd => land(levels, index, iadd(level, arg, block))
         Kind.index => land(levels, index, indexof(level, arg, block.arity))
         Kind.jump => jump(words, index, block, levels)
         Kind.pick => land(levels, index, picked(level, arg))
@@ -586,9 +647,26 @@ fn shaped(words: &[u64], index: usize, block: Block, levels: &var [usize]) -> Ou
         Kind.unary => land(levels, index, unary(level))
         Kind.text => land(levels, index, literal(words, arg, level, block.limit))
         Kind.at => land(levels, index, at(level, arg, block.arity))
-        Kind.call => land(levels, index, invoke(words, block, Query { ordinal: arg, level: level, expect: 1 }))
-        Kind.call2 => land(levels, index, invoke(words, block, Query { ordinal: arg, level: level, expect: 2 }))
+        Kind.call => invoke(words, block, index, levels)
+        Kind.memory => land(levels, index, memory(op, arg, level))
+        Kind.alloc => land(levels, index, allocate(level, arg))
+        Kind.mask => land(levels, index, unary(level))
+        Kind.product => land(levels, index, product(level, arg))
         Kind.other => land(levels, index, other(words, index, block, level))
+    }
+}
+
+fn allocate(level: usize, count: u64) -> usize {
+    switch count <= limitwords.into<u64>() {
+        true => stack(level, 0, 2)
+        false => 0
+    }
+}
+
+fn product(level: usize, arg: u64) -> usize {
+    switch arg == 0 {
+        true => binary(level)
+        false => 0
     }
 }
 
@@ -684,23 +762,30 @@ fn opening(words: &[u64], index: usize, end: usize) -> bool {
     }
 }
 
+fn terminal(rets: u64) -> u64 {
+    switch rets == 1 {
+        true => opret
+        false => switch rets == 2 {
+            true => oppair
+            false => opmany
+        }
+    }
+}
+
 fn header(words: &[u64], index: usize, end: usize) -> Head {
     let arity = words[index + 1]
     switch opening(words, index, end) {
         true => {
             let rets = words[index + 3]
             let slots = words[index + 5]
-            let term = switch rets == 2 {
-                true => oppair
-                false => opret
-            }
+            let term = terminal(rets)
             Head {
                 begin: index + 6,
                 rets: rets,
                 slots: slots,
                 term: term,
                 shaped: true,
-                live: (rets == 1 || rets == 2) && slots <= limitslots,
+                live: rets <= limitparams && slots <= limitslots,
                 limit: end,
             }
         }
@@ -721,6 +806,7 @@ fn block(words: &[u64], index: usize, head: Head, stop: usize) -> Block {
         begin: head.begin,
         end: stop,
         arity: words[index + 1],
+        base: 0,
         slots: head.slots,
         rets: head.rets,
         shaped: head.shaped,
@@ -735,13 +821,26 @@ struct Take {
 
 Take : Copy {}
 
+fn windows(words: &[u64], block: Block, levels: &var [usize]) -> bool {
+    let part = block
+    let live = function(words, part, levels)
+    loop switch live && part.base + 48 < part.slots {
+        false => break live
+        true => {
+            for index in part.begin / 2..(part.end / 2 + 1) { levels[index] = 0 }
+            part.base += 48
+            live = function(words, part, levels)
+        }
+    }
+}
+
 fn accept(words: &[u64], index: usize, head: Head, levels: &var [usize]) -> Take {
     let stop = finish(words, head.begin, head.limit, head.term)
     switch stop < head.limit && words[stop] == head.term {
         false => Take { index: index, valid: false }
         true => Take {
             index: stop + 2,
-            valid: function(words, block(words, index, head, stop), levels),
+            valid: windows(words, block(words, index, head, stop), levels),
         }
     }
 }
@@ -774,12 +873,28 @@ fn dispose(levels: List<usize>) {
     }
 }
 
+fn directory(words: &[u64], end: usize, levels: &var [usize]) -> bool {
+    let base = end / 2
+    let ordinal: usize = 0
+    for pair in 0..base {
+        switch words[pair * 2] == opframe {
+            true => {
+                levels[base + ordinal] = pair * 2 + 1
+                ordinal += 1
+            }
+            false => {}
+        }
+    }
+    words[end + 1] < ordinal.into<u64>()
+}
+
 fn extended(words: &[u64]) -> Verdict {
     let end = mark(words)
     let entry = words[end + 1]
     let place = site(words, entry)
     let levels = List.filled(words.len(), 0)
-    let live = levels.len() == words.len() && place.live && place.arity <= limitparams &&
+    let live = levels.len() == words.len() && directory(words, end, &var levels[0..levels.len()]) &&
+        place.live && place.arity <= 6 && retwidth(words, place.index, end) <= 2 &&
         functions(words, end, &var levels[0..levels.len()])
     dispose(levels)
     Verdict { entry: entry, live: live }

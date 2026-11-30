@@ -205,7 +205,7 @@ pub fn variant(data: &[u8], mem: &var [u64], kind: usize, token: usize) -> usize
 pub fn width(mem: &var [u64], kind: usize) -> usize {
     switch kind >= 32 {
         true => valueof(mem, kind - 32)
-        false => switch kind == 4 || kind == 5 {
+        false => switch kind == 4 || kind == 5 || kind == 8 {
             true => 2
             false => switch kind == 0 {
                 true => 0
@@ -216,8 +216,61 @@ pub fn width(mem: &var [u64], kind: usize) -> usize {
 }
 
 pub fn compatible(left: usize, right: usize) -> bool {
-    left == right || (left == 6 && (right == 2 || right == 3)) ||
-        (right == 6 && (left == 2 || left == 3))
+    left == right || (left == 6 && (right == 2 || right == 3 || right == 7 || right == 9)) ||
+        (right == 6 && (left == 2 || left == 3 || left == 7 || left == 9)) ||
+        (left == 9 && (right == 2 || right == 3 || right == 7)) ||
+        (right == 9 && (left == 2 || left == 3 || left == 7))
+}
+
+fn loose(kind: usize) -> bool {
+    kind == 6 || kind == 9
+}
+
+fn broad(left: usize, right: usize) -> usize {
+    switch left == 9 || right == 9 {
+        true => 9
+        false => 6
+    }
+}
+
+fn picked(left: usize, right: usize) -> usize {
+    switch loose(left) {
+        true => right
+        false => left
+    }
+}
+
+fn joined(left: usize, right: usize) -> usize {
+    switch loose(left) && loose(right) {
+        true => broad(left, right)
+        false => picked(left, right)
+    }
+}
+
+pub fn settle(mem: &var [u64], left: usize, right: usize) -> usize {
+    switch compatible(left, right) {
+        false => fail(mem)
+        true => joined(left, right)
+    }
+}
+
+pub fn clip(mem: &var [u64], kind: usize) {
+    switch kind == 2 {
+        true => { emit(mem, ir.opmask, 255) }
+        false => {}
+    }
+}
+
+pub fn follow(mem: &var [u64], item: usize) -> usize {
+    let found = item
+    let guard: usize = 0
+    loop switch guard < 4 && found > 0 && cell(mem, found) == 7 && typeof(mem, found) >= 32 {
+        false => break found
+        true => {
+            found = typeof(mem, found) - 32
+            guard += 1
+        }
+    }
 }
 
 pub fn scope(mem: &var [u64]) -> usize {
@@ -303,12 +356,23 @@ pub fn kind(mem: &var [u64], row: usize) -> usize {
 pub fn annotation(data: &[u8], mem: &var [u64]) -> usize {
     switch take(data, mem, "&") {
         true => {
+            take(data, mem, "var")
             need(data, mem, "[")
-            need(data, mem, "u8")
+            let kind = element(data, mem)
             need(data, mem, "]")
-            4
+            kind
         }
         false => simple(data, mem)
+    }
+}
+
+fn element(data: &[u8], mem: &var [u64]) -> usize {
+    switch take(data, mem, "u8") {
+        true => 4
+        false => switch take(data, mem, "u64") {
+            true => 8
+            false => fail(mem)
+        }
     }
 }
 
@@ -326,6 +390,10 @@ fn simple(data: &[u8], mem: &var [u64]) -> usize {
             true => break 3
             false => {}
         }
+        switch take(data, mem, "u64") {
+            true => break 7
+            false => {}
+        }
         switch take(data, mem, "Text") {
             true => break 5
             false => break named(data, mem)
@@ -333,12 +401,60 @@ fn simple(data: &[u8], mem: &var [u64]) -> usize {
     }
 }
 
+fn reveal(mem: &var [u64], item: usize) -> usize {
+    switch item == 0 {
+        true => fail(mem)
+        false => switch cell(mem, item) == 7 {
+            true => typeof(mem, item)
+            false => switch cell(mem, item) == 3 || cell(mem, item) == 4 {
+                true => item + 32
+                false => fail(mem)
+            }
+        }
+    }
+}
+
+fn foreign(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    let item = lookup(data, mem, token)
+    switch item > 0 && cell(mem, item) == 1 {
+        false => fail(mem)
+        true => {
+            let domain = Domain { module: valueof(mem, item), parent: 0 }
+            let target = name(mem)
+            let symbol = resolve(data, mem, domain, target)
+            reveal(mem, symbol)
+        }
+    }
+}
+
+fn elements(data: &[u8], mem: &var [u64]) -> usize {
+    let kind: usize = 0
+    switch take(data, mem, "u64") {
+        true => { kind = 8 }
+        false => switch take(data, mem, "u8") {
+            true => { kind = 4 }
+            false => { fail(mem) }
+        }
+    }
+    need(data, mem, ">")
+    kind
+}
+
+fn plain(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    switch spells(data, mem, token, "List") && take(data, mem, "<") {
+        true => elements(data, mem)
+        false => {
+            let item = lookup(data, mem, token)
+            reveal(mem, item)
+        }
+    }
+}
+
 fn named(data: &[u8], mem: &var [u64]) -> usize {
     let token = name(mem)
-    const item = lookup(data, mem, token)
-    switch item > 0 && (cell(mem, item) == 3 || cell(mem, item) == 4) {
-        true => item + 32
-        false => fail(mem)
+    switch take(data, mem, ".") {
+        true => foreign(data, mem, token)
+        false => plain(data, mem, token)
     }
 }
 
@@ -386,6 +502,7 @@ pub fn load(mem: &var [u64], base: usize, kind: usize) {
 }
 
 pub fn store(mem: &var [u64], base: usize, kind: usize) {
+    clip(mem, kind)
     const size = width(mem, kind)
     for index in 0..size { emit(mem, ir.opstore, (base + size - index - 1).as<u64>()) }
 }

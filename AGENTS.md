@@ -70,6 +70,12 @@ code to `bytes`. The return value is the image length in bytes, and execution
 starts at byte zero. A rejected input or a short output buffer returns zero
 and preserves both output buffers.
 
+On Linux x86_64, `frontend::parser` builds a callable parser from the repository's
+`parse.sx`, `cursor.sx`, `scan.sx` and `ascii.sx` with this entry point. The
+generated parser accepts source bytes and a writable `u64` slice. It returns the
+number of IR words written, or zero on rejection or short capacity. The blackbox
+test feeds those words to the scalar emitter and executes the resulting ELF.
+
 The seed constructs a contiguous scalar list with `List.filled(count, value)`.
 The count has type `usize`. A zero count, an unrepresentable allocation size,
 or an allocation failure produces an empty list. The image compiler and its

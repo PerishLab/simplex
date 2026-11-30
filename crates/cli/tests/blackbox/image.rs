@@ -3,9 +3,10 @@
 use super::corpus;
 use super::scanner;
 use simplex::tokenize;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 const GENERATE: &str = r#"
 import ctypes as c
@@ -117,7 +118,7 @@ for path in sys.argv[2:]:
     print("done")
 "#;
 
-struct Tool {
+pub(super) struct Tool {
     home: tempfile::TempDir,
 }
 
@@ -127,7 +128,7 @@ struct Shot {
 }
 
 impl Tool {
-    fn open() -> Self {
+    pub(super) fn open() -> Self {
         let home = tempfile::tempdir().unwrap();
         let compiler = home.path().join("compile.so");
         let built = Command::new(env!("CARGO_BIN_EXE_simplex"))
@@ -144,7 +145,7 @@ impl Tool {
         Self { home }
     }
 
-    fn generate(&self, blob: &Path, files: &[&Path]) -> std::process::Output {
+    pub(super) fn generate(&self, blob: &Path, files: &[impl AsRef<OsStr>]) -> Output {
         Command::new("python3")
             .args(["-I", "-c", GENERATE])
             .arg(self.home.path().join("compile.so"))
