@@ -1,0 +1,138 @@
+import ir
+
+enum Operation {
+    frame
+    literal
+    argument
+    compare(u8)
+    logic(u8)
+    call
+    select
+    finish
+    entry
+    invalid
+}
+
+inline decode(opcode: u64) bucket opcode {
+    1 => Operation.frame
+    2 => Operation.literal
+    3 => Operation.argument
+    4 => Operation.compare(0x94)
+    5 => Operation.compare(0x95)
+    6 => Operation.compare(0x92)
+    7 => Operation.compare(0x96)
+    8 => Operation.compare(0x97)
+    9 => Operation.compare(0x93)
+    10 => Operation.logic(0x21)
+    11 => Operation.logic(0x09)
+    12 => Operation.call
+    13 => Operation.select
+    14 => Operation.finish
+    15 => Operation.entry
+    _ => Operation.invalid
+}
+
+pub fn width(opcode: u64) -> usize {
+    switch decode(opcode) {
+        Operation.frame => 4
+        Operation.literal => 11
+        Operation.argument => 3
+        Operation.compare => 12
+        Operation.logic => 6
+        Operation.call => 6
+        Operation.select => 11
+        Operation.finish => 5
+        Operation.entry => 14
+        Operation.invalid => 0
+    }
+}
+
+fn little(bytes: &var [u8], offset: usize, count: usize, value: u64) {
+    let rest: u64 = value
+    for index in 0..count {
+        bytes[offset + index] = rest.as<u8>()
+        rest = rest >> 8
+    }
+}
+
+fn code(bytes: &var [u8], pos: usize, sequence: List<u8>) {
+    for index in 0..sequence.len() { bytes[pos + index] = sequence[index] }
+}
+
+fn branch(bytes: &var [u8], pos: usize, target: usize, entry: bool) {
+    bytes[pos] = 0xe8
+    little(bytes, pos + 1, 4, target.into<u64>() - (pos + 5).into<u64>())
+    switch entry {
+        true => {
+            code(bytes, pos + 5, [0x89, 0xc7, 0xb8, 0x3c, 0x00, 0x00, 0x00])
+            code(bytes, pos + 12, [0x0f, 0x05])
+        }
+        false => { bytes[pos + 5] = 0x50 }
+    }
+}
+
+pub fn span(words: &[u64], limit: usize) -> usize {
+    let total: usize = 0
+    let index: usize = 0
+    loop {
+        switch index == limit {
+            true => break total
+            false => {}
+        }
+        total += width(words[index])
+        index += 2
+    }
+}
+
+pub fn slot(words: &[u64], ordinal: u64) -> usize {
+    span(words, ir.site(words, ordinal).index)
+}
+
+pub fn instruction(bytes: &var [u8], pos: usize, opcode: u64, operand: u64) {
+    switch decode(opcode) {
+        Operation.frame => code(bytes, pos, [0x55, 0x48, 0x89, 0xe5])
+        Operation.literal => {
+            code(bytes, pos, [0x48, 0xb8])
+            little(bytes, pos + 2, 8, operand)
+            bytes[pos + 10] = 0x50
+        }
+        Operation.argument => code(bytes, pos, [0xff, 0x75, 0x10])
+        Operation.compare(condition) => {
+            code(bytes, pos, [0x59, 0x58, 0x48, 0x39, 0xc8])
+            code(bytes, pos + 5, [0x0f, condition, 0xc0, 0x0f, 0xb6, 0xc0, 0x50])
+        }
+        Operation.logic(operator) => code(bytes, pos, [0x59, 0x58, 0x48, operator, 0xc8, 0x50])
+        Operation.select => {
+            code(bytes, pos, [0x5a, 0x59, 0x58, 0x48, 0x85, 0xc0])
+            code(bytes, pos + 6, [0x48, 0x0f, 0x45, 0xd1, 0x52])
+        }
+        Operation.call => branch(bytes, pos, operand.as<usize>(), false)
+        Operation.entry => branch(bytes, pos, operand.as<usize>(), true)
+        Operation.finish => {
+            code(bytes, pos, [0x58, 0x5d, 0xc2])
+            little(bytes, pos + 3, 2, operand * 8)
+        }
+        Operation.invalid => {}
+    }
+}
+
+pub fn body(words: &[u64], bytes: &var [u8]) {
+    let pos: usize = 0
+    let arity: u64 = 0
+    for pair in 0..(words.len() / 2 - 1) {
+        const opcode = words[pair * 2]
+        const operand = words[pair * 2 + 1]
+        switch opcode == 1 {
+            true => { arity = operand }
+            false => {}
+        }
+        instruction(&var bytes[0..bytes.len()], pos, opcode, switch opcode == 12 {
+            true => slot(words, operand).into<u64>()
+            false => switch opcode == 14 {
+                true => arity
+                false => operand
+            }
+        })
+        pos += width(opcode)
+    }
+}
