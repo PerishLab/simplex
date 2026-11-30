@@ -80,6 +80,13 @@ dependencies into a callable emitter. A fresh process loads both generated
 images, parses runtime source and executes the emitted ELF. A separate seed
 run supplies the reference IR and ELF bytes.
 
+On Linux x86_64, `frontend::generations::generations` uses the seed to build
+a four-slice entry point for `front.bundle.image`. That compiler reads its own
+entry point and transitive Simplex sources to generate the first native image.
+In fresh processes the first image builds the second, and the second builds the
+third from the same sources. The test compares all three images byte for byte.
+Each generation also builds and runs the scanner, parser and ELF emitter.
+
 The seed constructs a contiguous scalar list with `List.filled(count, value)`.
 The count has type `usize`. A zero count, an unrepresentable allocation size,
 or an allocation failure produces an empty list. The image compiler and its

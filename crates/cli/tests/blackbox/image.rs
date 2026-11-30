@@ -10,6 +10,10 @@ use std::process::{Command, Output};
 
 const GENERATE: &str = r#"
 import ctypes as c
+import hashlib
+import mmap
+import os
+import signal
 import sys
 from pathlib import Path
 
@@ -22,101 +26,110 @@ class Slice(c.Structure):
     _fields_ = [("address", c.c_void_p), ("size", Word)]
     @classmethod
     def borrow(cls, array):
-        return cls(c.cast(array, c.c_void_p), len(array))
+        return cls(c.addressof(array), len(array))
 
-lib = c.CDLL(str(Path(sys.argv[1]).resolve()))
-try:
-    image = getattr(lib, "sx$app$compile$image")
-except AttributeError:
-    sys.exit(3)
-image.argtypes = [Slice, Slice, Slice, Slice]
-image.restype = Word
-out = Path(sys.argv[2])
-rows = []
-data = bytearray()
-for name in sys.argv[3:]:
-    raw = Path(name).read_bytes()
-    path = b"/" + Path(name).name.encode()
-    mark = len(data)
-    data.extend(path)
-    start = len(data)
-    data.extend(raw)
-    rows.append(File(mark, start, start, len(data)))
-files = (File * len(rows))(*rows)
-text = (c.c_ubyte * len(data)).from_buffer(data)
+def load(path, image, symbol):
+    abi = c.CFUNCTYPE(Word, Slice, Slice, Slice, Slice)
+    if path.suffix == ".so":
+        library = c.CDLL(str(path))
+        try:
+            return abi((symbol, library)), library
+        except AttributeError:
+            sys.exit(3)
+    memory = mmap.mmap(-1, len(image), prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+    memory.write(image)
+    return abi(c.addressof(c.c_char.from_buffer(memory))), memory
 
-def generate(nwords, nbytes, fill=0xA5):
-    words = (c.c_uint64 * (nwords + 1))()
-    blob = (c.c_ubyte * (nbytes + 1))()
+def pack(root, paths):
+    rows = []
+    data = bytearray()
+    names = []
+    for path in paths:
+        name = "/" + path.relative_to(root).as_posix()
+        names.append(name)
+        mark = len(data)
+        data.extend(name.encode())
+        start = len(data)
+        data.extend(path.read_bytes())
+        rows.append(File(mark, start, start, len(data)))
+    return (c.c_ubyte * len(data)).from_buffer(data), (File * len(rows))(*rows), names
+
+def generate(image, text, files, nwords, nbytes, fill):
+    words = (c.c_uint64 * (nwords + 2))()
+    blob = (c.c_ubyte * (nbytes + 2))()
     c.memset(words, fill, c.sizeof(words))
     c.memset(blob, fill, c.sizeof(blob))
     count = image(Slice.borrow(text), Slice.borrow(files),
-                  Slice(c.addressof(words), nwords), Slice(c.addressof(blob), nbytes))
+                  Slice(c.addressof(words) + 8, nwords), Slice(c.addressof(blob) + 1, nbytes))
     marker = int.from_bytes(bytes([fill]) * 8, "little")
-    assert words[nwords] == marker and count <= nbytes
-    assert bytes(blob)[count:] == bytes([fill]) * (nbytes + 1 - count)
+    assert words[0] == words[-1] == marker and count <= nbytes
+    raw = bytes(blob)
+    assert raw[0] == fill and raw[1 + count:] == bytes([fill]) * (nbytes + 1 - count)
+    ir = bytes(words)[8:-8]
     if count == 0:
-        assert all(word == marker for word in words)
-    return list(words), bytes(blob[:count])
+        assert ir == bytes([fill]) * len(ir)
+    return ir, raw[1:1 + count]
 
-for nwords, nbytes in ((8192, 1 << 20), (65536, 1 << 22)):
-    first, payload = generate(nwords, nbytes)
+def verify(image, text, files):
+    nwords, nbytes = 262144, 4 << 20
+    ir, payload = generate(image, text, files, nwords, nbytes, 0xA5)
     if not payload:
-        continue
+        return b"", b""
     assert not payload.startswith(b"\x7fELF")
-    second, replay = generate(nwords, nbytes, 0x5A)
-    assert replay == payload
-    # The first untouched word differs even when the IR ends in a sentinel value.
-    used = next(i for i, pair in enumerate(zip(first, second)) if pair[0] != pair[1])
-    assert used > 0
-    assert all(word == first[-1] for word in first[used:])
-    assert all(word == second[-1] for word in second[used:])
-    exact, artifact = generate(used, len(payload))
-    assert exact[:used] == first[:used] and artifact == payload
-    assert not generate(used - 1, len(payload))[1]
-    assert not generate(used, len(payload) - 1)[1]
-    out.write_bytes(artifact)
-    raise SystemExit(0)
-sys.exit(2)
+    replay, repeated = generate(image, text, files, nwords, nbytes, 0x5A)
+    assert repeated == payload
+    end = next((i for i in range(0, len(ir), 8) if ir[i:i + 8] != replay[i:i + 8]), len(ir))
+    assert end > 0
+    assert ir[end:] == b"\xa5" * (len(ir) - end)
+    assert replay[end:] == b"\x5a" * (len(ir) - end)
+    exact, artifact = generate(image, text, files, end // 8, len(payload), 0xA5)
+    assert exact == ir[:end] and artifact == payload
+    assert not generate(image, text, files, end // 8 - 1, len(payload), 0xA5)[1]
+    assert not generate(image, text, files, end // 8, len(payload) - 1, 0xA5)[1]
+    return exact, artifact
+
+signal.alarm(60)
+producer, symbol, root, out, *paths = sys.argv[1:]
+producer, out = Path(producer).resolve(), Path(out)
+binary = producer.read_bytes()
+text, files, names = pack(Path(root), map(Path, paths))
+data, table = bytes(text), bytes(files)
+digest = hashlib.sha256
+print(f"pid={os.getpid()} producer={producer.name} sha256={digest(binary).hexdigest()} "
+      f"entry={symbol if producer.suffix == '.so' else '0'} target=linux-x86_64 "
+      f"input_bytes={len(data)} input_sha256={digest(data + table).hexdigest()} "
+      f"files={','.join(names)}", flush=True)
+image, owner = load(producer, binary, symbol)
+ir, artifact = verify(image, text, files)
+assert bytes(text) == data and bytes(files) == table
+if not artifact:
+    print("refused with both output buffers intact", flush=True)
+    sys.exit(2)
+out.write_bytes(artifact)
+print(f"output={out.name} bytes={len(artifact)} sha256={digest(artifact).hexdigest()} "
+      f"words={len(ir) // 8} ir_sha256={digest(ir).hexdigest()}")
+
 "#;
 
-const EXEC: &str = r#"
-import ctypes as c
-import mmap
-import sys
-from pathlib import Path
+pub(super) struct Producer<'a> {
+    pub(super) path: &'a Path,
+    pub(super) symbol: &'a str,
+}
 
-class Span(c.Structure):
-    _fields_ = [("kind", c.c_size_t), ("end", c.c_size_t)]
-
-blob = Path(sys.argv[1]).read_bytes()
-need = max(len(blob), 4096)
-need = (need + 4095) & ~4095
-memory = mmap.mmap(-1, need, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
-memory.write(blob)
-scan = c.CFUNCTYPE(Span, c.c_void_p, c.c_size_t, c.c_size_t, c.c_bool)(
-    c.addressof(c.c_char.from_buffer(memory))
-)
-for path in sys.argv[2:]:
-    source = Path(path).read_bytes()
-    size = len(source)
-    buffer = c.create_string_buffer(source + b'z"')
-    offset = 0
-    spaced = True
-    while True:
-        span = scan(buffer, size, offset, spaced)
-        if span.kind == 0:
-            assert span.end == offset == size, (offset, span.end, size)
-            break
-        assert offset < span.end <= size, (span.kind, offset, span.end, size)
-        print(span.kind, span.end, int(spaced))
-        if span.kind >= 8:
-            break
-        spaced = span.kind in (1, 2)
-        offset = span.end
-    assert buffer.raw == source + b'z"\0'
-    print("done")
-"#;
+impl Producer<'_> {
+    pub(super) fn run(&self, root: &Path, blob: &Path, files: &[impl AsRef<OsStr>]) -> Output {
+        Command::new("python3")
+            .env_clear()
+            .args(["-I", "-c", GENERATE])
+            .arg(self.path)
+            .arg(self.symbol)
+            .arg(root)
+            .arg(blob)
+            .args(files)
+            .output()
+            .unwrap()
+    }
+}
 
 pub(super) struct Tool {
     home: tempfile::TempDir,
@@ -146,13 +159,11 @@ impl Tool {
     }
 
     pub(super) fn generate(&self, blob: &Path, files: &[impl AsRef<OsStr>]) -> Output {
-        Command::new("python3")
-            .args(["-I", "-c", GENERATE])
-            .arg(self.home.path().join("compile.so"))
-            .arg(blob)
-            .args(files)
-            .output()
-            .unwrap()
+        Producer {
+            path: &self.home.path().join("compile.so"),
+            symbol: "sx$app$compile$image",
+        }
+        .run(Path::new(files[0].as_ref()).parent().unwrap(), blob, files)
     }
 
     fn incomplete(&self) {
@@ -191,10 +202,11 @@ impl Tool {
             }
             Some(2) => panic!(
                 "image refused dual-module scan\n{}",
-                String::from_utf8_lossy(&result.stderr)
+                String::from_utf8_lossy(&result.stdout)
             ),
             code => panic!(
-                "generate exited {code:?}\n{}",
+                "generate exited {code:?}\n{}{}",
+                String::from_utf8_lossy(&result.stdout),
                 String::from_utf8_lossy(&result.stderr)
             ),
         }
@@ -203,19 +215,7 @@ impl Tool {
 
 impl Shot {
     fn execute(&self, files: &[PathBuf]) -> String {
-        let result = Command::new("python3")
-            .args(["-I", "-c", EXEC])
-            .arg(&self.blob)
-            .args(files)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "exec exited {}\n{}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr)
-        );
-        String::from_utf8(result.stdout).unwrap()
+        scanner::scan(&self.blob, files)
     }
 
     fn scan(&self, source: &str) -> Result<Vec<simplex::Token>, (simplex::Finding, usize)> {

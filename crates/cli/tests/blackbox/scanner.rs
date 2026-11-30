@@ -7,6 +7,8 @@ use std::process::Command;
 
 const DRIVER: &str = r#"
 import ctypes
+import mmap
+import signal
 import sys
 from pathlib import Path
 
@@ -15,9 +17,17 @@ class Span(ctypes.Structure):
     _fields_ = [("kind", ctypes.c_size_t), ("end", ctypes.c_size_t)]
 
 
-scan = getattr(ctypes.CDLL(sys.argv[1]), "sx$app$scan$scan")
-scan.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_bool]
-scan.restype = Span
+signal.alarm(30)
+signature = ctypes.CFUNCTYPE(Span, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_bool)
+artifact = Path(sys.argv[1]).resolve()
+if artifact.suffix == ".so":
+    owner = ctypes.CDLL(str(artifact))
+    scan = signature(("sx$app$scan$scan", owner))
+else:
+    blob = artifact.read_bytes()
+    owner = mmap.mmap(-1, len(blob), prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+    owner.write(blob)
+    scan = signature(ctypes.addressof(ctypes.c_char.from_buffer(owner)))
 
 for path in sys.argv[2:]:
     source = Path(path).read_bytes()
@@ -115,10 +125,14 @@ pub(super) fn tokens(source: &str, records: &str) -> Result<Vec<Token>, (Finding
 }
 
 pub(super) fn records(directory: &Path, files: &[PathBuf]) -> String {
+    scan(&directory.join("scan.so"), files)
+}
+
+pub(super) fn scan(artifact: &Path, files: &[PathBuf]) -> String {
     output(
         Command::new("python3")
             .args(["-I", "-c", DRIVER])
-            .arg(directory.join("scan.so"))
+            .arg(artifact)
             .args(files),
     )
 }

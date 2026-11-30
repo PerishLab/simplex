@@ -1,17 +1,19 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use super::super::{image, spine};
-use super::{Fixture, MODULES, PARSER};
+use super::{Fixture, PARSER};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const EMITTER: &str = r#"import emit
+pub(super) const EMITTER: &str = r#"import emit
 
 pub dylib fn run(words: &[u64], bytes: &var [u8]) -> usize {
     emit.emit(words, bytes)
 }
 "#;
+
+pub(super) const MODULES: &[&str] = &["emit.sx", "elf.sx", "intel.sx", "ir.sx"];
 
 const DRIVER: &str = r#"
 import ctypes as c
@@ -102,7 +104,7 @@ for name in inputs:
         raise RuntimeError(name) from error
 "#;
 
-fn inputs(root: &Path) -> Vec<(PathBuf, Option<i32>)> {
+pub(super) fn inputs(root: &Path) -> Vec<(PathBuf, Option<i32>)> {
     let escape = spine::escaped();
     [
         ("nineteen", "pub fn main() -> i64 { 19 }\n", Some(19)),
@@ -135,7 +137,7 @@ fn inputs(root: &Path) -> Vec<(PathBuf, Option<i32>)> {
     .collect()
 }
 
-fn run(root: &Path, kind: &str, images: [&Path; 2], cases: &[(PathBuf, Option<i32>)]) {
+pub(super) fn run(root: &Path, kind: &str, images: [&Path; 2], cases: &[(PathBuf, Option<i32>)]) {
     let result = Command::new("python3")
         .current_dir(root)
         .env_clear()
@@ -159,7 +161,7 @@ fn run(root: &Path, kind: &str, images: [&Path; 2], cases: &[(PathBuf, Option<i3
     }
 }
 
-fn compare(native: &Path, seed: &Path, cases: &[(PathBuf, Option<i32>)]) {
+pub(super) fn compare(native: &Path, seed: &Path, cases: &[(PathBuf, Option<i32>)]) {
     for (input, status) in cases {
         for suffix in ["ir", "elf"] {
             let name = input.with_extension(suffix);
@@ -190,12 +192,8 @@ fn runtime() {
     for path in [&source, &target, &native, &seed] {
         fs::create_dir(path).unwrap();
     }
-    let parser = Fixture::stage(&source, PARSER, MODULES);
-    let emitter = Fixture::stage(
-        &target,
-        EMITTER,
-        &["emit.sx", "elf.sx", "intel.sx", "ir.sx"],
-    );
+    let parser = Fixture::stage(&source, PARSER, super::MODULES);
+    let emitter = Fixture::stage(&target, EMITTER, MODULES);
     let tool = image::Tool::open();
     let cases = inputs(root);
 

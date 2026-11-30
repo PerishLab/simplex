@@ -31,16 +31,90 @@ fn parameters(mem: &var [u64], item: usize) -> usize {
     }
 }
 
-fn result(mem: &var [u64], item: usize, kind: usize) -> usize {
+fn lanes(offset: usize, size: usize, used: usize) -> u64 {
+    let mask: u64 = 0
+    for lane in 0..size {
+        mask = mask | ((offset + lane + 1).as<u64>() << ((used + lane) * 8).as<u64>())
+    }
+    mask
+}
+
+fn aligned(mem: &var [u64], item: usize) -> bool {
+    let field = item + frame.stride
+    let valid = mem[item] == 4
+    loop switch valid && field < mem[frame.ceiling].as<usize>() && mem[field + 7] == item.as<u64>() {
+        false => break valid
+        true => {
+            let kind = frame.typeof(&var mem[0..mem.len()], field)
+            valid = kind == 3 || kind == 7
+            field += frame.stride
+        }
+    }
+}
+
+fn external(mem: &var [u64], kind: usize) -> bool {
+    switch kind < 32 {
+        true => true
+        false => {
+            let item = kind - 32
+            item >= mem[frame.symbols].as<usize>() && item < mem[frame.ceiling].as<usize>() &&
+                aligned(mem, item)
+        }
+    }
+}
+
+fn registers(data: &[u8], mem: &var [u64], item: usize, count: usize) -> u64 {
+    let offset: usize = 0
+    let used: usize = 0
+    let mask: u64 = 0
+    loop {
+        switch offset == count {
+            true => break mask
+            false => {}
+        }
+        let member = frame.member(&var mem[0..mem.len()], item, offset)
+        let kind = frame.typeof(&var mem[0..mem.len()], member)
+        let name = frame.cell(&var mem[0..mem.len()], member + 2)
+        switch external(mem, kind) || frame.spells(data, &var mem[0..mem.len()], name + 2, "&") {
+            false => break frame.fail(&var mem[0..mem.len()]).as<u64>()
+            true => {}
+        }
+        let size = frame.width(&var mem[0..mem.len()], kind)
+        switch size <= 2 && used + size <= 6 {
+            true => {
+                mask = mask | lanes(offset, size, used)
+                used += size
+            }
+            false => {}
+        }
+        offset += size
+    }
+}
+
+fn inferred(data: &[u8], mem: &var [u64], item: usize) -> bool {
+    let name = frame.cell(&var mem[0..mem.len()], item + 2)
+    frame.spells(data, &var mem[0..mem.len()], name - 1, "inline")
+}
+
+fn discard(mem: &var [u64], kind: usize) -> usize {
+    let count = frame.width(&var mem[0..mem.len()], kind)
+    for index in 0..count { frame.emit(&var mem[0..mem.len()], ir.opdrop, 0) }
+    0
+}
+
+fn result(data: &[u8], mem: &var [u64], item: usize, kind: usize) -> usize {
     const declared = frame.typeof(&var mem[0..mem.len()], item)
     switch declared > 0 {
         true => switch frame.compatible(declared, kind) {
             true => declared
             false => frame.fail(&var mem[0..mem.len()])
         }
-        false => {
-            frame.set(&var mem[0..mem.len()], item + 3, kind)
-            kind
+        false => switch inferred(data, mem, item) {
+            true => {
+                frame.set(&var mem[0..mem.len()], item + 3, kind)
+                kind
+            }
+            false => discard(mem, kind)
         }
     }
 }
@@ -55,8 +129,19 @@ fn function(data: &[u8], mem: &var [u64], item: usize) {
     let count = parameters(mem, item)
     let site = frame.here(&var mem[0..mem.len()])
     begin(mem, count)
+    switch count > 6 && item == mem[frame.exported].as<usize>() {
+        true => {
+            let mask = registers(data, mem, item, count)
+            frame.emit(&var mem[0..mem.len()], ir.opabi, mask)
+        }
+        false => {}
+    }
     let kind = control.body(data, &var mem[0..mem.len()])
-    let output = result(mem, item, kind)
+    let output = result(data, mem, item, kind)
+    switch count > 6 && item == mem[frame.exported].as<usize>() && !external(mem, output) {
+        true => { frame.fail(&var mem[0..mem.len()]) }
+        false => {}
+    }
     switch frame.pos(&var mem[0..mem.len()]) == frame.cell(&var mem[0..mem.len()], item + 6) {
         false => { frame.fail(&var mem[0..mem.len()]) }
         true => { finish(mem, site, output) }
