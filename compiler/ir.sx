@@ -52,6 +52,9 @@ pub const oprem: u64 = comptime { 57 }
 pub const opfill: u64 = comptime { 58 }
 pub const opfree: u64 = comptime { 59 }
 pub const opaddr: u64 = comptime { 60 }
+pub const opabi: u64 = comptime { 61 }
+pub const oprecord: u64 = comptime { 62 }
+pub const oplocal: u64 = comptime { 63 }
 pub const limitwords: usize = comptime { 65536 }
 pub const limitparams: u64 = comptime { 128 }
 pub const limitslots: u64 = comptime { 512 }
@@ -210,7 +213,7 @@ fn walk(words: &[u64]) -> Verdict {
 }
 
 pub fn check(words: &[u64]) -> Verdict {
-    switch callable(words) && words.len() <= limitwords {
+    switch callable(words) {
         true => extended(words)
         false => switch words.len() % 2 == 0 {
             true => walk(words)
@@ -444,6 +447,21 @@ fn load(level: usize, arg: u64, block: Block) -> usize {
     }
 }
 
+fn local(level: usize, arg: u64, block: Block) -> usize {
+    let slot = arg & 4294967295
+    let width = arg >> 32
+    let end = slot + width
+    let valid = width > 0 && width <= limitparams && end <= block.slots
+    loop switch valid && slot < end && kept(level, slot, block.base) {
+        true => { slot += 1 }
+        false => break
+    }
+    switch valid && slot == end {
+        true => stack(level, 0, 1)
+        false => 0
+    }
+}
+
 fn iadd(level: usize, arg: u64, block: Block) -> usize {
     switch arg < block.slots && kept(level, arg, block.base) && level % bound >= 2 {
         true => level - 1
@@ -570,6 +588,13 @@ fn stack(level: usize, take: usize, give: usize) -> usize {
     }
 }
 
+fn record(level: usize, width: u64) -> usize {
+    switch width > 0 && width <= limitparams {
+        true => stack(level, 3, width.as<usize>())
+        false => 0
+    }
+}
+
 fn memory(op: u64, arg: u64, level: usize) -> usize {
     switch arg == 1 || arg == 8 {
         false => 0
@@ -594,6 +619,7 @@ fn other(words: &[u64], index: usize, block: Block, level: usize) -> usize {
 enum Kind {
     store
     load
+    local
     iadd
     index
     jump
@@ -605,6 +631,7 @@ enum Kind {
     at
     call
     memory
+    record
     alloc
     mask
     arithmetic
@@ -643,6 +670,8 @@ inline kind(op: u64) bucket op {
     58 => Kind.fill
     59 => Kind.free
     60 => Kind.memory
+    62 => Kind.record
+    63 => Kind.local
     12 => Kind.call
     _ => Kind.other
 }
@@ -654,6 +683,7 @@ fn shaped(words: &[u64], index: usize, block: Block, levels: &var [usize]) -> Ou
     switch kind(op) {
         Kind.store => land(levels, index, store(level, arg, block))
         Kind.load => land(levels, index, load(level, arg, block))
+        Kind.local => land(levels, index, local(level, arg, block))
         Kind.iadd => land(levels, index, iadd(level, arg, block))
         Kind.index => land(levels, index, indexof(level, arg, block.arity))
         Kind.jump => jump(words, index, block, levels)
@@ -664,6 +694,7 @@ fn shaped(words: &[u64], index: usize, block: Block, levels: &var [usize]) -> Ou
         Kind.text => land(levels, index, literal(words, arg, level, block.limit))
         Kind.at => land(levels, index, at(level, arg, block.arity))
         Kind.call => invoke(words, block, index, levels)
+        Kind.record => land(levels, index, record(level, arg))
         Kind.memory => land(levels, index, memory(op, arg, level))
         Kind.alloc => land(levels, index, allocate(level, arg))
         Kind.mask => land(levels, index, unary(level))
@@ -804,6 +835,34 @@ fn terminal(rets: u64) -> u64 {
     }
 }
 
+pub fn mapped(words: &[u64], index: usize, end: usize) -> bool {
+    index + 7 < end && words[index + 6] == opabi
+}
+
+pub fn registers(words: &[u64], place: Site, end: usize) -> u64 {
+    switch mapped(words, place.index, end) {
+        true => words[place.index + 7]
+        false => 0x060504030201 & ((1 << (8 * place.arity)) - 1)
+    }
+}
+
+fn ordered(mask: u64, arity: u64) -> bool {
+    let rest = mask
+    let last: u64 = 0
+    let count: usize = 0
+    let valid = true
+    loop switch rest > 0 && valid {
+        false => break valid
+        true => {
+            let lane = rest & 255
+            valid = lane > last && lane <= arity && count < 6
+            last = lane
+            rest = rest >> 8
+            count += 1
+        }
+    }
+}
+
 fn header(words: &[u64], index: usize, end: usize) -> Head {
     let arity = words[index + 1]
     switch opening(words, index, end) {
@@ -811,13 +870,18 @@ fn header(words: &[u64], index: usize, end: usize) -> Head {
             let rets = words[index + 3]
             let slots = words[index + 5]
             let term = terminal(rets)
+            let abi = mapped(words, index, end)
+            let begin = switch abi {
+                true => index + 8
+                false => index + 6
+            }
             Head {
-                begin: index + 6,
+                begin: begin,
                 rets: rets,
                 slots: slots,
                 term: term,
                 shaped: true,
-                live: rets <= limitparams && slots <= limitslots,
+                live: rets <= limitparams && slots <= limitslots && (!abi || ordered(words[index + 7], arity)),
                 limit: end,
             }
         }
@@ -926,7 +990,7 @@ fn extended(words: &[u64]) -> Verdict {
     let place = site(words, entry)
     let levels = List.filled(words.len(), 0)
     let live = levels.len() == words.len() && directory(words, end, &var levels[0..levels.len()]) &&
-        place.live && place.arity <= 6 && retwidth(words, place.index, end) <= 2 &&
+        place.live && (place.arity <= 6 || mapped(words, place.index, end)) && retwidth(words, place.index, end) <= 2 &&
         functions(words, end, &var levels[0..levels.len()])
     dispose(levels)
     Verdict { entry: entry, live: live }

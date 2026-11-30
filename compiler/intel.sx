@@ -224,6 +224,8 @@ fn cwidth(op: u64) -> usize {
         Extra.fill => 94
         Extra.free => 61
         Extra.address => 15
+        Extra.record => 33
+        Extra.local => 8
         Extra.none => width(op)
     }
 }
@@ -307,6 +309,8 @@ enum Extra {
     fill
     free
     address
+    record
+    local
     none
 }
 
@@ -341,12 +345,14 @@ inline extra(opcode: u64) bucket opcode {
     58 => Extra.fill
     59 => Extra.free
     60 => Extra.address
+    62 => Extra.record
+    63 => Extra.local
     _ => Extra.none
 }
 
-fn store(bytes: &var [u8], pos: usize, arg: u64, operator: u8) {
+fn store(bytes: &var [u8], pos: usize, offset: u64, operator: u8) {
     code(bytes, pos, [0x58, 0x48, operator, 0x85])
-    little(bytes, pos + 4, 4, 0 - (arg + 1) * 8)
+    little(bytes, pos + 4, 4, offset)
 }
 
 fn frame(bytes: &var [u8], pos: usize, slots: u64) {
@@ -369,8 +375,20 @@ fn many(bytes: &var [u8], pos: usize, arg: u64) {
     code(bytes, pos + 37, [0x4c, 0x89, 0xd5, 0x41, 0xff, 0xe3])
 }
 
-fn read(bytes: &var [u8], pos: usize, size: u64, address: bool) {
+fn checked(bytes: &var [u8], pos: usize) {
     code(bytes, pos, [0x59, 0x5a, 0x58, 0x48, 0x39, 0xd1, 0x72, 0x02, 0x0f, 0x0b])
+}
+
+fn record(bytes: &var [u8], pos: usize, width: u64) {
+    checked(bytes, pos)
+    bytes[pos + 10] = 0xba
+    little(bytes, pos + 11, 4, width)
+    code(bytes, pos + 15, [0x48, 0x0f, 0xaf, 0xca, 0x48, 0x8d, 0x04, 0xc8])
+    code(bytes, pos + 23, [0xff, 0x30, 0x48, 0x83, 0xc0, 0x08, 0xff, 0xca, 0x75, 0xf6])
+}
+
+fn read(bytes: &var [u8], pos: usize, size: u64, address: bool) {
+    checked(bytes, pos)
     switch address {
         true => code(bytes, pos + 10, [0x48, 0x8d, 0x04, scale(size), 0x50])
         false => fetch(bytes, pos + 10, size)
@@ -460,7 +478,12 @@ fn plant(bytes: &var [u8], pos: usize, opcode: u64, arg: u64) {
         Extra.frame => frame(bytes, pos, arg)
         Extra.argument => argument(bytes, pos, arg)
         Extra.store => store(bytes, pos, arg, 0x89)
-        Extra.load => argument(bytes, pos, 0 - (arg + 1) * 8)
+        Extra.load => argument(bytes, pos, arg)
+        Extra.local => {
+            code(bytes, pos, [0x48, 0x8d, 0x85])
+            little(bytes, pos + 3, 4, arg)
+            bytes[pos + 7] = 0x50
+        }
         Extra.iadd => store(bytes, pos, arg, 0x01)
         Extra.index => indexed(bytes, pos, arg, false)
         Extra.pair => {
@@ -487,6 +510,7 @@ fn plant(bytes: &var [u8], pos: usize, opcode: u64, arg: u64) {
         Extra.mask => mask(bytes, pos, arg)
         Extra.read => read(bytes, pos, arg, false)
         Extra.address => read(bytes, pos, arg, true)
+        Extra.record => record(bytes, pos, arg)
         Extra.write => write(bytes, pos, arg)
         Extra.slice => slice(bytes, pos, arg)
         Extra.allocate => allocate(bytes, pos, arg)
@@ -533,6 +557,7 @@ fn slots(words: &[u64], index: usize) -> u64 {
 
 enum Address {
     frame
+    local
     argument
     length
     count
@@ -547,6 +572,9 @@ inline address(op: u64) bucket op {
     3 => Address.argument
     12 => Address.callee
     14 => Address.count
+    16 => Address.local
+    17 => Address.local
+    18 => Address.local
     19 => Address.length
     20 => Address.branch
     21 => Address.branch
@@ -556,12 +584,14 @@ inline address(op: u64) bucket op {
     35 => Address.callee
     46 => Address.results
     47 => Address.callee
+    63 => Address.local
     _ => Address.raw
 }
 
 fn operand(op: u64, arg: u64, cursor: Cursor, offsets: &[usize]) -> u64 {
     switch address(op) {
         Address.frame => cursor.slots
+        Address.local => ((arg & 4294967295) - cursor.slots) * 8
         Address.argument => 16 + (cursor.arity - arg - 1) * 8
         Address.length => 16 + (cursor.arity - arg - 2) * 8
         Address.count => cursor.arity
@@ -604,21 +634,38 @@ fn wide(words: &[u64], bytes: &var [u8], offsets: &[usize], end: usize) {
     }
 }
 
-fn lead(arity: u64) -> usize {
-    let count = arity.as<usize>()
-    switch count > 4 {
-        true => 4 + (count - 4) * 2
-        false => count
-    }
+struct Entry {
+    arity: u64
+    registers: u64
+    heap: bool
 }
 
-fn prefix(arity: u64, heap: bool) -> usize {
-    let pad = padding(arity, heap)
-    let shell: usize = switch heap {
+Entry : Copy {}
+
+fn lead(entry: Entry) -> usize {
+    let mask = entry.registers
+    let count: usize = 0
+    loop switch mask > 0 {
+        true => {
+            mask = mask >> 8
+            count += 1
+        }
+        false => break
+    }
+    let extra = switch count > 4 {
+        true => count - 4
+        false => 0
+    }
+    count + extra + (entry.arity.as<usize>() - count) * 7
+}
+
+fn prefix(entry: Entry) -> usize {
+    let pad = padding(entry.arity, entry.heap)
+    let shell: usize = switch entry.heap {
         true => 41
         false => 6
     }
-    lead(arity) + shell + pad * 2
+    lead(entry) + shell + pad * 2
 }
 
 fn padding(arity: u64, heap: bool) -> usize {
@@ -677,9 +724,26 @@ fn pushreg(bytes: &var [u8], pos: usize, index: usize) -> usize {
     }
 }
 
-fn pushall(bytes: &var [u8], pos: usize, arity: u64) -> usize {
+fn pushall(bytes: &var [u8], pos: usize, entry: Entry, saved: usize) -> usize {
     let at = pos
-    for index in 0..arity.as<usize>() { at = pushreg(bytes, at, index) }
+    let mask = entry.registers
+    let reg: usize = 0
+    let stack = saved + 1
+    for index in 0..entry.arity.as<usize>() {
+        switch (mask & 255) == (index + 1).as<u64>() {
+            true => {
+                at = pushreg(bytes, at, reg)
+                reg += 1
+                mask = mask >> 8
+            }
+            false => {
+                code(bytes, at, [0xff, 0xb4, 0x24])
+                little(bytes, at + 3, 4, ((index + stack) * 8).as<u64>())
+                at += 7
+                stack += 1
+            }
+        }
+    }
     at
 }
 
@@ -689,10 +753,10 @@ fn cleanup(bytes: &var [u8], pos: usize) {
     code(bytes, pos + 22, [0x0f, 0x05, 0xeb, 0xe8, 0x5a, 0x58, 0x41, 0x5f, 0xc3])
 }
 
-fn trampoline(bytes: &var [u8], arity: u64, slot: usize, heap: bool) {
-    let pad = padding(arity, heap)
+fn trampoline(bytes: &var [u8], entry: Entry, slot: usize) {
+    let pad = padding(entry.arity, entry.heap)
     let pos: usize = 0
-    switch heap {
+    switch entry.heap {
         true => {
             code(bytes, 0, [0x41, 0x57, 0x45, 0x31, 0xff])
             pos = 5
@@ -703,15 +767,19 @@ fn trampoline(bytes: &var [u8], arity: u64, slot: usize, heap: bool) {
         true => code(bytes, pos, [0x48, 0x83, 0xec, 0x08])
         false => {}
     }
-    let at = pushall(bytes, pos + pad, arity)
+    let saved: usize = switch entry.heap {
+        true => 1
+        false => 0
+    }
+    let at = pushall(bytes, pos + pad, entry, saved + pad / 4)
     bytes[at] = 0xe8
-    little(bytes, at + 1, 4, (prefix(arity, heap) + slot - at - 5).into<u64>())
+    little(bytes, at + 1, 4, (prefix(entry) + slot - at - 5).into<u64>())
     let rest = at + 5
     switch pad == 4 {
         true => code(bytes, rest, [0x48, 0x83, 0xc4, 0x08])
         false => {}
     }
-    switch heap {
+    switch entry.heap {
         true => cleanup(bytes, rest + pad)
         false => { bytes[rest + pad] = 0xc3 }
     }
@@ -737,12 +805,13 @@ fn render(words: &[u64], bytes: &var [u8], offsets: &[usize], plan: Layout) -> u
     let entry = plan.entry
     let end = offsets.len()
     let place = ir.site(words, entry)
-    let lead = prefix(place.arity, plan.heap)
+    let abi = Entry { arity: place.arity, registers: ir.registers(words, place, end), heap: plan.heap }
+    let lead = prefix(abi)
     let size = lead + plan.room + poolsize(words, end).as<usize>()
-    switch size <= bytes.len() {
+    switch size <= bytes.len() && size <= 0x7fffffff {
         false => 0
         true => {
-            trampoline(bytes, place.arity, offsets[end / 2 + entry.as<usize>()], plan.heap)
+            trampoline(bytes, abi, offsets[end / 2 + entry.as<usize>()])
             wide(words, &var bytes[lead..lead + plan.room], offsets, end)
             pour(words, &var bytes[lead + plan.room..size], end)
             size

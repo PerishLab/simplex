@@ -18,6 +18,8 @@ struct Yield {
     join: usize
     wild: bool
     mask: usize
+    slot: usize
+    wide: usize
 }
 
 Yield : Copy {}
@@ -60,11 +62,11 @@ fn absorb(outer: Form, inner: Form) -> Form {
 }
 
 fn halt(place: Form) -> Yield {
-    Yield { place: place, kind: 0, stop: true, join: 0, wild: false, mask: 0 }
+    Yield { place: place, kind: 0, stop: true, join: 0, wild: false, mask: 0, slot: 0, wide: 0 }
 }
 
 fn pass(place: Form, kind: usize, stop: bool) -> Yield {
-    Yield { place: place, kind: kind, stop: stop, join: 0, wild: false, mask: 0 }
+    Yield { place: place, kind: kind, stop: stop, join: 0, wild: false, mask: 0, slot: 0, wide: 0 }
 }
 
 fn mend(mem: &var [u64], site: usize) {
@@ -660,6 +662,14 @@ fn outcome(data: &[u8], mem: &var [u64], form: Form) -> Yield {
     }
 }
 
+struct Park {
+    join: usize
+    slot: usize
+    wide: usize
+}
+
+Park : Copy {}
+
 fn seal(mem: &var [u64], form: Form, kind: usize, join: usize) -> usize {
     switch form.kept == 0 {
         true => {
@@ -671,6 +681,51 @@ fn seal(mem: &var [u64], form: Form, kind: usize, join: usize) -> usize {
     }
 }
 
+fn breadth(wide: usize, size: usize) -> usize {
+    switch wide == 0 {
+        true => size
+        false => wide
+    }
+}
+
+fn stash(mem: &var [u64], kind: usize, chain: Park) -> Park {
+    let size = frame.width(&var mem[0..mem.len()], kind)
+    switch chain.wide == 0 || chain.wide == size {
+        true => Park {
+            join: frame.emit(&var mem[0..mem.len()], ir.opjmp, chain.join.as<u64>()),
+            slot: chain.slot,
+            wide: breadth(chain.wide, size),
+        }
+        false => {
+            forget(mem, kind)
+            frame.fail(&var mem[0..mem.len()])
+            Park {
+                join: chain.join,
+                slot: frame.emit(&var mem[0..mem.len()], ir.opjmp, chain.slot.as<u64>()),
+                wide: chain.wide,
+            }
+        }
+    }
+}
+
+fn route(mem: &var [u64], kind: usize, chain: Park) -> Park {
+    switch kind == 0 {
+        true => Park {
+            join: chain.join,
+            slot: frame.emit(&var mem[0..mem.len()], ir.opjmp, chain.slot.as<u64>()),
+            wide: chain.wide,
+        }
+        false => stash(mem, kind, chain)
+    }
+}
+
+fn park(mem: &var [u64], form: Form, kind: usize, chain: Park) -> Park {
+    switch form.kept == 0 {
+        true => Park { join: seal(mem, form, kind, chain.join), slot: chain.slot, wide: chain.wide }
+        false => route(mem, kind, chain)
+    }
+}
+
 fn fresh(mem: &var [u64], prior: Yield, kind: usize) -> usize {
     switch prior.stop {
         true => kind
@@ -678,13 +733,63 @@ fn fresh(mem: &var [u64], prior: Yield, kind: usize) -> usize {
     }
 }
 
-fn merge(mem: &var [u64], prior: Yield, out: Yield, join: usize) -> Yield {
-    let stop = prior.stop && out.stop
-    let kind = switch out.stop {
-        true => prior.kind
-        false => fresh(mem, prior, out.kind)
+fn voided(prior: Yield, kind: usize) -> bool {
+    switch kind == 0 {
+        true => true
+        false => prior.kind == 0 && !prior.stop
     }
-    Yield { place: out.place, kind: kind, stop: stop, join: join, wild: false, mask: 0 }
+}
+
+fn mixed(mem: &var [u64], prior: Yield, kind: usize) -> usize {
+    switch voided(prior, kind) {
+        true => 0
+        false => fresh(mem, prior, kind)
+    }
+}
+
+fn blended(mem: &var [u64], prior: Yield, out: Yield) -> usize {
+    switch out.stop {
+        true => prior.kind
+        false => mixed(mem, prior, out.kind)
+    }
+}
+
+fn merge(mem: &var [u64], prior: Yield, out: Yield, chain: Park) -> Yield {
+    Yield {
+        place: out.place,
+        kind: blended(mem, prior, out),
+        stop: prior.stop && out.stop,
+        join: chain.join,
+        wild: false,
+        mask: 0,
+        slot: chain.slot,
+        wide: chain.wide,
+    }
+}
+
+fn drops(mem: &var [u64], count: usize) {
+    let index: usize = 0
+    loop switch index < count {
+        false => break
+        true => {
+            frame.emit(&var mem[0..mem.len()], ir.opdrop, 0)
+            index += 1
+        }
+    }
+}
+
+fn drain(mem: &var [u64], prior: Yield) {
+    switch prior.wide > 0 && prior.kind == 0 && prior.place.kept != 0 {
+        true => {
+            mend(mem, prior.join)
+            drops(mem, prior.wide)
+            mend(mem, prior.slot)
+        }
+        false => {
+            mend(mem, prior.join)
+            mend(mem, prior.slot)
+        }
+    }
 }
 
 fn family(mem: &var [u64], kind: usize) -> usize {
@@ -764,14 +869,14 @@ fn arm(data: &[u8], mem: &var [u64], sub: Subject, prior: Yield) -> Yield {
     let skip = filled(prior.mask, test.mask, full)
     let miss = admit(mem, test, skip)
     let out = outcome(data, mem, prior.place)
-    let join = prior.join
+    let chain = Park { join: prior.join, slot: prior.slot, wide: prior.wide }
     switch out.stop {
-        false => { join = seal(mem, prior.place, out.kind, join) }
+        false => { chain = park(mem, prior.place, out.kind, chain) }
         true => {}
     }
     plant(mem, test.wild, miss)
     frame.restore(&var mem[0..mem.len()], level)
-    let step = merge(mem, prior, out, join)
+    let step = merge(mem, prior, out, chain)
     step.wild = test.wild
     step.mask = prior.mask | test.mask
     step
@@ -909,7 +1014,7 @@ fn select(data: &[u8], mem: &var [u64], form: Form, open: usize) -> Yield {
     punish(mem, ready.open, count, prior.wild)
     covered(mem, sub, prior.mask)
     switch prior.stop {
-        false => mend(mem, prior.join)
+        false => { drain(mem, prior) }
         true => {}
     }
     prior
@@ -935,10 +1040,12 @@ fn buckets(data: &[u8], mem: &var [u64], form: Form, inner: Form) -> Yield {
 fn spin(data: &[u8], mem: &var [u64], form: Form, inner: Form) -> Yield {
     let got = block(data, mem, inner)
     switch got.stop {
-        false => forget(mem, got.kind)
+        false => {
+            forget(mem, got.kind)
+            frame.emit(&var mem[0..mem.len()], ir.opjmp, inner.head.as<u64>())
+        }
         true => {}
     }
-    frame.emit(&var mem[0..mem.len()], ir.opjmp, inner.head.as<u64>())
     mend(mem, got.place.breaks)
     pass(form, got.place.kind, false)
 }
@@ -1226,7 +1333,7 @@ fn chosen(mem: &var [u64], low: usize, high: usize) -> usize {
     }
 }
 
-fn release(mem: &var [u64], low: usize, high: usize) {
+fn unwind(mem: &var [u64], low: usize, high: usize) {
     forget(mem, high)
     forget(mem, low)
 }
@@ -1274,7 +1381,7 @@ fn bounded(data: &[u8], mem: &var [u64], form: Form, spec: Range) -> Yield {
     let kind = chosen(mem, spec.low, high)
     switch kind == 0 || !frame.good(&var mem[0..mem.len()]) {
         true => {
-            release(mem, spec.low, high)
+            unwind(mem, spec.low, high)
             halt(form)
         }
         false => course(data, mem, form, Range { token: spec.token, low: spec.low, kind: kind })

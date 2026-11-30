@@ -1,5 +1,6 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod generations;
 mod pipeline;
 
 use super::{image, spine};
@@ -91,6 +92,7 @@ impl<'a> Fixture<'a> {
         let mut files = vec![entry.clone()];
         for name in modules {
             let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::copy(Path::new("../../compiler").join(name), &path).unwrap();
             files.push(path);
         }
@@ -106,9 +108,10 @@ impl<'a> Fixture<'a> {
         let result = tool.generate(blob, &self.files);
         assert!(
             result.status.success(),
-            "image generation exited {} for {:?}\n{}",
+            "image generation exited {} for {:?}\n{}{}",
             result.status,
             self.files,
+            String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
     }
