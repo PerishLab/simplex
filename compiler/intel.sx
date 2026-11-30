@@ -219,6 +219,11 @@ fn cwidth(op: u64) -> usize {
         Extra.write => 16
         Extra.slice => 27
         Extra.allocate => 66
+        Extra.shift => 6
+        Extra.divide => 8
+        Extra.fill => 94
+        Extra.free => 61
+        Extra.address => 15
         Extra.none => width(op)
     }
 }
@@ -245,7 +250,7 @@ fn layout(words: &[u64], offsets: &var [usize], end: usize) -> Layout {
             }
             false => {}
         }
-        heap = heap || op == ir.opalloc
+        heap = heap || op == ir.opalloc || op == ir.opfill || op == ir.opfree
         room += cwidth(op)
     }
     Layout { room: room, entry: words[end + 1], heap: heap }
@@ -297,6 +302,11 @@ enum Extra {
     write
     slice
     allocate
+    shift(u8)
+    divide(u8)
+    fill
+    free
+    address
     none
 }
 
@@ -324,6 +334,13 @@ inline extra(opcode: u64) bucket opcode {
     51 => Extra.write
     52 => Extra.slice
     53 => Extra.allocate
+    54 => Extra.shift(0xe8)
+    55 => Extra.shift(0xe0)
+    56 => Extra.divide(0x50)
+    57 => Extra.divide(0x52)
+    58 => Extra.fill
+    59 => Extra.free
+    60 => Extra.address
     _ => Extra.none
 }
 
@@ -352,11 +369,25 @@ fn many(bytes: &var [u8], pos: usize, arg: u64) {
     code(bytes, pos + 37, [0x4c, 0x89, 0xd5, 0x41, 0xff, 0xe3])
 }
 
-fn read(bytes: &var [u8], pos: usize, size: u64) {
+fn read(bytes: &var [u8], pos: usize, size: u64, address: bool) {
     code(bytes, pos, [0x59, 0x5a, 0x58, 0x48, 0x39, 0xd1, 0x72, 0x02, 0x0f, 0x0b])
+    switch address {
+        true => code(bytes, pos + 10, [0x48, 0x8d, 0x04, scale(size), 0x50])
+        false => fetch(bytes, pos + 10, size)
+    }
+}
+
+fn scale(size: u64) -> u8 {
     switch size == 8 {
-        true => code(bytes, pos + 10, [0x48, 0x8b, 0x04, 0xc8, 0x50])
-        false => code(bytes, pos + 10, [0x0f, 0xb6, 0x04, 0x08, 0x50])
+        true => 0xc8
+        false => 0x08
+    }
+}
+
+fn fetch(bytes: &var [u8], pos: usize, size: u64) {
+    switch size == 8 {
+        true => code(bytes, pos, [0x48, 0x8b, 0x04, 0xc8, 0x50])
+        false => code(bytes, pos, [0x0f, 0xb6, 0x04, 0x08, 0x50])
     }
 }
 
@@ -371,10 +402,7 @@ fn write(bytes: &var [u8], pos: usize, size: u64) {
 fn slice(bytes: &var [u8], pos: usize, size: u64) {
     code(bytes, pos, [0x41, 0x58, 0x59, 0x5a, 0x58, 0x49, 0x39, 0xd0, 0x77, 0x05])
     code(bytes, pos + 10, [0x4c, 0x39, 0xc1, 0x76, 0x02, 0x0f, 0x0b, 0x48, 0x8d, 0x04])
-    bytes[pos + 20] = switch size == 8 {
-        true => 0xc8
-        false => 0x08
-    }
+    bytes[pos + 20] = scale(size)
     code(bytes, pos + 21, [0x49, 0x29, 0xc8, 0x50, 0x41, 0x50])
 }
 
@@ -388,6 +416,37 @@ fn allocate(bytes: &var [u8], pos: usize, count: u64) {
     code(bytes, pos + 50, [0x48, 0x83, 0xc0, 0x10, 0x50, 0x68])
     little(bytes, pos + 56, 4, count)
     code(bytes, pos + 60, [0xeb, 0x04, 0x6a, 0x00, 0x6a, 0x00])
+}
+
+fn fill(bytes: &var [u8], pos: usize, stride: u64) {
+    code(bytes, pos, [0x5a, 0x59, 0x48, 0xbe])
+    little(bytes, pos + 4, 8, 0x7ffffffffffff000 / stride)
+    code(bytes, pos + 12, [0x48, 0x8d, 0x79, 0xff, 0x48, 0x39, 0xf7, 0x73, 0x45])
+    code(bytes, pos + 21, [0x51, 0x52, 0x48, 0x89, 0xce, 0x48, 0xc1, 0xe6])
+    bytes[pos + 29] = switch stride == 8 {
+        true => 3
+        false => 0
+    }
+    code(bytes, pos + 30, [0x48, 0x83, 0xc6, 0x10, 0x31, 0xff, 0x6a, 0x03, 0x5a])
+    code(bytes, pos + 39, [0x6a, 0x22, 0x41, 0x5a, 0x6a, 0xff, 0x41, 0x58, 0x45, 0x31, 0xc9])
+    code(bytes, pos + 50, [0x6a, 0x09, 0x58, 0x0f, 0x05, 0x41, 0x59, 0x59])
+    code(bytes, pos + 58, [0x48, 0x3d, 0x01, 0xf0, 0xff, 0xff, 0x73, 0x18])
+    code(bytes, pos + 66, [0x4c, 0x89, 0x38, 0x48, 0x89, 0x70, 0x08, 0x49, 0x89, 0xc7])
+    code(bytes, pos + 76, [0x48, 0x8d, 0x78, 0x10, 0x57, 0x51, 0x4c, 0x89, 0xc8])
+    switch stride == 8 {
+        true => code(bytes, pos + 85, [0xf3, 0x48, 0xab])
+        false => code(bytes, pos + 85, [0xf3, 0xaa, 0x90])
+    }
+    code(bytes, pos + 88, [0xeb, 0x04, 0x6a, 0x00, 0x6a, 0x00])
+}
+
+fn free(bytes: &var [u8], pos: usize) {
+    code(bytes, pos, [0x5e, 0x5f, 0x48, 0x83, 0xef, 0x10, 0x48, 0x83, 0xc6, 0x10])
+    code(bytes, pos + 10, [0x45, 0x31, 0xc0, 0x4c, 0x89, 0xf8, 0x48, 0x85, 0xc0, 0x74, 0x28])
+    code(bytes, pos + 21, [0x48, 0x39, 0xf8, 0x74, 0x08, 0x49, 0x89, 0xc0, 0x48, 0x8b, 0x00])
+    code(bytes, pos + 32, [0xeb, 0xee, 0x48, 0x39, 0x70, 0x08, 0x75, 0x15, 0x48, 0x8b, 0x10])
+    code(bytes, pos + 43, [0x4d, 0x85, 0xc0, 0x74, 0x05, 0x49, 0x89, 0x10, 0xeb, 0x03])
+    code(bytes, pos + 53, [0x49, 0x89, 0xd7, 0x6a, 0x0b, 0x58, 0x0f, 0x05])
 }
 
 fn mask(bytes: &var [u8], pos: usize, bits: u64) {
@@ -426,10 +485,15 @@ fn plant(bytes: &var [u8], pos: usize, opcode: u64, arg: u64) {
         }
         Extra.product => code(bytes, pos, [0x59, 0x58, 0x48, 0x0f, 0xaf, 0xc1, 0x50])
         Extra.mask => mask(bytes, pos, arg)
-        Extra.read => read(bytes, pos, arg)
+        Extra.read => read(bytes, pos, arg, false)
+        Extra.address => read(bytes, pos, arg, true)
         Extra.write => write(bytes, pos, arg)
         Extra.slice => slice(bytes, pos, arg)
         Extra.allocate => allocate(bytes, pos, arg)
+        Extra.shift(modrm) => code(bytes, pos, [0x59, 0x58, 0x48, 0xd3, modrm, 0x50])
+        Extra.divide(result) => code(bytes, pos, [0x59, 0x58, 0x31, 0xd2, 0x48, 0xf7, 0xf1, result])
+        Extra.fill => fill(bytes, pos, arg)
+        Extra.free => free(bytes, pos)
         Extra.call2 => {
             branch(bytes, pos, arg.as<usize>(), false)
             bytes[pos + 6] = 0x52

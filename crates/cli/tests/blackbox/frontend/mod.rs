@@ -1,8 +1,10 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod pipeline;
+
 use super::{image, spine};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const CURSOR: &str = r#"import cursor
@@ -19,6 +21,8 @@ pub dylib fn run(source: &[u8], words: &var [u64]) -> usize {
     parse.parse(source, words)
 }
 "#;
+
+const MODULES: &[&str] = &["parse.sx", "cursor.sx", "scan.sx", "ascii.sx"];
 
 const EXEC: &str = r#"
 import ctypes as c
@@ -76,23 +80,44 @@ fn build(root: &Path, source: &str, output: &Path) {
     );
 }
 
-fn prepare(root: &Path, wrapper: &str, modules: &[&str]) {
-    let entry = root.join("trial.sx");
-    let mut files = vec![entry.clone()];
-    for name in modules {
-        let path = root.join(name);
-        fs::copy(Path::new("../../compiler").join(name), &path).unwrap();
-        files.push(path);
+struct Fixture<'a> {
+    root: &'a Path,
+    files: Vec<PathBuf>,
+}
+
+impl<'a> Fixture<'a> {
+    fn stage(root: &'a Path, wrapper: &str, modules: &[&str]) -> Self {
+        let entry = root.join("trial.sx");
+        let mut files = vec![entry.clone()];
+        for name in modules {
+            let path = root.join(name);
+            fs::copy(Path::new("../../compiler").join(name), &path).unwrap();
+            files.push(path);
+        }
+        fs::write(entry, wrapper).unwrap();
+        Self { root, files }
     }
-    fs::write(entry, wrapper).unwrap();
-    build(root, "trial.sx", &root.join("seed.so"));
-    let result = image::Tool::open().generate(&root.join("generated.bin"), &files);
-    assert!(
-        result.status.success(),
-        "image generation exited {} for {modules:?}\n{}",
-        result.status,
-        String::from_utf8_lossy(&result.stderr)
-    );
+
+    fn seed(&self, output: &Path) {
+        build(self.root, "trial.sx", output);
+    }
+
+    fn generate(&self, tool: &image::Tool, blob: &Path) {
+        let result = tool.generate(blob, &self.files);
+        assert!(
+            result.status.success(),
+            "image generation exited {} for {:?}\n{}",
+            result.status,
+            self.files,
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+fn prepare(root: &Path, wrapper: &str, modules: &[&str]) {
+    let fixture = Fixture::stage(root, wrapper, modules);
+    fixture.seed(&root.join("seed.so"));
+    fixture.generate(&image::Tool::open(), &root.join("generated.bin"));
 }
 
 fn execute(artifact: &Path, input: &Path, args: &[&str]) -> Vec<u8> {
@@ -165,6 +190,38 @@ fn integers() {
 }
 
 #[test]
+fn increment() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let program = r#"struct Record {
+    byte: u8
+}
+
+pub dylib fn run(source: &[u8], at: usize) -> usize {
+    let byte: u8 = at.as<u8>()
+    let record = Record { byte: byte }
+    record.byte += 1
+    byte += 1
+    switch source[0] == 'f' {
+        true => record.byte.into<usize>()
+        false => byte.into<usize>()
+    }
+}
+"#;
+    prepare(root, program, &[]);
+    let input = root.join("input");
+    for place in ["field", "local"] {
+        fs::write(&input, place).unwrap();
+        for (value, expected) in [("0", "1\n"), ("200", "201\n"), ("255", "0\n")] {
+            assert_eq!(
+                compare(root, &input, &["offset", value]),
+                expected.as_bytes()
+            );
+        }
+    }
+}
+
+#[test]
 fn coercions() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -193,17 +250,10 @@ fn coercions() {
 fn parser() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    prepare(
-        root,
-        PARSER,
-        &["parse.sx", "cursor.sx", "scan.sx", "ascii.sx"],
-    );
+    prepare(root, PARSER, MODULES);
     let emitter = root.join("emit.so");
     build(Path::new("../.."), "compiler/emit.sx", &emitter);
-    let ascii = fs::read_to_string(root.join("ascii.sx")).unwrap();
-    let escape = format!(
-        "{ascii}\npub fn main() -> i64 {{\n    switch escape('n') {{\n        true => 37\n        false => 11\n    }}\n}}\n"
-    );
+    let escape = spine::escaped();
     let input = root.join("input.sx");
     let payload = root.join("words.bin");
     let output = root.join("program");

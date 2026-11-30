@@ -205,7 +205,7 @@ pub fn variant(data: &[u8], mem: &var [u64], kind: usize, token: usize) -> usize
 pub fn width(mem: &var [u64], kind: usize) -> usize {
     switch kind >= 32 {
         true => valueof(mem, kind - 32)
-        false => switch kind == 4 || kind == 5 || kind == 8 {
+        false => switch kind == 4 || kind == 5 || kind == 8 || kind == 10 {
             true => 2
             false => switch kind == 0 {
                 true => 0
@@ -355,24 +355,62 @@ pub fn kind(mem: &var [u64], row: usize) -> usize {
 
 pub fn annotation(data: &[u8], mem: &var [u64]) -> usize {
     switch take(data, mem, "&") {
-        true => {
-            take(data, mem, "var")
-            need(data, mem, "[")
-            let kind = element(data, mem)
-            need(data, mem, "]")
-            kind
-        }
+        true => reference(data, mem)
         false => simple(data, mem)
     }
 }
 
+fn reference(data: &[u8], mem: &var [u64]) -> usize {
+    take(data, mem, "var")
+    switch take(data, mem, "[") {
+        true => bracket(data, mem)
+        false => address(data, mem)
+    }
+}
+
+fn bracket(data: &[u8], mem: &var [u64]) -> usize {
+    let kind = element(data, mem)
+    need(data, mem, "]")
+    kind
+}
+
+fn address(data: &[u8], mem: &var [u64]) -> usize {
+    let kind: usize = 0
+    switch take(data, mem, "usize") {
+        true => { kind = 3 }
+        false => {}
+    }
+    switch kind == 0 && take(data, mem, "u8") {
+        true => { kind = 3 }
+        false => {}
+    }
+    switch kind == 0 && take(data, mem, "u64") {
+        true => { kind = 3 }
+        false => {}
+    }
+    switch kind == 0 {
+        true => fail(mem)
+        false => kind
+    }
+}
+
 fn element(data: &[u8], mem: &var [u64]) -> usize {
+    let kind: usize = 0
     switch take(data, mem, "u8") {
-        true => 4
-        false => switch take(data, mem, "u64") {
-            true => 8
-            false => fail(mem)
-        }
+        true => { kind = 4 }
+        false => {}
+    }
+    switch kind == 0 && take(data, mem, "u64") {
+        true => { kind = 8 }
+        false => {}
+    }
+    switch kind == 0 && take(data, mem, "usize") {
+        true => { kind = 10 }
+        false => {}
+    }
+    switch kind == 0 {
+        true => fail(mem)
+        false => kind
     }
 }
 
@@ -431,10 +469,19 @@ fn elements(data: &[u8], mem: &var [u64]) -> usize {
     let kind: usize = 0
     switch take(data, mem, "u64") {
         true => { kind = 8 }
-        false => switch take(data, mem, "u8") {
-            true => { kind = 4 }
-            false => { fail(mem) }
-        }
+        false => {}
+    }
+    switch kind == 0 && take(data, mem, "u8") {
+        true => { kind = 4 }
+        false => {}
+    }
+    switch kind == 0 && take(data, mem, "usize") {
+        true => { kind = 10 }
+        false => {}
+    }
+    switch kind == 0 {
+        true => { fail(mem) }
+        false => {}
     }
     need(data, mem, ">")
     kind
@@ -469,11 +516,98 @@ pub fn member(mem: &var [u64], parent: usize, offset: usize) -> usize {
     }
 }
 
-pub fn number(data: &[u8], mem: &var [u64], token: usize) -> u64 {
+fn digit(raw: u8) -> u64 {
+    switch raw >= '0' && raw <= '9' {
+        true => (raw - '0').into<u64>()
+        false => letter(raw)
+    }
+}
+
+fn letter(raw: u8) -> u64 {
+    switch raw >= 'a' && raw <= 'f' {
+        true => (raw - 'a').into<u64>() + 10
+        false => switch raw >= 'A' && raw <= 'F' {
+            true => (raw - 'A').into<u64>() + 10
+            false => 0
+        }
+    }
+}
+
+fn code(raw: u8) -> usize {
+    switch raw == 'x' || raw == 'X' {
+        true => 16
+        false => switch raw == 'o' || raw == 'O' {
+            true => 8
+            false => switch raw == 'b' || raw == 'B' {
+                true => 2
+                false => 10
+            }
+        }
+    }
+}
+
+fn radix(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    let base: usize = 10
+    let from = start(mem, token)
+    let to = end(mem, token)
+    switch to > from + 2 && data[from] == '0' {
+        true => { base = code(data[from + 1]) }
+        false => {}
+    }
+    base
+}
+
+fn capacity(base: usize) -> u64 {
+    switch base == 16 {
+        true => 1152921504606846975
+        false => switch base == 8 {
+            true => 2305843009213693951
+            false => 9223372036854775807
+        }
+    }
+}
+
+fn place(value: u64, piece: u64, base: usize, limit: u64) -> cursor.Whole {
+    switch value <= limit {
+        true => cursor.Whole { value: value * base.as<u64>() + piece, ok: true }
+        false => cursor.Whole { value: value, ok: false }
+    }
+}
+
+fn accumulate(data: &[u8], mem: &var [u64], token: usize, base: usize) -> u64 {
+    let value: u64 = 0
+    let index = start(mem, token) + 2
+    let stop = end(mem, token)
+    let ok = index < stop
+    let limit = capacity(base)
+    loop switch index < stop && ok {
+        false => break
+        true => {
+            const step = place(value, digit(data[index]), base, limit)
+            value = step.value
+            ok = step.ok
+            index += 1
+        }
+    }
+    switch ok {
+        true => value
+        false => fail(mem).as<u64>()
+    }
+}
+
+fn decimal(data: &[u8], mem: &var [u64], token: usize) -> u64 {
     const value = cursor.whole(data, mark(mem, token))
     switch value.ok {
         true => value.value
         false => fail(mem).as<u64>()
+    }
+}
+
+pub fn number(data: &[u8], mem: &var [u64], token: usize) -> u64 {
+    const base = radix(data, mem, token)
+    switch base == 10 {
+        true => decimal(data, mem, token)
+        false => accumulate(data, mem, token, base)
     }
 }
 
