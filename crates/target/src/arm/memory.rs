@@ -185,35 +185,42 @@ impl Encoder {
     }
 
     pub fn transfer(&mut self, destination: u8, source: u8, bytes: u32) {
-        if bytes == 0 {
+        if bytes == 0 || destination == source {
             return;
         }
+        let mut scratch = [15, 16, 17, 14]
+            .into_iter()
+            .filter(|&reg| reg != source && reg != destination);
+        let temp = scratch
+            .next()
+            .expect("four scratch registers, two addresses");
         let mut cursor = 0i64;
         let mut remaining = bytes;
         if remaining > 64 {
             let quads = remaining / 8;
             remaining %= 8;
-            self.constant(15, u64::from(quads));
+            let data = scratch.next().expect("two free registers");
+            self.constant(temp, u64::from(quads));
             let header = self.fresh();
             self.bind(header);
-            self.load(16, (source, 0), (Width::Quad, false));
-            self.store(16, (destination, 0), Width::Quad);
+            self.load(data, (source, 0), (Width::Quad, false));
+            self.store(data, (destination, 0), Width::Quad);
             self.displace(source, source, 8);
             self.displace(destination, destination, 8);
-            self.emit(0xF100_0400 | (15 << 5) | 15);
+            self.emit(0xF100_0400 | (u32::from(temp) << 5) | u32::from(temp));
             self.branch(Condition::Distinct, header);
         }
         while remaining >= 8 {
-            self.load(15, (source, cursor), (Width::Quad, false));
-            self.store(15, (destination, cursor), Width::Quad);
+            self.load(temp, (source, cursor), (Width::Quad, false));
+            self.store(temp, (destination, cursor), Width::Quad);
             cursor += 8;
             remaining -= 8;
         }
         for step in [4u32, 2, 1] {
             if remaining >= step {
                 let width = Width::from(step);
-                self.load(15, (source, cursor), (width, false));
-                self.store(15, (destination, cursor), width);
+                self.load(temp, (source, cursor), (width, false));
+                self.store(temp, (destination, cursor), width);
                 cursor += i64::from(step);
                 remaining -= step;
             }

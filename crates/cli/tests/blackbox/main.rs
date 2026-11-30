@@ -3,6 +3,7 @@ mod digest;
 mod host;
 mod modules;
 mod scanner;
+mod spine;
 
 use std::process::Command;
 

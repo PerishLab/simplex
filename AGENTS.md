@@ -55,6 +55,14 @@ from the returned boundary, and reports the first lexical error at the starting
 line and byte column. The Linux corpus trial also builds the scanner through
 the ordinary CLI and compares its output with the seed.
 
+The scalar compiler in `compiler/compile.sx` accepts source bytes and writes a
+Linux x86_64 ELF into caller-provided storage. It uses the native scanner and
+parser, supports up to 16 functions and 128 intermediate words, and returns
+the output length on success or zero on rejection. Run
+`cargo test --locked -p simplex-cli --test blackbox spine::native` on Linux
+x86_64 to build this compiler and execute programs using the scanner's real
+`ascii.escape` implementation.
+
 The Rust workspace forms a strict zero-cycle DAG across seven crates (`ir`, `object`, and `target` have zero dependency on `.sx` syntax):
 
 - `crates/lib` (`simplex`): Zero-backtracking lexer, parser, canonical
