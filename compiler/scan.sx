@@ -9,6 +9,20 @@ pub dylib Kind := enum {
     byte
     invalid
     literal
+    comment
+    semicolon
+    singleword
+    branch
+    iteration
+    exit
+    exception
+    declaration
+    importation
+    visibility
+    barrel
+    metaprogram
+    assignment
+    lifetime
 }
 
 pub dylib Lexeme := struct {
@@ -21,15 +35,17 @@ Rule := enum {
     word
     number
     symbol
-    quote(Kind)
+    text
+    byte
 }
 
 classify := (value: u8) bucket value {
     '\t' | ' ' => Rule.unit(Kind.space)
     '\n' => Rule.unit(Kind.newline)
+    ';' => Rule.unit(Kind.semicolon)
     '_' => Rule.word
-    '"' => Rule.quote(Kind.text)
-    '\'' => Rule.quote(Kind.byte)
+    '"' => Rule.text
+    '\'' => Rule.byte
     '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ':' => Rule.symbol
     '=' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' => Rule.symbol
     '!' | '<' | '>' | '?' | '@' => Rule.symbol
@@ -59,6 +75,48 @@ tail := (source: &[u8], start: usize) -> usize {
     }
 }
 
+matches := (word: &[u8], spelling: Text) -> bool {
+    var index: usize = 0
+    loop switch index < word.len() && index < spelling.len() {
+        false => break word.len() == spelling.len()
+        true => switch word[index] == spelling[index] {
+            false => break false
+            true => { index += 1 }
+        }
+    }
+}
+
+single := (word: &[u8]) -> bool {
+    var index: usize = 1
+    loop switch index < word.len() {
+        false => break true
+        true => switch word[0] == '_' || word[index] == '_' ||
+            (word[index] >= 'A' && word[index] <= 'Z') {
+            true => break false
+            false => { index += 1 }
+        }
+    }
+}
+
+vocabulary := (word: &[u8]) bucket {
+    matches(word, "if") || matches(word, "else") => Kind.branch
+    matches(word, "while") => Kind.iteration
+    matches(word, "return") => Kind.exit
+    matches(word, "try") || matches(word, "catch") || matches(word, "throw") => Kind.exception
+    matches(word, "let") || matches(word, "mut") => Kind.declaration
+    matches(word, "use") => Kind.importation
+    matches(word, "export") => Kind.visibility
+    matches(word, "mod") => Kind.barrel
+    matches(word, "macro") => Kind.metaprogram
+    !single(word) => Kind.singleword
+    _ => Kind.word
+}
+
+word := (source: &[u8], start: usize) -> Lexeme {
+    end := tail(source, start + 1)
+    Lexeme { kind: vocabulary(&source[start..end]), end: end }
+}
+
 escape := (value: u8) -> bool {
     value == 'n' || value == 'r' || value == 't' || value == '0' ||
         value == '\\' || value == '"' || value == '\''
@@ -79,25 +137,34 @@ step := (source: &[u8], start: usize, end: usize) bucket {
     _ => Step.take
 }
 
-quoted := (source: &[u8], start: usize, kind: Kind) -> Lexeme {
+text := (source: &[u8], start: usize) -> Lexeme {
     var end: usize = start + 1
-    var count: usize = 0
     loop switch step(source, start, end) {
         Step.stop => break Lexeme { kind: Kind.literal, end: end }
-        Step.close => break switch source[start] == '\'' && count != 1 {
-            true => Lexeme { kind: Kind.literal, end: end + 1 }
-            false => Lexeme { kind: kind, end: end + 1 }
-        }
+        Step.close => break Lexeme { kind: Kind.text, end: end + 1 }
         Step.slash => switch escape(peek(source, end + 1)) {
-            true => {
-                end += 2
-                count += 1
-            }
+            true => { end += 2 }
             false => break Lexeme { kind: Kind.literal, end: end + 1 }
         }
-        Step.take => {
-            end += 1
-            count += 1
+        Step.take => { end += 1 }
+    }
+}
+
+byte := (source: &[u8], start: usize) -> Lexeme {
+    first := peek(source, start + 1)
+    end := start + 2
+    switch step(source, start, start + 1) {
+        Step.stop | Step.close => Lexeme { kind: Kind.literal, end: start + 1 }
+        Step.slash => switch escape(peek(source, end)) && peek(source, end + 1) == '\'' {
+            true => Lexeme { kind: Kind.byte, end: end + 2 }
+            false => Lexeme { kind: Kind.literal, end: end }
+        }
+        Step.take => switch peek(source, end) == '\'' {
+            true => Lexeme { kind: Kind.byte, end: end + 1 }
+            false => switch (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') {
+                true => Lexeme { kind: Kind.lifetime, end: end }
+                false => Lexeme { kind: Kind.literal, end: end }
+            }
         }
     }
 }
@@ -128,14 +195,21 @@ pair := (first: u8, second: u8) -> bool {
 symbol := (source: &[u8], offset: usize, spaced: bool) -> Lexeme {
     first := source[offset]
     second := peek(source, offset + 1)
-    switch first == '.' && digit(second, 10) {
-        true => Lexeme { kind: Kind.literal, end: offset + 1 }
-        false => switch (first == '/' && (second == '/' || second == '*')) ||
-            (first == second && (first == '+' || first == '-')) {
-            true => Lexeme { kind: Kind.invalid, end: offset + 2 }
-            false => Lexeme { kind: Kind.symbol, end: offset + width(first, second, peek(source, offset + 2), spaced) }
+    kind := punctuation(first, second)
+    switch kind == Kind.symbol {
+        true => Lexeme { kind: kind, end: offset + width(first, second, peek(source, offset + 2), spaced) }
+        false => switch kind == Kind.literal {
+            true => Lexeme { kind: kind, end: offset + 1 }
+            false => Lexeme { kind: kind, end: offset + 2 }
         }
     }
+}
+
+punctuation := (first: u8, second: u8) bucket {
+    first == '.' && digit(second, 10) => Kind.literal
+    first == '/' && (second == '/' || second == '*') => Kind.comment
+    first == second && (first == '+' || first == '-') => Kind.assignment
+    _ => Kind.symbol
 }
 
 radix := (source: &[u8], offset: usize) -> usize {
@@ -199,10 +273,11 @@ pub dylib scan := (source: &[u8], offset: usize, spaced: bool) -> Lexeme {
         false => Lexeme { kind: Kind.eof, end: source.len() }
         true => switch classify(source[offset]) {
             Rule.unit(kind) => Lexeme { kind: kind, end: offset + 1 }
-            Rule.word => Lexeme { kind: Kind.word, end: tail(source, offset + 1) }
+            Rule.word => word(source, offset)
             Rule.number => numeric(source, offset)
             Rule.symbol => symbol(source, offset, spaced)
-            Rule.quote(kind) => quoted(source, offset, kind)
+            Rule.text => text(source, offset)
+            Rule.byte => byte(source, offset)
         }
     }
 }

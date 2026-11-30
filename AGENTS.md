@@ -43,9 +43,11 @@ The self-hosting frontend starts in `compiler/scan.sx`. On Linux x86_64,
 with the seed compiler. Its input is a borrowed byte slice, the next offset
 and whether whitespace precedes it. A lexeme carries its kind and exclusive end.
 The caller tracks line and column and retains the original source for token text.
-The integration trial parses the scanner's own source from those lexemes.
-Normal CLI compilation still uses the Rust frontend, including its vocabulary
-and naming diagnostics.
+The scanner classifies lexical refusals, including reserved words, invalid
+names and malformed literals. Its caller reports the first refusal at the
+starting line and byte column of the lexeme. The integration trial parses the
+scanner's own source and compares its tokens or first lexical finding across
+the golden corpus. Normal CLI compilation still uses the Rust frontend.
 
 The Rust workspace forms a strict zero-cycle DAG across seven crates (`ir`, `object`, and `target` have zero dependency on `.sx` syntax):
 
