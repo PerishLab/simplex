@@ -15,6 +15,11 @@ struct State {
     links: usize
     top: usize
     rounds: usize
+    routine: bool
+    exported: bool
+    local: usize
+    stop: usize
+    kind: u8
 }
 
 State : Copy {}
@@ -29,6 +34,9 @@ struct Slot {
     calls: usize
     arity: u8
     param: u8
+    second: u8
+    fromnext: usize
+    tonext: usize
     ret: u8
     space: bool
     short: bool
@@ -58,6 +66,9 @@ Side : Copy {}
 struct Shape {
     arity: u8
     param: u8
+    second: u8
+    fromnext: usize
+    tonext: usize
     head: usize
     tail: usize
 }
@@ -505,22 +516,22 @@ fn take(state: State, source: &[u8], spelling: Text) -> Flag {
 }
 
 fn cell(mem: &var [u64], index: usize, field: usize) -> usize {
-    let at: usize = index * 12 + field
+    let at: usize = index * 15 + field
     mem[at].as<usize>()
 }
 
 fn narrow(mem: &var [u64], index: usize, field: usize) -> u8 {
-    let at: usize = index * 12 + field
+    let at: usize = index * 15 + field
     mem[at].as<u8>()
 }
 
 fn flagged(mem: &var [u64], index: usize, field: usize) -> bool {
-    let at: usize = index * 12 + field
+    let at: usize = index * 15 + field
     mem[at] == 1
 }
 
 fn keep(mem: &var [u64], index: usize, field: usize, value: u64) {
-    let at: usize = index * 12 + field
+    let at: usize = index * 15 + field
     mem[at] = value
 }
 
@@ -535,6 +546,9 @@ fn load(mem: &var [u64], index: usize) -> Slot {
         calls: cell(mem, index, 6),
         arity: narrow(mem, index, 7),
         param: narrow(mem, index, 8),
+        second: narrow(mem, index, 12),
+        fromnext: cell(mem, index, 13),
+        tonext: cell(mem, index, 14),
         ret: narrow(mem, index, 9),
         space: flagged(mem, index, 10),
         short: flagged(mem, index, 11),
@@ -542,6 +556,9 @@ fn load(mem: &var [u64], index: usize) -> Slot {
 }
 
 fn save(mem: &var [u64], index: usize, slot: Slot) {
+    keep(mem, index, 12, slot.second.as<u64>())
+    keep(mem, index, 13, slot.fromnext.as<u64>())
+    keep(mem, index, 14, slot.tonext.as<u64>())
     keep(mem, index, 0, slot.from.as<u64>())
     keep(mem, index, 1, slot.to.as<u64>())
     keep(mem, index, 2, slot.head.as<u64>())
@@ -557,58 +574,58 @@ fn save(mem: &var [u64], index: usize, slot: Slot) {
 }
 
 fn putir(mem: &var [u64], index: usize, value: u64) {
-    let at: usize = 272 + index
+    let at: usize = 320 + index
     mem[at] = value
 }
 
 fn getir(mem: &var [u64], index: usize) -> u64 {
-    let at: usize = 272 + index
+    let at: usize = 320 + index
     mem[at]
 }
 
 fn putedge(mem: &var [u64], index: usize, value: usize) {
-    let at: usize = 192 + index
+    let at: usize = 240 + index
     mem[at] = value.as<u64>()
 }
 
 fn getedge(mem: &var [u64], index: usize) -> usize {
-    let at: usize = 192 + index
+    let at: usize = 240 + index
     mem[at].as<usize>()
 }
 
 fn putcolor(mem: &var [u64], index: usize, tone: u64) {
-    let at: usize = 224 + index
+    let at: usize = 272 + index
     mem[at] = tone
 }
 
 fn getcolor(mem: &var [u64], index: usize) -> u64 {
-    let at: usize = 224 + index
+    let at: usize = 272 + index
     mem[at]
 }
 
 fn putstack(mem: &var [u64], index: usize, value: usize) {
-    let at: usize = 240 + index
+    let at: usize = 288 + index
     mem[at] = value.as<u64>()
 }
 
 fn getstack(mem: &var [u64], index: usize) -> usize {
-    let at: usize = 240 + index
+    let at: usize = 288 + index
     mem[at].as<usize>()
 }
 
 fn putchild(mem: &var [u64], index: usize, value: usize) {
-    let at: usize = 256 + index
+    let at: usize = 304 + index
     mem[at] = value.as<u64>()
 }
 
 fn getchild(mem: &var [u64], index: usize) -> usize {
-    let at: usize = 256 + index
+    let at: usize = 304 + index
     mem[at].as<usize>()
 }
 
 fn emit(state: State, mem: &var [u64], op: u64, arg: u64) -> State {
     let need: usize = state.used + 2
-    switch state.bad || need > 128 {
+    switch state.bad || need > 256 || (!state.routine && need > 128) {
         true => fail(state)
         false => writeop(state, mem, op, arg)
     }
@@ -704,6 +721,11 @@ fn blank() -> State {
         links: 0,
         top: 0,
         rounds: 0,
+        routine: false,
+        exported: false,
+        local: 0,
+        stop: 0,
+        kind: 0,
     }
 }
 
@@ -761,33 +783,52 @@ fn params(state: State, source: &[u8]) -> Shaped {
     switch cursor.sym(source, asmark(seen.mark), ")") && !seen.state.bad {
         true => Shaped {
             state: advance(seen.state, source, seen.mark),
-            shape: Shape { arity: 0, param: 0, head: 0, tail: 0 },
+            shape: Shape { arity: 0, param: 0, second: 0, fromnext: 0, tonext: 0, head: 0, tail: 0 },
         }
         false => oneparam(seen.state, source)
+    }
+}
+
+fn paramtype(state: State, source: &[u8]) -> Typed {
+    let seen = peek(state, source)
+    switch state.routine && cursor.sym(source, asmark(seen.mark), "&") {
+        false => rettype(state, source)
+        true => {
+            let open = eat(eat(state, source, "&"), source, "[")
+            let byte = take(open, source, "u8")
+            let close = eat(byte.state, source, "]")
+            Typed { state: switch byte.hit {
+                true => close
+                false => fail(close)
+            }, kind: 12 }
+        }
     }
 }
 
 fn oneparam(state: State, source: &[u8]) -> Shaped {
     let seen = grab(state, source)
     let named = acceptname(seen, source)
-    let colon = eat(named, source, ":")
-    let typed = rettype(colon, source)
+    let typed = paramtype(eat(named, source, ":"), source)
+    let shape = Shape { arity: 1, param: typed.kind, second: 0, fromnext: 0, tonext: 0, head: seen.mark.start, tail: seen.mark.end }
     let next = peek(typed.state, source)
-    let badcomma: bool = cursor.sym(source, asmark(next.mark), ",")
-    let marked = switch badcomma || typed.kind == 0 {
-        true => fail(next.state)
-        false => next.state
+    let ready = typed.state
+    switch state.routine && cursor.sym(source, asmark(next.mark), ",") {
+        true => {
+            let other = grab(advance(next.state, source, next.mark), source)
+            let checked = acceptname(other, source)
+            let second = rettype(eat(checked, source, ":"), source)
+            shape.arity = 2
+            shape.second = second.kind
+            shape.fromnext = other.mark.start
+            shape.tonext = other.mark.end
+            ready = switch spans(source, shape.head, shape.tail, other.mark) {
+                true => fail(second.state)
+                false => second.state
+            }
+        }
+        false => {}
     }
-    let closed = eat(marked, source, ")")
-    Shaped {
-        state: closed,
-        shape: Shape {
-            arity: 1,
-            param: typed.kind,
-            head: seen.mark.start,
-            tail: seen.mark.end,
-        },
-    }
+    Shaped { state: eat(ready, source, ")"), shape: shape }
 }
 
 fn storefn(state: State, mem: &var [u64], item: Named) -> State {
@@ -804,6 +845,9 @@ fn storefn(state: State, mem: &var [u64], item: Named) -> State {
         calls: 0,
         arity: shape.arity,
         param: shape.param,
+        second: shape.second,
+        fromnext: shape.fromnext,
+        tonext: shape.tonext,
         ret: head.ret,
         space: head.gap,
         short: head.short,
@@ -818,17 +862,24 @@ fn place(state: State, source: &[u8], mem: &var [u64], item: Named) -> State {
     let head = item.head
     let shape = head.shape
     let dup: bool = duplicated(state, source, mem, item.mark)
-    let main: bool = cursor.text(source, asmark(item.mark), "main")
+    let entry = switch state.routine {
+        true => state.exported
+        false => cursor.text(source, asmark(item.mark), "main")
+    }
+    let valid = switch state.routine {
+        true => shape.param == 12 && shape.second == 6 && head.ret == 6
+        false => shape.arity == 0
+    }
     let next = state
     switch dup || state.count >= 16 {
         true => { next.bad = true }
         false => {}
     }
-    switch main && (shape.arity != 0 || state.found) {
+    switch entry && (!valid || state.found) {
         true => { next.bad = true }
         false => {}
     }
-    switch main && shape.arity == 0 && !state.found && !next.bad {
+    switch entry && valid && !state.found && !next.bad {
         true => {
             next.found = true
             next.entry = state.count
@@ -873,6 +924,7 @@ fn signature(state: State, source: &[u8], mem: &var [u64]) -> State {
     let first = peek(state, source)
     let word = take(state, source, "pub")
     let shown = visible(word.state, source, word.hit)
+    shown.exported = shown.at != word.state.at
     switch shown.bad {
         true => shown
         false => declare(shown, source, mem, first.mark.start)
@@ -1136,8 +1188,30 @@ fn binary(kinded: Kinded, source: &[u8], mem: &var [u64]) -> Kinded {
     let held = Kinded { state: seen.state, kind: kinded.kind }
     let rank: u8 = power(source, seen.mark)
     switch rank == 1 || rank == 2 {
-        true => logic(held, source, mem, rank)
+        true => switch seen.state.routine {
+            true => conditional(held, source, mem, rank)
+            false => logic(held, source, mem, rank)
+        }
         false => compare(held, source, mem, seen.mark)
+    }
+}
+
+fn conditional(left: Kinded, source: &[u8], mem: &var [u64], rank: u8) -> Kinded {
+    let disjoin = rank == 1
+    let test = emit(left.state, mem, switch disjoin {
+        true => 22
+        false => 20
+    }, 0)
+    let right = exprat(test, source, mem, Ask { wish: 1, min: rank + 1 })
+    let jump = emit(right.state, mem, 21, 0)
+    let done = emit(jump, mem, 2, bit(disjoin))
+    switch done.bad || left.kind != 1 {
+        true => rejected(done)
+        false => {
+            putir(mem, left.state.used + 1, jump.used.into<u64>())
+            putir(mem, right.state.used + 1, done.used.into<u64>())
+            loaded(done, 1)
+        }
     }
 }
 
@@ -1325,11 +1399,10 @@ fn args(state: State, source: &[u8], mem: &var [u64], slot: Slot) -> State {
 }
 
 fn supply(state: State, source: &[u8], mem: &var [u64], slot: Slot) -> State {
-    let got = exprat(state, source, mem, Ask { wish: slot.param, min: 0 })
-    let next = got.state
-    switch got.kind == slot.param && slot.arity == 1 && !next.bad {
-        false => { next.bad = true }
-        true => {}
+    let first = exprat(state, source, mem, Ask { wish: slot.param, min: 0 })
+    let next = switch slot.arity == 2 {
+        true => exprat(eat(first.state, source, ","), source, mem, Ask { wish: slot.second, min: 0 }).state
+        false => first.state
     }
     eat(next, source, ")")
 }
@@ -1368,24 +1441,58 @@ fn linked(state: State, mem: &var [u64], slot: Slot, callee: usize) -> State {
     next
 }
 
-fn isparam(state: State, source: &[u8], mem: &var [u64], mark: Token) -> bool {
-    let slot = load(mem, state.current)
-    slot.arity == 1 && spans(source, slot.head, slot.tail, mark)
+fn loaded(state: State, kind: u8) -> Kinded {
+    let wrote = state
+    wrote.plain = false
+    Kinded { state: wrote, kind: kind }
 }
 
-fn argument(state: State, mem: &var [u64]) -> Kinded {
-    let slot = load(mem, state.current)
-    let wrote = emit(state, mem, 3, 0)
-    let next = wrote
-    next.plain = false
-    next.value = 0
-    Kinded { state: next, kind: slot.param }
+fn slice(state: State, source: &[u8], mem: &var [u64]) -> Kinded {
+    let seen = peek(state, source)
+    switch cursor.sym(source, asmark(seen.mark), "[") {
+        true => {
+            let index = exprat(eat(state, source, "["), source, mem, Ask { wish: 6, min: 0 })
+            loaded(emit(eat(index.state, source, "]"), mem, 19, 0), 2)
+        }
+        false => member(state, source, mem)
+    }
+}
+
+fn member(state: State, source: &[u8], mem: &var [u64]) -> Kinded {
+    let seen = peek(state, source)
+    switch cursor.sym(source, asmark(seen.mark), ".") {
+        true => {
+            let name = take(eat(state, source, "."), source, "len")
+            let ready = switch name.hit {
+                true => name.state
+                false => fail(name.state)
+            }
+            loaded(emit(eat(eat(ready, source, "("), source, ")"), mem, 3, 1), 6)
+        }
+        false => {
+            let pointer = emit(state, mem, 3, 0)
+            loaded(emit(pointer, mem, 3, 1), 12)
+        }
+    }
 }
 
 fn reference(state: State, source: &[u8], mem: &var [u64], mark: Token) -> Kinded {
-    switch isparam(state, source, mem, mark) {
-        true => argument(state, mem)
-        false => rejected(state)
+    let slot = load(mem, state.current)
+    switch spans(source, slot.head, slot.tail, mark) {
+        true => switch slot.param == 12 {
+            true => slice(state, source, mem)
+            false => loaded(emit(state, mem, 3, 0), slot.param)
+        }
+        false => switch spans(source, slot.fromnext, slot.tonext, mark) {
+            true => loaded(emit(state, mem, 3, switch slot.param == 12 {
+                true => 2
+                false => 1
+            }), slot.second)
+            false => switch spans(source, state.local, state.stop, mark) {
+                true => loaded(emit(state, mem, 17, 0), state.kind)
+                false => rejected(state)
+            }
+        }
     }
 }
 
@@ -1401,7 +1508,10 @@ fn arms(state: State, source: &[u8], mem: &var [u64], wish: u8) -> Kinded {
     let opened = openswitch(state, source)
     switch opened.bad {
         true => rejected(opened)
-        false => pair(opened, source, mem, wish)
+        false => switch state.routine {
+            true => branches(opened, source, mem, wish)
+            false => pair(opened, source, mem, wish)
+        }
     }
 }
 
@@ -1422,6 +1532,31 @@ fn pair(state: State, source: &[u8], mem: &var [u64], wish: u8) -> Kinded {
     let right = readarm(mid, source, mem, wanted)
     let closed = eat(right.state, source, "}")
     finish(closed, mem, left.arm, right.arm)
+}
+
+fn patch(mem: &var [u64], index: usize, flag: u8, target: usize) {
+    putir(mem, index, switch flag == 1 {
+        true => 20
+        false => 22
+    })
+    putir(mem, index + 1, target.into<u64>())
+}
+
+fn branches(state: State, source: &[u8], mem: &var [u64], wish: u8) -> Kinded {
+    let test = emit(state, mem, 20, 0)
+    let left = readarm(test, source, mem, armwish(wish))
+    let jump = emit(left.state, mem, 21, 0)
+    let right = readarm(between(jump, source), source, mem, armwish(wish))
+    let end = eat(right.state, source, "}")
+    let kind = merged(left.arm, right.arm)
+    switch end.bad || left.arm.flag == right.arm.flag || kind == 0 {
+        true => rejected(end)
+        false => {
+            patch(mem, state.used, left.arm.flag, jump.used)
+            putir(mem, left.state.used + 1, end.used.into<u64>())
+            loaded(end, kind)
+        }
+    }
 }
 
 fn armwish(wish: u8) -> u8 {
@@ -1555,9 +1690,97 @@ fn selected(state: State, mem: &var [u64], kind: u8) -> Kinded {
     Kinded { state: next, kind: kind }
 }
 
+fn binding(state: State, source: &[u8], mem: &var [u64], wish: u8) -> Kinded {
+    let name = grab(state, source)
+    let slot = load(mem, state.current)
+    let clash = spans(source, slot.head, slot.tail, name.mark) || spans(source, slot.fromnext, slot.tonext, name.mark)
+    let named = acceptname(name, source)
+    let typed = rettype(eat(named, source, ":"), source)
+    let value = exprat(eat(typed.state, source, "="), source, mem, Ask { wish: typed.kind, min: 0 })
+    let ready = emit(value.state, mem, 16, 0)
+    ready.local = name.mark.start
+    ready.stop = name.mark.end
+    ready.kind = typed.kind
+    let word = take(between(ready, source), source, "loop")
+    switch clash || typed.kind != 6 {
+        true => rejected(word.state)
+        false => switch word.hit {
+            true => looping(word.state, source, mem, wish)
+            false => exprat(word.state, source, mem, Ask { wish: wish, min: 0 })
+        }
+    }
+}
+
+fn looping(state: State, source: &[u8], mem: &var [u64], wish: u8) -> Kinded {
+    let word = take(state, source, "switch")
+    let cond = exprat(word.state, source, mem, Ask { wish: 1, min: 0 })
+    let test = emit(cond.state, mem, 20, 0)
+    let opened = openswitch(test, source)
+    let first = classify(grab(opened, source), source)
+    let arm = eat(first.state, source, "=>")
+    let leave = take(arm, source, "break")
+    const begin = state.used
+    let left = switch leave.hit {
+        true => exprat(leave.state, source, mem, Ask { wish: wish, min: 0 }).state
+        false => increment(arm, source, mem)
+    }
+    let jump = emit(left, mem, 21, begin.into<u64>())
+    let second = classify(grab(between(jump, source), source), source)
+    let other = eat(second.state, source, "=>")
+    switch !word.hit || other.bad || first.flag == second.flag {
+        true => rejected(other)
+        false => {
+            patch(mem, cond.state.used, first.flag, jump.used)
+            let right = switch leave.hit {
+                false => exitarm(other, source, mem, wish)
+                true => repeat(other, source, mem, Repeat { begin: begin, patch: left.used, kind: wish })
+            }
+            Kinded { state: eat(right.state, source, "}"), kind: right.kind }
+        }
+    }
+}
+
+struct Repeat {
+    begin: usize
+    patch: usize
+    kind: u8
+}
+
+Repeat : Copy {}
+
+fn repeat(state: State, source: &[u8], mem: &var [u64], edge: Repeat) -> Kinded {
+    let updated = increment(state, source, mem)
+    let closed = emit(updated, mem, 21, edge.begin.into<u64>())
+    putir(mem, edge.patch + 1, closed.used.into<u64>())
+    Kinded { state: closed, kind: edge.kind }
+}
+
+fn exitarm(state: State, source: &[u8], mem: &var [u64], wish: u8) -> Kinded {
+    let leave = take(state, source, "break")
+    switch leave.hit {
+        true => exprat(leave.state, source, mem, Ask { wish: wish, min: 0 })
+        false => rejected(leave.state)
+    }
+}
+
+fn increment(state: State, source: &[u8], mem: &var [u64]) -> State {
+    let name = grab(eat(state, source, "{"), source)
+    let start = eat(name.state, source, "+=")
+    let value = exprat(start, source, mem, Ask { wish: state.kind, min: 0 })
+    let end = eat(value.state, source, "}")
+    switch spans(source, state.local, state.stop, name.mark) {
+        true => emit(end, mem, 18, 0)
+        false => fail(end)
+    }
+}
+
 fn blockbody(state: State, source: &[u8], mem: &var [u64], wish: u8) -> Kinded {
     let ate = eat(state, source, "{")
-    let kinded = exprat(ate, source, mem, Ask { wish: wish, min: 0 })
+    let local = take(ate, source, "let")
+    let kinded = switch state.routine && local.hit {
+        true => binding(local.state, source, mem, wish)
+        false => exprat(ate, source, mem, Ask { wish: wish, min: 0 })
+    }
     let closed = eat(kinded.state, source, "}")
     Kinded { state: closed, kind: kinded.kind }
 }
@@ -1588,7 +1811,13 @@ fn lowerone(state: State, source: &[u8], mem: &var [u64], index: usize) -> State
     next.value = 0
     next.depth = 0
     next.rounds = 0
-    let started = emit(next, mem, 1, slot.arity.as<u64>())
+    next.local = 0
+    next.stop = 0
+    let arity = slot.arity.as<u64>()
+    let started = emit(next, mem, 1, switch slot.param == 12 {
+        true => arity + 1
+        false => arity
+    })
     let kinded = body(started, source, mem, slot)
     switch kinded.kind == slot.ret && !kinded.state.bad {
         true => emit(kinded.state, mem, 14, 0)
@@ -1612,7 +1841,10 @@ fn each(state: State, source: &[u8], mem: &var [u64]) -> State {
     let walked = walkfns(state, source, mem)
     switch walked.bad {
         true => walked
-        false => emit(walked, mem, 15, walked.entry.as<u64>())
+        false => emit(walked, mem, switch walked.routine {
+            true => 26
+            false => 15
+        }, walked.entry.as<u64>())
     }
 }
 
@@ -1742,14 +1974,24 @@ fn commit(state: State, mem: &var [u64], words: &var [u64]) -> usize {
 }
 
 fn scratch() -> List<u64> {
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
-pub fn parse(source: &[u8], words: &var [u64]) -> usize {
+fn read(source: &[u8], words: &var [u64], routine: bool) -> usize {
     let mem = scratch()
     let size: usize = mem.len()
-    let surveyed = survey(blank(), source, &var mem[0..size])
+    let initial = blank()
+    initial.routine = routine
+    let surveyed = survey(initial, source, &var mem[0..size])
     let lowered = lowerall(surveyed, source, &var mem[0..size])
     let painted = paint(lowered, &var mem[0..size])
     commit(painted, &var mem[0..size], words)
+}
+
+pub fn parse(source: &[u8], words: &var [u64]) -> usize {
+    read(source, words, false)
+}
+
+pub fn routine(source: &[u8], words: &var [u64]) -> usize {
+    read(source, words, true)
 }
