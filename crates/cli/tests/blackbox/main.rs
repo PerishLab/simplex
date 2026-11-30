@@ -1,3 +1,5 @@
+mod scanner;
+
 use std::process::Command;
 
 #[test]
