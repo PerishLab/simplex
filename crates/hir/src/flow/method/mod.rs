@@ -1,3 +1,4 @@
+mod list;
 mod unify;
 
 pub use unify::{unbound, unify};

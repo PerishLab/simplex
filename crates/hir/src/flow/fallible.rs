@@ -175,6 +175,7 @@ impl<'b, 'a> Frame<'b, 'a> {
                 mutable: true,
                 kind: list.clone(),
                 value: Expression::Buffer {
+                    initial: None,
                     count: Box::new(Expression::Local(count, Type::Unsigned(8))),
                     element: output,
                     kind: list.clone(),

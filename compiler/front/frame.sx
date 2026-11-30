@@ -1,0 +1,402 @@
+import cursor
+import ir
+
+pub const position: usize = comptime { 0 }
+pub const fault: usize = comptime { 1 }
+pub const tokens: usize = comptime { 2 }
+pub const symbols: usize = comptime { 3 }
+pub const ceiling: usize = comptime { 4 }
+pub const origin: usize = comptime { 5 }
+pub const used: usize = comptime { 6 }
+pub const names: usize = comptime { 7 }
+pub const slots: usize = comptime { 8 }
+pub const owner: usize = comptime { 9 }
+pub const routines: usize = comptime { 10 }
+pub const exported: usize = comptime { 11 }
+pub const returns: usize = comptime { 12 }
+pub const peak: usize = comptime { 13 }
+pub const argument: usize = comptime { 65536 }
+pub const header: usize = comptime { 16 }
+pub const stride: usize = comptime { 9 }
+
+pub fn cell(mem: &var [u64], index: usize) -> usize {
+    mem[index].as<usize>()
+}
+
+pub fn set(mem: &var [u64], index: usize, value: usize) {
+    mem[index] = value.as<u64>()
+}
+
+pub fn good(mem: &var [u64]) -> bool {
+    mem[fault] == 0
+}
+
+pub fn pos(mem: &var [u64]) -> usize {
+    cell(mem, position)
+}
+
+pub fn fail(mem: &var [u64]) -> usize {
+    switch good(mem) {
+        true => { mem[fault] = mem[position] + 1 }
+        false => {}
+    }
+    0
+}
+
+pub fn seek(mem: &var [u64], token: usize) {
+    set(mem, position, token)
+}
+
+pub fn next(mem: &var [u64]) -> usize {
+    const token = pos(mem)
+    switch token < cell(mem, tokens) {
+        true => { mem[position] += 1 }
+        false => { fail(mem) }
+    }
+    token
+}
+
+pub fn start(mem: &var [u64], token: usize) -> usize {
+    cell(mem, header + 3 * token)
+}
+
+pub fn end(mem: &var [u64], token: usize) -> usize {
+    cell(mem, header + 3 * token + 1)
+}
+
+pub fn tag(mem: &var [u64], token: usize) -> usize {
+    switch token < cell(mem, tokens) {
+        true => cell(mem, header + 3 * token + 2)
+        false => 0
+    }
+}
+
+pub fn mark(mem: &var [u64], token: usize) -> cursor.Mark {
+    cursor.Mark {
+        start: start(mem, token),
+        end: end(mem, token),
+        tag: tag(mem, token).as<u8>(),
+        spaced: false,
+    }
+}
+
+pub fn spells(data: &[u8], mem: &var [u64], token: usize, spelling: Text) -> bool {
+    token < cell(mem, tokens) && cursor.same(data, mark(mem, token), spelling)
+}
+
+pub fn at(data: &[u8], mem: &var [u64], spelling: Text) -> bool {
+    let token = pos(mem)
+    spells(data, mem, token, spelling)
+}
+
+pub fn take(data: &[u8], mem: &var [u64], spelling: Text) -> bool {
+    switch at(data, mem, spelling) {
+        true => {
+            next(mem)
+            true
+        }
+        false => false
+    }
+}
+
+pub fn need(data: &[u8], mem: &var [u64], spelling: Text) {
+    switch take(data, mem, spelling) {
+        false => { fail(mem) }
+        true => {}
+    }
+}
+
+pub fn name(mem: &var [u64]) -> usize {
+    const token = next(mem)
+    switch tag(mem, token) == 3 {
+        true => token
+        false => fail(mem)
+    }
+}
+
+pub fn equal(data: &[u8], mem: &var [u64], left: usize, right: usize) -> bool {
+    const a = start(mem, left)
+    const b = start(mem, right)
+    const size = end(mem, left) - a
+    let same = size == end(mem, right) - b
+    let index: usize = 0
+    loop switch same && index < size {
+        false => break same
+        true => {
+            same = data[a + index] == data[b + index]
+            index += 1
+        }
+    }
+}
+
+pub fn here(mem: &var [u64]) -> usize {
+    cell(mem, used)
+}
+
+pub fn emit(mem: &var [u64], op: u64, arg: u64) -> usize {
+    const site = here(mem)
+    const index = cell(mem, origin) + site
+    switch index + 2 <= mem.len() - cell(mem, names) * 3 && good(mem) {
+        false => fail(mem)
+        true => {
+            mem[index] = op
+            mem[index + 1] = arg
+            mem[used] += 2
+            site
+        }
+    }
+}
+
+pub fn patch(mem: &var [u64], site: usize, target: usize) {
+    switch site < here(mem) {
+        true => {
+            let index = cell(mem, origin) + site + 1
+            set(mem, index, target)
+        }
+        false => { fail(mem) }
+    }
+}
+
+pub fn typeof(mem: &var [u64], item: usize) -> usize {
+    cell(mem, item + 3)
+}
+
+pub fn valueof(mem: &var [u64], item: usize) -> usize {
+    cell(mem, item + 4)
+}
+
+pub struct Domain {
+    pub module: usize
+    pub parent: usize
+}
+
+pub fn resolve(data: &[u8], mem: &var [u64], domain: Domain, token: usize) -> usize {
+    let item = cell(mem, symbols)
+    loop switch item < cell(mem, ceiling) {
+        false => break 0
+        true => switch cell(mem, item + 1) == domain.module && cell(mem, item + 7) == domain.parent &&
+            matches(data, mem, item + 2, token) {
+            true => break item
+            false => { item += stride }
+        }
+    }
+}
+
+fn matches(data: &[u8], mem: &var [u64], index: usize, token: usize) -> bool {
+    let other = cell(mem, index)
+    equal(data, mem, other, token)
+}
+
+pub fn lookup(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    let home = cell(mem, owner)
+    resolve(data, mem, Domain { module: home, parent: 0 }, token)
+}
+
+pub fn variant(data: &[u8], mem: &var [u64], kind: usize, token: usize) -> usize {
+    switch kind >= 32 {
+        false => 0
+        true => {
+            let home = cell(mem, kind - 32 + 1)
+            resolve(data, mem, Domain { module: home, parent: kind - 32 }, token)
+        }
+    }
+}
+
+pub fn width(mem: &var [u64], kind: usize) -> usize {
+    switch kind >= 32 {
+        true => valueof(mem, kind - 32)
+        false => switch kind == 4 || kind == 5 {
+            true => 2
+            false => switch kind == 0 {
+                true => 0
+                false => 1
+            }
+        }
+    }
+}
+
+pub fn compatible(left: usize, right: usize) -> bool {
+    left == right || (left == 6 && (right == 2 || right == 3)) ||
+        (right == 6 && (left == 2 || left == 3))
+}
+
+pub fn scope(mem: &var [u64]) -> usize {
+    cell(mem, names)
+}
+
+pub fn restore(mem: &var [u64], level: usize) {
+    set(mem, names, level)
+    let row = mem.len() - level * 3
+    let top: usize = switch level > 0 {
+        true => ending(mem, row)
+        false => 0
+    }
+    set(mem, slots, top)
+}
+
+fn ending(mem: &var [u64], row: usize) -> usize {
+    const index = slot(mem, row)
+    let shape = kind(mem, row)
+    switch index < argument {
+        true => index + width(mem, shape)
+        false => 0
+    }
+}
+
+fn grow(mem: &var [u64], top: usize) {
+    switch top > cell(mem, peak) {
+        true => { set(mem, peak, top) }
+        false => {}
+    }
+    set(mem, slots, top)
+}
+
+fn bind(mem: &var [u64], token: usize, kind: usize, slot: usize) -> bool {
+    const depth = scope(mem) + 1
+    switch cell(mem, origin) + here(mem) + 3 * depth <= mem.len() {
+        true => {
+            const row = mem.len() - depth * 3
+            set(mem, row, token)
+            set(mem, row + 1, kind)
+            set(mem, row + 2, slot)
+            set(mem, names, depth)
+            true
+        }
+        false => {
+            fail(mem)
+            false
+        }
+    }
+}
+
+pub fn local(mem: &var [u64], token: usize, kind: usize) -> usize {
+    const free = cell(mem, slots)
+    switch bind(mem, token, kind, free) {
+        true => {
+            let top = free + width(mem, kind)
+            grow(mem, top)
+            free
+        }
+        false => 0
+    }
+}
+
+pub fn find(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    let row = mem.len() - scope(mem) * 3
+    loop switch row < mem.len() {
+        false => break 0
+        true => switch cell(mem, row) > 0 && matches(data, mem, row, token) {
+            true => break row
+            false => { row += 3 }
+        }
+    }
+}
+
+pub fn slot(mem: &var [u64], row: usize) -> usize {
+    cell(mem, row + 2)
+}
+
+pub fn kind(mem: &var [u64], row: usize) -> usize {
+    cell(mem, row + 1)
+}
+
+pub fn annotation(data: &[u8], mem: &var [u64]) -> usize {
+    switch take(data, mem, "&") {
+        true => {
+            need(data, mem, "[")
+            need(data, mem, "u8")
+            need(data, mem, "]")
+            4
+        }
+        false => simple(data, mem)
+    }
+}
+
+fn simple(data: &[u8], mem: &var [u64]) -> usize {
+    loop {
+        switch take(data, mem, "bool") {
+            true => break 1
+            false => {}
+        }
+        switch take(data, mem, "u8") {
+            true => break 2
+            false => {}
+        }
+        switch take(data, mem, "usize") {
+            true => break 3
+            false => {}
+        }
+        switch take(data, mem, "Text") {
+            true => break 5
+            false => break named(data, mem)
+        }
+    }
+}
+
+fn named(data: &[u8], mem: &var [u64]) -> usize {
+    let token = name(mem)
+    const item = lookup(data, mem, token)
+    switch item > 0 && (cell(mem, item) == 3 || cell(mem, item) == 4) {
+        true => item + 32
+        false => fail(mem)
+    }
+}
+
+pub fn member(mem: &var [u64], parent: usize, offset: usize) -> usize {
+    let item = parent + stride
+    loop switch item < cell(mem, ceiling) && cell(mem, item + 7) == parent {
+        false => break 0
+        true => switch valueof(mem, item) == offset {
+            true => break item
+            false => { item += stride }
+        }
+    }
+}
+
+pub fn number(data: &[u8], mem: &var [u64], token: usize) -> u64 {
+    const value = cursor.whole(data, mark(mem, token))
+    switch value.ok {
+        true => value.value
+        false => fail(mem).as<u64>()
+    }
+}
+
+pub fn byte(data: &[u8], mem: &var [u64], token: usize) -> u64 {
+    cursor.unit(data, mark(mem, token)).as<u64>()
+}
+
+pub fn parameter(mem: &var [u64], token: usize, kind: usize, offset: usize) {
+    bind(mem, token, kind, argument + offset)
+}
+
+pub fn load(mem: &var [u64], base: usize, kind: usize) {
+    for index in 0..width(mem, kind) {
+        switch base < argument {
+            true => { emit(mem, ir.opload, (base + index).as<u64>()) }
+            false => { emit(mem, ir.oparg, (base - argument + index).as<u64>()) }
+        }
+    }
+    switch base >= argument && kind == 1 {
+        true => {
+            emit(mem, ir.oplit, 1)
+            emit(mem, ir.opand, 0)
+        }
+        false => {}
+    }
+}
+
+pub fn store(mem: &var [u64], base: usize, kind: usize) {
+    const size = width(mem, kind)
+    for index in 0..size { emit(mem, ir.opstore, (base + size - index - 1).as<u64>()) }
+}
+
+pub fn raw(mem: &var [u64], word: u64) {
+    const index = cell(mem, origin) + here(mem)
+    switch good(mem) && index < mem.len() {
+        true => {
+            mem[index] = word
+            mem[used] += 1
+        }
+        false => { fail(mem) }
+    }
+}

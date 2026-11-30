@@ -142,7 +142,6 @@ impl Scanner {
             }
             | Expression::Field { base: operand, .. }
             | Expression::Length(operand)
-            | Expression::Buffer { count: operand, .. }
             | Expression::Coerce { value: operand, .. }
             | Expression::Await { fiber: operand, .. }
             | Expression::All {
@@ -151,6 +150,12 @@ impl Scanner {
             | Expression::Race {
                 fibers: operand, ..
             } => self.expression(operand),
+            Expression::Buffer { count, initial, .. } => {
+                self.expression(count);
+                if let Some(value) = initial {
+                    self.expression(value);
+                }
+            }
             Expression::Binary { left, right, .. }
             | Expression::Index {
                 base: left,

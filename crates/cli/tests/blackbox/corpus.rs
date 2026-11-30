@@ -25,6 +25,14 @@ fn paths(directory: &Path) -> impl Iterator<Item = PathBuf> {
         .map(|entry| entry.unwrap().path())
 }
 
+pub(super) fn suite() -> BTreeMap<PathBuf, Option<Code>> {
+    let mut cases = BTreeMap::new();
+    for directory in paths(Path::new("../../cases")) {
+        catalog(&directory, &mut cases);
+    }
+    cases
+}
+
 fn catalog(directory: &Path, cases: &mut BTreeMap<PathBuf, Option<Code>>) {
     let raw = fs::read_to_string(directory.join("suite.toml")).unwrap();
     let manifest: Manifest = toml::from_str(&raw).unwrap();
@@ -47,10 +55,7 @@ fn catalog(directory: &Path, cases: &mut BTreeMap<PathBuf, Option<Code>>) {
 
 #[test]
 fn specimens() {
-    let mut cases = BTreeMap::new();
-    for directory in paths(Path::new("../../cases")) {
-        catalog(&directory, &mut cases);
-    }
+    let cases = suite();
     let directory = tempfile::tempdir().unwrap();
     scanner::build(directory.path());
     let files = cases.keys().cloned().collect::<Vec<_>>();

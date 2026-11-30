@@ -158,6 +158,12 @@ impl<'b, 'a> Frame<'b, 'a> {
         expected: Option<&Type>,
     ) -> Option<(Expression, Type)> {
         let (generics, args) = call;
+        if field == "filled"
+            && let syntax::Expression::Word { text, line, column } = base
+            && text == "List"
+        {
+            return self.filled(args, expected, (*line, *column));
+        }
         match field {
             "into" | "as" => {
                 let (val, _) = self.expr(base, None);
