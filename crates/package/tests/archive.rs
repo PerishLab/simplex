@@ -18,10 +18,10 @@ fn populate(root: &Path) {
         "schema = \"simplex.lemma/v1\"\n[lemma]\nscope = \"perish\"\nname = \"codec.json\"\nversion = \"1.0.0\"\nchannel = \"stable\"\n[dependencies]\nwire = { workspace = \"*\" }\ntext = { workspace = \"codec.text\" }\n",
     )
     .expect("raw toml");
-    fs::write(root.join("sub/helper.sx"), "pub value := 7\n").expect("helper");
+    fs::write(root.join("sub/helper.sx"), "pub const value = 7\n").expect("helper");
     fs::write(
         root.join("parse.sx"),
-        "import sub.helper\n\npub run := helper.value\n",
+        "import sub.helper\n\npub const run = helper.value\n",
     )
     .expect("parse");
     fs::write(root.join("assets/weights.bin"), [1_u8, 2, 3, 4]).expect("asset");
@@ -118,10 +118,10 @@ fn determinism() {
     fs::write(second.path().join("assets/weights.bin"), [1_u8, 2, 3, 4]).expect("w");
     fs::write(
         second.path().join("parse.sx"),
-        "import sub.helper\n\npub run := helper.value\n",
+        "import sub.helper\n\npub const run = helper.value\n",
     )
     .expect("p");
-    fs::write(second.path().join("sub/helper.sx"), "pub value := 7\n").expect("h");
+    fs::write(second.path().join("sub/helper.sx"), "pub const value = 7\n").expect("h");
     let (again, secondhash) = pack(second.path(), &rewritten).expect("pack second");
     assert_eq!(bytes, again);
     assert_eq!(hash, secondhash);

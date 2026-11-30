@@ -16,19 +16,19 @@ pub fn consumer(sandbox: &Sandbox, channel: &str) {
 import json.parse
 dylib math.metric
 
-emit := extern \"c\" \"write\" fn(handle: i32, buffer: &u8, count: usize) -> isize
-Scale := struct {
+extern \"c\" \"write\" fn emit(handle: i32, buffer: &u8, count: usize) -> isize
+struct Scale {
     factor: u64
 }
 Scale : metric.Metric {
-    weigh: (self: &Scale, pair: &metric.Pair) -> u64 {
+    fn weigh(self: &Scale, pair: &metric.Pair) -> u64 {
         (pair.left + pair.right) * self.factor
     }
 }
-pub main := () -> i64 {
-    var banner: List<u8> = [79, 75]
-    scale := Scale { factor: 2 }
-    pair := metric.Pair { left: 6, right: 9 }
+pub fn main() -> i64 {
+    let banner: List<u8> = [79, 75]
+    const scale = Scale { factor: 2 }
+    const pair = metric.Pair { left: 6, right: 9 }
     emit(1, &banner[0], 2).as<i64>() + (parse.scan(10) + metric.combine(&scale, &pair) + scale.factor + pair.left).as<i64>()
 }
 ",
@@ -158,17 +158,17 @@ fn side(alias: &str, field: &str) -> String {
         "\
 dylib {alias}.metric
 
-Unit := struct {{
+struct Unit {{
     weight: u64
 }}
 Unit : metric.Metric {{
-    weigh: (self: &Unit, pair: &metric.Pair) -> u64 {{
+    fn weigh(self: &Unit, pair: &metric.Pair) -> u64 {{
         pair.left + pair.right + self.weight
     }}
 }}
-pub score := () -> u64 {{
-    unit := Unit {{ weight: 3 }}
-    pair := metric.Pair {{ left: 4, right: 6 }}
+pub fn score() -> u64 {{
+    const unit = Unit {{ weight: 3 }}
+    const pair = metric.Pair {{ left: 4, right: 6 }}
     metric.combine(&unit, &pair) + pair.{field} + unit.weight
 }}
 "
@@ -199,7 +199,7 @@ fn coexistence() {
 import left
 import right
 
-pub main := () -> i64 {
+pub fn main() -> i64 {
     (left.score() + right.score()).as<i64>()
 }
 ",

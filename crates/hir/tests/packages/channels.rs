@@ -17,40 +17,40 @@ fn multichannel() {
     write(
         &sharedir,
         "span.sx",
-        "pub Span := struct {\n    pub start: i64\n    pub length: i64\n}\n",
+        "pub struct Span {\n    pub start: i64\n    pub length: i64\n}\n",
     );
     write(
         &stabledir,
         "util.sx",
-        "pub factor := () -> i64 {\n    2\n}\n",
+        "pub fn factor() -> i64 {\n    2\n}\n",
     );
     write(
         &stabledir,
         "stable.sx",
         concat!(
             "import util\n\n",
-            "pub Vector := struct {\n    pub x: i64\n    pub y: i64\n}\n\n",
-            "pub sum := (v: Vector) -> i64 {\n    (v.x + v.y) * util.factor()\n}\n",
+            "pub struct Vector {\n    pub x: i64\n    pub y: i64\n}\n\n",
+            "pub fn sum(v: Vector) -> i64 {\n    (v.x + v.y) * util.factor()\n}\n",
         ),
     );
     write(
         &canarydir,
         "util.sx",
-        "pub factor := () -> i64 {\n    3\n}\n",
+        "pub fn factor() -> i64 {\n    3\n}\n",
     );
     write(
         &canarydir,
         "canary.sx",
         concat!(
             "import util\n\n",
-            "pub Vector := struct {\n    pub x: i64\n    pub y: i64\n    pub z: i64\n}\n\n",
-            "pub sum := (v: Vector) -> i64 {\n    (v.x + v.y + v.z) * util.factor()\n}\n",
+            "pub struct Vector {\n    pub x: i64\n    pub y: i64\n    pub z: i64\n}\n\n",
+            "pub fn sum(v: Vector) -> i64 {\n    (v.x + v.y + v.z) * util.factor()\n}\n",
         ),
     );
     write(
         &vtwodir,
         "modern.sx",
-        "pub sum := (seed: i64) -> i64 {\n    seed * 10\n}\n",
+        "pub fn sum(seed: i64) -> i64 {\n    seed * 10\n}\n",
     );
     write(
         &leftdir,
@@ -58,8 +58,8 @@ fn multichannel() {
         concat!(
             "import math.stable\n",
             "import span.span\n\n",
-            "pub build := (seed: i64) -> span.Span {\n",
-            "    var total := stable.sum(stable.Vector { x: seed, y: seed + 1 })\n",
+            "pub fn build(seed: i64) -> span.Span {\n",
+            "    let total = stable.sum(stable.Vector { x: seed, y: seed + 1 })\n",
             "    span.Span { start: seed, length: total }\n",
             "}\n",
         ),
@@ -70,8 +70,8 @@ fn multichannel() {
         concat!(
             "import math.canary\n",
             "import span.span\n\n",
-            "pub consume := (window: span.Span) -> i64 {\n",
-            "    var vec := canary.Vector { x: window.start, y: window.length, z: 5 }\n",
+            "pub fn consume(window: span.Span) -> i64 {\n",
+            "    let vec = canary.Vector { x: window.start, y: window.length, z: 5 }\n",
             "    canary.sum(vec)\n",
             "}\n",
         ),
@@ -85,10 +85,10 @@ fn multichannel() {
             "import modern.modern\n",
             "import right.right\n",
             "import stable.stable\n\n",
-            "pub main := () -> i64 {\n",
-            "    var window := left.build(4)\n",
-            "    var a := stable.sum(stable.Vector { x: 1, y: 2 })\n",
-            "    var b := canary.sum(canary.Vector { x: 1, y: 2, z: 3 })\n",
+            "pub fn main() -> i64 {\n",
+            "    let window = left.build(4)\n",
+            "    let a = stable.sum(stable.Vector { x: 1, y: 2 })\n",
+            "    let b = canary.sum(canary.Vector { x: 1, y: 2, z: 3 })\n",
             "    right.consume(window) + a + b + modern.sum(7)\n",
             "}\n",
         ),

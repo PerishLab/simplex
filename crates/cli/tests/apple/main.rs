@@ -184,7 +184,7 @@ impl Sandbox {
 #[test]
 fn standalone() {
     let sandbox = Sandbox::open();
-    let minimal = sandbox.stage("zero.sx", "pub main := () -> i64 { 0 }\n");
+    let minimal = sandbox.stage("zero.sx", "pub fn main() -> i64 { 0 }\n");
     sandbox.compile(&minimal, None, false);
     Image::open(&sandbox.join("zero"), false);
 }
@@ -195,9 +195,9 @@ fn memory() {
     let entry = sandbox.stage(
         "external.sx",
         "\
-emit := extern \"c\" \"write\" fn(handle: i32, buffer: &u8, count: usize) -> isize
-pub main := () -> i64 {
-    var bytes: List<u8> = [111, 107]
+extern \"c\" \"write\" fn emit(handle: i32, buffer: &u8, count: usize) -> isize
+pub fn main() -> i64 {
+    let bytes: List<u8> = [111, 107]
     emit(1, &bytes[0], 2).as<i64>()
 }
 ",
@@ -213,11 +213,11 @@ fn dynamic() {
     let unit = sandbox.stage(
         "codec.sx",
         "\
-pub dylib Codec := interface {
-    encode: (self: &Self, value: u64) -> u64
+pub dylib interface Codec {
+    fn encode(self: &Self, value: u64) -> u64
 }
-pub dylib digest := (seed: u64) -> u64 { seed + 7 }
-pub dylib transcode := (engine: &Codec, value: u64) -> u64 { engine.encode(value) }
+pub dylib fn digest(seed: u64) -> u64 { seed + 7 }
+pub dylib fn transcode(engine: &Codec, value: u64) -> u64 { engine.encode(value) }
 ",
     );
     let entry = sandbox.stage(
@@ -225,14 +225,14 @@ pub dylib transcode := (engine: &Codec, value: u64) -> u64 { engine.encode(value
         "\
 dylib codec
 
-Cipher := struct {
+struct Cipher {
     key: u64
 }
 Cipher : codec.Codec {
-    encode: (self: &Cipher, value: u64) -> u64 { value ^ self.key }
+    fn encode(self: &Cipher, value: u64) -> u64 { value ^ self.key }
 }
-pub main := () -> i64 {
-    cipher := Cipher { key: 5 }
+pub fn main() -> i64 {
+    const cipher = Cipher { key: 5 }
     (codec.transcode(&cipher, 12) + codec.transcode(&cipher, 6) + codec.digest(3)).as<i64>()
 }
 ",
@@ -256,18 +256,18 @@ fn fiber() {
     let entry = sandbox.stage(
         "fiber.sx",
         "\
-slow := async (value: u64) -> u64 {
+async fn slow(value: u64) -> u64 {
     yield()
     value + 10
 }
-fast := async (value: u64) -> u64 {
+async fn fast(value: u64) -> u64 {
     value
 }
-round := async (seed: u64) -> u64 {
+async fn round(seed: u64) -> u64 {
     [slow(seed), fast(seed + 1)].race().await
 }
-pub main := async () -> i64 {
-    pair := [slow(2), fast(3)].all().await
+pub async fn main() -> i64 {
+    const pair = [slow(2), fast(3)].all().await
     (pair[0] + pair[1] + round(4).await).as<i64>()
 }
 ",

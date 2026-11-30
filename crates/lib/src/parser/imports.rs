@@ -11,23 +11,15 @@ impl<'a> Stream<'a> {
         if self.peek().is_some_and(|tok| tok.word("import")) {
             return Err(kw.fault(Code::Reexport));
         }
-        let dynamic = if self.peek().is_some_and(|tok| tok.word("dylib")) {
-            self.bump();
-            true
-        } else {
-            false
-        };
+        let dynamic = self.take("dylib");
         let Some(next) = self.peek() else {
             return Err(kw.fault(Code::Visibility));
         };
-        if next.kind == Kind::Word
-            && capitalized(&next.text)
-            && let Some(model) = self.nominal((true, dynamic))?
-        {
-            return Ok(model);
+        if let Some(stmt) = self.declaration((true, dynamic))? {
+            return Ok(stmt);
         }
-        if next.kind == Kind::Word && self.declaration() {
-            return self.declared((true, dynamic));
+        if let Some(fault) = self.retired() {
+            return Err(fault);
         }
         if dynamic && next.kind == Kind::Word && !capitalized(&next.text) {
             return Err(kw.fault(Code::Boundary));
@@ -51,30 +43,6 @@ impl<'a> Stream<'a> {
             return Err(token.fault(code));
         }
         self.directive(dynamic)
-    }
-
-    pub(crate) fn declared(&mut self, exposure: (bool, bool)) -> Result<Statement, Finding> {
-        if !self.ahead(1).is_some_and(|tok| tok.symbol(":=")) {
-            return Ok(Statement::Bind(self.binding(exposure)?));
-        }
-        if self.ahead(2).is_some_and(|tok| tok.word("extern")) {
-            return self.external(exposure);
-        }
-        if !self
-            .ahead(2)
-            .is_some_and(|tok| tok.word("import") || tok.word("dylib"))
-        {
-            return Ok(Statement::Bind(self.binding(exposure)?));
-        }
-        let dynamic = self.ahead(2).is_some_and(|tok| tok.word("dylib"));
-        let code = if dynamic {
-            Code::Boundary
-        } else if exposure.0 {
-            Code::Reexport
-        } else {
-            Code::Import
-        };
-        Err(self.fault(code))
     }
 
     pub(crate) fn directive(&mut self, dynamic: bool) -> Result<Statement, Finding> {
@@ -109,9 +77,7 @@ impl<'a> Stream<'a> {
         }
     }
 
-    fn external(&mut self, exposure: (bool, bool)) -> Result<Statement, Finding> {
-        let name = self.word()?.text.clone();
-        self.expect(":=")?;
+    pub(crate) fn external(&mut self, exposure: (bool, bool)) -> Result<Statement, Finding> {
         let kw = self.bump().unwrap();
         let Some(abi) = self.peek().filter(|tok| tok.kind == Kind::Text) else {
             return Err(kw.fault(Code::Extern));
@@ -131,6 +97,7 @@ impl<'a> Stream<'a> {
             return Err(kw.fault(Code::Extern));
         }
         self.bump();
+        let name = self.word()?.text.clone();
         let inputs = self.parameters()?;
         let output = if self.peek().is_some_and(|tok| tok.symbol("->")) {
             self.bump();

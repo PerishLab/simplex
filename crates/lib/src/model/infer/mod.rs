@@ -37,11 +37,19 @@ impl<'a> Scope<'a> {
             } => self.listed(items, (*line, *column)),
             Expression::Unary { operand, .. } => self.infer(operand),
             Expression::Borrow {
-                mutable, target, ..
-            } => Ok(Type::Borrow {
-                mutable: *mutable,
-                inner: Box::new(self.infer(target)?),
-            }),
+                mutable,
+                target,
+                line,
+                column,
+            } => {
+                if *mutable {
+                    self.writable(target, false, (*line, *column))?;
+                }
+                Ok(Type::Borrow {
+                    mutable: *mutable,
+                    inner: Box::new(self.infer(target)?),
+                })
+            }
             Expression::Index {
                 base, start, limit, ..
             } => self.indexed(base, start, limit.as_deref()),

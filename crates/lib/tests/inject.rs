@@ -3,9 +3,9 @@ use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::tempdir;
 
-const PLAIN: &str = "pub main := () -> i64 {\n    1\n}\n";
-const NEST: &str = "pub value := () -> i64 {\n    1\n}\n";
-const MAIN: &str = "import nest\n\npub main := () -> i64 {\n    nest.value()\n}\n";
+const PLAIN: &str = "pub fn main() -> i64 {\n    1\n}\n";
+const NEST: &str = "pub fn value() -> i64 {\n    1\n}\n";
+const MAIN: &str = "import nest\n\npub fn main() -> i64 {\n    nest.value()\n}\n";
 
 fn reform(source: &str) -> Result<Vec<simplex::Token>, Finding> {
     static STAGE: AtomicUsize = AtomicUsize::new(0);
@@ -20,7 +20,7 @@ fn reform(source: &str) -> Result<Vec<simplex::Token>, Finding> {
 }
 
 fn reject(source: &str) -> Result<Vec<simplex::Token>, Finding> {
-    if source.starts_with("pub value :=") {
+    if source.starts_with("pub fn value") {
         return Err(Finding {
             code: Code::Comment,
             line: 6,

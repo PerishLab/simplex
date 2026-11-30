@@ -149,8 +149,8 @@ fn bootstrap() {
     for input in [
         source.as_str(),
         "",
-        "one := 1\n\n\ttwo := one << 2\nmark := '\\n'\nname := \"λ\\\"\"",
-        "nested: Box<Box<Item>> = item",
+        "const one = 1\n\n\tconst two = one << 2\nconst mark = '\\n'\nconst name = \"λ\\\"\"",
+        "const nested: Box<Box<Item>> = item",
     ] {
         let native = scan(path, input).unwrap();
         let seed = tokenize(input).unwrap();

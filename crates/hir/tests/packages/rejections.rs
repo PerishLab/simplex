@@ -13,19 +13,19 @@ fn visibility() {
         &depdir,
         "parse.sx",
         concat!(
-            "Hidden := struct {\n    code: i64\n}\n\n",
-            "pub Partial := struct {\n    pub open: i64\n    secret: i64\n}\n\n",
-            "internal := () -> i64 {\n    9\n}\n\n",
-            "pub make := (open: i64) -> Partial {\n",
+            "struct Hidden {\n    code: i64\n}\n\n",
+            "pub struct Partial {\n    pub open: i64\n    secret: i64\n}\n\n",
+            "fn internal() -> i64 {\n    9\n}\n\n",
+            "pub fn make(open: i64) -> Partial {\n",
             "    Partial { open: open, secret: internal() }\n",
             "}\n",
         ),
     );
     let cases = [
-        "import dep.parse\n\npub main := () -> i64 {\n    parse.internal()\n}\n",
-        "import dep.parse\n\nHolder := struct {\n    item: parse.Hidden\n}\n\npub main := () -> i64 {\n    0\n}\n",
-        "import dep.parse\n\npub main := () -> i64 {\n    var p := parse.Partial { open: 1, secret: 2 }\n    p.open\n}\n",
-        "import dep.parse\n\npub main := () -> i64 {\n    var p := parse.make(4)\n    p.secret\n}\n",
+        "import dep.parse\n\npub fn main() -> i64 {\n    parse.internal()\n}\n",
+        "import dep.parse\n\nstruct Holder {\n    item: parse.Hidden\n}\n\npub fn main() -> i64 {\n    0\n}\n",
+        "import dep.parse\n\npub fn main() -> i64 {\n    let p = parse.Partial { open: 1, secret: 2 }\n    p.open\n}\n",
+        "import dep.parse\n\npub fn main() -> i64 {\n    let p = parse.make(4)\n    p.secret\n}\n",
     ];
     for (index, source) in cases.iter().enumerate() {
         let appdir = scratch.path().join(format!("vis{index}"));
@@ -50,15 +50,15 @@ fn boundaries() {
         &depdir,
         "format.sx",
         concat!(
-            "pub Exposed := struct {\n    pub tag: i64\n}\n\n",
-            "pub helper := (x: i64) -> i64 {\n    x + 1\n}\n\n",
-            "pub dylib open := (x: i64) -> i64 {\n    helper(x)\n}\n",
+            "pub struct Exposed {\n    pub tag: i64\n}\n\n",
+            "pub fn helper(x: i64) -> i64 {\n    x + 1\n}\n\n",
+            "pub dylib fn open(x: i64) -> i64 {\n    helper(x)\n}\n",
         ),
     );
     let cases = [
-        "dylib dep.format\n\npub main := () -> i64 {\n    format.helper(1)\n}\n",
-        "dylib dep.format\n\nWrap := struct {\n    inner: format.Exposed\n}\n\npub main := () -> i64 {\n    0\n}\n",
-        "dylib dep.format\n\npub main := () -> i64 {\n    var s := format.Exposed { tag: 3 }\n    s.tag\n}\n",
+        "dylib dep.format\n\npub fn main() -> i64 {\n    format.helper(1)\n}\n",
+        "dylib dep.format\n\nstruct Wrap {\n    inner: format.Exposed\n}\n\npub fn main() -> i64 {\n    0\n}\n",
+        "dylib dep.format\n\npub fn main() -> i64 {\n    let s = format.Exposed { tag: 3 }\n    s.tag\n}\n",
     ];
     for (index, source) in cases.iter().enumerate() {
         let appdir = scratch.path().join(format!("bnd{index}"));
@@ -86,12 +86,12 @@ fn topology() {
     write(
         &adir,
         "main.sx",
-        "import b.node\n\npub main := () -> i64 {\n    0\n}\n",
+        "import b.node\n\npub fn main() -> i64 {\n    0\n}\n",
     );
     write(
         &bdir,
         "node.sx",
-        "import a.main\n\npub ping := () -> i64 {\n    1\n}\n",
+        "import a.main\n\npub fn ping() -> i64 {\n    1\n}\n",
     );
     let apkg = node(
         "perish/a/1.0.0/stable",
@@ -116,12 +116,12 @@ fn topology() {
     write(
         &cdir,
         "main.sx",
-        "dylib d.node\n\npub main := () -> i64 {\n    0\n}\n",
+        "dylib d.node\n\npub fn main() -> i64 {\n    0\n}\n",
     );
     write(
         &ddir,
         "node.sx",
-        "dylib c.main\n\npub dylib ping := () -> u64 {\n    1\n}\n",
+        "dylib c.main\n\npub dylib fn ping() -> u64 {\n    1\n}\n",
     );
     let cpkg = node(
         "perish/c/1.0.0/stable",
@@ -146,7 +146,7 @@ fn topology() {
     write(
         &missdir,
         "main.sx",
-        "import ghost.node\n\npub main := () -> i64 {\n    0\n}\n",
+        "import ghost.node\n\npub fn main() -> i64 {\n    0\n}\n",
     );
     let orphan = node(
         "perish/app/1.0.0/stable",
@@ -166,11 +166,11 @@ fn topology() {
 fn morphology() {
     let scratch = tempdir().expect("tempdir");
     let jsondir = scratch.path().join("json");
-    write(&jsondir, "parse.sx", "pub parse := () -> i64 {\n    1\n}\n");
+    write(&jsondir, "parse.sx", "pub fn parse() -> i64 {\n    1\n}\n");
     write(
         &jsondir,
         "format.sx",
-        "pub dylib fmt := () -> i64 {\n    2\n}\n",
+        "pub dylib fn fmt() -> i64 {\n    2\n}\n",
     );
     let json = node("perish/codec.json/1.0.0/stable", &jsondir, &[]);
 
@@ -178,7 +178,7 @@ fn morphology() {
     write(
         &single,
         "main.sx",
-        "import json\n\npub main := () -> i64 {\n    0\n}\n",
+        "import json\n\npub fn main() -> i64 {\n    0\n}\n",
     );
     let mut packages = BTreeMap::new();
     packages.insert(json.coordinate.clone(), json.clone());
@@ -198,7 +198,7 @@ fn morphology() {
     write(
         &singledyn,
         "main.sx",
-        "dylib json\n\npub main := () -> i64 {\n    0\n}\n",
+        "dylib json\n\npub fn main() -> i64 {\n    0\n}\n",
     );
     expectcode(
         &Graph {
@@ -213,11 +213,11 @@ fn morphology() {
     );
 
     let shadowfile = scratch.path().join("shadowfile");
-    write(&shadowfile, "json.sx", "pub x := () -> i64 {\n    1\n}\n");
+    write(&shadowfile, "json.sx", "pub fn x() -> i64 {\n    1\n}\n");
     write(
         &shadowfile,
         "main.sx",
-        "import json.parse\n\npub main := () -> i64 {\n    parse.parse()\n}\n",
+        "import json.parse\n\npub fn main() -> i64 {\n    parse.parse()\n}\n",
     );
     expectcode(
         &Graph {
@@ -235,12 +235,12 @@ fn morphology() {
     write(
         &shadowdir,
         "json/parse.sx",
-        "pub parse := () -> i64 {\n    1\n}\n",
+        "pub fn parse() -> i64 {\n    1\n}\n",
     );
     write(
         &shadowdir,
         "main.sx",
-        "import json.parse\n\npub main := () -> i64 {\n    parse.parse()\n}\n",
+        "import json.parse\n\npub fn main() -> i64 {\n    parse.parse()\n}\n",
     );
     expectcode(
         &Graph {
@@ -255,7 +255,7 @@ fn morphology() {
     );
 
     let nomain = scratch.path().join("nomain");
-    write(&nomain, "util.sx", "pub x := () -> i64 {\n    1\n}\n");
+    write(&nomain, "util.sx", "pub fn x() -> i64 {\n    1\n}\n");
     let missing = build(
         &Graph {
             root: node("perish/app/1.0.0/stable", &nomain, &[]),

@@ -5,7 +5,7 @@ use crate::tree::{
     Binding, Block, Body, Branch, Dispatch, Expression, Item, Loop, Outcome, Partition, Program,
     Spec, Statement,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Type {
@@ -26,6 +26,14 @@ pub(crate) fn verify(table: &Table, program: &Program) -> Result<(), Finding> {
     let mut scope = Scope {
         table,
         locals: BTreeMap::new(),
+        fixed: program
+            .items
+            .iter()
+            .filter_map(|item| match &item.statement {
+                Statement::Bind(b) if !b.mutable => Some(b.name.clone()),
+                _ => None,
+            })
+            .collect(),
         specs: BTreeMap::new(),
         generics: BTreeMap::new(),
     };
@@ -36,6 +44,7 @@ pub(crate) fn verify(table: &Table, program: &Program) -> Result<(), Finding> {
 pub(crate) struct Scope<'a> {
     pub(crate) table: &'a Table,
     pub(crate) locals: BTreeMap<String, Type>,
+    pub(crate) fixed: BTreeSet<String>,
     pub(crate) specs: BTreeMap<String, Spec>,
     pub(crate) generics: BTreeMap<String, Vec<String>>,
 }
@@ -45,6 +54,7 @@ impl<'a> Scope<'a> {
         Self {
             table: self.table,
             locals: self.locals.clone(),
+            fixed: self.fixed.clone(),
             specs: self.specs.clone(),
             generics: self.generics.clone(),
         }
@@ -110,6 +120,7 @@ impl<'a> Scope<'a> {
                 Ok(Type::Unknown)
             }
             Statement::Assign { target, value, .. } => {
+                self.writable(target, true, (item.line, item.column))?;
                 let lhs = self.infer(target)?;
                 let expected = self.target(target);
                 let rhs = self.expect(value, expected.as_ref(), (item.line, item.column))?;
@@ -135,6 +146,7 @@ impl<'a> Scope<'a> {
                 } else {
                     Type::Unknown
                 };
+                inner.fixed.remove(name);
                 inner.locals.insert(name.clone(), elem);
                 inner.block(body)?;
                 Ok(Type::Unknown)
@@ -164,6 +176,11 @@ impl<'a> Scope<'a> {
             }
             actual
         };
+        if binding.mutable {
+            self.fixed.remove(&binding.name);
+        } else {
+            self.fixed.insert(binding.name.clone());
+        }
         self.locals.insert(binding.name.clone(), chosen);
         Ok(Type::Unknown)
     }

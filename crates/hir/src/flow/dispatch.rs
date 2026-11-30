@@ -171,8 +171,11 @@ impl<'b, 'a> Frame<'b, 'a> {
             ..
         } = &b.value
         else {
-            return (Expression::Void, Type::Void);
+            return self.storage(pos);
         };
+        if b.mutable {
+            return self.storage(pos);
+        }
         let (explicit, args) = call;
         let mut subst = Map::new();
         for (g, spec) in generics.iter().zip(explicit) {

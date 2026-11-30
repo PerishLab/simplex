@@ -81,6 +81,8 @@ pub enum Code {
     Visibility,
     #[serde(rename = "module.extern")]
     Extern,
+    #[serde(rename = "module.storage")]
+    Global,
     #[serde(rename = "module.arity")]
     Arity,
     #[serde(rename = "module.path")]
@@ -185,6 +187,7 @@ impl Code {
             Self::Cycle => "module.cycle",
             Self::Visibility => "module.visibility",
             Self::Extern => "module.extern",
+            Self::Global => "module.storage",
             Self::Arity => "module.arity",
             Self::Path => "module.path",
             Self::Moved => "borrow.moved",

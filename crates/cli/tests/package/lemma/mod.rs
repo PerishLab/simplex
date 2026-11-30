@@ -5,7 +5,7 @@ mod surface;
 
 use crate::harness::{Client, Outcome, Sandbox};
 
-pub const UNIT: &str = "pub unit := () -> u64 { 7 }\n";
+pub const UNIT: &str = "pub fn unit() -> u64 { 7 }\n";
 
 pub fn attempt(sandbox: &Sandbox, client: &Client, folder: &str) -> Vec<Outcome> {
     let library = sandbox.join(&format!("{folder}.so"));

@@ -161,7 +161,7 @@ fn immutability() {
         "wire/simplex.toml",
         &fixture::manifest("wire", "1.0.0", "stable", ""),
     );
-    sandbox.write("wire/unit.sx", "pub unit := () -> u64 { 7 }\n");
+    sandbox.write("wire/unit.sx", "pub fn unit() -> u64 { 7 }\n");
     let mut variables = vec![
         ("SIMPLEX_S3_ENDPOINT", server.endpoint()),
         ("SIMPLEX_S3_BUCKET", server.bucket()),
@@ -186,7 +186,7 @@ fn immutability() {
         "race/simplex.toml",
         &fixture::manifest("race", "1.0.0", "stable", ""),
     );
-    sandbox.write("race/ping.sx", "pub ping := () -> u64 { 1 }\n");
+    sandbox.write("race/ping.sx", "pub fn ping() -> u64 { 1 }\n");
     server.seed("perish/race/1.0.0/stable/source.tar", b"occupied".to_vec());
     let collided = sandbox.custom(&["publish", "race"], &variables);
     assert!(!collided.passed, "412 collision must fail closed");

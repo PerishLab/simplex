@@ -3,17 +3,17 @@ use simplex::{Code, check};
 #[test]
 fn receivers() {
     let loan = "\
-Accum := interface {
-    add: async (self: &var Self, value: u64) -> u64
+interface Accum {
+    async fn add(self: &var Self, value: u64) -> u64
 }
 
-clash := async (base: u64) -> u64 {
-    var total := base
-    var action: &var Accum = async (x) {
+async fn clash(base: u64) -> u64 {
+    let total = base
+    let action: &var Accum = async (x) {
         total += x
         total
     }
-    task := action.add(base)
+    const task = action.add(base)
     total = base
     task.await + total
 }
@@ -21,18 +21,18 @@ clash := async (base: u64) -> u64 {
     assert_eq!(check(loan).unwrap_err().code, Code::Concurrent);
 
     let control = "\
-Accum := interface {
-    add: async (self: &var Self, value: u64) -> u64
+interface Accum {
+    async fn add(self: &var Self, value: u64) -> u64
 }
 
-clash := async (base: u64) -> u64 {
-    var total := base
-    var action: &var Accum = async (x) {
+async fn clash(base: u64) -> u64 {
+    let total = base
+    let action: &var Accum = async (x) {
         total += x
         total
     }
-    task := action.add(base)
-    var count := task.await
+    const task = action.add(base)
+    let count = task.await
     total = base
     count + total
 }
@@ -40,42 +40,42 @@ clash := async (base: u64) -> u64 {
     check(control).expect("receiver write after await");
 
     let grouped = "\
-Accum := interface {
-    add: (self: &var Self, value: u64) -> u64
+interface Accum {
+    fn add(self: &var Self, value: u64) -> u64
 }
 
-run := (accum: &var Accum, value: u64) -> u64 {
+fn run(accum: &var Accum, value: u64) -> u64 {
     accum.add(value)
 }
 
-broken := (base: u64) -> u64 {
-    var total := base
-    var action: &var Accum = (x) {
+fn broken(base: u64) -> u64 {
+    let total = base
+    let action: &var Accum = (x) {
         total += x
         total
     }
-    var saved := (action)
+    let saved = (action)
     run((saved), total)
 }
 ";
     assert_eq!(check(grouped).unwrap_err().code, Code::Conflict);
 
     let inferred = "\
-Accum := interface {
-    add: async (self: &var Self, value: u64) -> u64
+interface Accum {
+    async fn add(self: &var Self, value: u64) -> u64
 }
 
-clash := async (base: u64) -> u64 {
-    var total := base
-    var action: &var Accum = async (x) {
+async fn clash(base: u64) -> u64 {
+    let total = base
+    let action: &var Accum = async (x) {
         total += x
         total
     }
-    var saved := switch base == 0 {
+    let saved = switch base == 0 {
         true => action
         false => action
     }
-    task := saved.add(base)
+    const task = saved.add(base)
     total = base
     task.await + total
 }
@@ -83,22 +83,22 @@ clash := async (base: u64) -> u64 {
     assert_eq!(check(inferred).unwrap_err().code, Code::Concurrent);
 
     let after = "\
-Accum := interface {
-    add: async (self: &var Self, value: u64) -> u64
+interface Accum {
+    async fn add(self: &var Self, value: u64) -> u64
 }
 
-clash := async (base: u64) -> u64 {
-    var total := base
-    var action: &var Accum = async (x) {
+async fn clash(base: u64) -> u64 {
+    let total = base
+    let action: &var Accum = async (x) {
         total += x
         total
     }
-    var saved := switch base == 0 {
+    let saved = switch base == 0 {
         true => action
         false => action
     }
-    task := saved.add(base)
-    var count := task.await
+    const task = saved.add(base)
+    let count = task.await
     total = base
     count + total
 }
@@ -109,15 +109,15 @@ clash := async (base: u64) -> u64 {
 #[test]
 fn yielded() {
     let escape = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-escape := (seed: &Mapper, value: u64) -> u64 {
-    var saved := seed
+fn escape(seed: &Mapper, value: u64) -> u64 {
+    let saved = seed
     saved = switch value == 0 {
         true => {
-            var local := value
+            let local = value
             &(x: u64) { x + local }
         }
         false => seed
@@ -128,12 +128,12 @@ escape := (seed: &Mapper, value: u64) -> u64 {
     assert_eq!(check(escape).unwrap_err().code, Code::Escape);
 
     let control = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-escape := (seed: &Mapper, value: u64) -> u64 {
-    var saved := seed
+fn escape(seed: &Mapper, value: u64) -> u64 {
+    let saved = seed
     saved = switch value == 0 {
         true => {
             seed
@@ -146,16 +146,16 @@ escape := (seed: &Mapper, value: u64) -> u64 {
     check(control).expect("yielded outer seed");
 
     let aliased = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-escape := (seed: &Mapper, value: u64) -> u64 {
-    var saved := seed
+fn escape(seed: &Mapper, value: u64) -> u64 {
+    let saved = seed
     switch value == 0 {
         true => {
-            var local := value
-            var action: &Mapper = (x) { x + local }
+            let local = value
+            let action: &Mapper = (x) { x + local }
             saved = action
         }
         false => saved.apply(value)
@@ -166,14 +166,14 @@ escape := (seed: &Mapper, value: u64) -> u64 {
     assert_eq!(check(aliased).unwrap_err().code, Code::Escape);
 
     let loopblock = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-escape := (seed: &Mapper, value: u64) -> u64 {
-    var saved := seed
+fn escape(seed: &Mapper, value: u64) -> u64 {
+    let saved = seed
     saved = loop {
-        var local := value
+        let local = value
         switch value == 0 {
             true => break &(x: u64) { x + local }
             false => break seed
@@ -185,12 +185,12 @@ escape := (seed: &Mapper, value: u64) -> u64 {
     assert_eq!(check(loopblock).unwrap_err().code, Code::Escape);
 
     let loopcontrol = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-escape := (seed: &Mapper, value: u64) -> u64 {
-    var saved := seed
+fn escape(seed: &Mapper, value: u64) -> u64 {
+    let saved = seed
     saved = loop {
         switch value == 0 {
             true => break seed
@@ -206,32 +206,32 @@ escape := (seed: &Mapper, value: u64) -> u64 {
 #[test]
 fn calls() {
     let block = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-choose := (first: &Mapper, second: &Mapper, flag: bool) -> &Mapper switch flag {
+inline choose(first: &Mapper, second: &Mapper, flag: bool) -> &Mapper switch flag {
     true => first
     false => second
 }
 
-escape := (seed: &Mapper, value: u64) -> &Mapper {
+fn escape(seed: &Mapper, value: u64) -> &Mapper {
     choose(seed, (x) { x + value }, false)
 }
 ";
     assert_eq!(check(block).unwrap_err().code, Code::Escape);
 
     let looped = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-choose := (first: &Mapper, second: &Mapper, flag: bool) -> &Mapper switch flag {
+inline choose(first: &Mapper, second: &Mapper, flag: bool) -> &Mapper switch flag {
     true => first
     false => second
 }
 
-escape := (seed: &Mapper, value: u64) -> &Mapper loop switch value == 0 {
+inline escape(seed: &Mapper, value: u64) -> &Mapper loop switch value == 0 {
     true => break seed
     false => break choose(seed, (x) { x + value }, false)
 }
@@ -239,16 +239,16 @@ escape := (seed: &Mapper, value: u64) -> &Mapper loop switch value == 0 {
     assert_eq!(check(looped).unwrap_err().code, Code::Escape);
 
     let control = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-choose := (first: &Mapper, second: &Mapper, flag: bool) -> &Mapper switch flag {
+inline choose(first: &Mapper, second: &Mapper, flag: bool) -> &Mapper switch flag {
     true => first
     false => second
 }
 
-escape := (seed: &Mapper, value: u64) -> &Mapper loop switch value == 0 {
+inline escape(seed: &Mapper, value: u64) -> &Mapper loop switch value == 0 {
     true => break seed
     false => break choose(seed, seed, false)
 }
@@ -256,16 +256,16 @@ escape := (seed: &Mapper, value: u64) -> &Mapper loop switch value == 0 {
     check(control).expect("call returning parameter borrow");
 
     let groupedcallee = "\
-Mapper := interface {
-    apply: (self: &Self, value: u64) -> u64
+interface Mapper {
+    fn apply(self: &Self, value: u64) -> u64
 }
 
-choose := (first: &Mapper, second: &Mapper, flag: bool) -> &Mapper switch flag {
+inline choose(first: &Mapper, second: &Mapper, flag: bool) -> &Mapper switch flag {
     true => first
     false => second
 }
 
-escape := (seed: &Mapper, value: u64) -> &Mapper {
+fn escape(seed: &Mapper, value: u64) -> &Mapper {
     (choose)(seed, (x) { x + value }, false)
 }
 ";

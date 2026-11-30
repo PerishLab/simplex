@@ -6,12 +6,12 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-const NEST: &str = "pub value := () -> i64 {\n    1\n}\n";
-const MAIN: &str = "import nest\n\npub main := () -> i64 {\n    nest.value()\n}\n";
-const ROOT: &str = "import core.util\n\npub main := () -> i64 {\n    util.value()\n}\n";
+const NEST: &str = "pub fn value() -> i64 {\n    1\n}\n";
+const MAIN: &str = "import nest\n\npub fn main() -> i64 {\n    nest.value()\n}\n";
+const ROOT: &str = "import core.util\n\npub fn main() -> i64 {\n    util.value()\n}\n";
 
 fn mark(source: &str) -> Result<Vec<simplex::Token>, simplex::Finding> {
-    if source.starts_with("pub value :=") {
+    if source.starts_with("pub fn value") {
         return Err(simplex::Finding {
             code: Code::Comment,
             line: 6,

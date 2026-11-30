@@ -42,7 +42,7 @@ accumulate.
   block-local imports), with strictly binary file-private vs `pub` visibility,
   zero barrel files (`mod.sx`, `index.sx`, `lib.sx`), zero `pub import` or `pub
   dylib <path>` re-exports, zero cyclic imports and string-quarantined C FFI
-  bindings (`name := extern "c" "symbol" fn(...)`).
+  bindings (`extern "c" "symbol" fn name(...)`).
 - **`no comment`**: The `.sx` grammar has no line or block comments. Intent that
   cannot be expressed through names, types, exhaustive structure and contracts
   belongs in governed design or Issue records, never inline excuses.
@@ -52,10 +52,19 @@ accumulate.
   `bucket` (whose final `_ =>` arm is the sole legal meaning of `_` across the
   entire language — value, parameter, payload and `switch` discards are
   forbidden), while `switch` exhaustively dispatches over closed `enum` and
-  `bool` values without `_` or fallthrough. Functions are first-class bound
-  values: `(params) <switch | bucket | loop>` expresses short `inline` mappings
-  with non-`void` inferred results, and `(params) [-> R] { ... }` expresses
-  block `fn` contracts.
+  `bool` values without `_` or fallthrough. A named block function starts
+  with `fn name(...)`. A named short function starts with `inline name(...)`
+  and takes a `switch`, `bucket` or `loop` body. Both forms retain their
+  existing result-type rules. Anonymous function values keep their parameter
+  list and body, including the contextual inference used by closures.
+- **Declarations** begin with their kind. Types use `struct Name`, `enum Name`,
+  `interface Name` and `type Name = Target`; generic parameters follow the
+  declared name. Interface method signatures use `fn`. Fields keep
+  `name: Type`. Visibility precedes the declaration, as in
+  `pub dylib fn scan(...)`. A `const` binding takes its value once. Inside a function its initializer
+  may depend on runtime inputs. A `let` binding permits reassignment. Both
+  accept an optional type annotation. `comptime` selects compile-time
+  evaluation, and `&var` denotes a mutable borrow.
 - **Bounded topology and canonical form**: Compiler limits cap block nesting
   depth (`block <= 4`), parameter count (`param <= 4`) and member access chains
   (`path <= 3`), refusing anonymous tuples across boundaries, paired with one
@@ -79,7 +88,7 @@ accumulate.
   generic `Interface<Args>`) admit stack-borrowed SAM closures (`(x) { ... }`,
   `(x) bucket ...`, `(x) switch ...`, `(x) loop ...`, `async (x) { ... }`) with
   contextual parameter/return inference and 4A stack capture borrow rules:
-  read-only `&Interface` closures forbid mutating captured outer `var`s
+  read-only `&Interface` closures forbid mutating captured outer `let` bindings
   (`borrow.mutable`), `&var Interface` closures hold exclusive mutable borrows
   of mutated captures (`borrow.conflict` / `async.borrow`), and stack SAM
   closures cannot be stored in structs/enums (`borrow.storage`) or escape their

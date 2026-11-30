@@ -18,9 +18,6 @@ impl<'b, 'a> Frame<'b, 'a> {
         if field == "await" {
             return self.awaited(base);
         }
-        if let Some(found) = self.imported(base, field) {
-            return found;
-        }
         if let Some(unit) = self.unit(base, field, expected) {
             return unit;
         }
@@ -28,17 +25,21 @@ impl<'b, 'a> Frame<'b, 'a> {
     }
 
     fn imported(&mut self, base: &syntax::Expression, field: &str) -> Option<(Expression, Type)> {
-        let syntax::Expression::Word { text, .. } = base else {
+        let syntax::Expression::Word { text, line, column } = base else {
             return None;
         };
         if self.lookup(text).is_some() {
             return None;
         }
         let key = (self.stem.clone(), text.clone());
-        let (owner, false) = self.engine.world.imports.get(&key).cloned()? else {
-            return None;
-        };
+        let (owner, linked) = self.engine.world.imports.get(&key).cloned()?;
         let pair = (owner.clone(), field.to_owned());
+        if linked {
+            let binding = self.engine.world.bindings.get(&pair)?;
+            let stored =
+                binding.mutable || !matches!(binding.value, syntax::Expression::Function { .. });
+            return stored.then(|| self.storage((*line, *column)));
+        }
         if let Some(val) = self.engine.globals.get(&pair).cloned() {
             return Some(val.into());
         }
@@ -50,7 +51,7 @@ impl<'b, 'a> Frame<'b, 'a> {
             .world
             .bindings
             .contains_key(&pair)
-            .then(|| self.functionref(&owner, field))
+            .then(|| self.functionref(&owner, field, (*line, *column)))
     }
 
     fn awaited(&mut self, base: &syntax::Expression) -> (Expression, Type) {

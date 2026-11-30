@@ -72,7 +72,7 @@ def diamond():
     files = {
         "/pkg/cold/unused.sx": b"import unknown\n",
         "/pkg/side/left.sx": b"import common\n",
-        "/pkg/common.sx": b"pub dylib value := () -> usize { 7 }\n",
+        "/pkg/common.sx": b"pub dylib fn value() -> usize { 7 }\n",
         "/pkg/main.sx": b"import side.left\nimport side.right\n",
         "/pkg/side/right.sx": b"import common\n",
     }

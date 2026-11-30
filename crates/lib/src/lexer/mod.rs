@@ -143,7 +143,7 @@ impl<'a> Cursor<'a> {
             "while" => Err(mark.fault(Code::While)),
             "return" => Err(mark.fault(Code::Return)),
             "try" | "catch" | "throw" => Err(mark.fault(Code::Exception)),
-            "let" | "mut" => Err(mark.fault(Code::Declaration)),
+            "mut" => Err(mark.fault(Code::Declaration)),
             "use" => Err(mark.fault(Code::Import)),
             "export" => Err(mark.fault(Code::Visibility)),
             "mod" => Err(mark.fault(Code::Barrel)),

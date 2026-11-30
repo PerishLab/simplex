@@ -218,9 +218,9 @@ fn pipeline() {
     fs::write(
         dir.path().join("parse.sx"),
         concat!(
-            "pub limit := 64\n\n",
-            "pub Word := u64\n\n",
-            "pub dylib puts := extern \"c\" \"puts\" fn(ptr: &u8) -> i32\n"
+            "pub const limit = 64\n\n",
+            "pub type Word = u64\n\n",
+            "pub dylib extern \"c\" \"puts\" fn puts(ptr: &u8) -> i32\n"
         ),
     )
     .unwrap();

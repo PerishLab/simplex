@@ -11,45 +11,45 @@ fn staticlink() {
     let appdir = scratch.path().join("app");
     asset(&coredir, "assets/banner.bin", b"core-asset");
     asset(&appdir, "assets/banner.bin", b"app-asset!");
-    write(&coredir, "util.sx", "pub bias := () -> i64 {\n    11\n}\n");
+    write(&coredir, "util.sx", "pub fn bias() -> i64 {\n    11\n}\n");
     write(
         &coredir,
         "core.sx",
         concat!(
             "import util\n\n",
-            "pub banner := embed(\"assets/banner.bin\")\n\n",
-            "pub Drop := interface {\n    drop: (self: &var Self)\n}\n\n",
-            "pub Metric := interface {\n    score: (self: &Self) -> i64\n}\n\n",
-            "pub Boxed<T> := struct {\n    pub value: T\n}\n\n",
-            "pub Outcome := enum {\n    empty\n    ready(i64)\n}\n\n",
-            "pub Guard := struct {\n    pub code: i64\n}\n\n",
-            "Guard : Drop {\n    drop: (self: &var Guard) {\n        self.code = 0\n    }\n}\n\n",
-            "Guard : Metric {\n    score: (self: &Guard) -> i64 {\n        self.code + util.bias()\n    }\n}\n\n",
-            "pub unpack := <T>(item: Boxed<T>) -> T {\n    item.value\n}\n\n",
-            "pub stride := (base: i64, comptime step: i64) -> i64 {\n    base + step\n}\n\n",
-            "pub measure := (target: &Metric) -> i64 {\n    target.score()\n}\n\n",
-            "pub load := () -> u8 {\n    embed(\"assets/banner.bin\")[5]\n}\n\n",
-            "pub compute := async (seed: i64) -> Outcome {\n",
+            "pub const banner = embed(\"assets/banner.bin\")\n\n",
+            "pub interface Drop {\n    fn drop(self: &var Self)\n}\n\n",
+            "pub interface Metric {\n    fn score(self: &Self) -> i64\n}\n\n",
+            "pub struct Boxed<T> {\n    pub value: T\n}\n\n",
+            "pub enum Outcome {\n    empty\n    ready(i64)\n}\n\n",
+            "pub struct Guard {\n    pub code: i64\n}\n\n",
+            "Guard : Drop {\n    fn drop(self: &var Guard) {\n        self.code = 0\n    }\n}\n\n",
+            "Guard : Metric {\n    fn score(self: &Guard) -> i64 {\n        self.code + util.bias()\n    }\n}\n\n",
+            "pub fn unpack<T>(item: Boxed<T>) -> T {\n    item.value\n}\n\n",
+            "pub fn stride(base: i64, comptime step: i64) -> i64 {\n    base + step\n}\n\n",
+            "pub fn measure(target: &Metric) -> i64 {\n    target.score()\n}\n\n",
+            "pub fn load() -> u8 {\n    embed(\"assets/banner.bin\")[5]\n}\n\n",
+            "pub async fn compute(seed: i64) -> Outcome {\n",
             "    yield()\n",
             "    Outcome.ready(seed + util.bias())\n",
             "}\n",
         ),
     );
-    write(&appdir, "util.sx", "pub bias := () -> i64 {\n    100\n}\n");
+    write(&appdir, "util.sx", "pub fn bias() -> i64 {\n    100\n}\n");
     write(
         &appdir,
         "main.sx",
         concat!(
             "import core.core\n",
             "import util\n\n",
-            "local := embed(\"assets/banner.bin\")\n\n",
-            "pub main := async () -> i64 {\n",
-            "    var guard := core.Guard { code: 7 }\n",
-            "    var boxed := core.Boxed { value: core.stride(5, 8) }\n",
-            "    var got := core.unpack(boxed) + core.measure(&guard) + util.bias()\n",
-            "    var byte := core.load().into<usize>()\n",
-            "    var outcome := core.compute(got).await\n",
-            "    var extra := (core.banner.len() + byte + local.len()).as<i64>()\n",
+            "const local = embed(\"assets/banner.bin\")\n\n",
+            "pub async fn main() -> i64 {\n",
+            "    let guard = core.Guard { code: 7 }\n",
+            "    let boxed = core.Boxed { value: core.stride(5, 8) }\n",
+            "    let got = core.unpack(boxed) + core.measure(&guard) + util.bias()\n",
+            "    let byte = core.load().into<usize>()\n",
+            "    let outcome = core.compute(got).await\n",
+            "    let extra = (core.banner.len() + byte + local.len()).as<i64>()\n",
             "    switch outcome {\n",
             "        core.Outcome.empty => 0\n",
             "        core.Outcome.ready(total) => total + extra + guard.code - guard.code\n",

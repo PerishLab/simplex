@@ -2,10 +2,10 @@ use crate::{Sandbox, contains, execute};
 use std::fs;
 
 const PARSER: &str = "\
-pub Parser := interface {
-    parse: (self: &Self, x: u64) -> u64
+pub interface Parser {
+    fn parse(self: &Self, x: u64) -> u64
 }
-pub run := (parser: &Parser, x: u64) -> u64 {
+pub fn run(parser: &Parser, x: u64) -> u64 {
     parser.parse(x)
 }
 ";
@@ -16,22 +16,22 @@ fn dualcodec(left: u64, right: u64) -> String {
 import alpha
 import beta
 
-left := () -> u64 {{
+fn left() -> u64 {{
     {left}
 }}
-right := () -> u64 {{
+fn right() -> u64 {{
     {right}
 }}
-pub dylib Decoder := struct {{
+pub dylib struct Decoder {{
     pub seed: u64
 }}
 Decoder : alpha.Parser {{
-    parse: (self: &Decoder, x: u64) -> u64 {{
+    fn parse(self: &Decoder, x: u64) -> u64 {{
         self.seed + x + left()
     }}
 }}
 Decoder : beta.Parser {{
-    parse: (self: &Decoder, x: u64) -> u64 {{
+    fn parse(self: &Decoder, x: u64) -> u64 {{
         self.seed + x + right()
     }}
 }}
@@ -42,7 +42,7 @@ Decoder : beta.Parser {{
 const FIRST: &str = "\
 import alpha
 
-pub invoke := (parser: &alpha.Parser, x: u64) -> u64 {
+pub fn invoke(parser: &alpha.Parser, x: u64) -> u64 {
     parser.parse(x)
 }
 ";
@@ -50,7 +50,7 @@ pub invoke := (parser: &alpha.Parser, x: u64) -> u64 {
 const SECOND: &str = "\
 import beta
 
-pub invoke := (parser: &beta.Parser, x: u64) -> u64 {
+pub fn invoke(parser: &beta.Parser, x: u64) -> u64 {
     parser.parse(x)
 }
 ";
@@ -60,8 +60,8 @@ import first
 import second
 dylib codec
 
-pub main := () -> i64 {
-    decoder := codec.Decoder { seed: 10 }
+pub fn main() -> i64 {
+    const decoder = codec.Decoder { seed: 10 }
     (first.invoke(&decoder, 2) + second.invoke(&decoder, 2)).as<i64>()
 }
 ";
@@ -121,14 +121,14 @@ fn additive() {
     sandbox.stage("beta.sx", PARSER);
     let single = concat!(
         "import alpha\nimport beta\n\n",
-        "unused := (p: &beta.Parser, x: u64) -> u64 {\n    p.parse(x)\n}\n",
-        "pub dylib Decoder := struct {\n    pub seed: u64\n}\n",
-        "Decoder : alpha.Parser {\n    parse: (self: &Decoder, x: u64) -> u64 {\n        self.seed + x + 11\n    }\n}\n",
+        "fn unused(p: &beta.Parser, x: u64) -> u64 {\n    p.parse(x)\n}\n",
+        "pub dylib struct Decoder {\n    pub seed: u64\n}\n",
+        "Decoder : alpha.Parser {\n    fn parse(self: &Decoder, x: u64) -> u64 {\n        self.seed + x + 11\n    }\n}\n",
     );
     let client = concat!(
         "import alpha\ndylib codec\n\n",
-        "pub main := () -> i64 {\n",
-        "    decoder := codec.Decoder { seed: 10 }\n",
+        "pub fn main() -> i64 {\n",
+        "    const decoder = codec.Decoder { seed: 10 }\n",
         "    (alpha.run(&decoder, 2) + decoder.seed - decoder.seed).as<i64>()\n",
         "}\n",
     );
@@ -155,7 +155,7 @@ fn importedcoercion() {
         "bad.sx",
         concat!(
             "import alpha\n\n",
-            "pub main := () -> i64 {\n",
+            "pub fn main() -> i64 {\n",
             "    (alpha.run((x: bool) -> u64 {\n",
             "        switch x {\n            true => 3\n            false => 4\n        }\n",
             "    }, 2) + 0).as<i64>()\n",
@@ -169,23 +169,23 @@ fn importedcoercion() {
     sandbox.stage(
         "gen.sx",
         concat!(
-            "pub Parser<A> := interface {\n    parse: (self: &Self, x: A) -> u64\n}\n",
-            "pub run := (parser: &Parser<u64>, x: u64) -> u64 {\n    parser.parse(x)\n}\n",
+            "pub interface Parser<A> {\n    fn parse(self: &Self, x: A) -> u64\n}\n",
+            "pub fn run(parser: &Parser<u64>, x: u64) -> u64 {\n    parser.parse(x)\n}\n",
         ),
     );
     let localgen = sandbox.write(
         "localgen.sx",
         concat!(
-            "Parser<A> := interface {\n    parse: (self: &Self, x: A) -> u64\n}\n",
-            "run := (parser: &Parser<u64>, x: u64) -> u64 {\n    parser.parse(x)\n}\n",
-            "pub main := () -> i64 {\n    (run((x: usize) -> u64 { x.into<u64>() }, 2) + 0).as<i64>()\n}\n",
+            "interface Parser<A> {\n    fn parse(self: &Self, x: A) -> u64\n}\n",
+            "fn run(parser: &Parser<u64>, x: u64) -> u64 {\n    parser.parse(x)\n}\n",
+            "pub fn main() -> i64 {\n    (run((x: usize) -> u64 { x.into<u64>() }, 2) + 0).as<i64>()\n}\n",
         ),
     );
     let impgen = sandbox.write(
         "impgen.sx",
         concat!(
             "import gen\n\n",
-            "pub main := () -> i64 {\n    (gen.run((x: usize) -> u64 { x.into<u64>() }, 2) + 0).as<i64>()\n}\n",
+            "pub fn main() -> i64 {\n    (gen.run((x: usize) -> u64 { x.into<u64>() }, 2) + 0).as<i64>()\n}\n",
         ),
     );
     for (src, name) in [(&localgen, "localgen"), (&impgen, "impgen")] {
@@ -201,16 +201,16 @@ fn rejections() {
     sandbox.write(
         "clash.sx",
         concat!(
-            "pub Alpha := interface {\n    score: (self: &Self) -> u64\n}\n",
-            "pub Beta := interface {\n    score: (self: &Self) -> u64\n}\n",
-            "pub dylib Item := struct {\n    pub code: u64\n}\n",
-            "Item : Alpha {\n    score: (self: &Item) -> u64 {\n        self.code\n    }\n}\n",
-            "Item : Beta {\n    score: (self: &Item) -> u64 {\n        self.code\n    }\n}\n",
+            "pub interface Alpha {\n    fn score(self: &Self) -> u64\n}\n",
+            "pub interface Beta {\n    fn score(self: &Self) -> u64\n}\n",
+            "pub dylib struct Item {\n    pub code: u64\n}\n",
+            "Item : Alpha {\n    fn score(self: &Item) -> u64 {\n        self.code\n    }\n}\n",
+            "Item : Beta {\n    fn score(self: &Item) -> u64 {\n        self.code\n    }\n}\n",
         ),
     );
     let amb = sandbox.write(
         "amb.sx",
-        "dylib clash\n\npub main := () -> i64 {\n    item := clash.Item { code: 1 }\n    (item.score() + item.code).as<i64>()\n}\n",
+        "dylib clash\n\npub fn main() -> i64 {\n    const item = clash.Item { code: 1 }\n    (item.score() + item.code).as<i64>()\n}\n",
     );
     let out = sandbox.attempt(None, &amb, &sandbox.join("amb"), false);
     assert!(!out.status.success());
@@ -218,7 +218,7 @@ fn rejections() {
 
     let esc = sandbox.write(
         "esc.sx",
-        "Mapper := interface {\n    apply: (self: &Self, v: u64) -> u64\n}\nleak := (seed: u64) -> &Mapper {\n    (x) { x + seed }\n}\npub main := () -> i64 {\n    0\n}\n",
+        "interface Mapper {\n    fn apply(self: &Self, v: u64) -> u64\n}\nfn leak(seed: u64) -> &Mapper {\n    (x) { x + seed }\n}\npub fn main() -> i64 {\n    0\n}\n",
     );
     let escout = sandbox.attempt(None, &esc, &sandbox.join("esc"), false);
     assert!(!escout.status.success());

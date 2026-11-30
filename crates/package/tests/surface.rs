@@ -71,16 +71,16 @@ fn check(prev: (&Manifest, &Contract), next: (&Manifest, &Contract)) -> Result<V
 
 #[test]
 fn implementation() {
-    let v1 = "secret := 10\n\nhelper := (x: i64) -> i64 {\n    x + secret\n}\n\npub dylib compute := (a: i64, b: i64) -> i64 {\n    helper(a) + b\n}\n";
-    let v2 = "hidden := 999\n\nPrivate := struct {\n    pad: i64\n}\n\nassist := (x: i64) -> i64 {\n    item := Private { pad: 4 }\n    ((x * hidden) - item.pad) + item.pad\n}\n\npub dylib compute := (a: i64, b: i64) -> i64 {\n    assist(a + b)\n}\n";
-    let priv1 = "internal := 1\n";
-    let priv2 = "internal := 2\nextra := (x: i64) -> i64 {\n    x + internal\n}\n";
+    let v1 = "const secret = 10\n\nfn helper(x: i64) -> i64 {\n    x + secret\n}\n\npub dylib fn compute(a: i64, b: i64) -> i64 {\n    helper(a) + b\n}\n";
+    let v2 = "const hidden = 999\n\nstruct Private {\n    pad: i64\n}\n\nfn assist(x: i64) -> i64 {\n    const item = Private { pad: 4 }\n    ((x * hidden) - item.pad) + item.pad\n}\n\npub dylib fn compute(a: i64, b: i64) -> i64 {\n    assist(a + b)\n}\n";
+    let priv1 = "const internal = 1\n";
+    let priv2 = "const internal = 2\nfn extra(x: i64) -> i64 {\n    x + internal\n}\n";
     let (m1, c1) = stage(&[("parse.sx", v1), ("internal.sx", priv1)], "1.0.0", &[]).unwrap();
     let (m2, c2) = stage(
         &[
             ("parse.sx", v2),
             ("internal.sx", priv2),
-            ("scratch.sx", "k := 7\n"),
+            ("scratch.sx", "const k = 7\n"),
         ],
         "1.0.1",
         &[],
@@ -95,9 +95,9 @@ fn implementation() {
 
 #[test]
 fn additive() {
-    let v1 = "pub add := (a: i64, b: i64) -> i64 {\n    a + b\n}\n";
-    let v2 = "pub Header := struct {\n    pub tag: u8\n    pub size: u32\n}\n\npub add := (a: i64, b: i64) -> i64 {\n    a + b\n}\n\npub mul := (a: i64, b: i64) -> i64 {\n    a * b\n}\n";
-    let extra = "pub dylib encode := (x: i64) -> i64 {\n    x\n}\n";
+    let v1 = "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n";
+    let v2 = "pub struct Header {\n    pub tag: u8\n    pub size: u32\n}\n\npub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\npub fn mul(a: i64, b: i64) -> i64 {\n    a * b\n}\n";
+    let extra = "pub dylib fn encode(x: i64) -> i64 {\n    x\n}\n";
     let (m1, c1) = stage(&[("parse.sx", v1)], "1.0.0", &[]).unwrap();
     let (m2, c2) = stage(&[("parse.sx", v2), ("format.sx", extra)], "1.0.1", &[]).unwrap();
     assert_ne!(c1.api, c2.api);
@@ -109,8 +109,8 @@ fn additive() {
 
 #[test]
 fn signatures() {
-    let base = "pub dylib encode := (x: i64) -> i64 {\n    x\n}\n";
-    let altered = "pub dylib encode := (x: i32) -> i32 {\n    x\n}\n";
+    let base = "pub dylib fn encode(x: i64) -> i64 {\n    x\n}\n";
+    let altered = "pub dylib fn encode(x: i32) -> i32 {\n    x\n}\n";
     let (m1, c1) = stage(&[("format.sx", base)], "1.0.0", &[]).unwrap();
     let (mz, cz) = stage(&[("format.sx", altered)], "1.0.1", &[]).unwrap();
     let (my, cy) = stage(&[("format.sx", altered)], "1.1.0", &[]).unwrap();
@@ -125,24 +125,24 @@ fn signatures() {
 #[test]
 fn aggregates() {
     let base = concat!(
-        "pub Packet := struct {\n    pub flag: u8\n    pub len: u32\n}\n\n",
-        "pub State := enum {\n    Idle\n    Active(u64)\n}\n\n",
-        "pub Stream := interface {\n    pull: (self: &var Self) -> i64\n    close: (self: &var Self)\n}\n"
+        "pub struct Packet {\n    pub flag: u8\n    pub len: u32\n}\n\n",
+        "pub enum State {\n    Idle\n    Active(u64)\n}\n\n",
+        "pub interface Stream {\n    fn pull(self: &var Self) -> i64\n    fn close(self: &var Self)\n}\n"
     );
     let offset = concat!(
-        "pub Packet := struct {\n    pub flag: u8\n    pad: u64\n    pub len: u32\n}\n\n",
-        "pub State := enum {\n    Idle\n    Active(u64)\n}\n\n",
-        "pub Stream := interface {\n    pull: (self: &var Self) -> i64\n    close: (self: &var Self)\n}\n"
+        "pub struct Packet {\n    pub flag: u8\n    pad: u64\n    pub len: u32\n}\n\n",
+        "pub enum State {\n    Idle\n    Active(u64)\n}\n\n",
+        "pub interface Stream {\n    fn pull(self: &var Self) -> i64\n    fn close(self: &var Self)\n}\n"
     );
     let variant = concat!(
-        "pub Packet := struct {\n    pub flag: u8\n    pub len: u32\n}\n\n",
-        "pub State := enum {\n    Active(u64)\n    Idle\n}\n\n",
-        "pub Stream := interface {\n    pull: (self: &var Self) -> i64\n    close: (self: &var Self)\n}\n"
+        "pub struct Packet {\n    pub flag: u8\n    pub len: u32\n}\n\n",
+        "pub enum State {\n    Active(u64)\n    Idle\n}\n\n",
+        "pub interface Stream {\n    fn pull(self: &var Self) -> i64\n    fn close(self: &var Self)\n}\n"
     );
     let slot = concat!(
-        "pub Packet := struct {\n    pub flag: u8\n    pub len: u32\n}\n\n",
-        "pub State := enum {\n    Idle\n    Active(u64)\n}\n\n",
-        "pub Stream := interface {\n    close: (self: &var Self)\n    pull: (self: &var Self) -> i64\n}\n"
+        "pub struct Packet {\n    pub flag: u8\n    pub len: u32\n}\n\n",
+        "pub enum State {\n    Idle\n    Active(u64)\n}\n\n",
+        "pub interface Stream {\n    fn close(self: &var Self)\n    fn pull(self: &var Self) -> i64\n}\n"
     );
 
     let (m0, c0) = stage(&[("lexer/token.sx", base)], "1.0.0", &[]).unwrap();
@@ -174,16 +174,16 @@ fn modules() {
         "import math.text\n",
         "import wire\n",
         "dylib math.format\n\n",
-        "pub Frame := struct {\n    pub head: wire.Header\n    pub text: text.Span\n}\n\n",
-        "pub render := () -> format.Output {\n    format.make()\n}\n"
+        "pub struct Frame {\n    pub head: wire.Header\n    pub text: text.Span\n}\n\n",
+        "pub fn render() -> format.Output {\n    format.make()\n}\n"
     );
-    let wire = "pub Header := struct {\n    pub magic: u32\n    pub count: u32\n}\n";
+    let wire = "pub struct Header {\n    pub magic: u32\n    pub count: u32\n}\n";
     let (_, contract) = stage(
         &[
             ("parse.sx", parse),
             ("wire.sx", wire),
             ("nested/simplex.toml", "schema = \"simplex.lemma/v1\"\n"),
-            ("nested/index.sx", "pub bad := 1\n"),
+            ("nested/index.sx", "pub const bad = 1\n"),
             (".hidden/ignored.sx", "INVALID\n"),
             ("target/ignored.sx", "INVALID\n"),
         ],
@@ -206,7 +206,7 @@ fn guards() {
         Err(Fault::Surface(_))
     ));
     for bad in ["index.sx", "mod.sx", "lib.sx", "sub/mod.sx"] {
-        let res = stage(&[(bad, "pub x := 1\n")], "1.0.0", &[]);
+        let res = stage(&[(bad, "pub const x = 1\n")], "1.0.0", &[]);
         assert!(matches!(res, Err(Fault::Surface(_))), "accepted {bad}");
     }
     let missing = stage(&[("parse.sx", "import ghost\n")], "1.0.0", &[]);
@@ -216,15 +216,18 @@ fn guards() {
     let singledylib = stage(&[("parse.sx", "dylib math\n")], "1.0.0", &["math"]);
     assert!(matches!(singledylib, Err(Fault::Surface(_))));
     let shadowfile = stage(
-        &[("parse.sx", "pub ok := 1\n"), ("math.sx", "pub bad := 2\n")],
+        &[
+            ("parse.sx", "pub const ok = 1\n"),
+            ("math.sx", "pub const bad = 2\n"),
+        ],
         "1.0.0",
         &["math"],
     );
     assert!(matches!(shadowfile, Err(Fault::Surface(_))));
     let shadowdir = stage(
         &[
-            ("parse.sx", "pub ok := 1\n"),
-            ("math/sub.sx", "pub bad := 2\n"),
+            ("parse.sx", "pub const ok = 1\n"),
+            ("math/sub.sx", "pub const bad = 2\n"),
         ],
         "1.0.0",
         &["math"],
@@ -235,24 +238,24 @@ fn guards() {
 #[test]
 fn conformances() {
     let base = concat!(
-        "pub Equal := interface {\n    same: (self: &Self, other: &Self) -> bool\n}\n\n",
-        "pub Parser := interface {\n    parse: (self: &Self, data: &[u8]) -> u64\n}\n\n",
-        "Hidden := interface {\n    secret: (self: &Self) -> u64\n}\n\n",
-        "pub dylib Decoder := struct {\n    pub seed: u64\n}\n\n",
-        "Decoder : Hidden {\n    secret: (self: &Decoder) -> u64 {\n        self.seed\n    }\n}\n",
+        "pub interface Equal {\n    fn same(self: &Self, other: &Self) -> bool\n}\n\n",
+        "pub interface Parser {\n    fn parse(self: &Self, data: &[u8]) -> u64\n}\n\n",
+        "interface Hidden {\n    fn secret(self: &Self) -> u64\n}\n\n",
+        "pub dylib struct Decoder {\n    pub seed: u64\n}\n\n",
+        "Decoder : Hidden {\n    fn secret(self: &Decoder) -> u64 {\n        self.seed\n    }\n}\n",
     );
     let added = concat!(
-        "pub Equal := interface {\n    same: (self: &Self, other: &Self) -> bool\n}\n\n",
-        "pub Parser := interface {\n    parse: (self: &Self, data: &[u8]) -> u64\n}\n\n",
+        "pub interface Equal {\n    fn same(self: &Self, other: &Self) -> bool\n}\n\n",
+        "pub interface Parser {\n    fn parse(self: &Self, data: &[u8]) -> u64\n}\n\n",
         "@derive(Equal)\n",
-        "pub dylib Decoder := struct {\n    pub seed: u64\n}\n\n",
-        "Decoder : Parser {\n    parse: (self: &Decoder, data: &[u8]) -> u64 {\n        self.seed + data.len().into<u64>()\n    }\n}\n",
+        "pub dylib struct Decoder {\n    pub seed: u64\n}\n\n",
+        "Decoder : Parser {\n    fn parse(self: &Decoder, data: &[u8]) -> u64 {\n        self.seed + data.len().into<u64>()\n    }\n}\n",
     );
     let partial = concat!(
-        "pub Equal := interface {\n    same: (self: &Self, other: &Self) -> bool\n}\n\n",
-        "pub Parser := interface {\n    parse: (self: &Self, data: &[u8]) -> u64\n}\n\n",
-        "pub dylib Decoder := struct {\n    pub seed: u64\n}\n\n",
-        "Decoder : Parser {\n    parse: (self: &Decoder, data: &[u8]) -> u64 {\n        self.seed + data.len().into<u64>()\n    }\n}\n",
+        "pub interface Equal {\n    fn same(self: &Self, other: &Self) -> bool\n}\n\n",
+        "pub interface Parser {\n    fn parse(self: &Self, data: &[u8]) -> u64\n}\n\n",
+        "pub dylib struct Decoder {\n    pub seed: u64\n}\n\n",
+        "Decoder : Parser {\n    fn parse(self: &Decoder, data: &[u8]) -> u64 {\n        self.seed + data.len().into<u64>()\n    }\n}\n",
     );
     let (m0, c0) = stage(&[("json.sx", base)], "1.0.0", &[]).unwrap();
     assert!(!c0.exports.keys().any(|k| k.contains("conform:")));

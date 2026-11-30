@@ -4,8 +4,8 @@ mod prologue;
 
 use crate::code::{Code, Finding};
 use crate::tree::{
-    Binding, Block, Branch, Dispatch, Expression, Item, Loop, Outcome, Partition, Pattern, Program,
-    Spec, Statement,
+    Block, Branch, Dispatch, Expression, Item, Loop, Outcome, Partition, Pattern, Program, Spec,
+    Statement,
 };
 
 pub fn render(program: &Program) -> String {
@@ -98,23 +98,6 @@ impl Printer {
             Statement::Loop(kind) => self.repetition(kind),
             Statement::Evaluate(expr) => self.expression(expr),
         }
-    }
-
-    fn binding(&mut self, binding: &Binding) {
-        self.decorators(&binding.decorators);
-        self.visibility(binding.public, binding.dynamic);
-        if binding.mutable {
-            self.out.push_str("var ");
-        }
-        self.out.push_str(&binding.name);
-        if let Some(spec) = &binding.annotation {
-            self.out.push_str(": ");
-            self.spec(spec);
-            self.out.push_str(" = ");
-        } else {
-            self.out.push_str(" := ");
-        }
-        self.expression(&binding.value);
     }
 
     pub(crate) fn spec(&mut self, spec: &Spec) {

@@ -6,17 +6,17 @@ use std::fs;
 const MAIN: &str = "\
 dylib math.metric
 
-Flat := struct {
+struct Flat {
     weight: u64
 }
 Flat : metric.Metric {
-    weigh: (self: &Flat, pair: &metric.Pair) -> u64 {
+    fn weigh(self: &Flat, pair: &metric.Pair) -> u64 {
         self.weight + pair.left
     }
 }
-pub main := () -> i64 {
-    flat := Flat { weight: 4 }
-    pair := metric.Pair { left: 1, right: 2 }
+pub fn main() -> i64 {
+    const flat = Flat { weight: 4 }
+    const pair = metric.Pair { left: 1, right: 2 }
     (metric.combine(&flat, &pair) + flat.weight + pair.right).as<i64>()
 }
 ";
@@ -24,17 +24,17 @@ pub main := () -> i64 {
 const BRIDGE: &str = "\
 dylib math.metric
 
-Flat := struct {
+struct Flat {
     weight: u64
 }
 Flat : metric.Metric {
-    weigh: (self: &Flat, pair: &metric.Pair) -> u64 {
+    fn weigh(self: &Flat, pair: &metric.Pair) -> u64 {
         self.weight + pair.left
     }
 }
-pub dylib total := (value: u64) -> u64 {
-    flat := Flat { weight: value }
-    pair := metric.Pair { left: 1, right: 2 }
+pub dylib fn total(value: u64) -> u64 {
+    const flat = Flat { weight: value }
+    const pair = metric.Pair { left: 1, right: 2 }
     metric.combine(&flat, &pair) + flat.weight + pair.right
 }
 ";

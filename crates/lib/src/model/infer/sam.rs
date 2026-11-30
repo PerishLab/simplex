@@ -231,6 +231,7 @@ fn bind(
         {
             inner.specs.insert(param.name.clone(), spec.clone());
         }
+        inner.fixed.remove(&param.name);
         inner.locals.insert(param.name.clone(), kind);
     }
     Ok(())

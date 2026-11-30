@@ -237,14 +237,14 @@ fn aggregates() {
     let scratch = Scratch::new("aggregates");
     let entry = scratch.dir.join("shapes.sx");
     let raw = concat!(
-        "Wide := struct {\n    alpha: i64\n    beta: i64\n    gamma: i64\n}\n\n",
-        "State := enum {\n    idle\n    full(Wide)\n}\n\n",
-        "make := (seed: i64) -> State {\n",
+        "struct Wide {\n    alpha: i64\n    beta: i64\n    gamma: i64\n}\n\n",
+        "enum State {\n    idle\n    full(Wide)\n}\n\n",
+        "fn make(seed: i64) -> State {\n",
         "    State.full(Wide { alpha: seed, beta: seed + 1, gamma: seed + 2 })\n",
         "}\n\n",
-        "pub main := () -> i64 {\n",
-        "    var items: List<i64> = [10, 20, 30]\n",
-        "    view := &items[0..2]\n",
+        "pub fn main() -> i64 {\n",
+        "    let items: List<i64> = [10, 20, 30]\n",
+        "    const view = &items[0..2]\n",
         "    switch make(view[1] + items[0] - items[0]) {\n",
         "        State.idle => 0\n",
         "        State.full(wide) => wide.alpha + wide.alpha + wide.beta + wide.gamma + view.len().as<i64>()\n",
