@@ -1,5 +1,7 @@
 use crate::Fault;
+use crate::host;
 use crate::intel::encode::Encoder;
+use crate::intel::host as bridge;
 use crate::intel::link::{Catalog, Linker, referenced, signature, status};
 use crate::intel::{Condition, Flavor, Register};
 use simplex_ir::{Linkage, Module};
@@ -9,10 +11,14 @@ const ALLOC: &str = "sx$rt$alloc";
 const FREE: &str = "sx$rt$free";
 
 pub fn compile(name: &str, module: &Module) -> Result<Artifact, Fault> {
+    host::guard(module)?;
     let mode = select(module);
     let catalog = catalog(module, mode);
     let mut linker = Linker::default();
     linker.populate(module, &catalog);
+    if host::wanted(module) {
+        bridge::reserve(&mut linker, Flavor::Linux);
+    }
     let entry = match module.shared {
         true => 0,
         false => startup(&mut linker, module, &catalog)?,
@@ -20,6 +26,9 @@ pub fn compile(name: &str, module: &Module) -> Result<Artifact, Fault> {
     linker.functions(Flavor::Linux, module, &catalog)?;
     if mode == Mode::Standalone {
         runtime(&mut linker, module)?;
+    }
+    if host::wanted(module) {
+        bridge::install(&mut linker, Flavor::Linux)?;
     }
     if linker.code.is_empty() {
         let mut stub = Encoder::new();
@@ -45,7 +54,7 @@ fn select(module: &Module) -> Mode {
     }
     let dynamic = module.externals.iter().any(|ext| match &ext.linkage {
         Linkage::Dynamic(_) => true,
-        Linkage::System => ext.symbol != ALLOC && ext.symbol != FREE,
+        Linkage::System => ext.symbol != ALLOC && ext.symbol != FREE && !host::native(&ext.symbol),
         _ => false,
     });
     match dynamic {
@@ -57,6 +66,7 @@ fn select(module: &Module) -> Mode {
 fn catalog(module: &Module, mode: Mode) -> Catalog {
     let mut out = Catalog::default();
     out.seed(module);
+    bridge::claim(&mut out, module);
     if mode == Mode::Standalone {
         out.defined.insert(ALLOC.to_owned());
         out.defined.insert(FREE.to_owned());
@@ -104,6 +114,9 @@ fn startup(linker: &mut Linker, module: &Module, catalog: &Catalog) -> Result<u6
     let output = signature(module, entry)?;
     let (target, _) = catalog.resolve(entry);
     let mut enc = Encoder::new();
+    if host::wanted(module) {
+        bridge::capture(&mut enc);
+    }
     enc.constant(Register::Rbp, 0);
     enc.align();
     enc.call(&target);

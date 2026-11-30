@@ -129,6 +129,7 @@ or reads a data binding across a dylib, reports `module.storage`.
   `If-None-Match: "*"`, and fetches dependencies with SHA-256 verification and
   zero fallback.
 - **Frozen tri-OS binary & zero-stack `Fiber<T>` contract**: `simplex build` emits zero-SDK `linux-x86_64` (`ELF64` `<stem>.so`), `windows-x86_64` (`PE32+` `<stem>.exe`/`<stem>.dll`), and `darwin-aarch64` (`16 KiB`-aligned signed `Mach-O 64` `<stem>.dylib` with `LC_UUID` and `LC_DYLD_CHAINED_FIXUPS`), passing byte-identical `N1–N4`, cross-Lemma S3, and `dylib` hot-swap black-box trials across Linux, Windows 11, and Apple Silicon.
+- **Parameterless process entry**: `main` stays `() -> i64`; executables that reference `sx$rt$count`, `sx$rt$span`, `sx$rt$load`, `sx$rt$file`, `sx$rt$open`, `sx$rt$read`, `sx$rt$write`, or `sx$rt$close` link a local host runtime for the real command line and file bytes, and every other program keeps the existing startup.
 - **Orthogonal systems-language scope**: Simplex benchmarks directly against
   C++, Rust and Zig as a systems-grade general-purpose programming language; it
   does not solve markup, layout, styling or other specialized domain-specific

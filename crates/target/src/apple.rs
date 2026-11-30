@@ -1,5 +1,7 @@
 use crate::Fault;
+use crate::arm::host as armhost;
 use crate::arm::{Encoder, Resolver, generate};
+use crate::host;
 use simplex_ir::{Function, Linkage, Module, Type};
 use simplex_object::{Artifact, Fixup, Format, Import, Mode, Relocation, Symbol};
 use std::collections::BTreeSet;
@@ -36,6 +38,7 @@ struct Linker<'a> {
 }
 
 pub fn compile(name: &str, module: &Module) -> Result<Artifact, Fault> {
+    host::guard(module)?;
     let mut defined = BTreeSet::new();
     for item in &module.functions {
         defined.insert(item.symbol.clone());
@@ -49,6 +52,13 @@ pub fn compile(name: &str, module: &Module) -> Result<Artifact, Fault> {
     let mut externals = BTreeSet::new();
     for ext in &module.externals {
         externals.insert(ext.symbol.clone());
+    }
+    if host::wanted(module) {
+        for name in host::names() {
+            defined.insert((*name).to_owned());
+        }
+        defined.insert(host::ARGC.to_owned());
+        defined.insert(host::ARGV.to_owned());
     }
     let linker = Linker {
         module,
@@ -67,7 +77,9 @@ impl Linker<'_> {
         self.imports();
         self.assets();
         self.tables();
+        self.reserve();
         self.functions()?;
+        self.runtime()?;
         let entry = self.startup()?;
         if self.code.is_empty() {
             let mut fallback = Encoder::new();
@@ -112,6 +124,72 @@ impl Linker<'_> {
                 code,
             });
         }
+        if !host::wanted(self.module) {
+            return;
+        }
+        for name in ["_open", "_read", "_write", "_close"] {
+            if self.imported.iter().any(|item| item.name == name) {
+                continue;
+            }
+            self.imported.push(Import {
+                name: name.to_owned(),
+                library: String::from("/usr/lib/libSystem.B.dylib"),
+                code: true,
+            });
+        }
+    }
+
+    fn reserve(&mut self) {
+        if !host::wanted(self.module) {
+            return;
+        }
+        for name in [armhost::ARGC, armhost::ARGV] {
+            pad(&mut self.data, 8);
+            let offset = self.data.len() as u64;
+            self.data.extend_from_slice(&[0u8; 8]);
+            self.symbols.push(Symbol {
+                name: name.to_owned(),
+                offset,
+                size: 8,
+                code: false,
+                exported: false,
+            });
+        }
+        pad(&mut self.data, 8);
+        let offset = self.data.len() as u64;
+        self.data.resize(self.data.len() + host::LIMIT as usize, 0);
+        self.symbols.push(Symbol {
+            name: armhost::PATH.to_owned(),
+            offset,
+            size: host::LIMIT as u64,
+            code: false,
+            exported: false,
+        });
+    }
+
+    fn runtime(&mut self) -> Result<(), Fault> {
+        if !host::wanted(self.module) {
+            return Ok(());
+        }
+        for (name, bytes, patches) in armhost::bodies()? {
+            pad(&mut self.code, 4);
+            let offset = self.code.len() as u64;
+            let size = bytes.len() as u64;
+            self.code.extend_from_slice(&bytes);
+            for mut patch in patches {
+                patch.offset += offset;
+                register(&patch.symbol, &self.symbols, &mut self.imported);
+                self.relocations.push(patch);
+            }
+            self.symbols.push(Symbol {
+                name: format!("_{name}"),
+                offset,
+                size,
+                code: true,
+                exported: false,
+            });
+        }
+        Ok(())
     }
 
     fn assets(&mut self) {
@@ -195,6 +273,9 @@ impl Linker<'_> {
         pad(&mut self.code, 4);
         let offset = self.code.len() as u64;
         let mut encoder = Encoder::new();
+        if host::wanted(self.module) {
+            armhost::capture(&mut encoder);
+        }
         encoder.enter();
         let (mapped, _) = self.directory.symbol(target);
         encoder.call(&mapped);

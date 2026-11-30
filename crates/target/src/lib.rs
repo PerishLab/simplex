@@ -1,6 +1,7 @@
 pub mod allocate;
 pub mod apple;
 pub mod arm;
+mod host;
 pub mod intel;
 pub mod linux;
 pub mod machine;
