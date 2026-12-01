@@ -120,9 +120,7 @@ pub(super) fn stage(source: &str, record: &str) -> Stage {
         assert_eq!((layer, offset), ("surface", 0));
         return Stage::Clean;
     }
-    let before = &source.as_bytes()[..offset];
-    let line = before.split(|&byte| byte == b'\n').count();
-    let column = before.rsplit(|&byte| byte == b'\n').next().unwrap().len() + 1;
+    let (line, column) = position(source, offset);
     let finding = Finding {
         code: rule(tag),
         line,
@@ -133,4 +131,11 @@ pub(super) fn stage(source: &str, record: &str) -> Stage {
         "surface" => Stage::Surface(finding),
         _ => panic!("unknown native layer {record:?}"),
     }
+}
+
+pub(super) fn position(source: &str, offset: usize) -> (usize, usize) {
+    let before = &source.as_bytes()[..offset];
+    let line = before.split(|&byte| byte == b'\n').count();
+    let column = before.rsplit(|&byte| byte == b'\n').next().unwrap().len() + 1;
+    (line, column)
 }

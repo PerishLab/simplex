@@ -1,11 +1,12 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod edges;
+mod grammar;
 mod native;
 
 use super::scanner;
 use serde::Deserialize;
-use simplex::{Code, Finding, surface, tokenize};
+use simplex::{Code, Finding, Token, control, parser, surface, tokenize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,27 +24,56 @@ struct Rule {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Stage {
+pub(super) enum Stage {
     Scan(Finding),
     Surface(Finding),
+    Parse(Finding),
+    Control(Finding),
     Clean,
 }
 
 impl Stage {
-    fn seed(source: &str) -> Self {
-        match tokenize(source) {
-            Err(finding) => Self::Scan(finding),
-            Ok(tokens) => match surface::check(&tokens) {
-                Err(finding) => Self::Surface(finding),
+    fn tokens(source: &str) -> Result<Vec<Token>, Self> {
+        let tokens = tokenize(source).map_err(Self::Scan)?;
+        surface::check(&tokens).map_err(Self::Surface)?;
+        Ok(tokens)
+    }
+
+    pub(super) fn seed(source: &str) -> Self {
+        let tokens = match Self::tokens(source) {
+            Ok(tokens) => tokens,
+            Err(stage) => return stage,
+        };
+        match parser::parse(&tokens) {
+            Err(finding) => Self::Parse(finding),
+            Ok(program) => match control::check(&program) {
+                Err(finding) => Self::Control(finding),
                 Ok(()) => Self::Clean,
             },
         }
     }
 
-    fn label(&self) -> String {
+    fn count(&self, counts: &mut [usize; 5], path: &Path, expected: Option<Code>) {
+        let layer = match self {
+            Self::Scan(finding) => (0, finding),
+            Self::Surface(finding) => (1, finding),
+            Self::Parse(finding) => (2, finding),
+            Self::Control(finding) => (3, finding),
+            Self::Clean => {
+                counts[4] += 1;
+                return;
+            }
+        };
+        assert_eq!(Some(layer.1.code), expected, "manifest for {path:?}");
+        counts[layer.0] += 1;
+    }
+
+    pub(super) fn label(&self) -> String {
         match self {
             Self::Scan(finding) => format!("scan {finding}"),
             Self::Surface(finding) => format!("surface {finding}"),
+            Self::Parse(finding) => format!("parse {finding}"),
+            Self::Control(finding) => format!("control {finding}"),
             Self::Clean => "clean".into(),
         }
     }
@@ -111,7 +141,7 @@ fn specimens() {
 
 fn compare(path: &Path, record: &str) -> Stage {
     let source = fs::read_to_string(path).unwrap();
-    let stage = Stage::seed(&source);
+    let stage = Stage::tokens(&source).err().unwrap_or(Stage::Clean);
     assert_eq!(native::stage(&source, record), stage, "{path:?}");
     stage
 }
@@ -126,21 +156,11 @@ fn layers() {
     let batch = native::records(directory.path(), &files);
     let mut records = batch.lines();
 
-    let mut counts = [0; 3];
+    let mut counts = [0; 5];
     for (path, code) in suite {
-        match compare(&path, records.next().unwrap()) {
-            Stage::Scan(finding) => {
-                assert_eq!(Some(finding.code), code, "manifest for {path:?}");
-                counts[0] += 1;
-            }
-            Stage::Surface(finding) => {
-                assert_eq!(Some(finding.code), code, "manifest for {path:?}");
-                counts[1] += 1;
-            }
-            Stage::Clean => counts[2] += 1,
-        }
+        compare(&path, records.next().unwrap()).count(&mut counts, &path, code);
     }
-    assert_eq!(counts, [27, 10, 162]);
+    assert_eq!(counts, [27, 10, 0, 0, 162]);
     for (path, expected) in cases {
         assert_eq!(
             compare(&path, records.next().unwrap()).label(),
@@ -149,4 +169,14 @@ fn layers() {
         );
     }
     assert!(records.next().is_none());
+}
+
+#[test]
+fn calibration() {
+    let mut counts = [0; 5];
+    for (path, expected) in suite() {
+        let source = fs::read_to_string(&path).unwrap();
+        Stage::seed(&source).count(&mut counts, &path, expected);
+    }
+    assert_eq!(counts, [27, 10, 31, 5, 126]);
 }

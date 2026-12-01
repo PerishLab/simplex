@@ -1,5 +1,6 @@
 use super::super::{image, scanner};
 use super::{Fixture, MODULES, PARSER, pipeline};
+use crate::corpus::Stage;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,28 +19,6 @@ pub dylib fn run(data: &[u8], files: &[modules.File], words: &var [u64], bytes: 
     bundle.process(data, files, words, bytes)
 }
 "#;
-
-const CLOSURE: &[&str] = &[
-    "front/bundle.sx",
-    "front/frame.sx",
-    "cursor.sx",
-    "scan.sx",
-    "ascii.sx",
-    "ir.sx",
-    "front/input.sx",
-    "front/surface.sx",
-    "modules.sx",
-    "directives.sx",
-    "paths.sx",
-    "linux.sx",
-    "elf.sx",
-    "intel.sx",
-    "kernel.sx",
-    "front/lower.sx",
-    "front/control.sx",
-    "front/expr.sx",
-    "front/pool.sx",
-];
 
 fn directory(root: &Path, name: &str) -> PathBuf {
     let path = root.join(name);
@@ -64,22 +43,32 @@ fn produce(producer: &Path, output: &Path, root: &Path, files: &[PathBuf]) {
 }
 
 fn refuse(producer: &Path, root: &Path, signature: &str) {
-    let source = format!("{signature} {{\n    23\n    + 1\n}}\n");
-    let fixture = Fixture::stage(root, &source, &[]);
     let output = root.join("refused.bin");
-    let result = image::Producer {
+    let compiler = image::Producer {
         path: producer,
         symbol: "sx$app$trial$run",
+    };
+    for (body, expected) in [
+        ("23\n    + 1", "surface 3:5: lexical.continuation"),
+        ("23 ? 7 : 9", "parse 2:8: control.ternary"),
+        (
+            "switch true {\n        _ => 1\n        true => 23\n    }",
+            "control 3:9: control.arm",
+        ),
+    ] {
+        let source = format!("{signature} {{\n    {body}\n}}\n");
+        assert_eq!(Stage::seed(&source).label(), expected);
+        let fixture = Fixture::stage(root, &source, &[]);
+        let result = compiler.run(root, &output, &fixture.files);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(
+            result
+                .stdout
+                .ends_with(b"refused with both output buffers intact\n"),
+            "{result:?}"
+        );
+        assert!(!output.exists());
     }
-    .run(root, &output, &fixture.files);
-    assert_eq!(result.status.code(), Some(2), "{result:?}");
-    assert!(
-        result
-            .stdout
-            .ends_with(b"refused with both output buffers intact\n"),
-        "{result:?}"
-    );
-    assert!(!output.exists());
 }
 
 fn buffers(producer: &Path, root: &Path) {
@@ -90,7 +79,7 @@ fn buffers(producer: &Path, root: &Path) {
     );
 
     let target = directory(root, "process");
-    let fixture = Fixture::stage(&target, PROCESS, CLOSURE);
+    let fixture = Fixture::tree(&target, PROCESS);
     let native = target.join("process.bin");
     produce(producer, &native, &target, &fixture.files);
     refuse(
@@ -105,7 +94,7 @@ fn generations() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let sources = directory(root, "compiler");
-    let compiler = Fixture::stage(&sources, WRAPPER, CLOSURE);
+    let compiler = Fixture::tree(&sources, WRAPPER);
     let seed = root.join("bootstrap.so");
     compiler.seed(&seed);
 
