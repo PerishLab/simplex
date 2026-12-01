@@ -62,7 +62,7 @@ fn output(command: &mut Command) -> String {
     String::from_utf8(result.stdout).unwrap()
 }
 
-fn kind(tag: usize) -> Result<Option<Kind>, Code> {
+pub(super) fn kind(tag: usize) -> Result<Option<Kind>, Code> {
     match tag {
         1 => Ok(None),
         2 => Ok(Some(Kind::Newline)),
