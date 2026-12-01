@@ -2,13 +2,16 @@ import directives
 import front.bundle
 import front.input
 import host
+import ink
 import modules
 import notice
 import output
+import pack
 import paths
 
 const blank: u8 = comptime { 0 }
 const zero: u64 = comptime { 0 }
+const standard: i64 = comptime { 1 }
 const ceiling: usize = comptime { 128 }
 const storage: usize = comptime { 2097152 }
 const terms: usize = comptime { 262144 }
@@ -42,6 +45,13 @@ struct Loaded {
 }
 
 struct Span {
+    start: usize
+    end: usize
+}
+
+struct Outcome {
+    mode: u64
+    size: usize
     start: usize
     end: usize
 }
@@ -958,6 +968,64 @@ fn explain(data: &[u8], table: &[modules.File], words: &[u64]) {
     }
 }
 
+fn pour(buf: &[u8]) -> bool {
+    let done: usize = 0
+    let wrote: i64 = 1
+    loop switch done < buf.len() && wrote > 0 {
+        false => break done == buf.len()
+        true => {
+            wrote = host.write(standard, &buf[done..buf.len()])
+            done += switch wrote > 0 {
+                true => wrote.as<usize>()
+                false => 0
+            }
+        }
+    }
+}
+
+fn inscribe(dest: &var [u8], at: usize, spelling: Text) -> usize {
+    let index: usize = 0
+    loop switch index < spelling.len() && at + index < dest.len() {
+        false => break at + index
+        true => {
+            dest[at + index] = spelling[index]
+            index += 1
+        }
+    }
+}
+
+fn entrylen(data: &[u8]) -> usize {
+    let index: usize = 0
+    loop switch index < limit && room + index < data.len() && data[room + index] != 0 {
+        false => break index
+        true => { index += 1 }
+    }
+}
+
+fn replay(source: &[u8]) -> i64 {
+    switch pour(source) {
+        true => 0
+        false => 6
+    }
+}
+
+fn statusline(data: &[u8]) -> i64 {
+    let path = entrylen(data)
+    let buf = List.filled(path + 9, blank)
+    switch path > 0 && path < limit && buf.len() == path + 9 {
+        false => 7
+        true => {
+            let at = inscribe(&var buf[0..buf.len()], 0, "checked ")
+            copyinto(&data[room..room + path], &var buf[at..buf.len()])
+            buf[at + path] = '\n'
+            switch pour(&buf[0..at + path + 1]) {
+                true => 0
+                false => 6
+            }
+        }
+    }
+}
+
 fn deliver(path: &[u8], bytes: &[u8], size: usize) -> i64 {
     switch size > bytes.len() {
         true => 7
@@ -965,28 +1033,97 @@ fn deliver(path: &[u8], bytes: &[u8], size: usize) -> i64 {
     }
 }
 
+fn diagnosed(words: &[u64]) -> bool {
+    words.len() >= 7 && words[3] == bundle.mark && notice.shown(words[4].as<usize>())
+}
+
 fn refuse(data: &[u8], table: &[modules.File], words: &[u64]) -> i64 {
-    switch words.len() >= 7 && words[3] == bundle.mark && notice.shown(words[4].as<usize>()) {
+    switch diagnosed(words) {
         true => explain(data, table, words)
         false => {}
     }
     7
 }
 
-fn ship(data: &var [u8], table: &[modules.File], words: &var [u64], bytes: &var [u8]) -> i64 {
+fn paint(source: &[u8], dest: &var [u8]) -> i64 {
+    let count = dest.len()
+    let page = ink.render(source, &var dest[0..count])
+    let size = page.size
+    switch page.code == 0 {
+        false => page.code
+        true => replay(&dest[0..size])
+    }
+}
+
+fn reflow(source: &[u8]) -> i64 {
+    let cap = source.len() * 4 + 128
+    let buf = List.filled(cap, blank)
+    switch buf.len() == cap {
+        false => 8
+        true => paint(source, &var buf[0..cap])
+    }
+}
+
+fn reprint(data: &[u8], table: &[modules.File], mode: u64) -> i64 {
+    let file = table[0]
+    switch mode == 2 && file.source <= file.end && file.end <= data.len() {
+        true => reflow(&data[file.source..file.end])
+        false => 7
+    }
+}
+
+fn failedout(data: &[u8], table: &[modules.File], words: &[u64], mode: u64) -> i64 {
+    switch diagnosed(words) {
+        true => refuse(data, table, words)
+        false => reprint(data, table, mode)
+    }
+}
+
+fn replayspan(data: &[u8], outcome: Outcome) -> i64 {
+    switch outcome.start <= outcome.end && outcome.end <= data.len() {
+        true => reflow(&data[outcome.start..outcome.end])
+        false => 7
+    }
+}
+
+fn choose(path: &[u8], bytes: &[u8], data: &[u8], outcome: Outcome) -> i64 {
+    switch outcome.mode == 0 {
+        true => deliver(path, bytes, outcome.size)
+        false => switch outcome.mode == 2 {
+            true => replayspan(data, outcome)
+            false => statusline(data)
+        }
+    }
+}
+
+fn produce(data: &[u8], table: &[modules.File], words: &var [u64], bytes: &var [u8]) -> i64 {
+    let mode = words[7]
     let used = words[0].as<usize>()
     let olen = words[1].as<usize>()
     let path = List.filled(limit, blank)
+    let file = table[0]
     switch path.len() == limit && olen < limit && used <= room {
         false => 8
         true => {
             copyinto(&data[room + limit..room + limit + olen], &var path[0..limit])
             let size = emit(&data[0..used], table, words, bytes)
             switch size == 0 {
-                true => refuse(data, table, words)
-                false => deliver(&path[0..olen], bytes, size)
+                true => failedout(data, table, words, mode)
+                false => choose(
+                    &path[0..olen],
+                    bytes,
+                    data,
+                    Outcome { mode: mode, size: size, start: file.source, end: file.end },
+                )
             }
         }
+    }
+}
+
+fn ship(data: &var [u8], table: &[modules.File], words: &var [u64], bytes: &var [u8]) -> i64 {
+    switch table.len() == 0 {
+        true => 7
+        false => produce(data, table, words, bytes)
     }
 }
 
@@ -1027,7 +1164,7 @@ fn rows(raw: &[usize]) -> List<modules.File> {
     })
 }
 
-fn drive(entry: &[u8], dest: &[u8]) -> i64 {
+fn drive(entry: &[u8], dest: &[u8], mode: u64) -> i64 {
     let data = List.filled(storage, blank)
     let raw = List.filled(ceiling, 0)
     let table = rows(&raw[0..raw.len()])
@@ -1040,6 +1177,7 @@ fn drive(entry: &[u8], dest: &[u8]) -> i64 {
             copyinto(dest, &var data[room + limit..data.len()])
             words[0] = entry.len().as<u64>()
             words[1] = dest.len().as<u64>()
+            words[7] = mode
             perform(
                 &var data[0..storage],
                 &var table[0..ceiling],
@@ -1055,7 +1193,45 @@ fn invoke(token: &var [u8], entry: &var [u8], output: &var [u8]) -> i64 {
     let choice = finish(parsed, entry, output)
     switch choice.code == 0 {
         false => choice.code
-        true => drive(&entry[0..choice.entry], &output[0..choice.output])
+        true => drive(&entry[0..choice.entry], &output[0..choice.output], 0)
+    }
+}
+
+fn visit(entry: &var [u8], mode: u64) -> i64 {
+    let count = take(2, entry)
+    switch host.count() != 3 || count <= 0 {
+        true => 2
+        false => switch dashed(&entry[0..count.as<usize>()]) {
+            true => 2
+            false => drive(&entry[0..count.as<usize>()], &entry[0..0], mode)
+        }
+    }
+}
+
+fn parcel(token: &var [u8]) -> i64 {
+    switch fits(1, token, "seal") {
+        true => pack.seal()
+        false => switch fits(1, token, "publish") {
+            true => pack.release()
+            false => 2
+        }
+    }
+}
+
+fn daily(token: &var [u8], entry: &var [u8]) -> i64 {
+    switch fits(1, token, "check") {
+        true => visit(entry, 1)
+        false => switch fits(1, token, "format") {
+            true => visit(entry, 2)
+            false => parcel(token)
+        }
+    }
+}
+
+fn route(token: &var [u8], entry: &var [u8], output: &var [u8]) -> i64 {
+    switch fits(1, token, "build") {
+        true => invoke(token, entry, output)
+        false => daily(token, entry)
     }
 }
 
@@ -1065,9 +1241,9 @@ fn launch() -> i64 {
     let dest = List.filled(limit, blank)
     switch token.len() == limit && entry.len() == limit && dest.len() == limit {
         false => 8
-        true => switch host.count() < 2 || !fits(1, &var token[0..limit], "build") {
+        true => switch host.count() < 2 {
             true => 2
-            false => invoke(&var token[0..limit], &var entry[0..limit], &var dest[0..limit])
+            false => route(&var token[0..limit], &var entry[0..limit], &var dest[0..limit])
         }
     }
 }

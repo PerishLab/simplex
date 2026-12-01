@@ -97,6 +97,37 @@ and one-based line and byte column on stderr. An existing output file is preserv
 compares their ELF bytes, and uses the second compiler to build a program
 whose result changes when an imported source changes.
 
+That same Linux executable also accepts `check`, `format`, `seal`, and `publish`.
+`check FILE` and `format FILE` reuse the build loader. Each loaded file is
+screened with `input.diagnose` before lowering, and the first lexical, surface,
+parser, or control error is reported through `rules.spell`. A successful
+`check` prints `checked PATH` and writes no artifact. `format` prints the
+loaded entry in the seed formatter's layout when `input.diagnose` is clean:
+four-space indentation, spaced operators other than `..`, sorted leading
+`import` and `dylib` groups, the original bytes of string and byte literals,
+and one trailing newline on a nonempty result. Formatting that text again
+yields the same bytes. Comments and ternary forms exit 7 with empty stdout
+and a spelled diagnostic. An `@` attribute exits 7 with empty stdout. An
+entry the loader cannot resolve exits 9. A type or borrow failure that
+records no shown diagnostic is still formatted and exits 0; `check` of that
+same file exits 7 with empty stderr. `build`, `seal`, and `publish` are
+unchanged. `seal DIR
+--source REL [--output FILE]` and `publish DIR --home DIR --source REL` pack
+one dependency-free private module into a `simplex.seal/v1` document and a
+ustar `source.tar` whose digest matches the seed packer. `api` and `abi` are
+the empty-surface digests, so a module that spells `pub` is refused.
+`publish` writes `source.tar` then `seal.toml` into an existing `--home`
+directory, refuses an existing object with `object already exists`, uses mode
+`0755`, and opens no S3 client. Directory creation, corpus walks, workspace
+rewrites, dependency locks, version audit, and targets other than
+`linux-x86_64` stay on the seed CLI. `compiler/digest.sx` keeps
+`pub dylib fn digest(&[u8], &var [u8]) -> bool` and computes SHA-256 with `u64`
+values masked to 32 bits; this frontend has no `u32` and does not lower `^`.
+A shared borrow of a by-value struct parameter is not used on this path
+([#134](https://github.com/PerishLab/simplex/issues/134)).
+`frontend::daily::workflow` runs the five
+commands on the seed-built tool and again on the rebuilt successor.
+
 The seed constructs a contiguous scalar list with `List.filled(count, value)`.
 The count has type `usize`. A zero count, an unrepresentable allocation size,
 or an allocation failure produces an empty list. The image compiler and its
