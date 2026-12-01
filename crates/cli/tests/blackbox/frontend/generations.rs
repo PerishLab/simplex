@@ -11,6 +11,14 @@ pub dylib fn run(data: &[u8], files: &[modules.File], words: &var [u64], bytes: 
 }
 "#;
 
+const PROCESS: &str = r#"import front.bundle
+import modules
+
+pub dylib fn run(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
+    bundle.process(data, files, words, bytes)
+}
+"#;
+
 const CLOSURE: &[&str] = &[
     "front/bundle.sx",
     "front/frame.sx",
@@ -19,6 +27,7 @@ const CLOSURE: &[&str] = &[
     "ascii.sx",
     "ir.sx",
     "front/input.sx",
+    "front/surface.sx",
     "modules.sx",
     "directives.sx",
     "paths.sx",
@@ -54,6 +63,43 @@ fn produce(producer: &Path, output: &Path, root: &Path, files: &[PathBuf]) {
     print!("{evidence}");
 }
 
+fn refuse(producer: &Path, root: &Path, signature: &str) {
+    let source = format!("{signature} {{\n    23\n    + 1\n}}\n");
+    let fixture = Fixture::stage(root, &source, &[]);
+    let output = root.join("refused.bin");
+    let result = image::Producer {
+        path: producer,
+        symbol: "sx$app$trial$run",
+    }
+    .run(root, &output, &fixture.files);
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(
+        result
+            .stdout
+            .ends_with(b"refused with both output buffers intact\n"),
+        "{result:?}"
+    );
+    assert!(!output.exists());
+}
+
+fn buffers(producer: &Path, root: &Path) {
+    refuse(
+        producer,
+        &directory(root, "refusal"),
+        "pub dylib fn run() -> i64",
+    );
+
+    let target = directory(root, "process");
+    let fixture = Fixture::stage(&target, PROCESS, CLOSURE);
+    let native = target.join("process.bin");
+    produce(producer, &native, &target, &fixture.files);
+    refuse(
+        &native,
+        &directory(root, "rejected"),
+        "pub fn main() -> i64",
+    );
+}
+
 #[test]
 fn generations() {
     let temp = tempfile::tempdir().unwrap();
@@ -76,6 +122,7 @@ fn generations() {
             "{artifact:?} differs from {first:?}"
         );
     }
+    buffers(&second, &directory(root, "buffers"));
 
     let parser = directory(root, "parser");
     let emitter = directory(root, "emitter");

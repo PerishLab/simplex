@@ -294,6 +294,7 @@ fn generations() {
     let changed = trial.sample("changed", 37);
     assert!(original != changed);
     trial.preserve(&changed);
-    diagnostic::verify(&trial);
+    trial.lexical();
+    trial.layout();
     trial.errors();
 }

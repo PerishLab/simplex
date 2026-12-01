@@ -82,13 +82,13 @@ fn build(root: &Path, source: &str, output: &Path) {
     );
 }
 
-struct Fixture<'a> {
+pub(super) struct Fixture<'a> {
     root: &'a Path,
     files: Vec<PathBuf>,
 }
 
 impl<'a> Fixture<'a> {
-    fn stage(root: &'a Path, wrapper: &str, modules: &[&str]) -> Self {
+    pub(super) fn stage(root: &'a Path, wrapper: &str, modules: &[&str]) -> Self {
         let entry = root.join("trial.sx");
         let mut files = vec![entry.clone()];
         for name in modules {
@@ -101,7 +101,7 @@ impl<'a> Fixture<'a> {
         Self { root, files }
     }
 
-    fn seed(&self, output: &Path) {
+    pub(super) fn seed(&self, output: &Path) {
         build(self.root, "trial.sx", output);
     }
 

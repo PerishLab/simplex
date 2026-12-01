@@ -1,12 +1,31 @@
 import frame
 import modules
 import scan
+import surface
 
 extern "c" "sx$rt$free" fn release(base: &usize, size: usize)
+
+extern "c" "sx$rt$free" fn reclaim(base: &u64, size: usize)
+
+const fill: u64 = comptime { 0 }
+const slots: usize = comptime { 0 }
+const counted: usize = comptime { 6148914691236517196 }
+const paired: usize = comptime { 9223372036854775807 }
 
 struct Span {
     start: usize
     end: usize
+}
+
+struct Window {
+    from: usize
+    to: usize
+    index: usize
+}
+
+pub struct Mark {
+    pub kind: usize
+    pub at: usize
 }
 
 fn token(mem: &var [u64], span: Span, kind: usize) -> bool {
@@ -55,6 +74,97 @@ fn lex(data: &[u8], file: modules.File, mem: &var [u64], index: usize) -> bool {
             false => { offset = lexeme.end }
         }
     }
+}
+
+fn none() -> Mark {
+    Mark { kind: 0, at: 0 }
+}
+
+fn reading(mem: &[u64]) -> Mark {
+    let note = mem[frame.notice].as<usize>()
+    switch note == 0 {
+        true => none()
+        false => Mark { kind: note % 256, at: mem[frame.locus].as<usize>() }
+    }
+}
+
+fn spanof(span: usize) -> usize {
+    switch span < counted {
+        true => frame.header + 3 * (span + 4)
+        false => 0
+    }
+}
+
+fn capacity(source: usize, end: usize) -> usize {
+    switch source <= end {
+        true => spanof(end - source)
+        false => 0
+    }
+}
+
+fn preparemem(mem: &var [u64]) {
+    for index in 0..frame.header { mem[index] = 0 }
+    token(mem, Span { start: 0, end: 0 }, 0)
+}
+
+fn auditfile(data: &[u8], mem: &var [u64], source: usize, end: usize) -> bool {
+    let from = frame.cell(&var mem[0..mem.len()], frame.tokens)
+    let file = modules.File { path: 0, start: source, source: source, end: end }
+    switch lex(data, file, mem, 0) {
+        false => false
+        true => {
+            let to = frame.cell(&var mem[0..mem.len()], frame.tokens)
+            surface.audit(data, mem, surface.Band {
+                source: source,
+                end: end,
+                from: from,
+                to: to,
+                index: 0,
+            })
+        }
+    }
+}
+
+fn judge(data: &[u8], mem: &var [u64], source: usize, end: usize) -> Mark {
+    preparemem(mem)
+    auditfile(data, mem, source, end)
+    reading(&mem[0..mem.len()])
+}
+
+fn scanonly(data: &[u8], mem: &var [u64], source: usize, end: usize) -> Mark {
+    let file = modules.File { path: 0, start: source, source: source, end: end }
+    preparemem(mem)
+    lex(data, file, mem, 0)
+    reading(&mem[0..mem.len()])
+}
+
+fn keep(buf: List<u64>) {
+    switch buf.len() > 0 {
+        true => { reclaim(&buf[0], buf.len() * 8) }
+        false => {}
+    }
+}
+
+fn buffer(data: &[u8], source: usize, end: usize, full: bool) -> Mark {
+    let size = capacity(source, end)
+    let buf = List.filled(size, fill)
+    let found = switch size > 0 && buf.len() == size && full {
+        true => judge(data, &var buf[0..size], source, end)
+        false => switch size > 0 && buf.len() == size {
+            true => scanonly(data, &var buf[0..size], source, end)
+            false => none()
+        }
+    }
+    keep(buf)
+    found
+}
+
+pub fn lexical(data: &[u8], source: usize, end: usize) -> Mark {
+    buffer(data, source, end, false)
+}
+
+pub fn screen(data: &[u8], source: usize, end: usize) -> Mark {
+    buffer(data, source, end, true)
 }
 
 struct Symbol {
@@ -686,30 +796,82 @@ fn kept(data: &[u8], mem: &var [u64], entry: usize) -> bool {
     }
 }
 
-fn ingest(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
-    for index in 0..frame.header { mem[index] = 0 }
-    token(mem, Span { start: 0, end: 0 }, 0)
+fn noteat(pack: &var [usize], slot: usize, value: usize) {
+    switch slot < pack.len() {
+        true => { pack[slot] = value }
+        false => {}
+    }
+}
+
+fn surfacone(data: &[u8], mem: &var [u64], file: modules.File, window: Window) -> bool {
+    let source = file.source
+    let end = file.end
+    let from = window.from
+    let to = window.to
+    let index = window.index
+    surface.audit(data, mem, surface.Band {
+        source: source,
+        end: end,
+        from: from,
+        to: to,
+        index: index,
+    })
+}
+
+fn bounded(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
+    let width = order.len()
+    let pack = List.filled(width * 2, slots)
+    let ready = pack.len() == width * 2
     let index: usize = 0
-    let ok: bool = true
-    loop switch index < order.len() && ok {
+    let ok: bool = ready
+    loop switch index < width && ok {
         false => break
         true => {
-            ok = lex(data, files[order[index]], mem, order[index])
+            let owner = order[index]
+            noteat(&var pack[0..pack.len()], index * 2, frame.cell(&var mem[0..mem.len()], frame.tokens))
+            ok = lex(data, files[owner], mem, owner)
+            noteat(&var pack[0..pack.len()], index * 2 + 1, frame.cell(&var mem[0..mem.len()], frame.tokens))
             index += 1
         }
     }
+    index = 0
+    loop switch index < width && ok {
+        false => break
+        true => {
+            let owner = order[index]
+            let from = pack[index * 2]
+            let to = pack[index * 2 + 1]
+            ok = surfacone(data, mem, files[owner], Window { from: from, to: to, index: owner })
+            index += 1
+        }
+    }
+    dispose(pack)
+    ok
+}
+
+fn sweep(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
+    switch order.len() <= paired {
+        true => bounded(data, files, mem, order)
+        false => false
+    }
+}
+
+fn ingest(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
+    for index in 0..frame.header { mem[index] = 0 }
+    token(mem, Span { start: 0, end: 0 }, 0)
+    let scanned = sweep(data, files, mem, order)
     mem[frame.symbols] = frame.header.as<u64>() + 3 * mem[frame.tokens]
     mem[frame.ceiling] = mem[frame.symbols]
     frame.seek(&var mem[0..mem.len()], 1)
-    index = 0
-    loop switch ok && frame.good(&var mem[0..mem.len()]) && index < order.len() {
+    let index: usize = 0
+    loop switch scanned && frame.good(&var mem[0..mem.len()]) && index < order.len() {
         false => break
         true => {
             module(data, files, mem, order[index])
             index += 1
         }
     }
-    ok && frame.good(&var mem[0..mem.len()])
+    scanned && frame.good(&var mem[0..mem.len()])
 }
 
 fn collect(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {

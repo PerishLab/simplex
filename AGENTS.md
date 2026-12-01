@@ -90,7 +90,7 @@ On Linux x86_64, the seed CLI builds the standalone compiler with
 `simplex build compiler/process.sx -o ./sxc`. Run
 `./sxc build compiler/process.sx -o ./next` from the repository root to
 rebuild it from disk. The compiler resolves transitive imports and publishes
-a complete executable after a successful write and close. On a lexical error it
+a complete executable after a successful write and close. On a lexical or surface error it
 exits with status 7 and writes the file path, one-based line and byte column,
 and rule name to stderr. An existing output file is preserved. The
 `frontend::process::generations` blackbox runs two successive rebuilds,
