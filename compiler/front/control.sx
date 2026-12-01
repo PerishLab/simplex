@@ -24,6 +24,22 @@ struct Yield {
 
 Yield : Copy {}
 
+struct Edit {
+    slot: usize
+    field: usize
+    offset: usize
+    size: usize
+}
+
+Edit : Copy {}
+
+struct Aim {
+    row: usize
+    member: usize
+}
+
+Aim : Copy {}
+
 struct Subject {
     slot: usize
     kind: usize
@@ -1292,18 +1308,132 @@ fn accrue(mem: &var [u64], got: Yield, row: usize, member: usize) -> Yield {
     }
 }
 
+fn referred(mem: &var [u64], kind: usize) -> bool {
+    switch kind >= 32 {
+        true => frame.cell(&var mem[0..mem.len()], kind - 32) == 10
+        false => false
+    }
+}
+
+fn opened(mem: &var [u64], kind: usize) -> usize {
+    switch referred(mem, kind) {
+        true => frame.valueof(&var mem[0..mem.len()], kind - 32) + 32
+        false => kind
+    }
+}
+
+fn permit(data: &[u8], mem: &var [u64], row: usize) -> bool {
+    let token = frame.cell(&var mem[0..mem.len()], row)
+    frame.spells(data, &var mem[0..mem.len()], token + 2, "&") &&
+        frame.spells(data, &var mem[0..mem.len()], token + 3, "var")
+}
+
+fn refuse(mem: &var [u64], got: Yield) -> Yield {
+    forget(mem, got.kind)
+    frame.fail(&var mem[0..mem.len()])
+    halt(got.place)
+}
+
+fn integral(kind: usize) -> bool {
+    kind == 2 || kind == 3 || kind == 6 || kind == 7 || kind == 9 || kind == 11
+}
+
+fn usable(data: &[u8], mem: &var [u64], aim: Aim) -> bool {
+    let kind = rowkind(mem, aim.row)
+    let field = frame.typeof(&var mem[0..mem.len()], aim.member)
+    switch referred(mem, kind) && aim.row > 0 && aim.member > 0 && permit(data, mem, aim.row) &&
+        integral(field) && frame.width(&var mem[0..mem.len()], field) == 1 {
+        true => {
+            let offset = frame.valueof(&var mem[0..mem.len()], aim.member)
+            let item = frame.valueof(&var mem[0..mem.len()], kind - 32)
+            let size = frame.width(&var mem[0..mem.len()], item + 32)
+            offset < size && size <= ir.limitparams.as<usize>()
+        }
+        false => false
+    }
+}
+
+fn sketch(mem: &var [u64], aim: Aim) -> Edit {
+    let field = frame.typeof(&var mem[0..mem.len()], aim.member)
+    let offset = frame.valueof(&var mem[0..mem.len()], aim.member)
+    let kind = rowkind(mem, aim.row)
+    let item = frame.valueof(&var mem[0..mem.len()], kind - 32)
+    let size = frame.width(&var mem[0..mem.len()], item + 32)
+    Edit { slot: rowslot(mem, aim.row), field: field, offset: offset, size: size }
+}
+
+fn recall(mem: &var [u64], edit: Edit) {
+    frame.load(&var mem[0..mem.len()], edit.slot, 3)
+    frame.emit(&var mem[0..mem.len()], ir.oplit, edit.size.as<u64>())
+    frame.emit(&var mem[0..mem.len()], ir.oplit, edit.offset.as<u64>())
+    frame.emit(&var mem[0..mem.len()], ir.opread, 8)
+}
+
+fn commit(mem: &var [u64], place: Form, edit: Edit) -> Yield {
+    frame.emit(&var mem[0..mem.len()], ir.opadd, 0)
+    let level = frame.scope(&var mem[0..mem.len()])
+    let held = frame.local(&var mem[0..mem.len()], 0, 3)
+    frame.store(&var mem[0..mem.len()], held, edit.field)
+    frame.load(&var mem[0..mem.len()], edit.slot, 3)
+    frame.emit(&var mem[0..mem.len()], ir.oplit, edit.size.as<u64>())
+    frame.emit(&var mem[0..mem.len()], ir.oplit, edit.offset.as<u64>())
+    frame.load(&var mem[0..mem.len()], held, edit.field)
+    frame.emit(&var mem[0..mem.len()], ir.opwrite, 8)
+    frame.restore(&var mem[0..mem.len()], level)
+    pass(place, 0, false)
+}
+
+fn borrowadd(data: &[u8], mem: &var [u64], form: Form, edit: Edit) -> Yield {
+    recall(&var mem[0..mem.len()], edit)
+    let got = value(data, mem, form)
+    switch got.stop {
+        true => {
+            forget(mem, edit.field)
+            halt(got.place)
+        }
+        false => switch integral(got.kind) && frame.width(&var mem[0..mem.len()], got.kind) == 1 &&
+            frame.compatible(edit.field, got.kind) {
+            true => commit(mem, got.place, edit)
+            false => {
+                forget(mem, got.kind)
+                forget(mem, edit.field)
+                frame.fail(&var mem[0..mem.len()])
+                halt(got.place)
+            }
+        }
+    }
+}
+
+fn usual(data: &[u8], mem: &var [u64], form: Form, aim: Aim) -> Yield {
+    let got = value(data, mem, form)
+    switch got.stop {
+        true => halt(got.place)
+        false => {
+            let kind = rowkind(mem, aim.row)
+            switch referred(mem, kind) {
+                true => refuse(mem, got)
+                false => accrue(mem, got, aim.row, aim.member)
+            }
+        }
+    }
+}
+
 fn fieldup(data: &[u8], mem: &var [u64], form: Form) -> Yield {
     let token = frame.name(&var mem[0..mem.len()])
     let row = frame.find(data, &var mem[0..mem.len()], token)
     frame.need(data, &var mem[0..mem.len()], ".")
     let field = frame.name(&var mem[0..mem.len()])
-    let kind = frame.kind(&var mem[0..mem.len()], row)
-    let member = frame.variant(data, &var mem[0..mem.len()], kind, field)
+    let kind = rowkind(mem, row)
+    let base = opened(mem, kind)
+    let member = frame.variant(data, &var mem[0..mem.len()], base, field)
     frame.need(data, &var mem[0..mem.len()], "+=")
-    let got = value(data, mem, form)
-    switch got.stop {
-        true => halt(got.place)
-        false => accrue(mem, got, row, member)
+    let aim = Aim { row: row, member: member }
+    switch usable(data, &var mem[0..mem.len()], aim) {
+        true => {
+            let edit = sketch(&var mem[0..mem.len()], aim)
+            borrowadd(data, mem, form, edit)
+        }
+        false => usual(data, mem, form, aim)
     }
 }
 
@@ -1316,10 +1446,6 @@ fn marked(data: &[u8], mem: &var [u64], token: usize) -> bool {
 fn aimed(data: &[u8], mem: &var [u64]) -> bool {
     let token = frame.pos(&var mem[0..mem.len()])
     frame.tag(&var mem[0..mem.len()], token) == 3 && marked(data, mem, token + 1)
-}
-
-fn integral(kind: usize) -> bool {
-    kind == 2 || kind == 3 || kind == 6 || kind == 7 || kind == 9 || kind == 11
 }
 
 fn chosen(mem: &var [u64], low: usize, high: usize) -> usize {
