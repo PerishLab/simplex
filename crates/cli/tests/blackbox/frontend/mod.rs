@@ -1,5 +1,6 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod fieldadd;
 mod generations;
 mod pipeline;
 mod process;
@@ -68,7 +69,7 @@ else:
 assert data.raw == source + b"x\0"
 "#;
 
-fn build(root: &Path, source: &str, output: &Path) {
+pub(super) fn build(root: &Path, source: &str, output: &Path) {
     let result = Command::new(env!("CARGO_BIN_EXE_simplex"))
         .current_dir(root)
         .args(["build", source, "--dylib", "-o"])
@@ -84,7 +85,7 @@ fn build(root: &Path, source: &str, output: &Path) {
 
 pub(super) struct Fixture<'a> {
     root: &'a Path,
-    files: Vec<PathBuf>,
+    pub(super) files: Vec<PathBuf>,
 }
 
 impl<'a> Fixture<'a> {
@@ -124,7 +125,7 @@ fn prepare(root: &Path, wrapper: &str, modules: &[&str]) {
     fixture.generate(&image::Tool::open(), &root.join("generated.bin"));
 }
 
-fn execute(artifact: &Path, input: &Path, args: &[&str]) -> Vec<u8> {
+pub(super) fn execute(artifact: &Path, input: &Path, args: &[&str]) -> Vec<u8> {
     let result = Command::new("python3")
         .args(["-I", "-c", EXEC])
         .arg(artifact)
@@ -142,7 +143,7 @@ fn execute(artifact: &Path, input: &Path, args: &[&str]) -> Vec<u8> {
     result.stdout
 }
 
-fn compare(root: &Path, input: &Path, args: &[&str]) -> Vec<u8> {
+pub(super) fn compare(root: &Path, input: &Path, args: &[&str]) -> Vec<u8> {
     let seed = execute(&root.join("seed.so"), input, args);
     let native = execute(&root.join("generated.bin"), input, args);
     assert_eq!(native, seed, "{}", fs::read_to_string(input).unwrap());
