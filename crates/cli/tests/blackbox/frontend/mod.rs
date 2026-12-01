@@ -1,5 +1,6 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod daily;
 mod fieldadd;
 mod files;
 mod generations;
