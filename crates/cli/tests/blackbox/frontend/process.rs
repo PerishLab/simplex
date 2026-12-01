@@ -1,10 +1,12 @@
 mod diagnostic;
+mod grammar;
 
 use super::super::host::interpreter;
+use super::files::{stage, survey};
 use simplex_package::archive::digest;
 use std::fs;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 const ENTRY: &str = "compiler/process.sx";
@@ -21,29 +23,6 @@ resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64))
 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 os.execve(sys.argv[2], sys.argv[2:], {"PATH": sys.argv[1]})
 "#;
-
-fn survey(root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(root).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        if entry.file_type().unwrap().is_dir() {
-            files.extend(survey(&path));
-        } else if path.extension().is_some_and(|kind| kind == "sx") {
-            files.push(path);
-        }
-    }
-    files.sort();
-    files
-}
-
-fn stage(source: &Path, root: &Path) {
-    for path in survey(source) {
-        let dest = root.join(path.strip_prefix(source).unwrap());
-        fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        fs::copy(path, dest).unwrap();
-    }
-}
 
 fn inventory(root: &Path) -> Vec<(String, String)> {
     survey(root)
@@ -296,5 +275,6 @@ fn generations() {
     trial.preserve(&changed);
     trial.lexical();
     trial.layout();
+    trial.grammar();
     trial.errors();
 }

@@ -1,6 +1,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod fieldadd;
+mod files;
 mod generations;
 mod pipeline;
 mod process;
