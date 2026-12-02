@@ -96,7 +96,10 @@ accumulate.
   and targeted loads check the source directory and its ancestors within the
   tree. The `tools/corpus` subtree is exempt from directory checks.
   `module.fanout` points to line 1, column 1 of the offending directory.
-  Both topology diagnostics exit 7.
+  Both topology diagnostics exit 7. Every `check` or `build` rejection emits a
+  `path:line:col: rule` diagnostic on stderr, using `model.type` (`79`) as the
+  semantic fallback and `module.capacity` (`80`) when an arena, IR, or emission
+  buffer overflows.
 
 ### 3. Types, abstraction, memory and control
 

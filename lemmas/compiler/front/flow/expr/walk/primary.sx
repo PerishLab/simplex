@@ -50,18 +50,24 @@ fn decision(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) 
     frame.fail(mem)
 }
 
+fn symone(data: &[u8], mem: &var [u64], token: usize, ch: u8) -> bool {
+    early token >= mem[arena.tokens].as<usize>() => false
+    let base = arena.header + 3 * token
+    early (mem[base + 2] & 255) != 5 => false
+    let s = mem[base].as<usize>()
+    mem[base + 1].as<usize>() == s + 1 && data[s] == ch
+}
+
 pub fn operand(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
     const token = frame.next(mem)
     const tag = arena.tag(mem, token)
     bucket {
-        tag == 3 && frame.spells(data, mem, token, "early") => frame.diagnose(mem, token, 74)
-        tag == 3 && frame.spells(data, mem, token, "switch") => decision(eval, data, mem, token)
         tag == 3 => word(eval, data, mem, token)
         tag == 4 || tag == 7 => atom.scalar(data, mem, token, tag)
         tag == 6 => atom.string(data, mem, token)
         tag == lower.token => lower.literal(mem, token)
-        frame.spells(data, mem, token, "[") => filled(eval, data, mem)
-        frame.spells(data, mem, token, "(") => grouped(eval, data, mem)
+        symone(data, mem, token, 0x5b) => filled(eval, data, mem)
+        symone(data, mem, token, 0x28) => grouped(eval, data, mem)
         _ => frame.fail(mem)
     }
 }
@@ -169,21 +175,36 @@ fn grouped(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
 }
 
 fn word(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
-    early !(frame.spells(data, mem, token, "comptime")) => ordinary(eval, data, mem, token)
-    let result = evaluate.block(data, mem)
-    atom.folded(mem, result)
+    let base = arena.header + 3 * token
+    let s = mem[base].as<usize>()
+    let len = mem[base + 1].as<usize>() - s
+    let c = data[s]
+    bucket {
+        c == 0x65 && len == 5 && frame.spells(data, mem, token, "early") => frame.diagnose(mem, token, 74)
+        c == 0x73 && len == 6 && frame.spells(data, mem, token, "switch") => decision(eval, data, mem, token)
+        c == 0x63 && len == 8 && frame.spells(data, mem, token, "comptime") => {
+            let result = evaluate.block(data, mem)
+            atom.folded(mem, result)
+        }
+        _ => ordinary(eval, data, mem, token)
+    }
 }
 
 fn ordinary(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
-    early frame.spells(data, mem, token, "yield") && stack.at(data, mem, "(") => atom.yielded(data, mem, token)
-    early frame.spells(data, mem, token, "caller") && stack.at(data, mem, "(") => atom.location(data, mem, token)
-    early frame.spells(data, mem, token, "true") => rules.literal(mem, 1, 1)
-    early frame.spells(data, mem, token, "false") => rules.literal(mem, 0, 1)
-    early frame.spells(data, mem, token, "List") &&
-        stack.at(data, mem, ".") => listcall(eval, data, mem)
-    early stack.at(data, mem, "(") => invoke.global(eval, data, mem, token)
+    let base = arena.header + 3 * token
+    let s = mem[base].as<usize>()
+    let len = mem[base + 1].as<usize>() - s
+    let c = data[s]
+    let next = mem[arena.position].as<usize>()
+    let iscall = symone(data, mem, next, 0x28)
+    early iscall && c == 0x79 && len == 5 && frame.spells(data, mem, token, "yield") => atom.yielded(data, mem, token)
+    early iscall && c == 0x63 && len == 6 && frame.spells(data, mem, token, "caller") => atom.location(data, mem, token)
+    early c == 0x74 && len == 4 && frame.spells(data, mem, token, "true") => rules.literal(mem, 1, 1)
+    early c == 0x66 && len == 5 && frame.spells(data, mem, token, "false") => rules.literal(mem, 0, 1)
+    early c == 0x4c && len == 4 && frame.spells(data, mem, token, "List") && symone(data, mem, next, 0x2e) => listcall(eval, data, mem)
+    early iscall => invoke.global(eval, data, mem, token)
     const row = stack.find(data, mem, token)
-    early row > 0 && !stack.at(data, mem, "(") => access.variable(eval, data, mem, row)
+    early row > 0 => access.variable(eval, data, mem, row)
     invoke.global(eval, data, mem, token)
 }
 

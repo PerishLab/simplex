@@ -144,8 +144,152 @@ pub fn relsource(dir: &[u8], index: usize, dest: &var [u8]) -> usize {
     querytree(dir, index, true, dest)
 }
 
+struct Bag {
+    used: usize
+    count: usize
+    skip: usize
+    bad: bool
+    sub: bool
+}
+
+fn recordpath(path: &[u8], start: usize, bag: &var Bag, out: &var [u8], spans: &var [usize]) {
+    let len = path.len() - start
+    let at = bag.used
+    for i in 0..len { out[at + i] = path[start + i] }
+    spans[bag.count * 2] = at
+    spans[bag.count * 2 + 1] = len
+    bag.used = at + len
+    bag.count += 1
+}
+
+fn keeppath(path: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
+    early !store.endsx(path) || bag.bad
+    let start = bag.skip
+    let fits = start < path.len() && bag.used + (path.len() - start) <= out.len() && bag.count * 2 + 1 < spans.len()
+    bucket {
+        fits => recordpath(path, start, bag, out, spans)
+        _ => { bag.bad = true }
+    }
+}
+
+fn collectfolder(path: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
+    bucket {
+        manifest.subpackage(path) => { bag.sub = true }
+        _ => collectdir(path, bag, out, spans)
+    }
+}
+
+fn collectvisit(path: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
+    bucket {
+        store.folder(path) => collectfolder(path, bag, out, spans)
+        _ => keeppath(path, bag, out, spans)
+    }
+}
+
+fn collectchild(path: &[u8], name: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
+    let buf: [u8; 512] = [store.blank; 512]
+    let len = manifest.joinpath(path, name, &var buf)
+    bucket {
+        len > 0 => collectvisit(&buf[0..len], bag, out, spans)
+        _ => { bag.bad = true }
+    }
+}
+
+fn smallfit(items: &[usize], count: usize) -> bool {
+    early count == 0 => true
+    early count >= 32 => false
+    let used: usize = 0
+    for i in 0..count { used += items[i * 2 + 1] }
+    used < 900
+}
+
+fn walklist(path: &[u8], data: &[u8], items: &[usize], count: usize, bag: &var Bag, out: &var [u8], spans: &var [usize]) {
+    let cursor: usize = 0
+    loop {
+        early cursor == count || bag.bad => break
+        let start = items[cursor * 2]
+        let len = items[cursor * 2 + 1]
+        collectchild(path, &data[start..start + len], bag, out, spans)
+        cursor += 1
+    }
+}
+
+fn collectdir(path: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
+    let data: [u8; 1024] = [store.blank; 1024]
+    let items: [usize; 64] = [0; 64]
+    let count = select.listdir(path, &var data, &var items)
+    bucket {
+        smallfit(&items, count) => walklist(path, &data, &items, count, bag, out, spans)
+        _ => collectlarge(path, bag, out, spans)
+    }
+}
+
+fn collectlarge(path: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
+    let data = List.filled(store.poolbytes, store.blank)
+    let items = List.filled(store.poolslots, 0)
+    let count = select.listdir(path, &var data[0..store.poolbytes], &var items[0..store.poolslots])
+    let cursor: usize = 0
+    bag.bad = bag.bad || count > store.poolslots / 2
+    loop {
+        early cursor == count || bag.bad => break
+        let start = items[cursor * 2]
+        let len = items[cursor * 2 + 1]
+        collectchild(path, &data[start..start + len], bag, out, spans)
+        cursor += 1
+    }
+    release(&data[0], store.poolbytes)
+    releasewords(&items[0], store.poolslots * 8)
+}
+
+pub fn collect(dir: &[u8], relative: bool, out: &var [u8], spans: &var [usize]) -> usize {
+    let bag = Bag { used: 0, count: 0, skip: skipprefix(dir, relative), bad: false, sub: false }
+    collectdir(dir, &var bag, out, spans)
+    bucket {
+        bag.sub && spans.len() > 0 => { spans[spans.len() - 1] = 1 }
+        _ => {}
+    }
+    early bag.bad => store.overflow
+    bag.count
+}
+
 pub fn item(text: &[u8], from: usize, path: &var [u8]) -> store.Item {
     let start = store.skip(text, from)
     early start >= text.len() => store.Item { mode: 0, kind: 0, at: 0, next: text.len(), length: 0 }
     select.parseitem(text, start, path)
+}
+
+fn eqbytes(left: &[u8], right: &[u8]) -> bool {
+    early left.len() != right.len() => false
+    let i: usize = 0
+    loop {
+        early i >= left.len() => break true
+        early left[i] != right[i] => break false
+        i += 1
+    }
+}
+
+fn segend(dotted: &[u8]) -> usize {
+    let i: usize = 0
+    loop {
+        early i >= dotted.len() || dotted[i] == 0x2e || dotted[i] == 0x20 || dotted[i] == 0x09 => break i
+        i += 1
+    }
+}
+
+fn matchesseg(entry: &[u8], dotted: &[u8], cut: usize) -> bool {
+    early cut < dotted.len() => eqbytes(entry, &dotted[0..cut])
+    entry.len() == cut + 3 && eqbytes(&entry[0..cut], dotted) && &entry[cut..cut + 3] == ".sx"
+}
+
+pub fn hasdotted(names: &[u8], spans: &[usize], count: usize, dotted: &[u8]) -> bool {
+    let cut = segend(dotted)
+    early cut == 0 => false
+    let i: usize = 0
+    loop {
+        early i >= count => break false
+        let s = spans[i * 2]
+        let len = spans[i * 2 + 1]
+        early matchesseg(&names[s..s + len], dotted, cut) => break true
+        i += 1
+    }
 }

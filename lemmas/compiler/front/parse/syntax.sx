@@ -3,6 +3,7 @@ import body.plan
 import front.lex.operators
 import front.lex.scan
 import front.lex.stream
+import front.lower.clause
 import verdict
 
 pub fn exposed(data: &[u8], words: &[u64], state: &var [usize]) -> usize {
@@ -102,23 +103,110 @@ pub fn parse(data: &[u8], words: &[u64], count: usize) -> verdict.Verdict {
     scanned(&var state, data, words, count)
 }
 
-pub fn fill(data: &[u8], words: &var [u64]) -> verdict.Census {
-    let walk = verdict.Walk {
-        offset: 0,
-        count: 0,
-        spaced: true,
-        stop: false,
-        verdict: verdict.Verdict { stage: 0, kind: 0, at: 0 },
-    }
+fn isunit(b: u8) -> bool {
+    b == 0x28 || b == 0x29 || b == 0x5b || b == 0x5d || b == 0x7b || b == 0x7d || b == 0x2c || b == 0x3b || b == 0x3f || b == 0x40 || b == 0x7e
+}
+
+fn pushfill(words: &var [u64], count: usize, start: usize, end: usize, kind: usize, spaced: bool) -> bool {
+    let slot = count * 3
+    early slot + 2 >= words.len() => false
+    words[slot] = start.as<u64>()
+    words[slot + 1] = end.as<u64>()
+    words[slot + 2] = kind.as<u64>() | (verdict.gapbit(spaced) << 8)
+    true
+}
+
+fn fastword(data: &[u8], offset: usize) -> usize {
+    let dlen = data.len()
+    let end = offset + 1
     loop {
-        early walk.stop || walk.verdict.stage != 0 => break verdict.Census { count: walk.count, stage: walk.verdict.stage, kind: walk.verdict.kind, at: walk.verdict.at }
-        verdict.step(data, words, &var walk)
+        early end >= dlen => break
+        let c = data[end]
+        early !((c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39)) => break
+        end += 1
+    }
+    early end < dlen && ((data[end] >= 0x41 && data[end] <= 0x5a) || data[end] == 0x5f) => 0
+    let len = end - offset
+    let b = data[offset]
+    early len >= 2 && len <= 6 && (b == 0x69 || b == 0x65 || b == 0x6d || b == 0x77 || b == 0x72 || b == 0x74 || b == 0x63 || b == 0x75) => 0
+    end
+}
+
+fn fastnum(data: &[u8], offset: usize) -> usize {
+    let dlen = data.len()
+    let end = offset + 1
+    loop {
+        early end >= dlen || data[end] < 0x30 || data[end] > 0x39 => break
+        end += 1
+    }
+    early end > offset + 1 && data[offset] == 0x30 => 0
+    early end >= dlen => end
+    let c = data[end]
+    early (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || c == 0x5f => 0
+    early c == 0x2e && (end + 1 >= dlen || data[end + 1] != 0x2e) => 0
+    end
+}
+
+fn fastwordtok(data: &[u8], offset: usize) -> scan.Lexeme {
+    let we = fastword(data, offset)
+    early we > 0 => scan.Lexeme { kind: scan.Kind.word, end: we }
+    scan.Lexeme { kind: scan.Kind.eof, end: 0 }
+}
+
+fn fastnumtok(data: &[u8], offset: usize) -> scan.Lexeme {
+    let ne = fastnum(data, offset)
+    early ne > 0 => scan.Lexeme { kind: scan.Kind.number, end: ne }
+    scan.Lexeme { kind: scan.Kind.eof, end: 0 }
+}
+
+fn fasttok(data: &[u8], offset: usize) -> scan.Lexeme {
+    let b = data[offset]
+    early b == 0x0a => scan.Lexeme { kind: scan.Kind.newline, end: offset + 1 }
+    early isunit(b) => scan.Lexeme { kind: scan.Kind.symbol, end: offset + 1 }
+    early (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) => fastwordtok(data, offset)
+    early b >= 0x30 && b <= 0x39 => fastnumtok(data, offset)
+    scan.Lexeme { kind: scan.Kind.eof, end: 0 }
+}
+
+pub fn fill(data: &[u8], words: &var [u64]) -> verdict.Census {
+    let offset: usize = 0
+    let count: usize = 0
+    let spaced: bool = true
+    let dlen = data.len()
+    loop {
+        loop {
+            early offset >= dlen || (data[offset] != 0x20 && data[offset] != 0x09) => break
+            spaced = true
+            offset += 1
+        }
+        early offset >= dlen => break verdict.Census { count: count, stage: 0, kind: 0, at: 0 }
+        let fast = fasttok(data, offset)
+        let lexeme = bucket {
+            fast.end > 0 => fast
+            _ => scan.scan(data, offset, spaced)
+        }
+        let raw = lexeme.kind.into<usize>()
+        let kind: usize = bucket {
+            raw == 25 => 77
+            _ => raw
+        }
+        let end = lexeme.end
+        let legal = kind < 8 || kind == 24
+        early end > dlen || (kind > 0 && legal && end <= offset) => break verdict.Census { count: count, stage: 255, kind: 0, at: 0 }
+        early !legal => break verdict.Census { count: count, stage: 1, kind: kind, at: offset }
+        early kind == 0 => break verdict.Census { count: count, stage: 0, kind: 0, at: 0 }
+        early !pushfill(words, count, offset, end, kind, spaced) => break verdict.Census { count: count, stage: 255, kind: 0, at: 0 }
+        count += 1
+        offset = end
+        spaced = kind == 2
     }
 }
 
 pub fn run(data: &[u8], words: &var [u64]) -> verdict.Verdict {
     let census = fill(data, words)
     early census.stage != 0 => verdict.Verdict { stage: census.stage, kind: census.kind, at: census.at }
+    let fault = clause.examine(data, &words[0..census.count * 3])
+    early fault.hit => verdict.Verdict { stage: 2, kind: fault.code, at: fault.at }
     parse(data, &words[0..words.len()], census.count)
 }
 
@@ -128,6 +216,13 @@ pub fn load(data: &[u8]) -> verdict.Verdict {
     let found = source(size, &var words[0..words.len()], data)
     verdict.forget(words)
     found
+}
+
+pub fn inspectbuf(data: &[u8], words: &var [u64]) -> verdict.Verdict {
+    early data.len() == 0 => verdict.passed()
+    let size = verdict.room(data.len())
+    early size > 0 && size <= words.len() => run(data, &var words[0..size])
+    load(data)
 }
 
 pub fn inspect(data: &[u8]) -> verdict.Verdict {

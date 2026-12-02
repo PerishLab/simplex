@@ -19,7 +19,7 @@ fn list(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize
 }
 
 fn nextitem(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Group, count: usize) -> bool {
-    early !(count == 1 && !part.fields && part.stop == "]" && stream.take(data, words, slots, ";")) => stream.take(data, words, slots, ",")
+    early !(count == 1 && !part.fields && part.stop == "]" && stream.takebyte(data, words, slots, 0x3b)) => stream.takebyte(data, words, slots, 0x2c)
     expression(driver, data, words, slots, part.depth)
     false
 }
@@ -38,7 +38,7 @@ fn closure(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [us
 fn grouped(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
     slots[0] += 1
     expression(driver, data, words, slots, depth)
-    stream.need(data, words, slots, ")")
+    stream.needbyte(data, words, slots, 0x29)
 }
 
 fn atom(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> usize {
@@ -56,25 +56,46 @@ fn nominal(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [us
     plan.record
 }
 
-fn primary(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> usize {
+fn primaryword(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> usize {
     let start = slots[0]
+    let s = stream.origin(words, start)
+    let len = stream.endof(words, start) - s
+    let c = data[s]
+    early len < 2 || len > 8 || (c != 0x69 && c != 0x66 && c != 0x65 && c != 0x73 && c != 0x62 && c != 0x6c && c != 0x63 && c != 0x61) => atom(driver, data, words, slots, depth)
     let form = plan.plain
     bucket {
-        stream.same(data, words, slots[0], "@") => stream.fault(slots, operators.placement, start)
-        stream.same(data, words, slots[0], "inline") => stream.fault(slots, operators.inlining, start)
-        stream.same(data, words, slots[0], "fn") => stream.fault(slots, operators.signature, start)
-        stream.same(data, words, slots[0], "early") => stream.fault(slots, operators.bail, start)
-        operators.branch(data, words, slots[0]) => { plan.call(driver, slots, plan.taskdisp, depth, 0) }
-        stream.same(data, words, slots[0], "loop") => { plan.call(driver, slots, plan.taskrep, depth, 0) }
-        stream.take(data, words, slots, "comptime") => { plan.call(driver, slots, plan.taskblk, depth + 1, 0) }
-        stream.take(data, words, slots, "async") || stream.same(data, words, slots[0], "<") => closure(driver, data, words, slots, depth)
-        stream.same(data, words, slots[0], "[") => list(driver, data, words, slots, plan.Group { depth: depth, stop: "]", fields: false })
-        stream.same(data, words, slots[0], "(") && operators.callable(data, words, start) => closure(driver, data, words, slots, depth)
-        stream.same(data, words, slots[0], "(") => grouped(driver, data, words, slots, depth)
-        operators.unary(data, words, slots[0]) => unary(driver, data, words, slots, depth)
+        c == 0x69 && len == 6 && stream.same(data, words, start, "inline") => stream.fault(slots, operators.inlining, start)
+        c == 0x66 && len == 2 && stream.same(data, words, start, "fn") => stream.fault(slots, operators.signature, start)
+        c == 0x65 && len == 5 && stream.same(data, words, start, "early") => stream.fault(slots, operators.bail, start)
+        (c == 0x73 || c == 0x62) && len == 6 && operators.branch(data, words, start) => { plan.call(driver, slots, plan.taskdisp, depth, 0) }
+        c == 0x6c && len == 4 && stream.same(data, words, start, "loop") => { plan.call(driver, slots, plan.taskrep, depth, 0) }
+        c == 0x63 && len == 8 && stream.take(data, words, slots, "comptime") => { plan.call(driver, slots, plan.taskblk, depth + 1, 0) }
+        c == 0x61 && len == 5 && stream.take(data, words, slots, "async") => closure(driver, data, words, slots, depth)
         _ => { form = atom(driver, data, words, slots, depth) }
     }
     form
+}
+
+fn primarysym(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> usize {
+    let start = slots[0]
+    let form = plan.plain
+    bucket {
+        stream.symbyte(data, words, start, 0x40) => stream.fault(slots, operators.placement, start)
+        stream.symbyte(data, words, start, 0x3c) => closure(driver, data, words, slots, depth)
+        stream.symbyte(data, words, start, 0x5b) => list(driver, data, words, slots, plan.Group { depth: depth, stop: "]", fields: false })
+        stream.symbyte(data, words, start, 0x28) && operators.callable(data, words, start) => closure(driver, data, words, slots, depth)
+        stream.symbyte(data, words, start, 0x28) => grouped(driver, data, words, slots, depth)
+        operators.unary(data, words, start) => unary(driver, data, words, slots, depth)
+        _ => { form = atom(driver, data, words, slots, depth) }
+    }
+    form
+}
+
+fn primary(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> usize {
+    let tag = stream.kind(words, slots[0])
+    early tag == 3 => primaryword(driver, data, words, slots, depth)
+    early tag == 5 => primarysym(driver, data, words, slots, depth)
+    atom(driver, data, words, slots, depth)
 }
 
 fn unary(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
@@ -88,8 +109,8 @@ fn index(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usiz
     slots[0] += 1
     expression(driver, data, words, slots, depth)
     const range = stream.take(data, words, slots, "..")
-    bound(driver, slots, depth, range)
-    stream.need(data, words, slots, "]")
+    bound(driver, data, words, slots, depth, range)
+    stream.needbyte(data, words, slots, 0x5d)
 }
 
 fn member(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Member) -> usize {
@@ -109,26 +130,31 @@ fn operand(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [us
     let form = primary(driver, data, words, slots, depth)
     let more: bool = true
     loop {
-        early !(slots[1] == 0 && more) => break form
+        early !(slots[1] == 0 && more && stream.kind(words, slots[0]) == 5) => break form
+        let at = slots[0]
+        let s = stream.origin(words, at)
+        let one = stream.endof(words, at) == s + 1
+        let ch = data[s]
+        let tight = one && !stream.gap(words, at)
         bucket {
-            stream.same(data, words, slots[0], ".") => {
+            one && ch == 0x2e => {
                 let qualified = form == plan.word && !stream.upper(data, words, start)
                 form = member(driver, data, words, slots, plan.Member { depth: depth, qualified: qualified })
             }
-            operators.tight(data, words, slots[0], "[") => {
+            tight && ch == 0x5b => {
                 index(driver, data, words, slots, depth)
                 form = plan.plain
             }
-            operators.tight(data, words, slots[0], "<") => {
+            tight && ch == 0x3c => {
                 shape.arguments(data, words, slots)
                 call(driver, data, words, slots, depth)
                 form = plan.plain
             }
-            operators.tight(data, words, slots[0], "(") => {
+            tight && ch == 0x28 => {
                 list(driver, data, words, slots, plan.Group { depth: depth, stop: ")", fields: false })
                 form = plan.plain
             }
-            operators.tight(data, words, slots[0], "?") => {
+            tight && ch == 0x3f => {
                 question(data, words, slots)
                 form = plan.plain
             }
@@ -138,7 +164,7 @@ fn operand(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [us
 }
 
 fn call(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
-    const option = !(stream.same(data, words, slots[0], "("))
+    const option = !stream.symbyte(data, words, slots[0], 0x28)
     invoke(option, slots)
     early option
     list(driver, data, words, slots, plan.Group { depth: depth, stop: ")", fields: false })
@@ -170,7 +196,7 @@ pub fn expression(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &
 }
 
 fn current(data: &[u8], words: &[u64], slots: &var [usize]) {
-    early !(stream.same(data, words, slots[0], "?"))
+    early !stream.symbyte(data, words, slots[0], 0x3f)
     stream.current(slots, operators.question)
 }
 
@@ -185,7 +211,7 @@ fn invoke(option: bool, slots: &var [usize]) {
 }
 
 fn arguments(data: &[u8], words: &[u64], slots: &var [usize], field: usize) {
-    early !operators.tight(data, words, slots[0], "<")
+    early !(!stream.gap(words, slots[0]) && stream.symbyte(data, words, slots[0], 0x3c))
     const capture = stream.same(data, words, field, "capture") || stream.same(data, words, field, "spans")
     bucket {
         capture && stream.kind(words, slots[0] + 1) == 4 => arity(data, words, slots)
@@ -195,7 +221,7 @@ fn arguments(data: &[u8], words: &[u64], slots: &var [usize], field: usize) {
 
 fn arity(data: &[u8], words: &[u64], slots: &var [usize]) {
     slots[0] += 2
-    stream.need(data, words, slots, ">")
+    stream.needbyte(data, words, slots, 0x3e)
 }
 
 fn mutable(borrow: bool, words: &[u64], slots: &var [usize], data: &[u8]) {
@@ -221,10 +247,10 @@ fn clauses(data: &[u8], words: &[u64], slots: &var [usize]) {
 fn label(part: plan.Group, words: &[u64], slots: &var [usize], data: &[u8]) {
     early !part.fields
     stream.name(words, slots)
-    stream.need(data, words, slots, ":")
+    stream.needbyte(data, words, slots, 0x3a)
 }
 
-fn bound(driver: &var plan.Driver, slots: &var [usize], depth: usize, range: bool) {
+fn bound(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize, range: bool) {
     early !range
-    plan.call(driver, slots, plan.taskexpr, depth, 0)
+    expression(driver, data, words, slots, depth)
 }

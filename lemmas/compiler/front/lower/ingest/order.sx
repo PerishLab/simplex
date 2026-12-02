@@ -1,6 +1,7 @@
 import cli.site.modules
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.index
 import front.model.frame.table
 import item
 import resolve
@@ -28,14 +29,7 @@ fn last(order: &[usize]) -> usize {
     0
 }
 
-fn module(data: &[u8], files: &[modules.File], mem: &var [u64], owner: usize) {
-    mem[arena.owner] = owner.as<u64>()
-    runtime(data, files[owner], mem, owner)
-    mem[arena.source] = files[owner].source.as<u64>()
-    loop {
-        early !(arena.good(mem) && table.take(data, mem, "import")) => break
-        symbol.imported(data, files, mem)
-    }
+fn bodyitems(data: &[u8], mem: &var [u64]) {
     loop {
         early !(arena.good(mem) && symbol.current(mem) > 0) => break
         let fit = routine.conform(data, mem)
@@ -43,6 +37,28 @@ fn module(data: &[u8], files: &[modules.File], mem: &var [u64], owner: usize) {
         declareif(fit, data, mem)
     }
     frame.next(mem)
+}
+
+fn module(data: &[u8], files: &[modules.File], mem: &var [u64], owner: usize) {
+    mem[arena.owner] = owner.as<u64>()
+    runtime(data, files[owner], mem, owner)
+    mem[arena.source] = files[owner].source.as<u64>()
+    loop {
+        early !(arena.good(mem) && table.take(data, mem, "import")) => break
+        symbol.imported(data, files, mem, 0)
+    }
+    bodyitems(data, mem)
+}
+
+fn workmodule(data: &[u8], files: &[modules.File], mem: &var [u64], owner: usize, entry: usize) {
+    mem[arena.owner] = owner.as<u64>()
+    runtime(data, files[owner], mem, owner)
+    mem[arena.source] = files[owner].source.as<u64>()
+    loop {
+        early !(arena.good(mem) && table.take(data, mem, "import")) => break
+        symbol.imported(data, files, mem, entry)
+    }
+    bodyitems(data, mem)
 }
 
 fn titled(data: &[u8], mem: &var [u64], row: usize) -> bool {
@@ -83,20 +99,32 @@ fn kept(data: &[u8], mem: &var [u64], entry: usize) -> bool {
     false
 }
 
-fn ingest(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
-    for index in 0..arena.header { mem[index] = 0 }
+fn scantokens(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize], audited: bool) -> bool {
+    early audited => token.lexall(data, files, mem, order)
+    token.sweep(data, files, mem, order)
+}
+
+fn ingestmode(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize], audited: bool) -> bool {
+    for slot in 0..arena.header { mem[slot] = 0 }
     token.token(mem, token.Span { start: 0, end: 0 }, 0)
-    let scanned = token.sweep(data, files, mem, order)
-    mem[arena.symbols] = arena.header.as<u64>() + 3 * mem[arena.tokens]
-    mem[arena.ceiling] = mem[arena.symbols]
+    let scanned = scantokens(data, files, mem, order, audited)
+    let base = arena.header + 3 * arena.cell(mem, arena.tokens)
+    let sym = index.init(mem, base)
+    early !scanned || sym == 0 => false
+    mem[arena.symbols] = sym.as<u64>()
+    mem[arena.ceiling] = sym.as<u64>()
     arena.seek(mem, 1)
-    let index: usize = 0
+    let at: usize = 0
     loop {
-        early !(scanned && arena.good(mem) && index < order.len()) => break
-        module(data, files, mem, order[index])
-        index += 1
+        early !(arena.good(mem) && at < order.len()) => break
+        module(data, files, mem, order[at])
+        at += 1
     }
-    scanned && arena.good(mem)
+    arena.good(mem)
+}
+
+fn ingest(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
+    ingestmode(data, files, mem, order, false)
 }
 
 fn collect(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
@@ -105,11 +133,15 @@ fn collect(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]
     resolve.complete(mem)
 }
 
-fn harvest(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
+fn harvestmode(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize], audited: bool) -> bool {
     let entry: usize = last(order)
-    early !(ingest(data, files, mem, order)) => false
+    early !(ingestmode(data, files, mem, order, audited)) => false
     resolve.resolve(data, mem)
     kept(data, mem, entry)
+}
+
+fn harvest(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
+    harvestmode(data, files, mem, order, false)
 }
 
 fn dispose(work: List<usize>) {
@@ -147,10 +179,17 @@ fn reserve(data: &[u8], files: &[modules.File], mem: &var [u64], process: bool) 
     chosen
 }
 
-fn libraryorder(data: &[u8], files: &[modules.File], mem: &var [u64], work: &var [usize]) -> bool {
+fn arrangedfast(data: &[u8], files: &[modules.File], mem: &var [u64], work: &var [usize]) -> bool {
+    let status = modules.walk(data, files, 0, work)
+    const start = 3 + 3 * files.len()
+    early status == 0 => harvestmode(data, files, mem, &work[start..start + work[0]], true)
+    false
+}
+
+fn libraryorder(data: &[u8], files: &[modules.File], mem: &var [u64], work: &var [usize], audited: bool) -> bool {
     let status = modules.walk(data, files, 0, work)
     let start = 3 + 3 * files.len()
-    early !(status == 0 && ingest(data, files, mem, &work[start..start + work[0]])) => false
+    early !(status == 0 && ingestmode(data, files, mem, &work[start..start + work[0]], audited)) => false
     resolve.resolve(data, mem)
     mem[arena.exported] = 0
     resolve.complete(mem)
@@ -159,7 +198,79 @@ fn libraryorder(data: &[u8], files: &[modules.File], mem: &var [u64], work: &var
 pub fn library(data: &[u8], files: &[modules.File], mem: &var [u64]) -> bool {
     let size = 3 + 4 * files.len()
     let work = List.filled(size, zero)
-    let ok = work.len() == size && libraryorder(data, files, mem, &var work[0..size])
+    let ok = work.len() == size && libraryorder(data, files, mem, &var work[0..size], false)
+    dispose(work)
+    ok
+}
+
+pub fn libraryfast(data: &[u8], files: &[modules.File], mem: &var [u64]) -> bool {
+    let size = 3 + 4 * files.len()
+    let work = List.filled(size, zero)
+    let ok = work.len() == size && libraryorder(data, files, mem, &var work[0..size], true)
+    dispose(work)
+    ok
+}
+
+fn checkentries(data: &[u8], mem: &var [u64], entries: &[usize]) -> bool {
+    let i: usize = 0
+    loop {
+        early i >= entries.len() => break true
+        mem[arena.owner] = entries[i].as<u64>()
+        early !choose(data, mem, entries[i]) => break false
+        i += 1
+    }
+}
+
+fn ingestwork(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize], roots: &[usize]) -> bool {
+    for slot in 0..arena.header { mem[slot] = 0 }
+    token.token(mem, token.Span { start: 0, end: 0 }, 0)
+    let scanned = token.lexall(data, files, mem, order)
+    let base = arena.header + 3 * arena.cell(mem, arena.tokens)
+    let sym = index.init(mem, base)
+    early !scanned || sym == 0 => false
+    mem[arena.symbols] = sym.as<u64>()
+    mem[arena.ceiling] = sym.as<u64>()
+    arena.seek(mem, 1)
+    let at: usize = 0
+    loop {
+        early !(arena.good(mem) && at < order.len()) => break
+        let owner = order[at]
+        workmodule(data, files, mem, owner, roots[owner])
+        at += 1
+    }
+    arena.good(mem)
+}
+
+fn workspaceorder(data: &[u8], files: &[modules.File], plan: &[usize], mem: &var [u64]) -> bool {
+    early plan.len() == 0 => false
+    let ecount = plan[0]
+    early 1 + ecount + files.len() > plan.len() => false
+    let entries = &plan[1..1 + ecount]
+    let roots = &plan[1 + ecount..1 + ecount + files.len()]
+    let size = 3 + 4 * files.len()
+    let work = List.filled(size, zero)
+    let ok = work.len() == size && modules.walkallroots(data, files, roots, &var work[0..size]) == 0
+    let start = 3 + 3 * files.len()
+    let ready = ok && ingestwork(data, files, mem, &work[start..start + work[0]], roots)
+    dispose(work)
+    early !ready => false
+    resolve.resolve(data, mem)
+    early !resolve.complete(mem) => false
+    early !checkentries(data, mem, entries) => false
+    mem[arena.exported] = 0
+    true
+}
+
+pub fn workspace(data: &[u8], files: &[modules.File], plan: &[usize], mem: &var [u64]) -> bool {
+    early mem.len() < arena.header + 3 || files.len() > bound => false
+    workspaceorder(data, files, plan, mem)
+}
+
+pub fn preparefast(data: &[u8], files: &[modules.File], mem: &var [u64]) -> bool {
+    early mem.len() < arena.header + 3 || files.len() > bound => false
+    const size = 3 + 4 * files.len()
+    let work = List.filled(size, zero)
+    let ok = work.len() == size && arrangedfast(data, files, mem, &var work[0..size])
     dispose(work)
     ok
 }

@@ -60,11 +60,11 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`f781f2de76e2106fe715788b3a4a40fcfd9b5d54283adf54a5fe1e4dddcccb37`.
+`ee20cd503e181670eb237518d71c275ae2eda791196c8a07bd566a55ced1885c`.
 Windows x86_64 seed SHA-256 is
-`69bab696b165e30835ccc00ca1b4fa7a696e695db2c220aca65501d1b332a27e`.
+`5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
-`3545b8f7c0c443d1d57643b6b3edb0794997c8a60a5c866dd0071ddbfdc00f32`.
+`9f22533ebe9fd91b1f1e048baf0833d0c21f9c0d09d66e875a4dfe1efd12dfa0`.
 
 ```sh
 <seed> build lemmas/compiler/cli/process.sx -o ./sxc
@@ -106,10 +106,11 @@ a sibling `pass/` directory. It then tries that file's Lemma root
 (`lemmas/<name>/`) and `lemmas/` plus the dotted path (`import witness.mark`
 opens `lemmas/witness/mark.sx`). The driver resolves a manifest's
 exact external dependencies from `--home` or `SIMPLEX_HOME` and verifies the
-archive digest before unpacking under `<home>/cache`. A shown diagnostic exits 7 with
-`path:line:col: rule` on stderr. A type or borrow failure that records no
-shown diagnostic still makes `format` exit 0, and `check` or `build` of that
-file exit 7 with empty stderr. An unresolved import exits 9. Usage exits 2.
+archive digest before unpacking under `<home>/cache`. Every `check` or `build`
+rejection exits 7 with a `path:line:col: rule` diagnostic on stderr (including
+fallback `model.type` for uncategorized type/borrow failures and `module.capacity`
+for arena or output-buffer overflow); `format` still exits 0 on semantic failures
+that record no syntax diagnostic. An unresolved import exits 9. Usage exits 2.
 `List.filled` of a byte buffer needs a `u8` fill value. A bare integer `0`
 is not a `[u8]` slice.
 

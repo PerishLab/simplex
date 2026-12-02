@@ -40,17 +40,34 @@ fn choose(best: &var Choice, rank: usize, index: usize) {
 pub fn locate(data: &[u8], files: &[File], route: Route, dotted: &[u8]) -> usize {
     const site = folder(data, files[route.owner])
     const root = folder(data, files[route.entry])
+    const dlen = dotted.len()
+    const tail: u8 = bucket {
+        dlen > 0 => dotted[dlen - 1]
+        _ => 0
+    }
+    const prev: u8 = bucket {
+        dlen > 1 => dotted[dlen - 2]
+        _ => 0
+    }
+    const filter = tail >= 0x30
+    const paired = filter && prev >= 0x30
     let index: usize = 0
-    let best: Choice = Choice { rank: 5, index: files.len() }
+    let best: Choice = Choice { rank: 6, index: files.len() }
     loop {
         early index >= files.len() || best.rank == 1 => break best.index
         const file = files[index]
-        choose(&var best, paths.rank(
-            &data[file.path..file.start],
-            &data[site.start..site.end],
-            &data[root.start..root.end],
-            dotted,
-        ), index)
+        let ok = (!filter || (file.start >= file.path + 4 && data[file.start - 4] == tail)) &&
+            (!paired || (file.start >= file.path + 5 && data[file.start - 5] == prev))
+        let r: usize = bucket {
+            ok => paths.rank(
+                &data[file.path..file.start],
+                &data[site.start..site.end],
+                &data[root.start..root.end],
+                dotted,
+            )
+            _ => 0
+        }
+        choose(&var best, r, index)
         index += 1
     }
 }
@@ -119,6 +136,74 @@ fn traverse(data: &[u8], files: &[File], entry: usize, work: &var [usize]) -> us
     }
 }
 
+fn walkone(data: &[u8], files: &[File], entry: usize, work: &var [usize]) -> usize {
+    work[1] = entry
+    work[2] = 0
+    work[3 + entry] = 1
+    loop {
+        const result = step(data, files, entry, work)
+        early result != 6 => break result
+    }
+}
+
+fn steprooted(data: &[u8], files: &[File], roots: &[usize], root: usize, work: &var [usize]) -> usize {
+    const owner = work[1]
+    const file = files[owner]
+    const source = &data[file.source..file.end]
+    const cursor = 3 + files.len() + owner
+    const edge = directives.next(source, work[cursor])
+    work[2] = edge.offset
+    early edge.kind == 0 => complete(files.len(), owner, root, work)
+    early edge.kind != 1 => edge.kind
+    work[cursor] = edge.next
+    let entry = roots[owner]
+    visit(files.len(), locate(data, files, Route { owner: owner, entry: entry }, &source[edge.start..edge.end]), owner, work)
+}
+
+fn walkrooted(data: &[u8], files: &[File], roots: &[usize], entry: usize, work: &var [usize]) -> usize {
+    work[1] = entry
+    work[2] = 0
+    work[3 + entry] = 1
+    loop {
+        const result = steprooted(data, files, roots, entry, work)
+        early result != 6 => break result
+    }
+}
+
+pub fn walkallroots(data: &[u8], files: &[File], roots: &[usize], work: &var [usize]) -> usize {
+    early files.len() == 0 || roots.len() < files.len() || work.len() < 3 || files.len() > (work.len() - 3) / 4 => 1
+    early !prepare(data, files, work) => 1
+    work[0] = 0
+    seed(data, files, work)
+    let root: usize = 0
+    loop {
+        early root >= files.len() => break 0
+        let status = bucket {
+            work[3 + root] != 0 => 0
+            _ => walkrooted(data, files, roots, root, work)
+        }
+        early status != 0 => break status
+        root += 1
+    }
+}
+
+pub fn walkall(data: &[u8], files: &[File], work: &var [usize]) -> usize {
+    early files.len() == 0 || work.len() < 3 || files.len() > (work.len() - 3) / 4 => 1
+    early !prepare(data, files, work) => 1
+    work[0] = 0
+    seed(data, files, work)
+    let root: usize = 0
+    loop {
+        early root >= files.len() => break 0
+        let status = bucket {
+            work[3 + root] != 0 => 0
+            _ => walkone(data, files, root, work)
+        }
+        early status != 0 => break status
+        root += 1
+    }
+}
+
 pub dylib fn walk(data: &[u8], files: &[File], entry: usize, work: &var [usize]) -> usize {
     early entry >= files.len() || work.len() < 3 || files.len() > (work.len() - 3) / 4 => 1
     early !prepare(data, files, work) => 1
@@ -131,4 +216,82 @@ fn seed(data: &[u8], files: &[File], work: &var [usize]) {
     work[0] = 1
     work[3 + owner] = 2
     work[3 + 3 * files.len()] = owner
+}
+
+fn hasdir(data: &[u8], files: &[File], initial: usize, dir: &[u8]) -> bool {
+    let i: usize = 0
+    loop {
+        early i >= initial => break false
+        let span = folder(data, files[i])
+        early paths.same(&data[span.start..span.end], dir) => break true
+        i += 1
+    }
+}
+
+fn shadowed(data: &[u8], files: &[File], initial: usize, hit: usize, dotted: &[u8]) -> bool {
+    let dlen = dotted.len()
+    let tail: u8 = bucket {
+        dlen > 0 => dotted[dlen - 1]
+        _ => 0
+    }
+    let prev: u8 = bucket {
+        dlen > 1 => dotted[dlen - 2]
+        _ => 0
+    }
+    let filter = tail >= 0x30
+    let paired = filter && prev >= 0x30
+    let f: usize = 0
+    loop {
+        early f >= files.len() => break false
+        let file = files[f]
+        let ok = f != hit && (!filter || (file.start >= file.path + 4 && data[file.start - 4] == tail)) &&
+            (!paired || (file.start >= file.path + 5 && data[file.start - 5] == prev))
+        let cut: usize = bucket {
+            ok => paths.stem(&data[file.path..file.start], dotted)
+            _ => 0
+        }
+        early cut > 0 && hasdir(data, files, initial, &data[file.path..file.path + cut]) => break true
+        f += 1
+    }
+}
+
+fn edgeconflict(data: &[u8], files: &[File], roots: &[usize], initial: usize, owner: usize, dotted: &[u8]) -> bool {
+    let hit = locate(data, files, Route { owner: owner, entry: roots[owner] }, dotted)
+    early hit >= files.len() || rankof(data, files[owner], files[hit], dotted) == 1 => false
+    early roots[owner] != owner && locate(data, files, Route { owner: owner, entry: owner }, dotted) != hit => true
+    shadowed(data, files, initial, hit, dotted)
+}
+
+fn fileconflict(data: &[u8], files: &[File], roots: &[usize], initial: usize, owner: usize) -> bool {
+    let file = files[owner]
+    let source = &data[file.source..file.end]
+    let off: usize = 0
+    loop {
+        let edge = directives.next(source, off)
+        early edge.kind == 0 || edge.next <= off => break false
+        early edge.kind == 1 && edgeconflict(data, files, roots, initial, owner, &source[edge.start..edge.end]) => break true
+        off = edge.next
+    }
+}
+
+fn rankof(data: &[u8], owner: File, hit: File, dotted: &[u8]) -> usize {
+    let site = folder(data, owner)
+    paths.rank(&data[hit.path..hit.start], &data[site.start..site.end], &data[site.start..site.end], dotted)
+}
+
+pub fn stagedhit(data: &[u8], files: &[File], owner: usize, dotted: &[u8], deep: bool) -> usize {
+    let hit = locate(data, files, Route { owner: owner, entry: owner }, dotted)
+    early hit >= files.len() => files.len()
+    let r = rankof(data, files[owner], files[hit], dotted)
+    early r == 1 || (deep && r > 0 && r <= 4 && paths.deephome(&data[files[owner].path..files[owner].start])) => hit
+    files.len()
+}
+
+pub fn ambiguous(data: &[u8], files: &[File], roots: &[usize], initial: usize) -> bool {
+    let owner: usize = 0
+    loop {
+        early owner >= files.len() => break false
+        early fileconflict(data, files, roots, initial, owner) => break true
+        owner += 1
+    }
 }

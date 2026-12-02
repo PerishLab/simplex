@@ -16,6 +16,7 @@ import stage
 extern "c" "sx$rt$free" fn release(data: &u8, size: usize)
 extern "c" "sx$rt$free" fn releasewords(data: &u64, size: usize)
 extern "c" "sx$rt$free" fn releasesizes(data: &usize, size: usize)
+extern "c" "sx$rt$free" fn releasefiles(data: &modules.File, size: usize)
 
 pub fn gather(data: &var [u8], table: &var [modules.File], entry: &[u8]) -> spec.Loaded {
     early entry.len() == 0 || entry.len() >= spec.limit => spec.Loaded { code: 2, count: 0, used: 0 }
@@ -31,11 +32,11 @@ pub fn loaded(data: &var [u8], table: &var [modules.File], words: &var [u64], en
 }
 
 pub fn perform(data: &var [u8], table: &var [modules.File], words: &var [u64], bytes: &var [u8]) -> i64 {
-    let entry = List.filled(spec.limit, spec.blank)
-    early entry.len() != spec.limit => 8
-    let code = loaded(data, table, words, &var entry[0..spec.limit])
+    let entry: [u8; 1024] = [spec.blank; 1024]
+    early words[0].as<usize>() >= 1024 => 8
+    let code = loaded(data, table, words, &var entry)
     early code != 0 => code
-    const count = support(data, table, words)
+    const count = stagepatterns(data, table, words)
     early count == 0 => 8
     stage.produce(data, &table[0..count], words, bytes)
 }
@@ -80,7 +81,7 @@ fn needed(source: &[u8]) -> bool {
     }
 }
 
-fn support(data: &var [u8], table: &var [modules.File], words: &var [u64]) -> usize {
+pub fn stagepatterns(data: &var [u8], table: &var [modules.File], words: &var [u64]) -> usize {
     const count = words[2].as<usize>()
     early !patterns(data, &table[0..count]) => count
     const used = words[0].as<usize>()
@@ -115,48 +116,58 @@ fn freesizes(buf: &[usize], cap: usize) {
     releasesizes(&buf[0], cap * 8)
 }
 
+fn freefiles(buf: &[modules.File], cap: usize) {
+    early buf.len() != cap
+    releasefiles(&buf[0], cap * 32)
+}
+
 fn freewords(buf: &[u64], cap: usize) {
     early buf.len() != cap
     releasewords(&buf[0], cap * 8)
 }
 
+fn wordcap(mode: u64) -> usize {
+    early mode == 1 || mode == 2 || mode == 3 => 64
+    spec.terms
+}
+
+fn bytecap(mode: u64) -> usize {
+    early mode == 1 || mode == 2 || mode == 3 => 1
+    spec.extent
+}
+
 pub fn drivehome(entry: &[u8], dest: &[u8], cfg: u64, home: &[u8]) -> i64 {
     let mode = cfg & 255
-    let plat = (cfg >> 8) & 255
-    let shared = (cfg >> 16) & 255
+    let wcap = wordcap(mode)
+    let bcap = bytecap(mode)
     let data = List.filled(spec.storage, spec.blank)
     let raw = List.filled(spec.ceiling, 0)
     let table = spec.rows(&raw[0..raw.len()])
-    let words = List.filled(spec.terms, spec.zero)
-    let bytes = List.filled(spec.extent, spec.blank)
-    let ready = home.len() < spec.limit && data.len() == spec.storage && raw.len() == spec.ceiling && table.len() == spec.ceiling && words.len() == spec.terms && bytes.len() == spec.extent
+    let words = List.filled(wcap, spec.zero)
+    let bytes = List.filled(bcap, spec.blank)
+    let ready = home.len() < spec.limit && data.len() == spec.storage && raw.len() == spec.ceiling && table.len() == spec.ceiling && words.len() == wcap && bytes.len() == bcap
     let code = bucket {
         ready => {
             spec.copyinto(entry, &var data[spec.room..data.len()])
             spec.copyinto(dest, &var data[spec.room + spec.limit..data.len()])
             let at = spec.room + spec.limit * 2
-            let homeend = at + spec.limit
-            environment.install(home, &var data[at..homeend])
+            environment.install(home, &var data[at..at + spec.limit])
             data[spec.storage - 1] = byteflag(mode == 2)
             words[0] = entry.len().as<u64>()
             words[1] = dest.len().as<u64>()
             words[7] = mode
-            words[8] = plat
-            words[9] = shared
+            words[8] = (cfg >> 8) & 255
+            words[9] = (cfg >> 16) & 255
             words[10] = wordflag(entry.len() > 0 && entry[0] != 0x2f)
-            perform(
-                &var data[0..spec.storage],
-                &var table[0..spec.ceiling],
-                &var words[0..spec.terms],
-                &var bytes[0..spec.extent],
-            )
+            perform(&var data[0..spec.storage], &var table[0..spec.ceiling], &var words[0..wcap], &var bytes[0..bcap])
         }
         _ => 8
     }
     freebytes(&data[0..data.len()], spec.storage)
     freesizes(&raw[0..raw.len()], spec.ceiling)
-    freewords(&words[0..words.len()], spec.terms)
-    freebytes(&bytes[0..bytes.len()], spec.extent)
+    freefiles(&table[0..table.len()], spec.ceiling)
+    freewords(&words[0..words.len()], wcap)
+    freebytes(&bytes[0..bytes.len()], bcap)
     code
 }
 
@@ -170,30 +181,37 @@ pub fn applyfile(path: &[u8], mode: u64) -> i64 {
     drive(path, &path[0..0], mode)
 }
 
-pub fn stepwalk(dir: &[u8], index: usize, mode: u64, path: &var [u8]) -> spec.Built {
-    let len = query.sourceat(dir, index, path)
-    early len == 0 => modes.built(0, false)
-    early len > path.len() => modes.built(8, false)
-    modes.built(applyfile(&path[0..len], buffer.walkmode(dir, &path[0..len], mode)), true)
+fn walkcollected(dir: &[u8], mode: u64, out: &[u8], spans: &[usize], count: usize) -> spec.Built {
+    early count == store.overflow => modes.built(8, false)
+    let index: usize = 0
+    let code: i64 = 0
+    loop {
+        early code != 0 || index >= count => break modes.built(code, count > 0 || code != 0)
+        let start = spans[index * 2]
+        let len = spans[index * 2 + 1]
+        let item = &out[start..start + len]
+        code = applyfile(item, buffer.walkmode(dir, item, mode))
+        index += 1
+    }
 }
 
 pub fn walkloop(dir: &[u8], mode: u64, path: &var [u8]) -> spec.Built {
-    let index: usize = 0
-    let code: i64 = 0
-    let more: bool = true
-    loop {
-        early code != 0 || !more => break
-        let step = stepwalk(dir, index, mode, path)
-        code = step.code
-        more = step.more
-        index += 1
+    let ocap: usize = 65536
+    let scap: usize = 4096
+    let out = List.filled(ocap, spec.blank)
+    let spans = List.filled(scap, 0)
+    let ready = out.len() == ocap && spans.len() == scap
+    let res = bucket {
+        ready => {
+            let count = query.collect(dir, false, &var out[0..ocap], &var spans[0..scap])
+            walkcollected(dir, mode, &out[0..ocap], &spans[0..scap], count)
+        }
+        _ => modes.built(8, false)
     }
-    modes.built(code, index > 1 || code != 0)
-}
-
-pub fn screen(entry: &var [u8], ready: spec.Lens, mode: u64) -> i64 {
-    early ready.code != 0 => ready.code
-    drive(&entry[0..ready.entry], &entry[0..0], mode)
+    freebytes(&out[0..out.len()], ocap)
+    freesizes(&spans[0..spans.len()], scap)
+    path
+    res
 }
 
 pub fn expectfail(path: &[u8]) -> i64 {
@@ -217,7 +235,7 @@ pub fn decide(row: store.Item, path: &[u8]) -> i64 {
 pub fn runbare(name: &[u8], resolved: &var [u8], shift: u64) -> i64 {
     let rlen = buffer.resolvetoolfirst(name, resolved)
     early rlen == 0 => 2
-    drive(&resolved[0..rlen], &resolved[0..0], 10 + shift)
+    drive(&resolved[0..rlen], &resolved[0..0], (spec.targetid(0) << 8) | (10 + shift))
 }
 
 pub fn runalloc(name: &[u8], shift: u64) -> i64 {
@@ -229,14 +247,14 @@ pub fn runalloc(name: &[u8], shift: u64) -> i64 {
 }
 
 pub fn runresolved(entry: &var [u8], len: usize, shift: u64) -> i64 {
-    early modes.direct(&entry[0..len]) => drive(&entry[0..len], &entry[0..0], 10 + shift)
+    early modes.direct(&entry[0..len]) => drive(&entry[0..len], &entry[0..0], (spec.targetid(0) << 8) | (10 + shift))
     runalloc(&entry[0..len], shift)
 }
 
 pub fn launchtool(name: &[u8], entry: &var [u8]) -> i64 {
     let rlen = select.tool(name, entry)
     early rlen == 0 => 2
-    drive(&entry[0..rlen], &entry[0..0], 11)
+    drive(&entry[0..rlen], &entry[0..0], (spec.targetid(0) << 8) | 11)
 }
 
 pub fn runimplicit(token: &var [u8], entry: &var [u8]) -> i64 {
@@ -256,15 +274,14 @@ pub fn finishapp(job: spec.App, entry: &[u8], leaf: &[u8], plat: u64) -> spec.Bu
 
 pub fn oneapp(index: usize, plat: u64) -> spec.Built {
     let name: [u8; 256] = [0; 256]
-    let entry = List.filled(spec.limit, spec.blank)
+    let entry: [u8; 1024] = [spec.blank; 1024]
     let leaf: [u8; 256] = [0; 256]
-    early entry.len() != spec.limit => modes.built(8, false)
     let nlen = query.each("apps", index, &var name)
     early nlen == 0 || nlen > name.len() => modes.built(0, false)
-    let elen = select.app(name[0..nlen], &var entry[0..spec.limit])
+    let elen = select.app(name[0..nlen], &var entry)
     early elen == 0 => modes.built(0, false)
     let olen = coordinate.defaultout(name[0..nlen], plat, 0, &var leaf)
-    finishapp(modes.appof(true, olen, elen), &entry[0..spec.limit], &leaf, plat)
+    finishapp(modes.appof(true, olen, elen), &entry, &leaf, plat)
 }
 
 pub fn single(entry: &var [u8], output: &var [u8], choice: spec.Lens) -> i64 {

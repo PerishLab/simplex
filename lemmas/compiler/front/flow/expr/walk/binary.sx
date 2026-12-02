@@ -106,20 +106,49 @@ fn prefix(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
     postfix(eval, data, mem, kind)
 }
 
+fn symbyte(data: &[u8], mem: &var [u64]) -> u8 {
+    let tok = mem[arena.position].as<usize>()
+    early tok >= mem[arena.tokens].as<usize>() => 0
+    let base = arena.header + 3 * tok
+    early (mem[base + 2] & 255) != 5 => 0
+    let s = mem[base].as<usize>()
+    early mem[base + 1].as<usize>() == s + 1 => data[s]
+    0
+}
+
 pub fn atom(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
-    early table.take(data, mem, "!") => invert(eval, data, mem)
-    early table.take(data, mem, "-") => minus(eval, data, mem)
-    prefix(eval, data, mem)
+    let b = symbyte(data, mem)
+    bucket b {
+        0x21 => {
+            mem[arena.position] += 1
+            invert(eval, data, mem)
+        }
+        0x2d => {
+            mem[arena.position] += 1
+            minus(eval, data, mem)
+        }
+        _ => prefix(eval, data, mem)
+    }
 }
 
 fn postfix(eval: &var driver.Eval, data: &[u8], mem: &var [u64], initial: usize) -> usize {
     let kind = initial
     loop {
-        early !arena.good(mem) => break kind
-        bucket {
-            table.take(data, mem, ".") => { kind = method(eval, data, mem, kind) }
-            table.take(data, mem, "[") => { kind = index.indexval(eval, data, mem, kind) }
-            table.take(data, mem, "?") => { kind = rules.tryop(mem, kind) }
+        early mem[arena.fault] != 0 => break kind
+        let b = symbyte(data, mem)
+        bucket b {
+            0x2e => {
+                mem[arena.position] += 1
+                kind = method(eval, data, mem, kind)
+            }
+            0x5b => {
+                mem[arena.position] += 1
+                kind = index.indexval(eval, data, mem, kind)
+            }
+            0x3f => {
+                mem[arena.position] += 1
+                kind = rules.tryop(mem, kind)
+            }
             _ => break kind
         }
     }
@@ -127,25 +156,35 @@ fn postfix(eval: &var driver.Eval, data: &[u8], mem: &var [u64], initial: usize)
 
 fn method(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
     early member.known(data, mem, kind) => member.invoke(eval, data, mem)
+    let tok = mem[arena.position].as<usize>()
+    let s = mem[arena.header + 3 * tok].as<usize>()
+    let len = mem[arena.header + 3 * tok + 1].as<usize>() - s
+    let c = data[s]
+    early len < 2 || len > 5 || (c != 0x61 && c != 0x72 && c != 0x6c && c != 0x69 && c != 0x6d) => lookup.project(data, mem, kind)
     bucket {
-        table.take(data, mem, "await") => rules.awaited(mem, kind, arena.pos(mem) - 1)
-        table.take(data, mem, "all") => stock.batchop(data, mem, kind, 28)
-        table.take(data, mem, "race") => stock.batchop(data, mem, kind, 29)
-        table.take(data, mem, "len") => {
-            early policy.regexpstrict && kind == 5 => frame.diagnose(mem, arena.pos(mem) - 1, 78)
+        c == 0x61 && len == 5 && table.take(data, mem, "await") => rules.awaited(mem, kind, tok)
+        c == 0x61 && len == 3 && table.take(data, mem, "all") => stock.batchop(data, mem, kind, 28)
+        c == 0x72 && len == 4 && table.take(data, mem, "race") => stock.batchop(data, mem, kind, 29)
+        c == 0x6c && len == 3 && table.take(data, mem, "len") => {
+            early policy.regexpstrict && kind == 5 => frame.diagnose(mem, tok, 78)
             table.need(data, mem, "(")
             table.need(data, mem, ")")
             stock.length(mem, kind)
         }
-        table.take(data, mem, "into") || table.take(data, mem, "as") => coerce.cast(data, mem, kind)
-        table.take(data, mem, "map") => slice.mapping(eval, data, mem, kind)
+        (c == 0x69 || c == 0x61) && (table.take(data, mem, "into") || table.take(data, mem, "as")) => coerce.cast(data, mem, kind)
+        c == 0x6d && len == 3 && table.take(data, mem, "map") => slice.mapping(eval, data, mem, kind)
         _ => lookup.project(data, mem, kind)
     }
 }
 
 fn operand(data: &[u8], mem: &var [u64], eval: &var driver.Eval) -> usize {
-    early table.take(data, mem, "&") => slice.borrowed(eval, data, mem)
-    primary.operand(eval, data, mem)
+    bucket {
+        symbyte(data, mem) == 0x26 => {
+            mem[arena.position] += 1
+            slice.borrowed(eval, data, mem)
+        }
+        _ => primary.operand(eval, data, mem)
+    }
 }
 
 fn spill(delayed: bool, mem: &var [u64], level: usize) {
