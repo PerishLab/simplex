@@ -1,0 +1,190 @@
+import arena
+import frame
+import index
+import stack
+
+pub const optiontag: usize = 1
+
+pub const resulttag: usize = 2
+
+pub const optform: usize = 41
+
+pub const resform: usize = 42
+
+pub fn isoption(mem: &var [u64], kind: usize) -> bool {
+    kind >= 32 && arena.cell(mem, kind - 32) == 3 && arena.cell(mem, kind - 32 + 12) == optiontag
+}
+
+pub fn isresult(mem: &var [u64], kind: usize) -> bool {
+    kind >= 32 && arena.cell(mem, kind - 32) == 3 && arena.cell(mem, kind - 32 + 12) == resulttag
+}
+
+pub fn istrappable(mem: &var [u64], kind: usize) -> bool {
+    isoption(mem, kind) || isresult(mem, kind)
+}
+
+pub fn tagof(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    early frame.spells(data, mem, token, "Option") => optiontag
+    early frame.spells(data, mem, token, "Result") => resulttag
+    0
+}
+
+pub fn optpayload(mem: &var [u64], kind: usize) -> usize {
+    arena.typeof(mem, kind - 32 + arena.stride * 2)
+}
+
+pub fn resok(mem: &var [u64], kind: usize) -> usize {
+    arena.typeof(mem, kind - 32 + arena.stride)
+}
+
+pub fn reserr(mem: &var [u64], kind: usize) -> usize {
+    arena.typeof(mem, kind - 32 + arena.stride * 2)
+}
+
+fn optvariant(data: &[u8], mem: &var [u64], item: usize, token: usize) -> usize {
+    early frame.spells(data, mem, token, "none") => item + arena.stride
+    early frame.spells(data, mem, token, "some") => item + arena.stride * 2
+    0
+}
+
+fn resvariant(data: &[u8], mem: &var [u64], item: usize, token: usize) -> usize {
+    early frame.spells(data, mem, token, "ok") => item + arena.stride
+    early frame.spells(data, mem, token, "err") => item + arena.stride * 2
+    0
+}
+
+pub fn variant(data: &[u8], mem: &var [u64], item: usize, token: usize) -> usize {
+    let tag = arena.cell(mem, item + 12)
+    early tag == optiontag => optvariant(data, mem, item, token)
+    early tag == resulttag => resvariant(data, mem, item, token)
+    0
+}
+
+fn copyflag(mem: &var [u64], elem: usize) -> u64 {
+    early elem >= 32 => copyitem(mem, elem - 32)
+    early elem != 4 && elem != 8 && elem != 10 => 1
+    0
+}
+
+fn copyitem(mem: &var [u64], item: usize) -> u64 {
+    let form = arena.cell(mem, item)
+    early form == 37 => copyflag(mem, arena.typeof(mem, item))
+    early form == 3 && arena.cell(mem, item + 12) == optiontag => copyflag(mem, arena.typeof(mem, item + arena.stride * 2))
+    early form == 3 && arena.cell(mem, item + 12) == resulttag => copyflag(mem, arena.typeof(mem, item + arena.stride)) &
+        copyflag(mem, arena.typeof(mem, item + arena.stride * 2))
+    early mem[item + 9] > 0 => 1
+    0
+}
+
+fn zero(mem: &var [u64], row: usize) {
+    for lane in 0..arena.stride { mem[row + lane] = 0 }
+}
+
+fn bigger(left: usize, right: usize) -> usize {
+    early left >= right => left
+    right
+}
+
+fn optwidth(mem: &var [u64], inner: usize) -> u64 {
+    let size = stack.width(mem, inner)
+    early size > 0 => (1 + size).as<u64>()
+    0
+}
+
+fn reswidth(mem: &var [u64], ok: usize, err: usize) -> u64 {
+    let ow = stack.width(mem, ok)
+    let ew = stack.width(mem, err)
+    early ow > 0 && ew > 0 => (1 + bigger(ow, ew)).as<u64>()
+    0
+}
+
+fn findopt(mem: &var [u64], inner: usize) -> usize {
+    let row = index.typehead(mem, optform, inner)
+    loop {
+        early row == 0 => break 0
+        early arena.cell(mem, row) == 3 && arena.cell(mem, row + 12) == optiontag &&
+            arena.typeof(mem, row + arena.stride * 2) == inner => break row
+        row = arena.cell(mem, row + index.link)
+    }
+}
+
+fn findres(mem: &var [u64], ok: usize, err: usize) -> usize {
+    let row = index.typehead(mem, resform, index.arraykey(ok, err))
+    loop {
+        early row == 0 => break 0
+        early arena.cell(mem, row) == 3 && arena.cell(mem, row + 12) == resulttag &&
+            arena.typeof(mem, row + arena.stride) == ok &&
+            arena.typeof(mem, row + arena.stride * 2) == err => break row
+        row = arena.cell(mem, row + index.link)
+    }
+}
+
+fn freshopt(mem: &var [u64], row: usize, inner: usize) -> usize {
+    mem[row + 9] = copyflag(mem, inner)
+    early mem[row + 4] != 0 => row + 32
+    mem[row + 4] = optwidth(mem, inner)
+    row + 32
+}
+
+fn freshres(mem: &var [u64], row: usize, ok: usize, err: usize) -> usize {
+    mem[row + 9] = copyflag(mem, ok) & copyflag(mem, err)
+    early mem[row + 4] != 0 => row + 32
+    mem[row + 4] = reswidth(mem, ok, err)
+    row + 32
+}
+
+fn setvariant(mem: &var [u64], row: usize, parent: usize, payload: usize) {
+    zero(mem, row)
+    mem[row] = 5
+    mem[row + 3] = payload.as<u64>()
+    mem[row + 7] = parent.as<u64>()
+}
+
+pub fn makeoption(mem: &var [u64], inner: usize) -> usize {
+    early inner == 0 => frame.fail(mem)
+    let found = findopt(mem, inner)
+    early found > 0 => freshopt(mem, found, inner)
+    let inst = frame.reserve(mem)
+    let rone = frame.reserve(mem)
+    let rtwo = frame.reserve(mem)
+    early inst == 0 || rone == 0 || rtwo == 0 => 0
+    zero(mem, inst)
+    mem[inst] = 3
+    mem[inst + 4] = optwidth(mem, inner)
+    mem[inst + 9] = copyflag(mem, inner)
+    mem[inst + 12] = optiontag.as<u64>()
+    setvariant(mem, rone, inst, 0)
+    mem[rone + 4] = 0
+    setvariant(mem, rtwo, inst, inner)
+    mem[rtwo + 4] = 1
+    index.addtype(mem, inst, optform, inner)
+    inst + 32
+}
+
+pub fn makeresult(mem: &var [u64], ok: usize, err: usize) -> usize {
+    early ok == 0 || err == 0 => frame.fail(mem)
+    let found = findres(mem, ok, err)
+    early found > 0 => freshres(mem, found, ok, err)
+    let inst = frame.reserve(mem)
+    let rone = frame.reserve(mem)
+    let rtwo = frame.reserve(mem)
+    early inst == 0 || rone == 0 || rtwo == 0 => 0
+    zero(mem, inst)
+    mem[inst] = 3
+    mem[inst + 4] = reswidth(mem, ok, err)
+    mem[inst + 9] = copyflag(mem, ok) & copyflag(mem, err)
+    mem[inst + 12] = resulttag.as<u64>()
+    setvariant(mem, rone, inst, ok)
+    mem[rone + 4] = 0
+    setvariant(mem, rtwo, inst, err)
+    mem[rtwo + 4] = 1
+    index.addtype(mem, inst, resform, index.arraykey(ok, err))
+    inst + 32
+}
+
+pub fn refreshcopy(mem: &var [u64], row: usize) {
+    early mem[row] != 3
+    let tag = arena.cell(mem, row + 12)
+    early tag != optiontag && tag != resulttag
+    mem[row + 9] = copyitem(mem, row)
+}

@@ -1,4 +1,6 @@
 import front.flow.evaluate
+import front.flow.measure
+import front.flow.policy
 import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.stack
@@ -51,12 +53,65 @@ fn staticif(data: &[u8], mem: &var [u64], item: usize, arr: bool) {
     skiparray(data, mem)
 }
 
-fn later(data: &[u8], mem: &var [u64], item: usize, done: bool) {
-    early done
-    table.need(data, mem, "comptime")
+fn pureop(data: &[u8], mem: &var [u64], tok: usize) -> bool {
+    let s = arena.start(mem, tok)
+    let len = arena.end(mem, tok) - s
+    let b = data[s]
+    early len == 1 => b != 0x7b && b != 0x7d && b != 0x3b && b != 0x3d && b != 0x2c && b != 0x2e && b != 0x3a
+    early len != 2 => false
+    let c = data[s + 1]
+    (c == 0x3d && (b == 0x3d || b == 0x21 || b == 0x3c || b == 0x3e)) ||
+        (b == c && (b == 0x3c || b == 0x3e || b == 0x26 || b == 0x7c))
+}
+
+fn puretok(data: &[u8], mem: &var [u64], tok: usize) -> bool {
+    let tag = arena.tag(mem, tok)
+    early tag == 4 || tag == 6 || tag == 24 => true
+    early tag == 3 => frame.spells(data, mem, tok, "true") || frame.spells(data, mem, tok, "false")
+    tag == 5 && pureop(data, mem, tok)
+}
+
+fn trivial(data: &[u8], mem: &var [u64]) -> bool {
+    let saved = arena.pos(mem)
+    early !stack.at(data, mem, "{") => false
+    let tok = saved + 1
+    let count: usize = 0
+    loop {
+        let tag = arena.tag(mem, tok)
+        early tag == 0 => break false
+        early frame.spells(data, mem, tok, "}") => break count > 0
+        early !puretok(data, mem, tok) => break false
+        count += 1
+        tok += 1
+    }
+}
+
+fn blameconst(mem: &var [u64], tok: usize, bad: bool) {
+    early !bad
+    frame.diagnose(mem, tok, 88)
+}
+
+fn evalcomptime(data: &[u8], mem: &var [u64], item: usize, ctok: usize) -> bool {
+    let bad = policy.conststrict && trivial(data, mem)
+    blameconst(mem, ctok, bad)
+    early bad => true
     let result = evaluate.block(data, mem)
     mem[item + 4] = result.bits
     mem[item + 5] = result.kind.as<u64>()
+    true
+}
+
+fn evaldirect(data: &[u8], mem: &var [u64], item: usize) {
+    let result = measure.binary(data, mem, 1)
+    mem[item + 4] = result.bits
+    mem[item + 5] = result.kind.as<u64>()
+}
+
+fn later(data: &[u8], mem: &var [u64], item: usize, done: bool) {
+    early done
+    let ctok = arena.pos(mem)
+    early table.take(data, mem, "comptime") && evalcomptime(data, mem, item, ctok)
+    evaldirect(data, mem, item)
 }
 
 fn hostof(data: &[u8], mem: &var [u64], ok: bool) -> usize {
@@ -103,6 +158,8 @@ fn initialize(data: &[u8], mem: &var [u64], item: usize) {
     const tag = arena.tag(mem, arena.pos(mem))
     regexp(mem, item, tag)
     early tag == 24
+    textlit(mem, item, tag)
+    early tag == 6
     let embed = table.take(data, mem, "embed")
     embedif(data, mem, item, embed)
     let arr = !embed && stack.at(data, mem, "[")
@@ -155,4 +212,11 @@ fn regexp(mem: &var [u64], item: usize, tag: usize) {
     mem[item + 4] = frame.next(mem).as<u64>()
     mem[item + 5] = 19
     mem[item + 6] = 2
+}
+
+fn textlit(mem: &var [u64], item: usize, tag: usize) {
+    early tag != 6
+    mem[item + 4] = frame.next(mem).as<u64>()
+    mem[item + 5] = 5
+    mem[item + 6] = 0
 }
