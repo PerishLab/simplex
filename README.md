@@ -13,7 +13,7 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`80bcdc43de5b92aa1b181421c953001e20b2df61ae3bf651573c9491ae390262`.
+`e81a618aeee5cea0135d1ccd02dfd932cc889aca6dd448f349da96ceb559a3b0`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -66,4 +66,8 @@ rejection. Issue #158 registers `surface.format` (`81`) for read-only
 auto-drop for `List<T>` and owning aggregates across all exit edges, replaces
 source-level `sx$rt$*` externs with compiler-recognized `Host.*` operations,
 and refuses `sx$*` (`foreign.reserved`) and per-Lemma duplicate `extern "c"`
-symbols (`foreign.duplicate`).
+symbols (`foreign.duplicate`). Issue #145 adds half-open `[..end]` / `[start..]`
+slice ranges, refuses redundant `0` lower / same-base `.len()` upper / full
+`[..]` bounds (`surface.slice`, `84`), and enables zero-cost `&buf`/`&var buf`
+borrowing and cross-module `&var` reborrowing across local, static-import and
+`dylib` calls.

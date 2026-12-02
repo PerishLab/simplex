@@ -2,6 +2,7 @@ import borrow
 import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.stack
+import front.model.frame.table
 
 struct Step {
     row: usize
@@ -9,6 +10,14 @@ struct Step {
 }
 
 Step : Copy {}
+
+pub fn isslice(mem: &var [u64], kind: usize) -> bool {
+    kind == 4 || kind == 8 || kind == 10 || (kind >= 32 && (mem[kind - 32] == 11 || mem[kind - 32] == 38))
+}
+
+pub fn borrowret(mem: &var [u64], kind: usize) -> bool {
+    (kind >= 32 && (mem[kind - 32] == 10 || mem[kind - 32] == 15)) || isslice(mem, kind)
+}
 
 pub fn record(data: &[u8], mem: &var [u64], name: usize, start: usize) {
     let row = stack.find(data, mem, name)
@@ -26,6 +35,66 @@ fn bump(data: &[u8], mem: &var [u64], step: Step, token: usize) -> usize {
     arena.pos(mem)
 }
 
+fn linkif(mem: &var [u64], row: usize, root: usize, write: bool) {
+    early !(root > 0 && root != row)
+    borrow.link(mem, row, root, write)
+}
+
+fn calltarget(data: &[u8], mem: &var [u64], start: usize) -> usize {
+    early arena.tag(mem, start) != 3 => 0
+    let item = table.lookup(data, mem, start)
+    early item > 0 && arena.cell(mem, item) == 1 && frame.spells(data, mem, start + 1, ".") &&
+        frame.spells(data, mem, start + 3, "(") => stack.resolve(data, mem, arena.Domain { module: arena.valueof(mem, item), parent: 0 }, start + 2)
+    early item > 0 && frame.spells(data, mem, start + 1, "(") => item
+    0
+}
+
+fn borrowroot(data: &[u8], mem: &var [u64], row: usize, tok: usize) -> usize {
+    let found = stack.find(data, mem, tok)
+    early found > 0 && found != row &&
+        (borrow.declared(data, mem, arena.cell(mem, found)) || mem[found + 3] > 0) => found
+    0
+}
+
+fn firstroot(data: &[u8], mem: &var [u64], row: usize, start: usize, write: bool) {
+    let tok = start
+    let stop = arena.pos(mem)
+    loop {
+        early tok >= stop || mem[row + 3] > 0 => break
+        let hit = bucket {
+            frame.spells(data, mem, tok, "&") => borrow.alias(data, mem, tok)
+            arena.tag(mem, tok) == 3 && !frame.spells(data, mem, tok + 1, "(") => borrowroot(data, mem, row, tok)
+            _ => 0
+        }
+        linkif(mem, row, hit, write)
+        tok += 1
+    }
+}
+
+fn slicecall(data: &[u8], mem: &var [u64], row: usize, start: usize) {
+    let callee = calltarget(data, mem, start)
+    early !(callee > 0 && arena.cell(mem, callee) == 2)
+    let rtok = arena.cell(mem, callee + 10)
+    early !(rtok > 0 && frame.spells(data, mem, rtok, "&"))
+    let write = frame.spells(data, mem, rtok + 1, "var")
+    firstroot(data, mem, row, start + 2, write)
+}
+
+fn slicealias(data: &[u8], mem: &var [u64], row: usize, start: usize) {
+    let root = stack.find(data, mem, start)
+    early !(root > 0 && root != row && (borrow.declared(data, mem, arena.cell(mem, root)) || mem[root + 3] > 0))
+    borrow.link(mem, row, root, borrow.writable(data, mem, root))
+}
+
+fn sliceinfer(data: &[u8], mem: &var [u64], row: usize, start: usize) {
+    early !(isslice(mem, arena.kind(mem, row)) && mem[row + 3] == 0)
+    bucket {
+        arena.tag(mem, start) == 3 && frame.spells(data, mem, start + 1, "[") => linkif(mem, row, stack.find(data, mem, start), false)
+        start + 1 == arena.pos(mem) && arena.tag(mem, start) == 3 => slicealias(data, mem, row, start)
+        _ => slicecall(data, mem, row, start)
+    }
+}
+
 pub fn infer(data: &[u8], mem: &var [u64], row: usize, start: usize) {
     let kind = arena.kind(mem, row)
     let ref = kind >= 32 && (mem[kind - 32] == 10 || mem[kind - 32] == 15)
@@ -36,6 +105,7 @@ pub fn infer(data: &[u8], mem: &var [u64], row: usize, start: usize) {
         early token >= arena.pos(mem) => break
         token = bump(data, mem, step, token)
     }
+    sliceinfer(data, mem, row, start)
     early !((ref || fib) && mem[row + 3] == 0)
     borrow.indirect(data, mem, row, start, fib)
 }
@@ -51,8 +121,20 @@ pub fn pin(data: &[u8], mem: &var [u64], start: usize, stop: usize) -> bool {
     }
 }
 
+fn rootrow(mem: &var [u64], row: usize) -> usize {
+    early row == 0 || mem[row + 3] == 0 => row
+    let target = mem[row + 3]
+    let cur = mem.len() - arena.scope(mem) * arena.binding
+    loop {
+        early cur >= mem.len() => break row
+        early mem[cur] == target => break cur
+        cur += arena.binding
+    }
+}
+
 pub fn source(data: &[u8], mem: &var [u64], row: usize) -> bool {
-    row > 0 && borrow.declared(data, mem, arena.cell(mem, row)) && arena.slot(mem, row) >= arena.argument
+    let root = rootrow(mem, row)
+    root > 0 && borrow.declared(data, mem, arena.cell(mem, root)) && arena.slot(mem, root) >= arena.argument
 }
 
 pub fn sources(data: &[u8], mem: &var [u64]) -> bool {
@@ -72,13 +154,21 @@ pub fn result(data: &[u8], mem: &var [u64], item: usize) {
 
 pub fn escape(data: &[u8], mem: &var [u64], row: usize, token: usize) {
     let kind = arena.cell(mem, arena.returns)
-    let ref = kind >= 32 && (mem[kind - 32] == 10 || mem[kind - 32] == 15)
-    early !(ref && arena.pos(mem) + 1 == arena.cell(mem, arena.stop) && !source(data, mem, row))
+    early !(borrowret(mem, kind) && arena.pos(mem) + 1 == arena.cell(mem, arena.stop) && !source(data, mem, row))
     frame.diagnose(mem, token, 52)
+}
+
+fn reborrowaccess(data: &[u8], mem: &var [u64], site: borrow.Argument, write: bool) {
+    early frame.spells(data, mem, site.actual, "&")
+    let row = borrow.alias(data, mem, site.actual)
+    early row == 0
+    borrow.access(data, mem, row, site.actual, write)
 }
 
 pub fn argument(data: &[u8], mem: &var [u64], site: borrow.Argument) {
     let name = arena.cell(mem, site.param + 2)
     early !(site.param > 0 && borrow.declared(data, mem, name))
-    borrow.borrowed(data, mem, site, borrow.exclusive(data, mem, name))
+    let write = borrow.exclusive(data, mem, name)
+    borrow.borrowed(data, mem, site, write)
+    reborrowaccess(data, mem, site, write)
 }

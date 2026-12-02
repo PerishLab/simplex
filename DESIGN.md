@@ -101,9 +101,11 @@ accumulate.
   semantic fallback, `module.capacity` (`80`) when an arena, IR, or emission
   buffer overflows, `surface.format` (`81`) when read-only `seal` or `publish`
   encounters an unformatted source file, `foreign.reserved` (`82`) when an
-  `extern "c"` symbol starts with `sx$`, and `foreign.duplicate` (`83`) when
+  `extern "c"` symbol starts with `sx$`, `foreign.duplicate` (`83`) when
   the same `extern "c"` symbol is declared more than once within one Lemma (in
-  one file or across files of the Lemma).
+  one file or across files of the Lemma), and `surface.slice` (`84`) when a
+  slice range carries redundant `0` lower, same-base `.len()` upper, or full
+  `[..]` bounds.
 
 ### 3. Types, abstraction, memory and control
 
@@ -162,6 +164,21 @@ accumulate.
   discarded temporaries, and `switch` destructuring — with runtime drop-flags
   guarding conditional moves, value evaluation preceding cleanup, and zero
   freeing of moved-out values or borrowed slices.
+- **Half-open slices, container-to-slice borrows, and cross-module `&var`
+  reborrowing (`#145`)**: Slice ranges omit redundant boundary expressions using
+  half-open `[..end]` (implicit lower bound `0`) and `[start..]` (implicit upper
+  bound `base.len()`, evaluating `base` once) across value and borrow slice
+  paths while keeping `for i in 0..n` explicit dual-bound. Explicit `0` lower
+  bounds (`x[0..end]`), explicit same-base `.len()` upper bounds
+  (`x[start..x.len()]`, while permitting `x[start..x.len() - 1]` and
+  `x[start..other.len()]`), and redundant full slices (`x[..]`, `x[0..x.len()]`,
+  `x[0..]`, `x[..x.len()]`) are refused with `surface.slice` (`84`, exit 7).
+  `&buf` and `&var buf` on `List<T>` and `[T; N]` perform zero-cost borrows to
+  `&[T]` / `&var [T]`, and passing `&var [T]`, `&var T`, or `&var [T; N]` by
+  name to formal borrow parameters (`&T`, `&var T`, `&[T]`, `&var [T]`)
+  reborrows cleanly across local, static-import, and `dylib` module boundaries
+  while preserving overlap, provenance, and escape checks (`borrow.conflict`,
+  `borrow.mutable`, `borrow.escape`).
 - **Native `async` and linear `Fiber<T>` concurrency**: Asynchronous functions
   and `interface` methods are first-class values (`async (...) -> T`) producing
   uniform address-stable `Fiber<T>` handles without `Pin<Box<dyn Future>>` type
