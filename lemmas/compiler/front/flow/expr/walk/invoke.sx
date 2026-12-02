@@ -16,6 +16,7 @@ import front.model.frame.table
 import front.model.generic
 import front.model.mold
 import ir.instruction
+import view
 
 pub fn global(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
     const item = table.lookup(data, mem, token)
@@ -51,6 +52,7 @@ fn construct(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) 
         form == 2 => call(eval, data, mem, real)
         form == 3 => enumeration(eval, data, mem, real)
         form == 4 => record(eval, data, mem, real)
+        form == 8 && mem[real + 6] == 1 => view.staticref(eval, data, mem, real)
         form == 8 => coerce.steady(mem, real)
         form == 9 => call(eval, data, mem, real)
         _ => frame.fail(mem)
@@ -84,7 +86,10 @@ fn specialize(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize)
 fn argument(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, offset: usize) -> usize {
     const param = frame.member(mem, item, offset)
     let formal = arena.typeof(mem, param)
+    let prior = mem[arena.hint]
+    mem[arena.hint] = formal.as<u64>()
     const kind = actual(eval, data, mem, param)
+    mem[arena.hint] = prior
     let actual = dispatch.coerce(mem, kind, formal)
     early param > 0 && arena.compatible(formal, actual) => atom.placed(mem, param, offset, actual)
     frame.fail(mem)
@@ -138,18 +143,27 @@ fn populate(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, p
     item + 32
 }
 
+fn fieldidx(item: usize, member: usize) -> usize {
+    early member > item => (member - item) / arena.stride - 1
+    128
+}
+
 fn field(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, mask: rules.Mask) -> rules.Mask {
     let name = stack.name(mem)
     const member = table.variant(data, mem, item + 32, name)
     table.need(data, mem, ":")
-    const actual = eval.value(mem)
-    let offset = offset(mem, member)
     let formal = type(mem, member)
+    let prior = mem[arena.hint]
+    mem[arena.hint] = formal.as<u64>()
+    const actual = eval.value(mem)
+    mem[arena.hint] = prior
+    let offset = offset(mem, member)
     let words = stack.width(mem, formal)
     let same = stack.width(mem, actual)
-    let hit = lookup.clash(mask, offset, words)
-    let fit = member > 0 && arena.compatible(formal, actual) && !hit && offset + words <= 128 && same == words
-    let next = store(mem, mask, Field { offset: offset, formal: formal, words: words, same: same, fit: fit })
+    let idx = fieldidx(item, member)
+    let hit = coerce.flagged(mask.low, mask.high, idx)
+    let fit = member > 0 && arena.compatible(formal, actual) && !hit && same == words
+    let next = store(mem, mask, Field { offset: offset, formal: formal, words: words, same: same, fit: fit, idx: idx })
     paint(data, mem)
     next
 }
@@ -197,6 +211,7 @@ struct Field {
     words: usize
     same: usize
     fit: bool
+    idx: usize
 }
 
 Field : Copy {}
@@ -220,7 +235,10 @@ fn tagged(eval: &var driver.Eval, data: &[u8], mem: &var [u64], variant: Variant
     literal(mem, tag, plain)
     early plain
     table.need(data, mem, "(")
+    let prior = mem[arena.hint]
+    mem[arena.hint] = payload.as<u64>()
     let kind = eval.value(mem)
+    mem[arena.hint] = prior
     rules.require(mem, arena.compatible(kind, payload))
     stack.clip(mem, payload)
     table.need(data, mem, ")")
@@ -250,7 +268,8 @@ fn type(mem: &var [u64], member: usize) -> usize {
 fn store(mem: &var [u64], mask: rules.Mask, field: Field) -> rules.Mask {
     early !field.fit => reject(mem, mask, field.same)
     stack.store(mem, mask.base + field.offset, field.formal)
-    lookup.paintspan(mask, field.offset, field.words)
+    let next = coerce.stain(mask, field.idx)
+    rules.Mask { low: next.low, high: next.high, filled: mask.filled + field.words, base: mask.base }
 }
 
 fn reject(mem: &var [u64], mask: rules.Mask, same: usize) -> rules.Mask {

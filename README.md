@@ -15,11 +15,11 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`db04f8f41e6f0b5386823b8778702fdc07a3fae98e80801cc6495a43cc46e956`.
+`2f5a95447bebfc1d4e5e03eb6e43d36b64929c59902ef038511b64b2473456ee`.
 Windows x86_64 seed SHA-256 is
-`f91b43501aa2fc95e01e84a32d992ecd69bc82500aac9fa89b4c8a1333af1767`.
+`129b91f038ea9318c62c35c9a7ec746b171cf34f5dbf2721b768ff212c853f3d`.
 macOS ARM64 seed SHA-256 is
-`378acaf091e1dc06a8a050b066036f3129904cf3ac3cd90509338c312fdf9781`.
+`6d05ebeb64560768b91b7bb38b9aca9a1570386560f712d673409a2be100d7b1`.
 
 The workspace manifest selects the compiler Lemma, Simplex app and guard
 tool. With a schema-only manifest, the driver discovers Lemmas under
@@ -45,4 +45,7 @@ The native guard reads tools/corpus/list. A pass row checks an executable,
 a read row checks the native frontend grammar, a reject row checks a numeric
 rule and byte offset, and a fail row requires exit 7 from the compiler.
 Issue #139 makes `file <= 300` and `fanout <= 10` hard gates on loaded
-sources and on `lemmas`, `apps` and `tools` directories.
+sources and on `lemmas`, `apps` and `tools` directories. Issue #140 adds
+first-class fixed-size value arrays `[T; N]` (`[e1, e2, ...]` and `[v; N]`
+unconditionally produce `[T; N]`, never `List<T>`) and enforces `field <= 6`
+(`model.field`) on every `struct` declaration.

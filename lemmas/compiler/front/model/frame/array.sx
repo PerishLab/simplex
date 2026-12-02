@@ -1,0 +1,198 @@
+import arena
+import frame
+import stack
+import table
+
+pub const arrayform: usize = comptime { 37 }
+
+pub const sliceform: usize = comptime { 38 }
+
+pub fn isarray(mem: &var [u64], kind: usize) -> bool {
+    kind >= 32 && arena.cell(mem, kind - 32) == arrayform
+}
+
+pub fn isplain(mem: &var [u64], kind: usize) -> bool {
+    kind >= 32 && arena.cell(mem, kind - 32) == sliceform
+}
+
+pub fn elemof(mem: &var [u64], kind: usize) -> usize {
+    bucket {
+        isarray(mem, kind) => arena.typeof(mem, kind - 32)
+        kind == 4 || kind == 5 => 2
+        kind == 8 => 7
+        kind == 10 => 3
+        kind >= 32 && arena.cell(mem, kind - 32) == 11 => arena.valueof(mem, kind - 32) + 32
+        isplain(mem, kind) => arena.valueof(mem, kind - 32)
+        _ => 0
+    }
+}
+
+pub fn lenof(mem: &var [u64], kind: usize) -> usize {
+    early isarray(mem, kind) => arena.cell(mem, kind - 32 + 5)
+    0
+}
+
+pub fn targetarr(mem: &var [u64], kind: usize) -> usize {
+    early !(kind >= 32 && arena.cell(mem, kind - 32) == 10) => 0
+    let inner = arena.valueof(mem, kind - 32) + 32
+    early isarray(mem, inner) => inner
+    0
+}
+
+pub fn wordsfor(mem: &var [u64], elem: usize, count: usize) -> usize {
+    early elem == 2 => bytewords(count)
+    let ew = stack.width(mem, elem)
+    early ew == 0 => 0
+    early count == 0 => 1
+    count * ew
+}
+
+fn bytewords(count: usize) -> usize {
+    early count == 0 => 1
+    (count + 7) / 8
+}
+
+pub fn copyflag(mem: &var [u64], elem: usize) -> u64 {
+    early elem >= 32 => copyitem(mem, elem - 32)
+    early elem != 4 && elem != 8 && elem != 10 => 1
+    0
+}
+
+fn copyitem(mem: &var [u64], item: usize) -> u64 {
+    early arena.cell(mem, item) == arrayform => copyflag(mem, arena.typeof(mem, item))
+    early mem[item + 9] > 0 => 1
+    0
+}
+
+fn find(mem: &var [u64], elem: usize, count: usize) -> usize {
+    let row = arena.cell(mem, arena.symbols)
+    let ceil = arena.cell(mem, arena.ceiling)
+    loop {
+        early row >= ceil => break 0
+        early arena.cell(mem, row) == arrayform && arena.typeof(mem, row) == elem &&
+            arena.cell(mem, row + 5) == count => break row
+        row += arena.stride
+    }
+}
+
+pub fn make(mem: &var [u64], elem: usize, count: usize) -> usize {
+    early elem == 0 => frame.fail(mem)
+    let found = find(mem, elem, count)
+    early found > 0 => refresh(mem, found, elem, count)
+    let row = frame.reserve(mem)
+    early row == 0 => 0
+    for lane in 0..arena.stride { mem[row + lane] = 0 }
+    mem[row] = arrayform.as<u64>()
+    mem[row + 3] = elem.as<u64>()
+    mem[row + 4] = wordsfor(mem, elem, count).as<u64>()
+    mem[row + 5] = count.as<u64>()
+    mem[row + 9] = copyflag(mem, elem)
+    row + 32
+}
+
+fn refresh(mem: &var [u64], row: usize, elem: usize, count: usize) -> usize {
+    mem[row + 9] = copyflag(mem, elem)
+    early mem[row + 4] != 0 => row + 32
+    mem[row + 4] = wordsfor(mem, elem, count).as<u64>()
+    row + 32
+}
+
+pub fn sliceof(mem: &var [u64], elem: usize) -> usize {
+    bucket {
+        elem == 2 => 4
+        elem == 7 => 8
+        elem == 3 => 10
+        elem >= 32 => table.series(mem, elem)
+        elem > 0 => stack.share(mem, sliceform, elem)
+        _ => frame.fail(mem)
+    }
+}
+
+pub fn constlen(data: &[u8], mem: &var [u64]) -> usize {
+    let val = evalexpr(data, mem)
+    early !arena.good(mem) => 0
+    early val > 65536 => frame.diagnose(mem, arena.pos(mem) - 1, 51)
+    val.as<usize>()
+}
+
+pub fn evalconst(data: &[u8], mem: &var [u64]) -> u64 {
+    evalexpr(data, mem)
+}
+
+fn evalexpr(data: &[u8], mem: &var [u64]) -> u64 {
+    evaladd(data, mem)
+}
+
+fn evaladd(data: &[u8], mem: &var [u64]) -> u64 {
+    let left = evalmul(data, mem)
+    loop {
+        early !arena.good(mem) => break left
+        bucket {
+            table.take(data, mem, "+") => { left = left + evalmul(data, mem) }
+            table.take(data, mem, "-") => { left = left - evalmul(data, mem) }
+            table.take(data, mem, "|") => { left = left | evalmul(data, mem) }
+            table.take(data, mem, "^") => { left = left ^ evalmul(data, mem) }
+            _ => break left
+        }
+    }
+}
+
+fn evalmul(data: &[u8], mem: &var [u64]) -> u64 {
+    let left = evalunary(data, mem)
+    loop {
+        early !arena.good(mem) => break left
+        bucket {
+            table.take(data, mem, "*") => { left = left * evalunary(data, mem) }
+            table.take(data, mem, "/") => { left = safediv(mem, left, evalunary(data, mem), false) }
+            table.take(data, mem, "%") => { left = safediv(mem, left, evalunary(data, mem), true) }
+            table.take(data, mem, "<<") => { left = left << evalunary(data, mem) }
+            table.take(data, mem, ">>") => { left = left >> evalunary(data, mem) }
+            table.take(data, mem, "&") => { left = left & evalunary(data, mem) }
+            _ => break left
+        }
+    }
+}
+
+fn safediv(mem: &var [u64], left: u64, right: u64, rem: bool) -> u64 {
+    early right == 0 => frame.diagnose(mem, arena.pos(mem) - 1, 51).as<u64>()
+    early rem => left % right
+    left / right
+}
+
+fn evalunary(data: &[u8], mem: &var [u64]) -> u64 {
+    early table.take(data, mem, "-") => 0 - evalunary(data, mem)
+    evalatom(data, mem)
+}
+
+fn evalatom(data: &[u8], mem: &var [u64]) -> u64 {
+    let tok = frame.next(mem)
+    let tag = arena.tag(mem, tok)
+    bucket {
+        tag == 4 => stack.number(data, mem, tok)
+        tag == 7 => stack.byte(data, mem, tok)
+        frame.spells(data, mem, tok, "true") => 1
+        frame.spells(data, mem, tok, "false") => 0
+        frame.spells(data, mem, tok, "(") => evalgroup(data, mem)
+        tag == 3 => evalname(data, mem, tok)
+        _ => frame.diagnose(mem, tok, 51).as<u64>()
+    }
+}
+
+fn evalgroup(data: &[u8], mem: &var [u64]) -> u64 {
+    let v = evalexpr(data, mem)
+    table.need(data, mem, ")")
+    v
+}
+
+fn evalname(data: &[u8], mem: &var [u64], tok: usize) -> u64 {
+    let item = lookupconst(data, mem, tok)
+    early item > 0 && arena.cell(mem, item) == 8 && mem[item + 6] == 0 => mem[item + 4]
+    frame.diagnose(mem, tok, 51).as<u64>()
+}
+
+fn lookupconst(data: &[u8], mem: &var [u64], tok: usize) -> usize {
+    let item = table.lookup(data, mem, tok)
+    early !(item > 0 && arena.cell(mem, item) == 1 && table.take(data, mem, ".")) => item
+    let target = stack.name(mem)
+    stack.resolve(data, mem, arena.Domain { module: arena.valueof(mem, item), parent: 0 }, target)
+}
