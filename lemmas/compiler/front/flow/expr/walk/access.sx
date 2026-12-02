@@ -1,6 +1,7 @@
 import driver
 import front.check.borrow
 import front.check.cleanup
+import front.check.infer
 import front.check.ownership
 import front.fiber.fiber
 import front.flow.expr.atom
@@ -19,6 +20,7 @@ import front.model.projection
 import index
 import invoke
 import ir.instruction
+import view
 
 pub fn variable(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> usize {
     let kind = arena.kind(mem, row)
@@ -55,13 +57,15 @@ fn local(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> us
     disarmif(whole, mem, row)
     let slot = arena.slot(mem, row)
     cleardrop(whole, mem, slot)
-    early array.isarray(mem, kind) && table.take(data, mem, "[") => index.indexplace(eval, data, mem, index.Place { slot: slot, kind: kind, indirect: false, row: row })
+    early array.isarray(mem, kind) && table.take(data, mem, "[") => index.indexplace(eval, data, mem, index.Place { slot: slot, kind: kind, indirect: false, row: row, start: token })
     let target = array.targetarr(mem, kind)
-    early target > 0 && table.take(data, mem, "[") => index.indexplace(eval, data, mem, index.Place { slot: slot, kind: target, indirect: true, row: row })
-    early kind == 5 && table.take(data, mem, "[") => textindex(eval, data, mem, slot)
-    early table.take(data, mem, "[") => sliceindex(eval, data, mem, slot, kind)
-    early (rules.structure(mem, kind) || rules.reference(mem, kind)) && stack.at(data, mem, ".") => fieldindex(eval, data, mem, row)
-    viewlocal(mem, whole, read(eval, data, mem, slot, kind))
+    early target > 0 && table.take(data, mem, "[") => index.indexplace(eval, data, mem, index.Place { slot: slot, kind: target, indirect: true, row: row, start: token })
+    early kind == 5 && table.take(data, mem, "[") => textindex(eval, data, mem, slot, token)
+    early table.take(data, mem, "[") => sliceindex(eval, data, mem, view.Slot { slot: slot, kind: kind, basestart: token, baseend: arena.pos(mem) - 1 })
+    early (rules.structure(mem, kind) || rules.reference(mem, kind)) && stack.at(data, mem, ".") => fieldindex(eval, data, mem, row, token)
+    let out = viewlocal(mem, whole, read(eval, data, mem, slot, kind))
+    escapeif(data, mem, row, token)
+    out
 }
 
 fn viewlocal(mem: &var [u64], whole: bool, out: usize) -> usize {
@@ -74,15 +78,20 @@ fn disarmif(whole: bool, mem: &var [u64], row: usize) {
     cleanup.disarm(mem, row)
 }
 
-fn fieldindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> usize {
+fn escapeif(data: &[u8], mem: &var [u64], row: usize, token: usize) {
+    early mem[row + 3] == 0
+    infer.escape(data, mem, row, token)
+}
+
+fn fieldindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize, token: usize) -> usize {
     let kind = arena.kind(mem, row)
     let slot = arena.slot(mem, row)
     let saved = arena.pos(mem)
     let isref = rules.reference(mem, kind)
     let base = targetof(mem, kind, isref)
     let proj = projection.path(data, mem, base)
-    early proj.member > 0 && array.isarray(mem, proj.kind) && table.take(data, mem, "[") => fieldarr(eval, data, mem, Origin { slot: slot, base: base, offset: proj.offset, kind: proj.kind, row: row, indirect: isref })
-    early proj.member > 0 && array.islist(mem, proj.kind) && !isref && table.take(data, mem, "[") => sliceindex(eval, data, mem, slot + proj.offset, proj.kind)
+    early proj.member > 0 && array.isarray(mem, proj.kind) && table.take(data, mem, "[") => fieldarr(eval, data, mem, Origin { slot: slot, base: base, offset: proj.offset, kind: proj.kind, row: row, indirect: isref }, token)
+    early proj.member > 0 && array.islist(mem, proj.kind) && !isref && table.take(data, mem, "[") => sliceindex(eval, data, mem, view.Slot { slot: slot + proj.offset, kind: proj.kind, basestart: token, baseend: arena.pos(mem) - 1 })
     const movefield = proj.member > 0 && !isref && cleanup.needsdrop(mem, proj.kind) && !stack.at(data, mem, ".") && !stack.at(data, mem, "[") && !stack.at(data, mem, "=")
     early movefield => takefield(mem, row, slot + proj.offset, proj.kind)
     arena.seek(mem, saved)
@@ -112,8 +121,8 @@ fn targetof(mem: &var [u64], kind: usize, isref: bool) -> usize {
     kind
 }
 
-fn fieldarr(eval: &var driver.Eval, data: &[u8], mem: &var [u64], f: Origin) -> usize {
-    early !f.indirect => index.indexplace(eval, data, mem, index.Place { slot: f.slot + f.offset, kind: f.kind, indirect: false, row: f.row })
+fn fieldarr(eval: &var driver.Eval, data: &[u8], mem: &var [u64], f: Origin, start: usize) -> usize {
+    early !f.indirect => index.indexplace(eval, data, mem, index.Place { slot: f.slot + f.offset, kind: f.kind, indirect: false, row: f.row, start: start })
     let level = arena.scope(mem)
     let ptr = stack.local(mem, 0, 3)
     stack.load(mem, f.slot, 3)
@@ -121,7 +130,7 @@ fn fieldarr(eval: &var driver.Eval, data: &[u8], mem: &var [u64], f: Origin) -> 
     frame.emit(mem, instruction.literal, f.offset.as<u64>())
     frame.emit(mem, instruction.address, 8)
     stack.store(mem, ptr, 3)
-    let out = index.indexplace(eval, data, mem, index.Place { slot: ptr, kind: f.kind, indirect: true, row: f.row })
+    let out = index.indexplace(eval, data, mem, index.Place { slot: ptr, kind: f.kind, indirect: true, row: f.row, start: start })
     table.restore(mem, level)
     out
 }
@@ -162,11 +171,25 @@ fn read(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind:
     lookup.load(data, mem, slot, kind)
 }
 
-fn sliceindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+fn sliceindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], s: view.Slot) -> usize {
+    early stack.at(data, mem, "..") => view.sliceopen(eval, data, mem, s)
+    let lowstart = arena.pos(mem)
     let at = eval.value(mem)
+    let lowend = arena.pos(mem)
+    early stack.at(data, mem, "..") => slicerange(eval, data, mem, view.From { slot: s.slot, kind: s.kind, basestart: s.basestart, baseend: s.baseend, lowstart: lowstart, lowend: lowend }, at)
     table.need(data, mem, "]")
-    early arena.compatible(at, 3) => access(eval, data, mem, slot, kind)
+    early arena.compatible(at, 3) => access(eval, data, mem, s.slot, s.kind)
     frame.fail(mem)
+}
+
+fn slicerange(eval: &var driver.Eval, data: &[u8], mem: &var [u64], f: view.From, at: usize) -> usize {
+    rules.require(mem, arena.compatible(at, 3))
+    let level = arena.scope(mem)
+    let idx = stack.local(mem, 0, 3)
+    stack.store(mem, idx, 3)
+    let out = view.slicefrom(eval, data, mem, f, idx)
+    table.restore(mem, level)
+    out
 }
 
 fn plusat(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
@@ -176,8 +199,8 @@ fn plusat(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kin
     let got = eval.value(mem)
     let words = stack.width(mem, got)
     let open = stock.accept(mem, kind, got)
-    reject(mem, words, !open)
-    plus(mem, slot, kind, Position { index: held, fit: open })
+    lookup.reject(mem, words, !open)
+    lookup.plus(mem, slot, kind, lookup.Position { index: held, fit: open })
     table.restore(mem, level)
     0
 }
@@ -195,7 +218,7 @@ fn inscribe(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, k
     let got = eval.value(mem)
     const fit = stock.accept(mem, kind, got)
     rules.require(mem, fit)
-    commit(mem, slot, kind, Position { index: held, fit: fit })
+    lookup.commit(mem, slot, kind, lookup.Position { index: held, fit: fit })
     table.restore(mem, level)
     0
 }
@@ -211,7 +234,7 @@ fn engrave(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, ki
     mem[arena.hint] = prior
     let fit = rules.sameish(mem, elem, got)
     let out = bucket {
-        fit && elem != 0 => write(mem, elem, slot, held)
+        fit && elem != 0 => lookup.write(mem, elem, slot, held)
         _ => {
             rules.shed(mem, got)
             frame.fail(mem)
@@ -224,13 +247,6 @@ fn engrave(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, ki
 fn deposit(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
     early rules.recordslice(mem, kind) || (array.islist(mem, kind) && stack.width(mem, array.elemof(mem, kind)) > 1) => engrave(eval, data, mem, slot, kind)
     inscribe(eval, data, mem, slot, kind)
-}
-
-fn write(mem: &var [u64], elem: usize, slot: usize, held: usize) -> usize {
-    let saved = stack.local(mem, 0, elem)
-    stack.store(mem, saved, elem)
-    coerce.dropat(mem, slot, held, elem)
-    coerce.bury(mem, rules.Place { base: slot, index: held }, saved, elem)
 }
 
 fn cleardrop(whole: bool, mem: &var [u64], slot: usize) {
@@ -254,44 +270,8 @@ fn method(data: &[u8], mem: &var [u64], kind: usize, at: usize) -> usize {
     dispatch.lookup(data, mem, kind, at + 1)
 }
 
-fn plus(mem: &var [u64], slot: usize, kind: usize, place: Position) {
-    early !place.fit
-    let held = place.index
-    let saved = stack.local(mem, 0, 3)
-    stack.store(mem, saved, 3)
-    stack.load(mem, slot, kind)
-    stack.load(mem, held, 3)
-    frame.emit(mem, instruction.read, rules.stride(mem, kind))
-    stack.load(mem, saved, 3)
-    frame.emit(mem, instruction.add, 0)
-    stack.clip(mem, array.elemof(mem, kind))
-    stack.store(mem, saved, 3)
-    stack.load(mem, slot, kind)
-    stack.load(mem, held, 3)
-    stack.load(mem, saved, 3)
-    frame.emit(mem, instruction.write, rules.stride(mem, kind))
-}
-
-fn reject(mem: &var [u64], words: usize, failed: bool) {
-    early !failed
-    rules.dropn(mem, words)
-    frame.fail(mem)
-}
-
-fn commit(mem: &var [u64], slot: usize, kind: usize, place: Position) {
-    early !place.fit
-    coerce.commit(mem, slot, kind, place.index)
-}
-
-struct Position {
-    index: usize
-    fit: bool
-}
-
-Position : Copy {}
-
-fn textindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize) -> usize {
+fn textindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, start: usize) -> usize {
     early policy.regexpstrict => frame.diagnose(mem, arena.pos(mem) - 1, 78)
     stack.load(mem, slot, 5)
-    index.indexval(eval, data, mem, 5)
+    view.sliceval(eval, data, mem, 5, start)
 }

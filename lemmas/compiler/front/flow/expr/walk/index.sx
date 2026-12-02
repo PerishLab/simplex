@@ -1,7 +1,7 @@
 import driver
 import front.check.borrow
-import front.check.cleanup
 import front.flow.expr.coerce
+import front.flow.expr.range
 import front.flow.expr.rules
 import front.flow.policy
 import front.model.frame.arena
@@ -16,6 +16,7 @@ pub struct Place {
     pub kind: usize
     pub indirect: bool
     pub row: usize
+    pub start: usize
 }
 
 Place : Copy {}
@@ -168,11 +169,38 @@ fn finish(eval: &var driver.Eval, data: &[u8], mem: &var [u64], cur: Cursor) -> 
     elem
 }
 
-fn rangeof(eval: &var driver.Eval, data: &[u8], mem: &var [u64], cur: Cursor) -> usize {
-    rules.require(mem, arena.compatible(eval.value(mem), 3))
+struct Mark {
+    basestart: usize
+    baseend: usize
+    lowstart: usize
+    lowend: usize
+    dotdot: usize
+}
+
+Mark : Copy {}
+
+fn readhigh(eval: &var driver.Eval, data: &[u8], mem: &var [u64], hslot: usize, count: usize) {
+    bucket {
+        stack.at(data, mem, "]") => {
+            frame.emit(mem, instruction.literal, count.as<u64>())
+            stack.store(mem, hslot, 3)
+        }
+        _ => {
+            rules.require(mem, arena.compatible(eval.value(mem), 3))
+            stack.store(mem, hslot, 3)
+        }
+    }
+}
+
+fn rangeof(eval: &var driver.Eval, data: &[u8], mem: &var [u64], cur: Cursor, mark: Mark) -> usize {
+    let elem = array.elemof(mem, cur.kind)
+    let count = array.lenof(mem, cur.kind)
     let hslot = stack.local(mem, 0, 3)
-    stack.store(mem, hslot, 3)
+    let highstart = arena.pos(mem)
+    readhigh(eval, data, mem, hslot, count)
+    let highend = arena.pos(mem)
     table.need(data, mem, "]")
+    range.audit(data, mem, range.Bounds { basestart: mark.basestart, baseend: mark.baseend, lowstart: mark.lowstart, lowend: mark.lowend, highstart: highstart, highend: highend }, mark.dotdot)
     stack.load(mem, cur.ptr, 3)
     frame.emit(mem, instruction.literal, array.lenof(mem, cur.kind).as<u64>())
     stack.load(mem, cur.idx, 3)
@@ -197,19 +225,37 @@ pub fn indexplace(eval: &var driver.Eval, data: &[u8], mem: &var [u64], place: P
     let ptr = stack.local(mem, 0, 3)
     pushptr(mem, place)
     stack.store(mem, ptr, 3)
-    let out = walkindex(eval, data, mem, Cursor { ptr: ptr, idx: 0, kind: place.kind, row: place.row, tok: tok, op: 0 })
+    let kind = place.kind
+    let out = walkindex(eval, data, mem, Cursor { ptr: ptr, idx: 0, kind: kind, row: place.row, tok: tok, op: place.start.as<u64>() })
     table.restore(mem, level)
     out
+}
+
+fn openrange(eval: &var driver.Eval, data: &[u8], mem: &var [u64], cur: Cursor, baseend: usize) -> usize {
+    let lowstart = arena.pos(mem)
+    let idx = stack.local(mem, 0, 3)
+    frame.emit(mem, instruction.literal, 0)
+    stack.store(mem, idx, 3)
+    let dotdot = arena.pos(mem)
+    frame.next(mem)
+    let next = Cursor { ptr: cur.ptr, idx: idx, kind: cur.kind, row: cur.row, tok: cur.tok, op: 0 }
+    rangeof(eval, data, mem, next, Mark { basestart: cur.op.as<usize>(), baseend: baseend, lowstart: lowstart, lowend: lowstart, dotdot: dotdot })
 }
 
 fn walkindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], start: Cursor) -> usize {
     let cur = start
     loop {
-        rules.require(mem, arena.compatible(eval.value(mem), 3))
+        let baseend = arena.pos(mem) - 1
+        early stack.at(data, mem, "..") => break openrange(eval, data, mem, cur, baseend)
+        let lowstart = arena.pos(mem)
+        let at = eval.value(mem)
+        rules.require(mem, arena.compatible(at, 3))
         let idx = stack.local(mem, 0, 3)
         stack.store(mem, idx, 3)
         cur.idx = idx
-        early table.take(data, mem, "..") => break rangeof(eval, data, mem, cur)
+        let lowend = arena.pos(mem)
+        let dotdot = arena.pos(mem)
+        early table.take(data, mem, "..") => break rangeof(eval, data, mem, cur, Mark { basestart: cur.op.as<usize>(), baseend: baseend, lowstart: lowstart, lowend: lowend, dotdot: dotdot })
         table.need(data, mem, "]")
         let elem = array.elemof(mem, cur.kind)
         early !(array.isarray(mem, elem) && table.take(data, mem, "[")) => break finish(eval, data, mem, cur)
@@ -217,81 +263,29 @@ fn walkindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], start: Cursor
     }
 }
 
-pub fn indexval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
+pub fn indexval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize, basestart: usize) -> usize {
     early policy.regexpstrict && kind == 5 => frame.diagnose(mem, arena.pos(mem) - 1, 78)
-    early array.isarray(mem, kind) => indexarrval(eval, data, mem, kind)
-    early array.targetarr(mem, kind) > 0 => indexrefval(eval, data, mem, kind)
-    early coerce.rows(mem, kind) => indexsliceval(eval, data, mem, kind)
+    early array.isarray(mem, kind) => indexarrval(eval, data, mem, kind, basestart)
+    early array.targetarr(mem, kind) > 0 => indexrefval(eval, data, mem, kind, basestart)
     rules.shed(mem, kind)
     frame.fail(mem)
 }
 
-fn indexarrval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
+fn indexarrval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize, basestart: usize) -> usize {
     let level = arena.scope(mem)
     let slot = stack.local(mem, 0, kind)
     stack.store(mem, slot, kind)
-    let out = indexplace(eval, data, mem, Place { slot: slot, kind: kind, indirect: false, row: 0 })
+    let out = indexplace(eval, data, mem, Place { slot: slot, kind: kind, indirect: false, row: 0, start: basestart })
     table.restore(mem, level)
     out
 }
 
-fn indexrefval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
+fn indexrefval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize, basestart: usize) -> usize {
+    let inner = array.targetarr(mem, kind)
     let level = arena.scope(mem)
     let slot = stack.local(mem, 0, 3)
     stack.store(mem, slot, 3)
-    let out = indexplace(eval, data, mem, Place { slot: slot, kind: array.targetarr(mem, kind), indirect: true, row: 0 })
+    let out = indexplace(eval, data, mem, Place { slot: slot, kind: inner, indirect: true, row: 0, start: basestart })
     table.restore(mem, level)
     out
-}
-
-fn indexsliceval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
-    let level = arena.scope(mem)
-    let slot = stack.local(mem, 0, kind)
-    stack.store(mem, slot, kind)
-    rules.require(mem, arena.compatible(eval.value(mem), 3))
-    let idx = stack.local(mem, 0, 3)
-    stack.store(mem, idx, 3)
-    let elem = array.elemof(mem, kind)
-    early table.take(data, mem, "..") => rangesliceval(eval, data, mem, Slice { slot: slot, idx: idx, elem: elem, kind: kind, level: level })
-    table.need(data, mem, "]")
-    stack.load(mem, slot, kind)
-    stack.load(mem, idx, 3)
-    emitread(mem, elem)
-    droptemp(mem, slot, idx, kind)
-    table.restore(mem, level)
-    elem
-}
-
-fn droptemp(mem: &var [u64], slot: usize, idx: usize, kind: usize) {
-    early !array.islist(mem, kind)
-    const elem = array.elemof(mem, kind)
-    const out = stack.local(mem, 0, elem)
-    stack.store(mem, out, elem)
-    coerce.zeroat(mem, slot, idx, elem)
-    cleanup.emitvalue(mem, slot, kind)
-    stack.load(mem, out, elem)
-}
-
-struct Slice {
-    slot: usize
-    idx: usize
-    elem: usize
-    kind: usize
-    level: usize
-}
-
-Slice : Copy {}
-
-fn rangesliceval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], s: Slice) -> usize {
-    rules.require(mem, arena.compatible(eval.value(mem), 3))
-    let hslot = stack.local(mem, 0, 3)
-    stack.store(mem, hslot, 3)
-    table.need(data, mem, "]")
-    stack.load(mem, s.slot, s.kind)
-    stack.load(mem, s.idx, 3)
-    stack.load(mem, hslot, 3)
-    emitslice(mem, s.elem)
-    table.restore(mem, s.level)
-    early array.islist(mem, s.kind) => array.sliceof(mem, s.elem)
-    s.kind
 }

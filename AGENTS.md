@@ -65,7 +65,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`80bcdc43de5b92aa1b181421c953001e20b2df61ae3bf651573c9491ae390262`.
+`e81a618aeee5cea0135d1ccd02dfd932cc889aca6dd448f349da96ceb559a3b0`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -186,6 +186,16 @@ or reads a data binding across a dylib, reports `module.storage`.
   character literals are refused with `lexical.character`; `Text` indexing,
   slicing, `.len()`, and equality/inequality with `""` are refused with
   `model.text` (exit 7).
+- **Half-open slices and cross-module `&var` reborrowing (`#145`)**: Slice
+  ranges support half-open `[..end]` (default `0`) and `[start..]` (default
+  `base.len()`, evaluating `base` once), while `for i in 0..n` remains explicit
+  dual-bound. Explicit `0` lower bounds (`x[0..end]`), same-base `.len()` upper
+  bounds (`x[start..x.len()]`), and full slices (`x[..]`, `x[0..x.len()]`) are
+  refused with `surface.slice` (`84`, exit 7). `&buf` and `&var buf` on
+  `List<T>` and `[T; N]` borrow zero-cost as `&[T]` / `&var [T]`, and passing
+  `&var [T]` / `&var T` by name reborrows cleanly across local, static-import,
+  and `dylib` module boundaries with overlap, provenance, and escape checks
+  preserved.
 - **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
   x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable
