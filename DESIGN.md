@@ -274,6 +274,52 @@ Borrowed whole-value deref reads and writes a complete `T` through a borrow.
 through `&var T` and keeps the existing move and borrow-conflict checks.
 `*ref` does not move a non-`Copy` value out of a borrow.
 
+#### Append-only contiguous pools and compact handles (#150)
+
+Recursive ASTs, IR graphs, DAGs and cyclic structures live inside built-in
+append-only contiguous pools (`Pool<T>`) indexed by compact handles (`Id<T>` and
+`Span<T>`) rather than raw heap pointers, `Box`, `Rc`/`Arc` or lifetime
+annotations:
+
+- **`Pool<T>`**: An owned, append-only contiguous heap buffer (`(ptr, len, cap)`,
+  24 bytes, no `remove`) requiring `T: Copy`; non-`Copy` element types and
+  direct infinite by-value struct/enum self-recursion (unbroken by `Id<T>` or
+  `Span<T>`) are refused with `model.pool` (`91`). `Pool.empty()` / `Pool.new()`
+  constructs an empty pool, `.len()` / `.cap()` inspect counts, `.all()` returns
+  a `Span<T>` covering all allocated elements, and every owned `Pool<T>` is
+  freed in $O(1)$ on scope exit, overwrite, `early`, `break`, `continue`, `?`,
+  or `Fiber<T>` cancellation.
+- **`Id<T>` and `Span<T>`**: `Id<T>` is a 4-byte `Copy` relative slot (`u32`,
+  valid range `0..0xffff_ffff`, `.index() -> usize`); `Span<T>` is an 8-byte
+  `Copy` contiguous range `(start: u32, len: u32)` (`.start() -> usize`,
+  `.len() -> usize`). `pool[id]` performs a bounds-checked `Copy` read (ending
+  the pool borrow immediately) and `pool[id] = val` updates a slot through
+  mutable access. `pool[span]`, `&pool[span]` and `&var pool[span]` produce
+  overflow-safe zero-cost `&[T]` / `&var [T]` slices whose borrow is tied to
+  `pool`; attempting to grow, write or move `pool` while a `Span<T>` slice view
+  (or `for x in pool[span]` loop) is live is refused with `borrow.pool` (`92`).
+- **4-byte `Option<Id<T>>` niche ABI**: Built-in `Option<Id<T>>` (and any
+  user-defined 2-variant `{ unit, Id<T> }` enum) packs into 4 bytes using
+  `0xffff_ffff` as the `none` sentinel (`size<Option<Id<T>>>() == 4`),
+  preserved uniformly in fields, arrays, postfix `?`, native x86_64/ARM64 calls
+  and `pub dylib` transparent ABI boundaries.
+- **Write-side post-order anchored insertion (`pool <- expr`)**: `<-` is a
+  distinct lowest-precedence right-associative operator (`a < -b` remains
+  comparison with unary negation). Inside `pool <- expr` for `pool: Pool<T>`,
+  sub-expressions in `Id<T>` positions that evaluate to `T` are inserted in
+  bottom-up post-order without re-entrant `&var pool` conflicts; `[e1, e2, ...]`,
+  `[v; N]` and `[]` in `Span<T>` positions append a contiguous run (after
+  evaluating nested descendants) and return their `Span<T>`. Existing `Id<T>`
+  and `Span<T>` values pass through unchanged (enabling shared DAGs and cyclic
+  graphs), while implicit cross-pool `Id<U>` (`U != T`) insertion is refused
+  with `model.pool` (`91`).
+- **Read-side anchored pattern matching**: `switch pool[id] { ... }` copies out
+  the indexed `T` before arm execution so arms may freely append to or mutate
+  `pool`. Top-level `bucket name(...) -> Enum on pool[id] { Outer(Inner(x), right) => ..., _ => ... }`
+  anchors nested constructor patterns to the header `pool`, descending through
+  `Id<T>` slots and `Option<Id<T>>` niche tags via tag-first bounds-checked
+  reads with mandatory `_ =>` fallback.
+
 ### 4. Metaprogramming, compilation, linking and verification
 
 - **Isomorphic `comptime` and typed `@` decorators (no token macros)**:

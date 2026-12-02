@@ -1,0 +1,259 @@
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.index
+
+pub const poolform: usize = 43
+pub const idform: usize = 44
+pub const spanform: usize = 45
+pub const nonebits: u64 = 4294967295
+pub const rtgrow: usize = 11
+pub const rtdrop: usize = 12
+
+pub fn ispool(mem: &var [u64], kind: usize) -> bool {
+    kind >= 32 && arena.cell(mem, kind - 32) == poolform
+}
+
+pub fn isid(mem: &var [u64], kind: usize) -> bool {
+    kind >= 32 && arena.cell(mem, kind - 32) == idform
+}
+
+pub fn isspan(mem: &var [u64], kind: usize) -> bool {
+    kind >= 32 && arena.cell(mem, kind - 32) == spanform
+}
+
+pub fn isenum(mem: &var [u64], kind: usize) -> bool {
+    kind >= 32 && arena.cell(mem, kind - 32) == 3 && arena.cell(mem, kind - 32 + 13) == 2
+}
+
+pub fn isniche(mem: &var [u64], kind: usize) -> bool {
+    isenum(mem, kind)
+}
+
+pub fn ishandle(mem: &var [u64], kind: usize) -> bool {
+    isid(mem, kind) || isspan(mem, kind)
+}
+
+pub fn poolref(mem: &var [u64], kind: usize) -> usize {
+    early ispool(mem, kind) => kind
+    early !(kind >= 32 && arena.cell(mem, kind - 32) == 10) => 0
+    let inner = arena.valueof(mem, kind - 32) + 32
+    early ispool(mem, inner) => inner
+    0
+}
+
+pub fn elemof(mem: &var [u64], kind: usize) -> usize {
+    early ispool(mem, kind) || isid(mem, kind) || isspan(mem, kind) => arena.typeof(mem, kind - 32)
+    0
+}
+
+pub fn nichepayload(mem: &var [u64], kind: usize) -> usize {
+    early !isenum(mem, kind) => 0
+    let parent = kind - 32
+    let row = parent + arena.stride
+    let ceil = arena.cell(mem, arena.ceiling)
+    loop {
+        early !(row < ceil && arena.cell(mem, row + 7) == parent) => break 0
+        let pay = arena.typeof(mem, row)
+        early pay > 0 => break pay
+        row += arena.stride
+    }
+}
+
+fn find(mem: &var [u64], form: usize, elem: usize) -> usize {
+    let row = index.typehead(mem, form, elem)
+    loop {
+        early row == 0 => break 0
+        early arena.cell(mem, row) == form && arena.typeof(mem, row) == elem => break row
+        row = arena.cell(mem, row + index.link)
+    }
+}
+
+fn make(mem: &var [u64], form: usize, elem: usize, tok: usize) -> usize {
+    early elem == 0 => frame.fail(mem)
+    let found = find(mem, form, elem)
+    early found > 0 => found + 32
+    let row = frame.reserve(mem)
+    early row == 0 => 0
+    for lane in 0..arena.stride { mem[row + lane] = 0 }
+    mem[row] = form.as<u64>()
+    mem[row + 1] = mem[arena.owner]
+    mem[row + 3] = elem.as<u64>()
+    mem[row + 4] = wordsfor(form)
+    mem[row + 5] = tok.as<u64>()
+    mem[row + 9] = copybit(form)
+    index.addtype(mem, row, form, elem)
+    row + 32
+}
+
+fn wordsfor(form: usize) -> u64 {
+    early form == poolform => 3
+    1
+}
+
+fn copybit(form: usize) -> u64 {
+    early form == poolform => 0
+    1
+}
+
+pub fn makepool(mem: &var [u64], elem: usize, tok: usize) -> usize {
+    make(mem, poolform, elem, tok)
+}
+
+pub fn makeid(mem: &var [u64], elem: usize, tok: usize) -> usize {
+    make(mem, idform, elem, tok)
+}
+
+pub fn makespan(mem: &var [u64], elem: usize, tok: usize) -> usize {
+    make(mem, spanform, elem, tok)
+}
+
+pub fn duplicable(mem: &var [u64], kind: usize) -> bool {
+    early kind >= 32 => mem[kind - 32 + 9] > 0
+    kind != 4 && kind != 8 && kind != 10
+}
+
+pub fn checkpool(mem: &var [u64], row: usize) {
+    early arena.cell(mem, row) != poolform
+    let elem = arena.typeof(mem, row)
+    early duplicable(mem, elem)
+    let saved = mem[arena.owner]
+    mem[arena.owner] = mem[row + 1]
+    frame.diagnose(mem, arena.cell(mem, row + 5), 91)
+    mem[arena.owner] = saved
+}
+
+pub fn verifypools(mem: &var [u64]) {
+    let row = arena.cell(mem, arena.symbols)
+    let ceil = arena.cell(mem, arena.ceiling)
+    loop {
+        early !arena.good(mem) || row >= ceil => break
+        checkpool(mem, row)
+        row += arena.stride
+    }
+}
+
+fn blamecycle(mem: &var [u64], row: usize) -> bool {
+    let form = arena.cell(mem, row)
+    early !((form == 3 || form == 4) && arena.valueof(mem, row) == 0) => false
+    mem[arena.owner] = mem[row + 1]
+    frame.diagnose(mem, arena.cell(mem, row + 2), 91)
+    true
+}
+
+pub fn diagnosecycle(mem: &var [u64]) {
+    let row = arena.cell(mem, arena.symbols)
+    let ceil = arena.cell(mem, arena.ceiling)
+    loop {
+        early !arena.good(mem) || row >= ceil => break
+        early blamecycle(mem, row) => break
+        row += arena.stride
+    }
+}
+
+fn countbit(ok: bool) -> usize {
+    early ok => 1
+    0
+}
+
+pub fn checkniche(mem: &var [u64], item: usize) {
+    early arena.cell(mem, item) != 3
+    let ceil = arena.cell(mem, arena.ceiling)
+    let row = item + arena.stride
+    let units: usize = 0
+    let ids: usize = 0
+    let other: usize = 0
+    loop {
+        early !(row < ceil && arena.cell(mem, row + 7) == item) => break
+        let pay = arena.typeof(mem, row)
+        units += countbit(pay == 0)
+        ids += countbit(isid(mem, pay))
+        other += countbit(pay != 0 && !isid(mem, pay))
+        row += arena.stride
+    }
+    early !(units == 1 && ids == 1 && other == 0)
+    mem[item + 13] = 2
+    mem[item + 4] = 1
+}
+
+pub fn clash(mem: &var [u64], holder: usize, fallback: usize) -> usize {
+    early (mem[holder + 4] & 4) != 0 => 92
+    fallback
+}
+
+pub fn haspool(mem: &var [u64], kind: usize) -> bool {
+    early ispool(mem, kind) => true
+    early !(kind >= 32 && arena.cell(mem, kind - 32) == 4) => false
+    let parent = kind - 32
+    let row = parent + arena.stride
+    let ceil = arena.cell(mem, arena.ceiling)
+    loop {
+        early !(row < ceil && arena.cell(mem, row + 7) == parent) => break false
+        early haspool(mem, arena.typeof(mem, row)) => break true
+        row += arena.stride
+    }
+}
+
+fn angledepth(data: &[u8], mem: &var [u64], tok: usize, depth: usize) -> usize {
+    early arena.tag(mem, tok) == 0 => frame.fail(mem)
+    early frame.spells(data, mem, tok, "<") => depth + 1
+    early frame.spells(data, mem, tok, ">") => depth - 1
+    depth
+}
+
+pub fn skipangles(data: &[u8], mem: &var [u64]) {
+    let depth: usize = 1
+    loop {
+        early depth == 0 || !arena.good(mem) => break
+        let tok = frame.next(mem)
+        depth = angledepth(data, mem, tok, depth)
+    }
+}
+
+fn genniche(mem: &var [u64], item: usize) -> bool {
+    let ceil = arena.cell(mem, arena.ceiling)
+    let row = item + arena.stride
+    let units: usize = 0
+    let pays: usize = 0
+    loop {
+        early !(row < ceil && mem[row + 7] == item.as<u64>()) => break units == 1 && pays == 1
+        units += countbit(mem[row] == 5 && mem[row + 10] == 0)
+        pays += countbit(mem[row] == 5 && mem[row + 10] > 0)
+        row += arena.stride
+    }
+}
+
+fn skipbytes(data: &[u8], mem: &var [u64], size: usize) -> usize {
+    frame.next(mem)
+    skipangles(data, mem)
+    size
+}
+
+fn optniche(data: &[u8], mem: &var [u64]) -> usize {
+    frame.next(mem)
+    let tok = arena.pos(mem)
+    early !(frame.spells(data, mem, tok, "Id") && frame.spells(data, mem, tok + 1, "<")) => 0
+    frame.next(mem)
+    frame.next(mem)
+    skipangles(data, mem)
+    early !frame.spells(data, mem, arena.pos(mem), ">") => 0
+    frame.next(mem)
+    4
+}
+
+pub fn poolsize(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    let at = arena.pos(mem)
+    early !frame.spells(data, mem, at, "<") => 0
+    early frame.spells(data, mem, token, "Id") => skipbytes(data, mem, 4)
+    early frame.spells(data, mem, token, "Span") => skipbytes(data, mem, 8)
+    early frame.spells(data, mem, token, "Pool") => skipbytes(data, mem, 24)
+    early frame.spells(data, mem, token, "Option") => optniche(data, mem)
+    0
+}
+
+pub fn gensize(data: &[u8], mem: &var [u64], item: usize) -> usize {
+    let arg = arena.pos(mem)
+    let isid = frame.spells(data, mem, arg, "Id") && frame.spells(data, mem, arg + 1, "<")
+    skipangles(data, mem)
+    early mem[item] == 32 && isid && genniche(mem, item) => 4
+    0
+}

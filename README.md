@@ -13,7 +13,7 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`14ca082ec2fbf1cd6afdb4da95404e29a36f2921b859045a7f2a0ec7ada5894b`.
+`08035c37355c4f5e7fc6edb9118e9332efa1d2214ad69c7bbf327d42c0ef164c`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -79,4 +79,7 @@ declarations (`[pub] [dylib] bucket name(params) -> Enum [on <subject>] { ... }`
 constant expressions on module-level `const` while refusing redundant
 `comptime { ... }` literal shells (`surface.constant`, `88`), and introduces
 zero-import built-in `Option<T>` and `Result<T, E>` wired through postfix `?`
-error propagation.
+error propagation. Issue #150 adds append-only contiguous `Pool<T>`, compact
+handles `Id<T>`/`Span<T>`, 4-byte niche `Option<Id<T>>`, post-order
+`pool <- expr` insertion, and anchored `switch` / top-level `bucket ... on pool[id]`
+pattern matching (`model.pool` and `borrow.pool`).

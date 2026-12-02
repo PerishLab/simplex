@@ -65,7 +65,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`14ca082ec2fbf1cd6afdb4da95404e29a36f2921b859045a7f2a0ec7ada5894b`.
+`08035c37355c4f5e7fc6edb9118e9332efa1d2214ad69c7bbf327d42c0ef164c`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -223,6 +223,18 @@ or reads a data binding across a dylib, reports `module.storage`.
   interoperating with `early`, `#148` scope-exit auto-drop, and `async`
   (`.await?`) and refusing mismatched return or error types (`model.type`,
   exit 7).
+- **Contiguous pools and compact handles (`#150`)**: `Pool<T>` (`T: Copy`,
+  append-only, $O(1)$ auto-drop on scope exit / overwrite / `early` / `break` /
+  `continue` / `?` / `Fiber` cancel), `Id<T>` (4-byte `u32`), `Span<T>` (8-byte
+  `(start, len)`), and 4-byte niche `Option<Id<T>>` (`0xffff_ffff == none`)
+  enable pointer-free recursive types, DAGs and cycles across native binaries
+  and `pub dylib` boundaries. `pool <- expr` lowers nested `Id<T>`/`Span<T>`
+  sub-values in bottom-up post-order, `switch pool[id]` copies out before arm
+  mutation, and top-level `bucket name(...) -> Enum on pool[id]` matches nested
+  `Id<T>` chains with tag-first reads. Non-`Copy` pool elements, direct by-value
+  self-recursion and cross-pool implicit insertion report `model.pool` (`91`);
+  growing, writing or moving `pool` while a `pool[span]` slice borrow is live
+  reports `borrow.pool` (`92`, exit 7).
 - **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
   x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable
