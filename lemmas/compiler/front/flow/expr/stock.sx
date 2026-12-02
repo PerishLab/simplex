@@ -1,5 +1,6 @@
 import atom
 import coerce
+import front.check.cleanup
 import front.fiber.abi
 import front.fiber.fiber
 import front.flow.policy
@@ -129,7 +130,7 @@ pub fn batchop(data: &[u8], mem: &var [u64], kind: usize, form: usize) -> usize 
     table.need(data, mem, ")")
     let elem = coerce.itemof(mem, kind)
     early array.isarray(mem, kind) && abi.isfiber(mem, elem) => batcharr(mem, kind, elem, form)
-    early rules.recordslice(mem, kind) && abi.isfiber(mem, elem) => table.batchof(mem, form, abi.inner(mem, elem))
+    early (rules.recordslice(mem, kind) || array.islist(mem, kind)) && abi.isfiber(mem, elem) => table.batchof(mem, form, abi.inner(mem, elem))
     frame.fail(mem)
 }
 
@@ -156,10 +157,13 @@ pub fn length(mem: &var [u64], kind: usize) -> usize {
     early array.targetarr(mem, kind) > 0 => droplen(mem, kind, array.lenof(mem, array.targetarr(mem, kind)))
     early !(coerce.rows(mem, kind)) => frame.fail(mem)
     let level = arena.scope(mem)
-    const slot = stack.local(mem, 0, 3)
-    stack.store(mem, slot, 3)
-    frame.emit(mem, instruction.drop, 0)
-    stack.load(mem, slot, 3)
+    const tmp = stack.local(mem, 0, kind)
+    const out = stack.local(mem, 0, 3)
+    stack.store(mem, tmp, kind)
+    stack.load(mem, tmp + 1, 3)
+    stack.store(mem, out, 3)
+    cleanup.emitvalue(mem, tmp, kind)
+    stack.load(mem, out, 3)
     table.restore(mem, level)
     3
 }
@@ -177,20 +181,20 @@ pub fn pull(mem: &var [u64], slot: usize, kind: usize) -> usize {
     stack.load(mem, slot, kind)
     stack.load(mem, held, 3)
     table.restore(mem, level)
-    frame.emit(mem, instruction.read, rules.unit(kind))
+    frame.emit(mem, instruction.read, rules.stride(mem, kind))
     coerce.itemof(mem, kind)
 }
 
 pub fn accept(mem: &var [u64], kind: usize, got: usize) -> bool {
-    let plain = atom.slicekind(kind) || array.isplain(mem, kind)
+    let plain = atom.slicekind(kind) || array.isplain(mem, kind) || (array.islist(mem, kind) && stack.width(mem, array.elemof(mem, kind)) == 1)
     plain && arena.compatible(coerce.itemof(mem, kind), got) && stack.width(mem, got) == 1
 }
 
 pub fn single(mem: &var [u64], kind: usize) -> bool {
-    let row = rules.recordslice(mem, kind)
+    let row = rules.recordslice(mem, kind) || array.islist(mem, kind)
     let elem = coerce.itemof(mem, kind)
     let words = stack.width(mem, elem)
-    row && words == 1
+    row && words == 1 && elem != 2
 }
 
 pub fn region(mem: &var [u64], spec: rules.Borrow, high: usize) {
@@ -218,8 +222,8 @@ pub fn pointed(data: &[u8], mem: &var [u64], spec: rules.Borrow) -> usize {
     table.need(data, mem, "]")
     stack.load(mem, spec.base, spec.kind)
     stack.load(mem, spec.low, 3)
-    early rules.recordslice(mem, spec.kind) => element(mem, spec)
-    frame.emit(mem, instruction.address, rules.unit(spec.kind))
+    early rules.recordslice(mem, spec.kind) || (array.islist(mem, spec.kind) && array.elemof(mem, spec.kind) >= 32) => element(mem, spec)
+    frame.emit(mem, instruction.address, rules.stride(mem, spec.kind))
     3
 }
 
@@ -263,13 +267,13 @@ fn signed(op: u64, left: usize, right: usize) -> usize {
 }
 
 fn record(mem: &var [u64], place: rules.Place, saved: usize, elem: usize) -> bool {
-    early !rules.structure(mem, elem) => false
+    early !(rules.structure(mem, elem) || stack.width(mem, elem) > 1) => false
     coerce.bury(mem, place, saved, elem)
     true
 }
 
 fn storage(mem: &var [u64], count: usize, list: usize, words: usize) {
-    const flat = list == 4 || words <= 1
+    const flat = array.elemof(mem, list) == 2 || words <= 1
     contiguous(mem, count, list, flat)
     early flat
     frame.emit(mem, instruction.literal, (count * words).as<u64>())
@@ -283,10 +287,10 @@ fn contiguous(mem: &var [u64], count: usize, list: usize, flat: bool) {
     early !flat
     frame.emit(mem, instruction.literal, count.as<u64>())
     frame.emit(mem, instruction.literal, 0)
-    frame.emit(mem, instruction.fill, grain(list))
+    frame.emit(mem, instruction.fill, grain(mem, list))
 }
 
-fn grain(list: usize) -> u64 {
-    early list == 4 => 1
+fn grain(mem: &var [u64], list: usize) -> u64 {
+    early array.elemof(mem, list) == 2 => 1
     8
 }

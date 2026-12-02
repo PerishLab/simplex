@@ -1,5 +1,6 @@
 import assign
 import bail
+import front.check.cleanup
 import front.fiber.cancel
 import front.fiber.layout
 import front.flow.expr.coerce
@@ -57,13 +58,13 @@ fn course(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.For
     let leave = frame.emit(mem, instruction.nonzero, 0)
     stack.load(mem, cursor, spec.kind)
     stack.store(mem, slot, spec.kind)
-    let inner = plan.Form { kind: 0, kept: 0, mark: 0, cycle: plan.Cycle { head: head, breaks: 0, conts: 0, ranged: true, back: false } }
+    let bodyfloor = arena.scope(mem)
+    let inner = plan.Form { kind: 0, kept: 0, mark: 0, cycle: plan.Cycle { head: head, breaks: 0, conts: 0, ranged: true, back: false, floor: plan.packfloor(outer, bodyfloor) } }
     let got = block(driver, data, mem, inner)
     repeat(got, mem, cursor, spec)
     let land = arena.here(mem)
     frame.patch(mem, leave, land)
-    const cycle = got.place.cycle
-    plan.mend(mem, cycle.breaks)
+    plan.mend(mem, got.place.cycle.breaks)
     table.restore(mem, outer)
     early !arena.good(mem) => plan.halt(form)
     plan.pass(form, 0, false)
@@ -97,6 +98,7 @@ fn prepareiter(mem: &var [u64], low: usize, token: usize, outer: usize) -> Iter 
 
 fn iterarray(mem: &var [u64], kind: usize, token: usize, outer: usize) -> Iter {
     let buf = stack.local(mem, 0, kind)
+    cleanup.attach(mem, mem.len() - arena.scope(mem) * arena.binding)
     stack.store(mem, buf, kind)
     let ptr = stack.local(mem, 0, 3)
     stack.localaddr(mem, buf, stack.width(mem, kind))
@@ -118,7 +120,9 @@ fn iterref(mem: &var [u64], inner: usize, token: usize, outer: usize) -> Iter {
 
 fn iterslice(mem: &var [u64], kind: usize, token: usize, outer: usize) -> Iter {
     let pair = stack.local(mem, 0, kind)
+    const row = mem.len() - arena.scope(mem) * arena.binding
     stack.store(mem, pair, kind)
+    cleanup.attach(mem, row)
     Iter { ptr: pair, len: pair + 1, elem: array.elemof(mem, kind), token: token, outer: outer }
 }
 
@@ -137,12 +141,13 @@ fn walkiter(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.F
     stack.load(mem, cursor, 3)
     index.emitread(mem, it.elem)
     stack.store(mem, slot, it.elem)
-    let inner = plan.Form { kind: 0, kept: 0, mark: 0, cycle: plan.Cycle { head: head, breaks: 0, conts: 0, ranged: true, back: false } }
+    let bodyfloor = arena.scope(mem)
+    let inner = plan.Form { kind: 0, kept: 0, mark: 0, cycle: plan.Cycle { head: head, breaks: 0, conts: 0, ranged: true, back: false, floor: plan.packfloor(it.outer, bodyfloor) } }
     let got = block(driver, data, mem, inner)
     repeat(got, mem, cursor, plan.Range { token: it.token, low: 0, kind: 3 })
     frame.patch(mem, leave, arena.here(mem))
-    const cycle = got.place.cycle
-    plan.mend(mem, cycle.breaks)
+    cleanup.dropscope(mem, it.outer, bodyfloor)
+    plan.mend(mem, got.place.cycle.breaks)
     table.restore(mem, it.outer)
     early !arena.good(mem) => plan.halt(form)
     plan.pass(form, 0, false)
@@ -244,6 +249,7 @@ pub fn block(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.
     table.need(data, mem, "}")
     checkdetached(mem, level)
     releaseblock(mem, minslot, prior)
+    unwindblock(mem, level, prior)
     table.restore(mem, level)
     prior.ended = ended
     early seen => prior
@@ -278,6 +284,11 @@ fn repeat(got: plan.Yield, mem: &var [u64], cursor: usize, spec: plan.Range) {
 fn forget(got: plan.Yield, mem: &var [u64]) {
     early got.stop
     plan.forget(mem, got.kind)
+}
+
+fn unwindblock(mem: &var [u64], level: usize, prior: plan.Yield) {
+    early prior.stop
+    cleanup.unwind(mem, level, prior.kind)
 }
 
 fn spill(mem: &var [u64], kind: usize, words: usize) -> usize {

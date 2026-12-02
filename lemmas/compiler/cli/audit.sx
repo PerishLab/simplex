@@ -1,0 +1,293 @@
+import cli.manifest
+import cli.query
+import cli.site.modules
+import cli.site.notice
+import cli.site.paths
+import cli.store
+import front.lex.scan
+
+const blank: u8 = comptime { 0 }
+
+struct Table {
+    used: usize
+    count: usize
+}
+
+Table : Copy {}
+
+struct Span {
+    start: usize
+    end: usize
+}
+
+Span : Copy {}
+
+fn hash(path: &[u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..path.len() {
+        h = (h ^ path[i].as<u64>()) * 1099511628211
+    }
+    h
+}
+
+fn seen(marks: &[u64], h: u64) -> bool {
+    const n = marks[0].as<usize>()
+    let i: usize = 1
+    loop {
+        early i > n || i >= marks.len() => break false
+        early marks[i] == h => break true
+        i += 1
+    }
+}
+
+fn remember(marks: &var [u64], h: u64) {
+    const n = marks[0].as<usize>() + 1
+    early n >= marks.len()
+    marks[n] = h
+    marks[0] = n.as<u64>()
+}
+
+fn haskeyword(src: &[u8]) -> bool {
+    let i: usize = 0
+    loop {
+        early i + 6 > src.len() => break false
+        early src[i] == 0x65 && &src[i..i + 6] == "extern" => break true
+        i += 1
+    }
+}
+
+fn probe(path: &[u8]) -> usize {
+    let buf: [u8; 256] = [blank; 256]
+    early !manifest.exists(path) => 0
+    const got = manifest.load(path, &var buf)
+    early got <= 0 => 0
+    const text = &buf[0..got.as<usize>()]
+    early text ~ `simplex\.lemma/v1` => 1
+    early text ~ `simplex\.workspace/v1` => 2
+    0
+}
+
+fn probesmall(dir: &[u8], name: &[u8]) -> usize {
+    let path: [u8; 512] = [blank; 512]
+    const n = manifest.joinpath(dir, name, &var path)
+    early n == 0 => 0
+    probe(&path[0..n])
+}
+
+fn manifestkind(dir: &[u8]) -> usize {
+    let name: [u8; 12] = [blank; 12]
+    "simplex.toml".write(&var name, 0)
+    const cap = dir.len() + 16
+    early cap <= 512 => probesmall(dir, &name)
+    let path = List.filled(cap, blank)
+    early path.len() != cap => 0
+    const n = manifest.joinpath(dir, &name, &var path[0..cap])
+    early n == 0 => 0
+    probe(&path[0..n])
+}
+
+fn rootof(path: &[u8]) -> usize {
+    let end = paths.directory(path)
+    loop {
+        early end <= 1 => break 0
+        const dir = &path[0..end - 1]
+        const kind = manifestkind(dir)
+        early kind == 1 => break end - 1
+        early kind == 2 => break 0
+        end = paths.directory(dir)
+    }
+}
+
+fn copyinto(src: &[u8], dest: &var [u8], at: usize) -> usize {
+    early at + src.len() > dest.len() => 0
+    for i in 0..src.len() { dest[at + i] = src[i] }
+    at + src.len()
+}
+
+fn exists(syms: &[u8], spans: &[usize], count: usize, sym: &[u8]) -> bool {
+    let i: usize = 0
+    loop {
+        early i >= count => break false
+        const s = spans[i * 2]
+        const n = spans[i * 2 + 1]
+        early paths.same(&syms[s..s + n], sym) => break true
+        i += 1
+    }
+}
+
+fn record(syms: &var [u8], spans: &var [usize], state: &var Table, sym: &[u8]) -> i64 {
+    early exists(&syms[0..syms.len()], &spans[0..spans.len()], state.count, sym) => 83
+    early state.count * 2 + 1 >= spans.len() - 2 => 80
+    const next = copyinto(sym, syms, state.used)
+    early next == 0 => 80
+    spans[state.count * 2] = state.used
+    spans[state.count * 2 + 1] = sym.len()
+    state.used = next
+    state.count += 1
+    0
+}
+
+struct Tok {
+    start: usize
+    end: usize
+    kind: usize
+}
+
+Tok : Copy {}
+
+fn nexttok(src: &[u8], pos: usize) -> Tok {
+    let at = pos
+    let gap = true
+    loop {
+        early at >= src.len() => break Tok { start: at, end: at, kind: 0 }
+        const lex = scan.scan(src, at, gap)
+        const kind = scan.tag(lex.kind)
+        early !scan.legal(kind) || lex.end <= at => break Tok { start: at, end: at, kind: 0 }
+        early kind != 1 && kind != 2 => break Tok { start: at, end: lex.end, kind: kind }
+        gap = true
+        at = lex.end
+    }
+}
+
+fn fault(path: &[u8], src: &[u8], code: usize, at: usize) -> i64 {
+    notice.report(path, src, code, at)
+    7
+}
+
+fn checkname(src: &[u8], sym: Tok, syms: &var [u8], spans: &var [usize]) -> i64 {
+    early sym.kind != 6 || sym.end <= sym.start + 2 => 0
+    const name = &src[sym.start + 1..sym.end - 1]
+    early name.len() >= 3 && name[0] == 0x73 && name[1] == 0x78 && name[2] == 0x24 => 82
+    const tail = spans.len() - 2
+    let state = Table { used: spans[tail], count: spans[tail + 1] }
+    const dup = record(syms, spans, &var state, name)
+    spans[tail] = state.used
+    spans[tail + 1] = state.count
+    dup
+}
+
+fn scanfile(path: &[u8], src: &[u8], syms: &var [u8], spans: &var [usize]) -> i64 {
+    early !haskeyword(src) => 0
+    let at: usize = 0
+    loop {
+        const t = nexttok(src, at)
+        early t.kind == 0 => break 0
+        at = t.end
+        early !(t.kind == 3 && &src[t.start..t.end] == "extern") => continue
+        const abi = nexttok(src, at)
+        early abi.kind != 6 => continue
+        const sym = nexttok(src, abi.end)
+        const code = checkname(src, sym, syms, spans)
+        early code != 0 => break fault(path, src, code.as<usize>(), sym.start)
+        at = sym.end
+    }
+}
+
+fn checkone(path: &[u8], syms: &var [u8], spans: &var [usize]) -> i64 {
+    let cap: usize = 65536
+    let buf = List.filled(cap, blank)
+    early buf.len() != cap => 8
+    const got = manifest.load(path, &var buf[0..cap])
+    early got < 0 => fault(path, &path[0..0], 80, 0)
+    early got == 0 => 0
+    scanfile(path, &buf[0..got.as<usize>()], syms, spans)
+}
+
+pub fn auditlemma(dir: &[u8]) -> i64 {
+    let ocap: usize = 65536
+    let scap: usize = 4096
+    let out = List.filled(ocap, blank)
+    let fspans = List.filled(scap, 0)
+    early out.len() != ocap || fspans.len() != scap => 8
+    const count = query.collect(dir, false, &var out[0..ocap], &var fspans[0..scap])
+    early count == store.overflow => fault(dir, &dir[0..0], 80, 0)
+    let syms = List.filled(4096, blank)
+    let spans = List.filled(512, 0)
+    early syms.len() != 4096 || spans.len() != 512 => 8
+    let i: usize = 0
+    loop {
+        early i >= count => break 0
+        const s = fspans[i * 2]
+        const n = fspans[i * 2 + 1]
+        const code = checkone(&out[s..s + n], &var syms[0..4096], &var spans[0..512])
+        early code != 0 => break code
+        i += 1
+    }
+}
+
+fn auditdir(dir: &[u8], marks: &var [u64]) -> i64 {
+    const h = hash(dir)
+    early seen(&marks[0..marks.len()], h) => 0
+    remember(marks, h)
+    auditlemma(dir)
+}
+
+fn putdotdot(buf: &var [u8], at: usize) -> usize {
+    buf[at] = 0x2e
+    buf[at + 1] = 0x2e
+    at + 2
+}
+
+fn stepup(buf: &var [u8], len: usize) -> usize {
+    early len == 0 => putdotdot(buf, 0)
+    early len + 3 > buf.len() => 0
+    buf[len] = 0x2f
+    putdotdot(buf, len + 1)
+}
+
+fn leadup(path: &[u8], buf: &var [u8]) -> usize {
+    let at: usize = 0
+    let out: usize = 0
+    loop {
+        early at + 3 > path.len() || path[at] != 0x2e || path[at + 1] != 0x2e || path[at + 2] != 0x2f => break out
+        out = stepup(buf, out)
+        early out == 0 => break 0
+        at += 3
+    }
+}
+
+fn checkrel(path: &[u8], marks: &var [u64]) -> i64 {
+    const cap: usize = 4096
+    let up = List.filled(cap, blank)
+    early up.len() != cap => 8
+    let len = leadup(path, &var up[0..cap])
+    let dot: [u8; 1] = [0x2e]
+    const here = bucket {
+        len == 0 => manifestkind(&dot)
+        _ => 0
+    }
+    early here == 1 => auditdir(&dot, marks)
+    early here == 2 => 0
+    loop {
+        len = stepup(&var up[0..cap], len)
+        early len == 0 => break 0
+        const dir = &up[0..len]
+        const kind = manifestkind(dir)
+        early kind == 1 => break auditdir(dir, marks)
+        early kind == 2 || !store.folder(dir) => break 0
+    }
+}
+
+fn stepfile(data: &[u8], file: modules.File, rooted: bool, marks: &var [u64]) -> i64 {
+    const start = bucket {
+        rooted && file.path < file.start => file.path + 1
+        _ => file.path
+    }
+    early start >= file.start => 0
+    const p = &data[start..file.start]
+    const cut = rootof(p)
+    early cut > 0 => auditdir(&p[0..cut], marks)
+    early p[0] != 0x2f => checkrel(p, marks)
+    0
+}
+
+pub fn lemmaexterns(data: &[u8], files: &[modules.File], rooted: bool) -> i64 {
+    let marks: [u64; 64] = [0; 64]
+    let i: usize = 0
+    loop {
+        early i >= files.len() => break 0
+        const code = stepfile(data, files[i], rooted, &var marks)
+        early code != 0 => break code
+        i += 1
+    }
+}

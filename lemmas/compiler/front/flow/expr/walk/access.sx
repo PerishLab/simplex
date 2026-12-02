@@ -1,5 +1,6 @@
 import driver
 import front.check.borrow
+import front.check.cleanup
 import front.check.ownership
 import front.fiber.fiber
 import front.flow.expr.atom
@@ -37,6 +38,7 @@ fn receiver(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize, it
     pos(write, data, mem, row)
     borrow.access(data, mem, row, arena.pos(mem) - 1, write)
     ownership.useat(mem, row, arena.pos(mem) - 1, !pointer)
+    disarmif(!pointer, mem, row)
     let actual = prepare(pointer, mem, kind, slot)
     rules.require(mem, arena.compatible(actual, formal))
     frame.next(mem)
@@ -46,10 +48,11 @@ fn receiver(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize, it
 
 fn local(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> usize {
     let token = arena.pos(mem) - 1
-    let whole = ownership.transfer(data, mem, token)
-    borrow.access(data, mem, row, token, whole && ownership.owned(mem, arena.kind(mem, row)))
-    ownership.useat(mem, row, token, whole)
     const kind = arena.kind(mem, row)
+    let whole = ownership.transfer(data, mem, token) || (frame.spells(data, mem, token - 1, "switch") && cleanup.needsdrop(mem, kind))
+    borrow.access(data, mem, row, token, whole && ownership.owned(mem, kind))
+    ownership.useat(mem, row, token, whole)
+    disarmif(whole, mem, row)
     let slot = arena.slot(mem, row)
     cleardrop(whole, mem, slot)
     early array.isarray(mem, kind) && table.take(data, mem, "[") => index.indexplace(eval, data, mem, index.Place { slot: slot, kind: kind, indirect: false, row: row })
@@ -58,7 +61,17 @@ fn local(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> us
     early kind == 5 && table.take(data, mem, "[") => textindex(eval, data, mem, slot)
     early table.take(data, mem, "[") => sliceindex(eval, data, mem, slot, kind)
     early (rules.structure(mem, kind) || rules.reference(mem, kind)) && stack.at(data, mem, ".") => fieldindex(eval, data, mem, row)
-    read(eval, data, mem, slot, kind)
+    viewlocal(mem, whole, read(eval, data, mem, slot, kind))
+}
+
+fn viewlocal(mem: &var [u64], whole: bool, out: usize) -> usize {
+    early !whole && array.islist(mem, out) => array.sliceof(mem, array.elemof(mem, out))
+    out
+}
+
+fn disarmif(whole: bool, mem: &var [u64], row: usize) {
+    early !whole
+    cleanup.disarm(mem, row)
 }
 
 fn fieldindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> usize {
@@ -69,8 +82,18 @@ fn fieldindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) 
     let base = targetof(mem, kind, isref)
     let proj = projection.path(data, mem, base)
     early proj.member > 0 && array.isarray(mem, proj.kind) && table.take(data, mem, "[") => fieldarr(eval, data, mem, Origin { slot: slot, base: base, offset: proj.offset, kind: proj.kind, row: row, indirect: isref })
+    early proj.member > 0 && array.islist(mem, proj.kind) && !isref && table.take(data, mem, "[") => sliceindex(eval, data, mem, slot + proj.offset, proj.kind)
+    const movefield = proj.member > 0 && !isref && cleanup.needsdrop(mem, proj.kind) && !stack.at(data, mem, ".") && !stack.at(data, mem, "[") && !stack.at(data, mem, "=")
+    early movefield => takefield(mem, row, slot + proj.offset, proj.kind)
     arena.seek(mem, saved)
-    read(eval, data, mem, slot, kind)
+    viewlocal(mem, false, read(eval, data, mem, slot, kind))
+}
+
+fn takefield(mem: &var [u64], row: usize, at: usize, kind: usize) -> usize {
+    ownership.useat(mem, row, arena.pos(mem) - 1, true)
+    stack.load(mem, at, kind)
+    cleanup.zerofield(mem, at, kind)
+    kind
 }
 
 struct Origin {
@@ -178,24 +201,35 @@ fn inscribe(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, k
 }
 
 fn engrave(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    let level = arena.scope(mem)
     let held = stack.local(mem, 0, 3)
     stack.store(mem, held, 3)
     let elem = coerce.itemof(mem, kind)
+    let prior = mem[arena.hint]
+    mem[arena.hint] = elem.as<u64>()
     let got = eval.value(mem)
+    mem[arena.hint] = prior
     let fit = rules.sameish(mem, elem, got)
-    early fit && elem != 0 => write(mem, elem, slot, held)
-    rules.shed(mem, got)
-    frame.fail(mem)
+    let out = bucket {
+        fit && elem != 0 => write(mem, elem, slot, held)
+        _ => {
+            rules.shed(mem, got)
+            frame.fail(mem)
+        }
+    }
+    table.restore(mem, level)
+    out
 }
 
 fn deposit(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    early rules.recordslice(mem, kind) => engrave(eval, data, mem, slot, kind)
+    early rules.recordslice(mem, kind) || (array.islist(mem, kind) && stack.width(mem, array.elemof(mem, kind)) > 1) => engrave(eval, data, mem, slot, kind)
     inscribe(eval, data, mem, slot, kind)
 }
 
 fn write(mem: &var [u64], elem: usize, slot: usize, held: usize) -> usize {
     let saved = stack.local(mem, 0, elem)
     stack.store(mem, saved, elem)
+    coerce.dropat(mem, slot, held, elem)
     coerce.bury(mem, rules.Place { base: slot, index: held }, saved, elem)
 }
 
@@ -227,15 +261,15 @@ fn plus(mem: &var [u64], slot: usize, kind: usize, place: Position) {
     stack.store(mem, saved, 3)
     stack.load(mem, slot, kind)
     stack.load(mem, held, 3)
-    frame.emit(mem, instruction.read, rules.unit(kind))
+    frame.emit(mem, instruction.read, rules.stride(mem, kind))
     stack.load(mem, saved, 3)
     frame.emit(mem, instruction.add, 0)
-    stack.clip(mem, atom.cellof(kind))
+    stack.clip(mem, array.elemof(mem, kind))
     stack.store(mem, saved, 3)
     stack.load(mem, slot, kind)
     stack.load(mem, held, 3)
     stack.load(mem, saved, 3)
-    frame.emit(mem, instruction.write, rules.unit(kind))
+    frame.emit(mem, instruction.write, rules.stride(mem, kind))
 }
 
 fn reject(mem: &var [u64], words: usize, failed: bool) {

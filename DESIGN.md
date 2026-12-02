@@ -98,9 +98,12 @@ accumulate.
   `module.fanout` points to line 1, column 1 of the offending directory.
   Both topology diagnostics exit 7. Every `build` rejection emits a
   `path:line:col: rule` diagnostic on stderr, using `model.type` (`79`) as the
-  semantic fallback and `module.capacity` (`80`) when an arena, IR, or emission
-  buffer overflows. `seal` and `publish` keep the worktree read-only and refuse
-  unformatted files with `surface.format` (`81`, exit 7).
+  semantic fallback, `module.capacity` (`80`) when an arena, IR, or emission
+  buffer overflows, `surface.format` (`81`) when read-only `seal` or `publish`
+  encounters an unformatted source file, `foreign.reserved` (`82`) when an
+  `extern "c"` symbol starts with `sx$`, and `foreign.duplicate` (`83`) when
+  the same `extern "c"` symbol is declared more than once within one Lemma (in
+  one file or across files of the Lemma).
 
 ### 3. Types, abstraction, memory and control
 
@@ -150,7 +153,15 @@ accumulate.
   borrows (`&x`, `&[T]`), exclusive mutable borrows (`&var x`, `&var [T]`) and
   ownership transfers (`x`) at a glance; first-class borrows are strictly
   lexical views (forbidden inside `struct`/`enum` fields) with last-use NLL
-  release and parameter-bound borrow returns.
+  release and parameter-bound borrow returns. Owned `List<T>` values (and
+  `struct`/`enum`/`[T; N]`/`List<List<U>>` aggregates containing them) are
+  distinct from borrowed slices `&[T]`/`&var [T]` and are deterministically
+  auto-dropped in reverse binding order across every exit edge — block
+  fallthrough, function/closure return, `early`, `break`/`break expr`,
+  `continue`, loop iteration exit, `?` failure propagation, reassignment,
+  discarded temporaries, and `switch` destructuring — with runtime drop-flags
+  guarding conditional moves, value evaluation preceding cleanup, and zero
+  freeing of moved-out values or borrowed slices.
 - **Native `async` and linear `Fiber<T>` concurrency**: Asynchronous functions
   and `interface` methods are first-class values (`async (...) -> T`) producing
   uniform address-stable `Fiber<T>` handles without `Pin<Box<dyn Future>>` type
@@ -280,9 +291,13 @@ tested with `^$`. Byte slices (`&[u8]`) retain indexing, slicing and `.len()`.
      `LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_EXPORTS_TRIE`
      (`@executable_path/<stem>.dylib`), `/usr/lib/libSystem.B.dylib` and
      built-in SHA-256 `CodeDirectory` (`LC_CODE_SIGNATURE`).
-   - **Host process runtime**: An executable that references `sx$rt$count`,
-     `sx$rt$span`, `sx$rt$load`, `sx$rt$file`, `sx$rt$open`, `sx$rt$read`, `sx$rt$write`, or
-     `sx$rt$close` receives those symbols as a local runtime. Linux captures
+   - **Host process runtime**: Source code cannot bind `extern "c"` symbols
+     starting with `sx$` (`foreign.reserved`, `82`) or duplicate an `extern "c"`
+     symbol within the same Lemma (`foreign.duplicate`, `83`). Instead, the
+     compiler recognizes typed `Host.*` operations (`Host.count`, `Host.span`,
+     `Host.load`, `Host.open`, `Host.read`, `Host.write`, `Host.close`,
+     `Host.finish` — never raw `free`) and lowers them directly to the local
+     host runtime ABI (`sx$rt$*` slots) when an executable uses them. Linux captures
      `argc`/`argv` from the entry stack and performs `openat`/`read`/`write`/
      `close` with raw syscalls, so the image stays standalone. Windows calls
      msvcrt `__getmainargs` (ucrtbase does not export it) and ucrt
@@ -305,7 +320,8 @@ tested with `^$`. Byte slices (`&[u8]`) retain indexing, slicing and `.len()`.
      cannot form a slice from a raw pointer, so `sx$rt$load` still fills a
      caller buffer and appends a NUL. `import host` is the consumer surface:
      `count`, `span`, `argument(index, dest)`, `open(path, kind)`,
-     `read(handle, dest)`, `write(handle, src)` and `close(handle)`. Slice
+     `read(handle, dest)`, `write(handle, src)`, `close(handle)`, and
+     `finish(folder, path, mode)`. Slice
      length is the caller's capacity. `open` copies the slice into a
      4096-byte routine buffer and appends the NUL; a longer path returns
      `-1`. Darwin passes `open`'s mode on the stack because the libSystem
