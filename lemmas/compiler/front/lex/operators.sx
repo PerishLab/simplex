@@ -33,20 +33,49 @@ enum Power {
     product
 }
 
-fn rank(data: &[u8], start: usize, end: usize) -> Power {
-    const tok = &data[start..end]
-    bucket {
-        tok == "||" => Power.either
-        tok == "&&" => Power.both
-        tok == "~" || tok == "<" || tok == ">" || tok == "<=" || tok == ">=" || tok == "==" || tok == "!=" => Power.compare
-        tok == "|" => Power.union
-        tok == "^" => Power.xor
-        tok == "&" => Power.mask
-        tok == "<<" || tok == ">>" => Power.shift
-        tok == "+" || tok == "-" => Power.sum
-        tok == "*" || tok == "/" || tok == "%" => Power.product
+fn rankone(b: u8) -> Power {
+    bucket b {
+        0x7e | 0x3c | 0x3e => Power.compare
+        0x7c => Power.union
+        0x5e => Power.xor
+        0x26 => Power.mask
+        0x2b | 0x2d => Power.sum
+        0x2a | 0x2f | 0x25 => Power.product
         _ => Power.none
     }
+}
+
+fn ranktwo(a: u8, b: u8) -> Power {
+    bucket b {
+        0x3d => {
+            early a == 0x3c || a == 0x3e || a == 0x3d || a == 0x21 => Power.compare
+            Power.none
+        }
+        0x7c => {
+            early a == 0x7c => Power.either
+            Power.none
+        }
+        0x26 => {
+            early a == 0x26 => Power.both
+            Power.none
+        }
+        0x3c => {
+            early a == 0x3c => Power.shift
+            Power.none
+        }
+        0x3e => {
+            early a == 0x3e => Power.shift
+            Power.none
+        }
+        _ => Power.none
+    }
+}
+
+fn rank(data: &[u8], start: usize, end: usize) -> Power {
+    let len = end - start
+    early len == 1 => rankone(data[start])
+    early len == 2 => ranktwo(data[start], data[start + 1])
+    Power.none
 }
 
 pub fn power(data: &[u8], words: &[u64], index: usize) -> usize {
@@ -59,8 +88,18 @@ fn one(ok: bool) -> usize {
     0
 }
 
+fn assignlead(b: u8) -> bool {
+    b == 0x2b || b == 0x2d || b == 0x2a || b == 0x2f || b == 0x25 ||
+        b == 0x26 || b == 0x7c || b == 0x5e
+}
+
 fn assigned(data: &[u8], start: usize, end: usize) -> bool {
-    &data[start..end] ~ `^(?:[+\-*/%&|^]|<<|>>)?=$`
+    early end <= start || data[end - 1] != 0x3d => false
+    let len = end - start
+    early len == 1 => true
+    early len == 2 => assignlead(data[start])
+    len == 3 && ((data[start] == 0x3c && data[start + 1] == 0x3c) ||
+        (data[start] == 0x3e && data[start + 1] == 0x3e))
 }
 
 pub fn assignment(data: &[u8], words: &[u64], index: usize) -> bool {
@@ -77,13 +116,14 @@ pub fn ternary(data: &[u8], words: &[u64], at: usize) -> bool {
 }
 
 pub fn record(data: &[u8], words: &[u64], at: usize) -> bool {
+    early !stream.symbyte(data, words, at, 0x7b) => false
     let index = at + 1
     loop {
         early stream.kind(words, index) != 2 => break
         index += 1
     }
-    let field = stream.kind(words, index) == 3 && stream.same(data, words, index + 1, ":")
-    stream.same(data, words, at, "{") && (stream.same(data, words, index, "}") || field)
+    stream.symbyte(data, words, index, 0x7d) ||
+        (stream.kind(words, index) == 3 && stream.symbyte(data, words, index + 1, 0x3a))
 }
 
 fn trigger(data: &[u8], words: &[u64], index: usize) -> bool {
@@ -141,13 +181,12 @@ fn replacement(data: &[u8], words: &[u64], index: usize) -> usize {
 pub fn retired(data: &[u8], words: &[u64], state: &var [usize]) -> bool {
     let start = state[0]
     let next = start + 1
+    early stream.symbyte(data, words, next, 0x3a) => refuse(state, declaration, next)
+    early stream.kind(words, start) == 3 && stream.endof(words, start) - stream.origin(words, start) == 3 &&
+        data[stream.origin(words, start)] == 0x76 && stream.same(data, words, start, "var") => refuse(state, declaration, start)
     let index = after(data, words, next)
-    bucket {
-        stream.same(data, words, start, "var") => refuse(state, declaration, start)
-        stream.same(data, words, next, ":") => refuse(state, declaration, next)
-        stream.same(data, words, index, ":=") => refuse(state, replacement(data, words, index + 1), index)
-        _ => false
-    }
+    early stream.kind(words, index) == 5 && stream.same(data, words, index, ":=") => refuse(state, replacement(data, words, index + 1), index)
+    false
 }
 
 fn refuse(state: &var [usize], code: usize, index: usize) -> bool {
@@ -156,7 +195,7 @@ fn refuse(state: &var [usize], code: usize, index: usize) -> bool {
 }
 
 fn after(data: &[u8], words: &[u64], next: usize) -> usize {
-    early stream.same(data, words, next, "<") && !stream.gap(words, next) => search(data, words, next)
+    early stream.symbyte(data, words, next, 0x3c) && !stream.gap(words, next) => search(data, words, next)
     next
 }
 
@@ -169,12 +208,20 @@ fn search(data: &[u8], words: &[u64], start: usize) -> usize {
 }
 
 pub fn branch(data: &[u8], words: &[u64], index: usize) -> bool {
-    stream.same(data, words, index, "switch") || stream.same(data, words, index, "bucket")
+    early stream.kind(words, index) != 3 => false
+    let s = stream.origin(words, index)
+    early stream.endof(words, index) - s != 6 => false
+    let c = data[s]
+    early c == 0x73 => stream.same(data, words, index, "switch")
+    c == 0x62 && stream.same(data, words, index, "bucket")
 }
 
 pub fn unary(data: &[u8], words: &[u64], index: usize) -> bool {
-    stream.same(data, words, index, "&") || stream.same(data, words, index, "-") ||
-        stream.same(data, words, index, "!")
+    early stream.kind(words, index) != 5 => false
+    let s = stream.origin(words, index)
+    early stream.endof(words, index) != s + 1 => false
+    let b = data[s]
+    b == 0x26 || b == 0x2d || b == 0x21
 }
 
 pub fn tight(data: &[u8], words: &[u64], index: usize, spelling: Text) -> bool {
@@ -182,21 +229,34 @@ pub fn tight(data: &[u8], words: &[u64], index: usize, spelling: Text) -> bool {
 }
 
 fn ahead(data: &[u8], words: &[u64], index: usize) -> usize {
-    early stream.same(data, words, index, "async") => index + 1
+    let s = stream.origin(words, index)
+    early stream.endof(words, index) - s == 5 && data[s] == 0x61 && stream.same(data, words, index, "async") => index + 1
     index
 }
 
 pub fn declared(data: &[u8], words: &[u64], index: usize) -> usize {
+    early stream.kind(words, index) != 3 => 0
     let head = ahead(data, words, index)
-    early stream.same(data, words, head, "fn") || stream.same(data, words, head, "inline") => head + 1
+    early stream.kind(words, head) != 3 => 0
+    let s = stream.origin(words, head)
+    let len = stream.endof(words, head) - s
+    early len == 2 && data[s] == 0x66 && data[s + 1] == 0x6e => head + 1
+    early len == 6 && data[s] == 0x69 && stream.same(data, words, head, "inline") => head + 1
     0
 }
 
 pub fn variable(data: &[u8], words: &[u64], index: usize) -> bool {
-    stream.same(data, words, index, "const") || stream.same(data, words, index, "let")
+    early stream.kind(words, index) != 3 => false
+    let s = stream.origin(words, index)
+    let len = stream.endof(words, index) - s
+    early len == 3 && data[s] == 0x6c => stream.same(data, words, index, "let")
+    len == 5 && data[s] == 0x63 && stream.same(data, words, index, "const")
 }
 
 pub fn test(data: &[u8], words: &[u64], index: usize) -> bool {
+    early stream.kind(words, index) != 3 => false
+    let s = stream.origin(words, index)
+    early stream.endof(words, index) - s != 4 || data[s] != 0x74 => false
     stream.same(data, words, index, "test") &&
-        (stream.kind(words, index + 1) == 6 || stream.same(data, words, index + 1, "{"))
+        (stream.kind(words, index + 1) == 6 || stream.symbyte(data, words, index + 1, 0x7b))
 }

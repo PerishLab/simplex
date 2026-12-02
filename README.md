@@ -15,11 +15,11 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`f781f2de76e2106fe715788b3a4a40fcfd9b5d54283adf54a5fe1e4dddcccb37`.
+`ee20cd503e181670eb237518d71c275ae2eda791196c8a07bd566a55ced1885c`.
 Windows x86_64 seed SHA-256 is
-`69bab696b165e30835ccc00ca1b4fa7a696e695db2c220aca65501d1b332a27e`.
+`5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
-`3545b8f7c0c443d1d57643b6b3edb0794997c8a60a5c866dd0071ddbfdc00f32`.
+`9f22533ebe9fd91b1f1e048baf0833d0c21f9c0d09d66e875a4dfe1efd12dfa0`.
 
 The workspace manifest selects the compiler Lemma, Simplex app and guard
 tool. With a schema-only manifest, the driver discovers Lemmas under
@@ -53,3 +53,7 @@ unconditionally produce `[T; N]`, never `List<T>`) and enforces `field <= 6`
 `.prefix`/`.prefixat`/`.find`/`.strip`/`.capture<K>`/`.spans<K>`/`Text.write`
 while refusing single-quoted character literals (`lexical.character`) and raw
 `Text` byte-indexing, slicing, `.len()` or `""` equality (`model.text`).
+Issue #156 introduces O(1) front-end indexing, single-pass lowering and
+code generation, shared-graph workspace `check`, and non-silent diagnostics
+(`model.coercion`, `model.type`, `module.capacity`) for every `check`/`build`
+rejection.

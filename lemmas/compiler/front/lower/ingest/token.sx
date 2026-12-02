@@ -2,6 +2,7 @@ import cli.site.modules
 import front.lex.scan
 import front.lower.surface
 import front.model.frame.arena
+import front.model.frame.index
 
 extern "c" "sx$rt$free" fn release(base: &usize, size: usize)
 
@@ -24,7 +25,7 @@ pub fn token(mem: &var [u64], span: Span, kind: usize) -> bool {
     early at > mem.len() || mem.len() - at < 3 => false
     mem[at] = span.start.as<u64>()
     mem[at + 1] = span.end.as<u64>()
-    mem[at + 2] = kind.as<u64>()
+    mem[at + 2] = index.pack(kind, 0)
     mem[arena.tokens] += 1
     true
 }
@@ -40,17 +41,53 @@ fn noted(mem: &var [u64], index: usize, at: usize, kind: usize) -> bool {
     false
 }
 
+fn pushword(data: &[u8], mem: &var [u64], at: usize, st: usize, en: usize, kind: usize) {
+    let h: u64 = bucket {
+        kind == 3 => index.hashbytes(data, st, en)
+        _ => 0
+    }
+    mem[at] = st.as<u64>()
+    mem[at + 1] = en.as<u64>()
+    mem[at + 2] = (h << 8) | (kind.as<u64>() & 255)
+}
+
+fn finishlex(mem: &var [u64], count: usize, ok: bool) -> bool {
+    mem[arena.tokens] = count.as<u64>()
+    ok
+}
+
+fn faillex(mem: &var [u64], count: usize, index: usize, offset: usize, kind: usize) -> bool {
+    mem[arena.tokens] = count.as<u64>()
+    noted(mem, index, offset, kind)
+}
+
 pub fn lex(data: &[u8], file: modules.File, mem: &var [u64], index: usize) -> bool {
     const source = &data[file.source..file.end]
     let offset: usize = 0
     let spaced: bool = true
+    let mlen = mem.len()
+    let slen = source.len()
+    let fsrc = file.source
+    let count = mem[arena.tokens].as<usize>()
     loop {
         const lexeme = scan.scan(source, offset, spaced)
-        const kind = scan.tag(lexeme.kind)
+        let raw = lexeme.kind.into<usize>()
+        const kind: usize = bucket {
+            raw == 25 => 77
+            _ => raw
+        }
         spaced = kind == 1 || kind == 2
-        early !scan.legal(kind) || lexeme.end > source.len() || (kind > 0 && lexeme.end <= offset) => break noted(mem, index, offset, kind)
-        early !spaced && !token(mem, Span { start: file.source + offset, end: file.source + lexeme.end }, kind) => break false
-        early kind == 0 => break true
+        early !(kind < 8 || kind == 24) || lexeme.end > slen || (kind > 0 && lexeme.end <= offset) => break faillex(mem, count, index, offset, kind)
+        let at = arena.header + 3 * count
+        early !spaced && at + 3 > mlen => break finishlex(mem, count, false)
+        bucket {
+            !spaced => {
+                pushword(data, mem, at, fsrc + offset, fsrc + lexeme.end, kind)
+                count += 1
+            }
+            _ => {}
+        }
+        early kind == 0 => break finishlex(mem, count, true)
         offset = lexeme.end
     }
 }
@@ -129,4 +166,134 @@ fn bounded(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]
 pub fn sweep(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
     early order.len() <= paired => bounded(data, files, mem, order)
     false
+}
+
+fn fastword(source: &[u8], mem: &var [u64], at: usize, fsrc: usize, offset: usize) -> usize {
+    let n = source.len()
+    let end = offset
+    let h: u64 = 2166136261
+    loop {
+        early end >= n => break
+        let b = source[end]
+        let ok = (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) || (b >= 0x30 && b <= 0x39) || b == 0x5f
+        early !ok => break
+        h = (h ^ b.as<u64>()) * 16777619
+        end += 1
+    }
+    let hashed = (h ^ (end - offset).as<u64>()) & 72057594037927935
+    mem[at] = (fsrc + offset).as<u64>()
+    mem[at + 1] = (fsrc + end).as<u64>()
+    mem[at + 2] = (hashed << 8) | 3
+    end
+}
+
+fn isunit(b: u8) -> bool {
+    b == 0x28 || b == 0x29 || b == 0x5b || b == 0x5d || b == 0x7b || b == 0x7d || b == 0x2c || b == 0x3b || b == 0x3f || b == 0x40 || b == 0x7e
+}
+
+fn sympair(a: u8, b: u8) -> bool {
+    early b == 0x3d => a == 0x21 || a == 0x25 || a == 0x26 || a == 0x2a || a == 0x2b || a == 0x2d || a == 0x2f || a == 0x3a || a == 0x3c || a == 0x3d || a == 0x3e || a == 0x5e || a == 0x7c
+    (b == 0x3e && (a == 0x2d || a == 0x3d)) || (a == b && (a == 0x26 || a == 0x2e || a == 0x3a || a == 0x7c))
+}
+
+fn fastsym(source: &[u8], offset: usize, spaced: bool) -> usize {
+    let a = source[offset]
+    early isunit(a) || offset + 1 >= source.len() => offset + 1
+    let b = source[offset + 1]
+    early spaced && a == b && (a == 0x3c || a == 0x3e) => bucket {
+        offset + 2 < source.len() && source[offset + 2] == 0x3d => offset + 3
+        _ => offset + 2
+    }
+    early sympair(a, b) => offset + 2
+    offset + 1
+}
+
+fn fastnum(source: &[u8], offset: usize) -> usize {
+    let n = source.len()
+    let end = offset
+    loop {
+        early end >= n || source[end] < 0x30 || source[end] > 0x39 => break
+        end += 1
+    }
+    early end >= n => end
+    let b = source[end]
+    early b == 0x78 || b == 0x62 || b == 0x6f => 0
+    early b == 0x2e && (end + 1 >= n || source[end + 1] != 0x2e) => 0
+    end
+}
+
+fn putraw(mem: &var [u64], at: usize, st: usize, en: usize, kind: usize) {
+    mem[at] = st.as<u64>()
+    mem[at + 1] = en.as<u64>()
+    mem[at + 2] = kind.as<u64>()
+}
+
+fn slowstep(source: &[u8], mem: &var [u64], at: usize, fsrc: usize, offset: usize, spaced: bool) -> usize {
+    let lexeme = scan.scan(source, offset, spaced)
+    let raw = lexeme.kind.into<usize>()
+    early !(raw < 8 || raw == 24) || lexeme.end > source.len() || lexeme.end <= offset => 0
+    putraw(mem, at, fsrc + offset, fsrc + lexeme.end, raw)
+    lexeme.end
+}
+
+fn eofword(mem: &var [u64], at: usize, count: usize, pos: usize) -> bool {
+    putraw(mem, at, pos, pos, 0)
+    finishlex(mem, count + 1, true)
+}
+
+fn fastnumstep(source: &[u8], mem: &var [u64], at: usize, fsrc: usize, offset: usize, spaced: bool) -> usize {
+    let ne = fastnum(source, offset)
+    early ne == 0 => slowstep(source, mem, at, fsrc, offset, spaced)
+    putraw(mem, at, fsrc + offset, fsrc + ne, 4)
+    ne
+}
+
+fn fastsymstep(source: &[u8], mem: &var [u64], at: usize, fsrc: usize, offset: usize, spaced: bool) -> usize {
+    let se = fastsym(source, offset, spaced)
+    putraw(mem, at, fsrc + offset, fsrc + se, 5)
+    se
+}
+
+fn lexfast(data: &[u8], file: modules.File, mem: &var [u64]) -> bool {
+    const source = &data[file.source..file.end]
+    let offset: usize = 0
+    let spaced: bool = true
+    let mlen = mem.len()
+    let slen = source.len()
+    let fsrc = file.source
+    let count = mem[arena.tokens].as<usize>()
+    loop {
+        loop {
+            early offset >= slen => break
+            let ws = source[offset]
+            early ws != 0x20 && ws != 0x09 && ws != 0x0a => break
+            spaced = true
+            offset += 1
+        }
+        let at = arena.header + 3 * count
+        early at + 3 > mlen => break finishlex(mem, count, false)
+        early offset >= slen => break eofword(mem, at, count, fsrc + slen)
+        let b = source[offset]
+        let next: usize = bucket {
+            (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) || b == 0x5f => fastword(source, mem, at, fsrc, offset)
+            b >= 0x30 && b <= 0x39 => fastnumstep(source, mem, at, fsrc, offset, spaced)
+            b == 0x22 || b == 0x60 || b == 0x27 => slowstep(source, mem, at, fsrc, offset, spaced)
+            _ => fastsymstep(source, mem, at, fsrc, offset, spaced)
+        }
+        early next == 0 => break finishlex(mem, count, false)
+        count += 1
+        spaced = false
+        offset = next
+    }
+}
+
+pub fn lexall(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
+    let index: usize = 0
+    let ok = true
+    loop {
+        early !(index < order.len() && ok) => break ok
+        let owner = order[index]
+        ok = lexfast(data, files[owner], mem)
+        index += 1
+    }
 }

@@ -1,8 +1,10 @@
 import buffer
+import cli.query
 import cli.select
 import cli.site.modules
 import cli.site.notice
 import cli.site.output
+import cli.site.paths
 import cli.site.topology
 import front.lex.directives
 import front.lower.input
@@ -10,6 +12,8 @@ import host
 import ink.render
 import modes
 import spec
+
+extern "c" "sx$rt$free" fn release(data: &u8, size: usize)
 
 pub fn flag(output: &var [u8], base: spec.Lens) -> spec.Lens {
     let index = base.index + 1
@@ -95,9 +99,9 @@ pub fn opened(data: &var [u8], dir: &[u8], rel: &[u8], scratch: &var [u8]) -> i6
 }
 
 pub fn joined(data: &var [u8], dir: &[u8], rel: &[u8]) -> i64 {
-    let scratch = List.filled(spec.limit, spec.blank)
-    early scratch.len() != spec.limit => -8
-    opened(data, dir, rel, &var scratch[0..spec.limit])
+    let scratch: [u8; 1024] = [spec.blank; 1024]
+    early dir.len() + rel.len() >= 1024 => -8
+    opened(data, dir, rel, &var scratch)
 }
 
 pub fn push(dest: &var [u8], byte: u8, out: usize, index: usize) -> spec.Feed {
@@ -143,36 +147,28 @@ pub fn mention(data: &[u8], table: &[modules.File], cursor: &spec.Cursor) -> boo
     kind != 0
 }
 
-fn nextdup(source: &[u8], seen: &var [usize], count: usize, edge: directives.Edge) -> directives.Edge {
-    early (edge.kind != 1 && edge.kind != 4) || count >= 128 => directives.Edge { kind: 0, offset: 0, start: 0, end: 0, next: 0 }
-    modes.checkdupedge(source, seen, count, edge)
-}
-
-fn bumpseen(count: usize, edge: directives.Edge) -> usize {
-    early (edge.kind == 1 || edge.kind == 4) && count < 128 => count + 1
-    count
-}
-
-pub fn dupleaf(source: &[u8]) -> directives.Edge {
-    let seen: [usize; 256] = [0; 256]
-    let count: usize = 0
-    let off: usize = 0
-    let bad = directives.Edge { kind: 0, offset: 0, start: 0, end: 0, next: 0 }
-    loop {
-        early bad.kind != 0 => break
-        let edge = directives.next(source, off)
-        early edge.kind == 0 || edge.next <= off => break
-        bad = nextdup(source, &var seen, count, edge)
-        count = bumpseen(count, edge)
-        off = edge.next
-    }
-    bad
-}
-
 fn topogate(data: &[u8], file: modules.File, rooted: bool) -> i64 {
     early data[data.len() - 1] == 1 => 0
     let bounds = buffer.bounds(file, rooted)
     topology.source(&data[bounds.start..bounds.end], &data[file.source..file.end])
+}
+
+fn topogatebuf(data: &[u8], file: modules.File, rooted: bool, seen: &var [u64]) -> i64 {
+    let flag = data[data.len() - 1]
+    early flag == 1 => 0
+    let bounds = buffer.bounds(file, rooted)
+    early flag == 2 => topology.fileonly(&data[bounds.start..bounds.end], &data[file.source..file.end])
+    topology.sourcecached(&data[bounds.start..bounds.end], &data[file.source..file.end], seen)
+}
+
+pub fn gatebuf(data: &[u8], table: &[modules.File], cursor: &spec.Cursor, scratch: &var [u64]) -> i64 {
+    let code = topogatebuf(data, table[cursor.owner], cursor.rooted, &var scratch[0..128])
+    early code != 0 => code
+    let file = table[cursor.owner]
+    let found = input.diagnosebuf(data, file.source, file.end, &var scratch[128..scratch.len()])
+    early found.stage >= 1 && found.stage <= 4 => reportdiag(data, table, cursor, found)
+    early found.stage == 255 => 8
+    0
 }
 
 pub fn gate(data: &[u8], table: &[modules.File], cursor: &spec.Cursor) -> i64 {
@@ -214,7 +210,9 @@ pub fn reflow(source: &[u8]) -> i64 {
     let cap = source.len() * 4 + 128
     let buf = List.filled(cap, spec.blank)
     early buf.len() != cap => 8
-    modes.paint(source, &var buf[0..cap])
+    let code = modes.paint(source, &var buf[0..cap])
+    release(&buf[0], cap)
+    code
 }
 
 pub fn reprint(data: &[u8], table: &[modules.File], mode: u64) -> i64 {
@@ -236,13 +234,54 @@ pub fn formatloaded(path: &[u8], source: &[u8]) -> i64 {
 }
 
 pub fn settle(entry: &var [u8], choice: spec.Lens) -> spec.Lens {
-    let buf = List.filled(spec.limit, spec.blank)
-    early buf.len() != spec.limit => buffer.carry(buffer.withskip(choice, 1), 8, choice.entry, choice.output)
-    let len = select.resolve(&entry[0..choice.entry], &var buf[0..spec.limit])
+    let buf: [u8; 1024] = [spec.blank; 1024]
+    let len = select.resolve(&entry[0..choice.entry], &var buf)
     early len == 0 || len > entry.len() => buffer.carry(buffer.withskip(choice, 1), 2, choice.entry, choice.output)
-    modes.keepout(entry, choice, &buf[0..spec.limit], len)
+    modes.keepout(entry, choice, &buf, len)
 }
 
 pub fn renamed(entry: &var [u8], choice: spec.Lens) -> spec.Lens {
     settle(entry, choice)
+}
+
+fn istoolfile(data: &[u8], file: modules.File) -> bool {
+    let dir = paths.directory(&data[file.path..file.start])
+    &data[file.path..file.path + dir] == "/tools/"
+}
+
+fn hastool(data: &[u8], files: &[modules.File], initial: usize) -> bool {
+    let i: usize = 0
+    loop {
+        early i >= initial => break false
+        early istoolfile(data, files[i]) => break true
+        i += 1
+    }
+}
+
+fn filetoolhit(data: &[u8], file: modules.File, names: &[u8], spans: &[usize], count: usize) -> bool {
+    early istoolfile(data, file) => false
+    let source = &data[file.source..file.end]
+    let off: usize = 0
+    loop {
+        let edge = directives.next(source, off)
+        early edge.kind == 0 || edge.next <= off => break false
+        early edge.kind == 1 && query.hasdotted(names, spans, count, &source[edge.start..edge.end]) => break true
+        off = edge.next
+    }
+}
+
+pub fn toolshadow(data: &[u8], files: &[modules.File], initial: usize) -> bool {
+    early !hastool(data, files, initial) => false
+    let dir: [u8; 5] = [0; 5]
+    "tools".write(&var dir, 0)
+    let names: [u8; 1024] = [spec.blank; 1024]
+    let spans: [usize; 64] = [0; 64]
+    let count = select.listdir(&dir, &var names, &var spans)
+    early count >= 32 => true
+    let i: usize = 0
+    loop {
+        early i >= files.len() => break false
+        early filetoolhit(data, files[i], &names, &spans, count) => break true
+        i += 1
+    }
 }
