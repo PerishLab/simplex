@@ -1,4 +1,6 @@
 import ascii
+import front.flow.policy
+import front.regex.automaton
 
 pub dylib enum Kind {
     eof
@@ -25,6 +27,8 @@ pub dylib enum Kind {
     metaprogram
     assignment
     lifetime
+    regexp
+    malformed
 }
 
 pub dylib struct Lexeme {
@@ -39,20 +43,23 @@ enum Rule {
     symbol
     text
     byte
+    regexp
 }
 
 inline classify(value: u8) bucket value {
-    '\t' | ' ' => Rule.unit(Kind.space)
-    '\n' => Rule.unit(Kind.newline)
-    '_' => Rule.word
-    '"' => Rule.text
-    '\'' => Rule.byte
-    ';' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ':' => Rule.symbol
-    '=' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' => Rule.symbol
-    '!' | '<' | '>' | '?' | '@' => Rule.symbol
-    'A'..'[' => Rule.word
-    'a'..'{' => Rule.word
-    '0'..':' => Rule.number
+    0x09 | 0x20 => Rule.unit(Kind.space)
+    0x0a => Rule.unit(Kind.newline)
+    0x5f => Rule.word
+    0x60 => Rule.regexp
+    0x7e => Rule.symbol
+    0x22 => Rule.text
+    0x27 => Rule.byte
+    0x3b | 0x28 | 0x29 | 0x5b | 0x5d | 0x7b | 0x7d | 0x2c | 0x2e | 0x3a => Rule.symbol
+    0x3d | 0x2b | 0x2d | 0x2a | 0x2f | 0x25 | 0x26 | 0x7c | 0x5e => Rule.symbol
+    0x21 | 0x3c | 0x3e | 0x3f | 0x40 => Rule.symbol
+    0x41..0x5b => Rule.word
+    0x61..0x7b => Rule.word
+    0x30..0x3a => Rule.number
     _ => Rule.unit(Kind.invalid)
 }
 
@@ -62,8 +69,8 @@ fn peek(source: &[u8], offset: usize) -> u8 {
 }
 
 fn alnum(value: u8) -> bool {
-    (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
-        (value >= '0' && value <= '9') || value == '_'
+    (value >= 0x41 && value <= 0x5a) || (value >= 0x61 && value <= 0x7a) ||
+        (value >= 0x30 && value <= 0x39) || value == 0x5f
 }
 
 fn tail(source: &[u8], start: usize) -> usize {
@@ -74,35 +81,26 @@ fn tail(source: &[u8], start: usize) -> usize {
     }
 }
 
-fn matches(word: &[u8], spelling: Text) -> bool {
-    let index: usize = 0
-    loop {
-        early index >= word.len() || index >= spelling.len() => break word.len() == spelling.len()
-        early word[index] != spelling[index] => break false
-        index += 1
-    }
-}
-
 fn single(word: &[u8]) -> bool {
     let index: usize = 1
     loop {
         early index >= word.len() => break true
-        early word[0] == '_' || word[index] == '_' ||
-            (word[index] >= 'A' && word[index] <= 'Z') => break false
+        early word[0] == 0x5f || word[index] == 0x5f ||
+            (word[index] >= 0x41 && word[index] <= 0x5a) => break false
         index += 1
     }
 }
 
 inline vocabulary(word: &[u8]) bucket {
-    matches(word, "if") || matches(word, "else") => Kind.branch
-    matches(word, "while") => Kind.iteration
-    matches(word, "return") => Kind.exit
-    matches(word, "try") || matches(word, "catch") || matches(word, "throw") => Kind.exception
-    matches(word, "mut") => Kind.declaration
-    matches(word, "use") => Kind.importation
-    matches(word, "export") => Kind.visibility
-    matches(word, "mod") => Kind.barrel
-    matches(word, "macro") => Kind.metaprogram
+    word == "if" || word == "else" => Kind.branch
+    word == "while" => Kind.iteration
+    word == "return" => Kind.exit
+    word == "try" || word == "catch" || word == "throw" => Kind.exception
+    word == "mut" => Kind.declaration
+    word == "use" => Kind.importation
+    word == "export" => Kind.visibility
+    word == "mod" => Kind.barrel
+    word == "macro" => Kind.metaprogram
     !single(word) => Kind.singleword
     _ => Kind.word
 }
@@ -122,8 +120,8 @@ enum Step {
 inline step(source: &[u8], start: usize, end: usize) bucket {
     end >= source.len() => Step.stop
     source[end] == source[start] => Step.close
-    source[end] == '\n' || source[end] == '\r' => Step.stop
-    source[end] == '\\' => Step.slash
+    source[end] == 0x0a || source[end] == 0x0d => Step.stop
+    source[end] == 0x5c => Step.slash
     _ => Step.take
 }
 
@@ -142,40 +140,45 @@ fn text(source: &[u8], start: usize) -> Lexeme {
     }
 }
 
+fn character(end: usize) -> Lexeme {
+    early policy.regexpstrict => Lexeme { kind: Kind.invalid, end: end }
+    Lexeme { kind: Kind.byte, end: end }
+}
+
 fn byte(source: &[u8], start: usize) -> Lexeme {
     const first = peek(source, start + 1)
     const end = start + 2
     switch step(source, start, start + 1) {
         Step.stop | Step.close => Lexeme { kind: Kind.literal, end: start + 1 }
         Step.slash => {
-            early ascii.escape(peek(source, end)) && peek(source, end + 1) == '\'' => Lexeme { kind: Kind.byte, end: end + 2 }
+            early ascii.escape(peek(source, end)) && peek(source, end + 1) == 0x27 => character(end + 2)
             Lexeme { kind: Kind.literal, end: end }
         }
         Step.take => {
-            early peek(source, end) == '\'' => Lexeme { kind: Kind.byte, end: end + 1 }
-            early (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') => Lexeme { kind: Kind.lifetime, end: end }
+            early peek(source, end) == 0x27 => character(end + 1)
+            early (first >= 0x61 && first <= 0x7a) || (first >= 0x41 && first <= 0x5a) => Lexeme { kind: Kind.lifetime, end: end }
             Lexeme { kind: Kind.literal, end: end }
         }
     }
 }
 
 fn extra(third: u8) -> usize {
-    early third == '=' => 3
+    early third == 0x3d => 3
     2
 }
 
 fn width(first: u8, second: u8, third: u8, spaced: bool) -> usize {
-    early spaced && first == second && (first == '<' || first == '>') => extra(third)
+    early spaced && first == second && (first == 0x3c || first == 0x3e) => extra(third)
     early pair(first, second) => 2
     1
 }
 
 fn pair(first: u8, second: u8) -> bool {
-    early second == '=' => first == '!' || first == '%' || first == '&' || first == '*' ||
-        first == '+' || first == '-' || first == '/' || first == ':' ||
-        first == '<' || first == '=' || first == '>' || first == '^' || first == '|'
-    (second == '>' && (first == '-' || first == '=')) ||
-        (first == second && (first == '&' || first == '.' || first == ':' || first == '|'))
+    early second == 0x3d => first == 0x21 || first == 0x25 || first == 0x26 || first == 0x2a ||
+        first == 0x2b || first == 0x2d || first == 0x2f || first == 0x3a ||
+        first == 0x3c || first == 0x3d || first == 0x3e || first == 0x5e || first == 0x7c
+    (second == 0x3e && (first == 0x2d || first == 0x3d)) ||
+        (first == second && (first == 0x26 || first == 0x2e || first == 0x3a || first == 0x7c))
 }
 
 fn symbol(source: &[u8], offset: usize, spaced: bool) -> Lexeme {
@@ -188,27 +191,27 @@ fn symbol(source: &[u8], offset: usize, spaced: bool) -> Lexeme {
 }
 
 inline punctuation(first: u8, second: u8) bucket {
-    first == '.' && digit(second, 10) => Kind.literal
-    first == '/' && (second == '/' || second == '*') => Kind.comment
-    first == second && (first == '+' || first == '-') => Kind.assignment
+    first == 0x2e && digit(second, 10) => Kind.literal
+    first == 0x2f && (second == 0x2f || second == 0x2a) => Kind.comment
+    first == second && (first == 0x2b || first == 0x2d) => Kind.assignment
     _ => Kind.symbol
 }
 
 fn radix(source: &[u8], offset: usize) -> usize {
-    early source[offset] == '0' => prefix(peek(source, offset + 1))
+    early source[offset] == 0x30 => prefix(peek(source, offset + 1))
     10
 }
 
 fn prefix(value: u8) -> usize {
-    early value == 'x' => 16
-    early value == 'b' => 2
-    early value == 'o' => 8
+    early value == 0x78 => 16
+    early value == 0x62 => 2
+    early value == 0x6f => 8
     10
 }
 
 fn digit(value: u8, base: usize) -> bool {
-    early value >= '0' && value <= '9' => (value - '0').into<usize>() < base
-    base == 16 && ((value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F'))
+    early value >= 0x30 && value <= 0x39 => (value - 0x30).into<usize>() < base
+    base == 16 && ((value >= 0x61 && value <= 0x66) || (value >= 0x41 && value <= 0x46))
 }
 
 fn digits(source: &[u8], start: usize, base: usize) -> usize {
@@ -233,11 +236,11 @@ fn numeric(source: &[u8], offset: usize) -> Lexeme {
     const base = radix(source, offset)
     const start = begin(base, offset)
     const whole = digits(source, start, base)
-    const point = peek(source, whole) == '.' && peek(source, whole + 1) != '.'
+    const point = peek(source, whole) == 0x2e && peek(source, whole + 1) != 0x2e
     const end = frac(source, whole, base, point)
     early whole == start || alnum(peek(source, end)) ||
-        (base == 10 && source[offset] == '0' && whole > start + 1) ||
-        (point && peek(source, end) == '.' && peek(source, end + 1) != '.') ||
+        (base == 10 && source[offset] == 0x30 && whole > start + 1) ||
+        (point && peek(source, end) == 0x2e && peek(source, end + 1) != 0x2e) ||
         (point && (base != 10 || end == whole + 1)) => Lexeme { kind: Kind.literal, end: end }
     Lexeme { kind: Kind.number, end: end }
 }
@@ -251,5 +254,35 @@ pub dylib fn scan(source: &[u8], offset: usize, spaced: bool) -> Lexeme {
         Rule.symbol => symbol(source, offset, spaced)
         Rule.text => text(source, offset)
         Rule.byte => byte(source, offset)
+        Rule.regexp => regexp(source, offset)
     }
+}
+
+fn regexp(source: &[u8], start: usize) -> Lexeme {
+    let end = start + 1
+    loop {
+        switch step(source, start, end) {
+            Step.stop => break Lexeme { kind: Kind.malformed, end: end }
+            Step.close => break closed(source, start, end)
+            Step.slash => {
+                early end + 1 >= source.len() || source[end + 1] == 10 || source[end + 1] == 13 => break Lexeme { kind: Kind.malformed, end: end + 1 }
+                end += 2
+            }
+            Step.take => { end += 1 }
+        }
+    }
+}
+
+pub fn tag(kind: Kind) -> usize {
+    early kind == Kind.malformed => 77
+    kind.into<usize>()
+}
+
+pub fn legal(tag: usize) -> bool {
+    tag < 8 || tag == 24
+}
+
+fn closed(source: &[u8], start: usize, end: usize) -> Lexeme {
+    early !automaton.ready(&source[start + 1..end]) => Lexeme { kind: Kind.malformed, end: end + 1 }
+    Lexeme { kind: Kind.regexp, end: end + 1 }
 }

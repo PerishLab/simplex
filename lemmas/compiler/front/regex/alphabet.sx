@@ -1,0 +1,149 @@
+import tree
+
+fn hex(byte: usize) -> usize {
+    early byte >= 0x30 && byte <= 0x39 => byte - 0x30
+    early byte >= 0x61 && byte <= 0x66 => byte - 0x61 + 10
+    early byte >= 0x41 && byte <= 0x46 => byte - 0x41 + 10
+    tree.reject
+}
+
+fn encoded(data: &[u8], cursor: &var tree.Cursor) -> usize {
+    const high = hex(tree.next(data, cursor))
+    const low = hex(tree.next(data, cursor))
+    early high > 15 || low > 15 => tree.reject
+    high * 16 + low
+}
+
+fn escaped(data: &[u8], cursor: &var tree.Cursor) -> usize {
+    const byte = tree.next(data, cursor)
+    bucket byte {
+        0x6e => 10
+        0x72 => 13
+        0x74 => 9
+        0x30 => 0
+        0x78 => encoded(data, cursor)
+        0x5c | 0x60 | 0x2e | 0x5e | 0x24 | 0x2a | 0x2b | 0x3f => byte
+        0x28 | 0x29 | 0x5b | 0x5d | 0x7b | 0x7d | 0x7c | 0x2f | 0x22 | 0x27 | 0x2d => byte
+        0x64 => 258
+        0x44 => 259
+        0x77 => 260
+        0x57 => 261
+        0x73 => 262
+        0x53 => 263
+        _ => tree.reject
+    }
+}
+
+pub fn unit(data: &[u8], cursor: &var tree.Cursor) -> usize {
+    const byte = tree.next(data, cursor)
+    early byte == 0x5c => escaped(data, cursor)
+    byte
+}
+
+fn lower(byte: usize) -> usize {
+    early byte >= 0x41 && byte <= 0x5a => byte + 32
+    byte
+}
+
+fn digit(byte: usize) -> bool {
+    byte >= 0x30 && byte <= 0x39
+}
+
+fn shorthand(class: usize, byte: usize) -> bool {
+    const raw = lower(byte)
+    const hit = bucket class / 2 {
+        129 => digit(byte)
+        130 => digit(byte) || (raw >= 0x61 && raw <= 0x7a) || byte == 0x5f
+        _ => byte == 32 || byte == 9 || byte == 10 || byte == 13
+    }
+    hit != (class % 2 == 1)
+}
+
+fn inrange(byte: usize, low: usize, high: usize, fold: bool) -> bool {
+    early byte >= low && byte <= high => true
+    early !fold => false
+    early byte >= 0x41 && byte <= 0x5a => byte + 32 >= low && byte + 32 <= high
+    byte >= 0x61 && byte <= 0x7a && byte - 32 >= low && byte - 32 <= high
+}
+
+struct Range {
+    low: usize
+    high: usize
+    fold: bool
+}
+
+Range : Copy {}
+
+fn accepts(range: Range, byte: usize) -> bool {
+    early range.low > tree.reject => shorthand(range.low, byte)
+    inrange(byte, range.low, range.high, range.fold)
+}
+
+fn add(mask: &var [u64], range: Range) {
+    for byte in 0..256 {
+        include(mask, byte, accepts(range, byte))
+    }
+}
+
+fn include(mask: &var [u64], byte: usize, hit: bool) {
+    early !hit
+    const bit: u64 = 1
+    mask[byte / 64] = mask[byte / 64] | (bit << (byte % 64).as<u64>())
+}
+
+pub fn literal(store: &var [u64], byte: usize, flags: u64) -> usize {
+    early byte == tree.stop || byte == tree.reject => tree.fail(store)
+    early byte < 256 && flags & tree.fold == 0 => tree.push(store, tree.node(tree.Form.unit, 0, 0, byte))
+    let mask: [u64; 4] = [tree.blank; 4]
+    add(&var mask, Range { low: byte, high: byte, fold: flags & tree.fold != 0 })
+    finish(store, mask)
+}
+
+pub fn any(store: &var [u64], flags: u64) -> usize {
+    const full: u64 = 0xffffffffffffffff
+    let mask: [u64; 4] = [full; 4]
+    const head = bucket {
+        flags & tree.dot != 0 => full
+        _ => full ^ 1024
+    }
+    mask[0] = head
+    finish(store, mask)
+}
+
+fn finish(store: &var [u64], mask: [u64; 4]) -> usize {
+    tree.push(store, tree.Node { form: tree.Form.bytes, left: 0, right: 0, extra: 0, mask: mask })
+}
+
+fn endpoint(data: &[u8], cursor: &var tree.Cursor, low: usize) -> usize {
+    early tree.peek(data, cursor) != 0x2d || cursor.at + 1 >= data.len() || data[cursor.at + 1] == 0x5d => low
+    cursor.at += 1
+    const high = unit(data, cursor)
+    early low > 255 || high > 255 || high < low => tree.reject
+    high
+}
+
+fn range(data: &[u8], cursor: &var tree.Cursor, mask: &var [u64]) -> bool {
+    const low = unit(data, cursor)
+    const high = endpoint(data, cursor, low)
+    early low == tree.stop || low == tree.reject || high == tree.reject => false
+    add(mask, Range { low: low, high: high, fold: cursor.flags & tree.fold != 0 })
+    true
+}
+
+fn negate(mask: &var [u64], inverted: bool) {
+    early !inverted
+    for index in 0..4 { mask[index] = mask[index] ^ 0xffffffffffffffff }
+}
+
+pub fn class(data: &[u8], cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    const inverted = tree.take(data, cursor, 0x5e)
+    let mask: [u64; 4] = [tree.blank; 4]
+    early tree.peek(data, cursor) == 0x5d => tree.fail(store)
+    const closed = loop {
+        early tree.take(data, cursor, 0x5d) => break true
+        early !range(data, cursor, &var mask) => break false
+    }
+    early !closed => tree.fail(store)
+    negate(&var mask, inverted)
+    finish(store, mask)
+}
