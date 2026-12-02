@@ -26,6 +26,12 @@ inline action(op: u64, arg: u64, level: usize, arity: u64) bucket {
     _ => Action.invalid
 }
 
+fn scalar(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) -> flow.Outcome {
+    early words[index] == instruction.call => memory.invoke(words, block, index, levels)
+    let level = levels[index / 2]
+    flow.land(levels, index, operands.scalar(words, index, block.arity, level))
+}
+
 fn legacy(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) -> flow.Outcome {
     let op = words[index]
     let arg = words[index + 1]
@@ -37,28 +43,19 @@ fn legacy(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) 
         Action.add => flow.land(levels, index, level - 1)
         Action.index => flow.land(levels, index, level)
         Action.jump => flow.jump(words, index, block, levels)
-        Action.scalar => switch op == instruction.call {
-            true => memory.invoke(words, block, index, levels)
-            false => flow.land(levels, index, operands.scalar(words, index, block.arity, level))
-        }
+        Action.scalar => scalar(words, index, block, levels)
     }
 }
 
 fn advance(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) -> flow.Outcome {
-    switch levels[index / 2] == 0 {
-        true => flow.outcome(true, false)
-        false => switch block.shaped {
-            true => memory.shaped(words, index, block, levels)
-            false => legacy(words, index, block, levels)
-        }
-    }
+    early levels[index / 2] == 0 => flow.outcome(true, false)
+    early block.shaped => memory.shaped(words, index, block, levels)
+    legacy(words, index, block, levels)
 }
 
 fn settle(found: flow.Flow, words: &[u64], block: flow.Block, levels: &var [usize]) -> flow.Flow {
-    switch found.stable {
-        false => found
-        true => flow.Flow { stable: true, live: found.live && done(words, block, levels) }
-    }
+    early found.stable => flow.Flow { stable: true, live: found.live && done(words, block, levels) }
+    found
 }
 
 fn done(words: &[u64], block: flow.Block, levels: &var [usize]) -> bool {
@@ -82,68 +79,58 @@ fn sweep(words: &[u64], block: flow.Block, levels: &var [usize]) -> flow.Flow {
     let index = block.begin
     let live = true
     let stable = true
-    loop switch live && index < block.end {
-        true => {
-            let step = moved(words, index, block, levels)
-            live = step.live
-            stable = stable && step.stable
-            index = step.index
-        }
-        false => break settle(flow.Flow { stable: stable, live: live }, words, block, levels)
+    loop {
+        early !(live && index < block.end) => break settle(flow.Flow { stable: stable, live: live }, words, block, levels)
+        let step = moved(words, index, block, levels)
+        live = step.live
+        stable = stable && step.stable
+        index = step.index
     }
 }
 
 fn covered(block: flow.Block, levels: &var [usize]) -> bool {
     let index = block.begin
     let live = true
-    loop switch live && index <= block.end {
-        true => {
-            live = levels[index / 2] != 0
-            index += 2
-        }
-        false => break live
+    loop {
+        early !(live && index <= block.end) => break live
+        live = levels[index / 2] != 0
+        index += 2
     }
 }
 
+fn functionstep(levels: &var [usize], block: flow.Block) {
+    early !(levels[block.begin / 2] == 0)
+    levels[block.begin / 2] = 1
+}
+
 pub fn function(words: &[u64], block: flow.Block, levels: &var [usize]) -> bool {
-    switch levels[block.begin / 2] == 0 {
-        true => { levels[block.begin / 2] = 1 }
-        false => {}
-    }
+    functionstep(levels, block)
     let pass: usize = 0
     let flow = flow.Flow { stable: false, live: true }
-    loop switch flow.live && flow.stable == false && pass < words.len() * 16 {
-        true => {
-            flow = sweep(words, block, levels)
-            pass += 1
-        }
-        false => break flow.live && flow.stable && covered(block, levels)
+    loop {
+        early !(flow.live && flow.stable == false && pass < words.len() * 16) => break flow.live && flow.stable && covered(block, levels)
+        flow = sweep(words, block, levels)
+        pass += 1
     }
 }
 
 pub fn finish(words: &[u64], begin: usize, end: usize, op: u64) -> usize {
     let index = begin
-    loop switch index < end && words[index] != op {
-        true => { index += 2 }
-        false => break index
+    loop {
+        early !(index < end && words[index] != op) => break index
+        index += 2
     }
 }
 
 pub fn opening(words: &[u64], index: usize, end: usize) -> bool {
-    switch index + 5 < end {
-        false => false
-        true => words[index + 2] == instruction.results && words[index + 4] == instruction.slots
-    }
+    early index + 5 < end => words[index + 2] == instruction.results && words[index + 4] == instruction.slots
+    false
 }
 
 pub fn terminal(rets: u64) -> u64 {
-    switch rets == 1 {
-        true => instruction.exit
-        false => switch rets == 2 {
-            true => instruction.pair
-            false => instruction.many
-        }
-    }
+    early rets == 1 => instruction.exit
+    early rets == 2 => instruction.pair
+    instruction.many
 }
 
 pub fn mapped(words: &[u64], index: usize, end: usize) -> bool {
@@ -151,8 +138,6 @@ pub fn mapped(words: &[u64], index: usize, end: usize) -> bool {
 }
 
 pub fn registers(words: &[u64], place: site.Site, end: usize) -> u64 {
-    switch mapped(words, place.index, end) {
-        true => words[place.index + 7]
-        false => 0x060504030201 & ((1 << (8 * place.arity)) - 1)
-    }
+    early mapped(words, place.index, end) => words[place.index + 7]
+    0x060504030201 & ((1 << (8 * place.arity)) - 1)
 }

@@ -7,15 +7,54 @@ import skip
 import table
 import types
 
+fn slots(param: u8, arity: u64) -> u64 {
+    early param == 12 => arity + 1
+    arity
+}
+
 pub fn params(state: types.State, source: &[u8]) -> nodes.Shaped {
     let seen = reader.peek(state, source)
-    switch cursor.sym(source, nodes.asmark(seen.mark), ")") && !seen.state.bad {
-        true => nodes.Shaped {
-            state: table.advance(seen.state, source, seen.mark),
-            shape: types.Shape { arity: 0, param: 0, second: 0, fromnext: 0, tonext: 0, head: 0, tail: 0 },
-        }
-        false => oneparam(seen.state, source)
+    early cursor.sym(source, nodes.asmark(seen.mark), ")") && !seen.state.bad => nodes.Shaped {
+        state: table.advance(seen.state, source, seen.mark),
+        shape: types.Shape { arity: 0, param: 0, second: 0, fromnext: 0, tonext: 0, head: 0, tail: 0 },
     }
+    oneparam(seen.state, source)
+}
+
+fn oneparamchoice(source: &[u8], shape: types.Shape, other: nodes.Seen, second: nodes.Typed) -> types.State {
+    early nodes.spans(source, shape.head, shape.tail, other.mark) => nodes.fail(second.state)
+    second.state
+}
+
+struct Input {
+    next: nodes.Seen
+    shape: types.Shape
+    ready: types.State
+}
+
+Input : Copy {}
+
+struct Progress {
+    shape: types.Shape
+    ready: types.State
+}
+
+Progress : Copy {}
+
+fn oneparamstep(needed: bool, source: &[u8], context: Input) -> Progress {
+    let next = context.next
+    let shape = context.shape
+    let ready = context.ready
+    early !needed => Progress { shape: shape, ready: ready }
+    let other = reader.grab(table.advance(next.state, source, next.mark), source)
+    let checked = table.acceptname(other, source)
+    let second = reader.rettype(reader.eat(checked, source, ":"), source)
+    shape.arity = 2
+    shape.second = second.kind
+    shape.fromnext = other.mark.start
+    shape.tonext = other.mark.end
+    ready = oneparamchoice(source, shape, other, second)
+    Progress { shape: shape, ready: ready }
 }
 
 pub fn oneparam(state: types.State, source: &[u8]) -> nodes.Shaped {
@@ -25,23 +64,15 @@ pub fn oneparam(state: types.State, source: &[u8]) -> nodes.Shaped {
     let shape = types.Shape { arity: 1, param: typed.kind, second: 0, fromnext: 0, tonext: 0, head: seen.mark.start, tail: seen.mark.end }
     let next = reader.peek(typed.state, source)
     let ready = typed.state
-    switch state.routine && cursor.sym(source, nodes.asmark(next.mark), ",") {
-        true => {
-            let other = reader.grab(table.advance(next.state, source, next.mark), source)
-            let checked = table.acceptname(other, source)
-            let second = reader.rettype(reader.eat(checked, source, ":"), source)
-            shape.arity = 2
-            shape.second = second.kind
-            shape.fromnext = other.mark.start
-            shape.tonext = other.mark.end
-            ready = switch nodes.spans(source, shape.head, shape.tail, other.mark) {
-                true => nodes.fail(second.state)
-                false => second.state
-            }
-        }
-        false => {}
-    }
+    let change = oneparamstep(state.routine && cursor.sym(source, nodes.asmark(next.mark), ","), source, Input { next: next, shape: shape, ready: ready })
+    shape = change.shape
+    ready = change.ready
     nodes.Shaped { state: reader.eat(ready, source, ")"), shape: shape }
+}
+
+fn typedstate(source: &[u8], start: usize, body: nodes.Seen, typed: nodes.Typed) -> types.State {
+    early types.split(source, start, body.mark.start) => nodes.fail(typed.state)
+    body.state
 }
 
 pub fn declare(state: types.State, source: &[u8], mem: &var [u64], start: usize) -> types.State {
@@ -53,10 +84,7 @@ pub fn declare(state: types.State, source: &[u8], mem: &var [u64], start: usize)
     let arrow = reader.eat(shaped.state, source, "->")
     let typed = reader.rettype(arrow, source)
     let body = reader.peek(typed.state, source)
-    let typedstate = switch types.split(source, start, body.mark.start) {
-        true => nodes.fail(typed.state)
-        false => body.state
-    }
+    let typedstate = typedstate(source, start, body, typed)
     let head = nodes.Head {
         shape: shaped.shape,
         ret: typed.kind,
@@ -66,10 +94,8 @@ pub fn declare(state: types.State, source: &[u8], mem: &var [u64], start: usize)
     }
     let item = emit.Named { mark: seen.mark, head: head }
     let placed = reader.place(typedstate, source, mem, item)
-    switch placed.bad {
-        true => placed
-        false => skipbody(placed, source, form.short)
-    }
+    early placed.bad => placed
+    skipbody(placed, source, form.short)
 }
 
 pub fn signature(state: types.State, source: &[u8], mem: &var [u64]) -> types.State {
@@ -77,62 +103,52 @@ pub fn signature(state: types.State, source: &[u8], mem: &var [u64]) -> types.St
     let word = reader.take(state, source, "pub")
     let shown = reader.visible(word.state, source, word.hit)
     shown.exported = shown.at != word.state.at
-    switch shown.bad {
-        true => shown
-        false => declare(shown, source, mem, first.mark.start)
-    }
+    early shown.bad => shown
+    declare(shown, source, mem, first.mark.start)
 }
 
 pub fn braces(state: types.State, source: &[u8]) -> types.State {
     let seen = reader.peek(state, source)
-    switch cursor.sym(source, nodes.asmark(seen.mark), "{") && !seen.state.bad {
-        true => skip.walkbraces(reader.eat(seen.state, source, "{"), source, 1)
-        false => nodes.fail(seen.state)
-    }
+    early cursor.sym(source, nodes.asmark(seen.mark), "{") && !seen.state.bad => skip.walkbraces(reader.eat(seen.state, source, "{"), source, 1)
+    nodes.fail(seen.state)
 }
 
 pub fn skipswitch(state: types.State, source: &[u8]) -> types.State {
     let seen = reader.peek(state, source)
-    switch cursor.text(source, nodes.asmark(seen.mark), "switch") && !seen.state.bad {
-        true => skip.walkswitch(table.advance(seen.state, source, seen.mark), source)
-        false => nodes.fail(seen.state)
-    }
+    early cursor.text(source, nodes.asmark(seen.mark), "switch") && !seen.state.bad => skip.walkswitch(table.advance(seen.state, source, seen.mark), source)
+    nodes.fail(seen.state)
 }
 
 pub fn skipbody(state: types.State, source: &[u8], short: bool) -> types.State {
-    switch short {
-        true => skipswitch(state, source)
-        false => braces(state, source)
-    }
+    early short => skipswitch(state, source)
+    braces(state, source)
 }
 
 pub fn advanced(before: types.State, state: types.State, source: &[u8], mem: &var [u64]) -> nodes.Past {
     let after = signature(state, source, mem)
-    switch after.at == before.at && !after.bad {
-        true => nodes.Past { state: nodes.fail(after), past: true, stop: true }
-        false => nodes.Past { state: after, past: true, stop: false }
-    }
+    early after.at == before.at && !after.bad => nodes.Past { state: nodes.fail(after), past: true, stop: true }
+    nodes.Past { state: after, past: true, stop: false }
+}
+
+fn marked(jammed: bool, seen: nodes.Seen) -> types.State {
+    early jammed || seen.state.bad => nodes.fail(seen.state)
+    seen.state
 }
 
 pub fn surstep(step: nodes.Past, source: &[u8], mem: &var [u64]) -> nodes.Past {
     let seen = reader.peek(step.state, source)
     let here = step.state
     let jammed: bool = step.past && seen.mark.tag != 0 && !types.split(source, here.at, seen.mark.start)
-    let marked = switch jammed || seen.state.bad {
-        true => nodes.fail(seen.state)
-        false => seen.state
-    }
-    switch seen.mark.tag == 0 || marked.bad {
-        true => nodes.Past { state: marked, past: true, stop: true }
-        false => advanced(here, marked, source, mem)
-    }
+    let marked = marked(jammed, seen)
+    early seen.mark.tag == 0 || marked.bad => nodes.Past { state: marked, past: true, stop: true }
+    advanced(here, marked, source, mem)
 }
 
 pub fn survey(state: types.State, source: &[u8], mem: &var [u64]) -> types.State {
     let step = nodes.Past { state: state, past: false, stop: false }
-    loop switch emit.stopped(step) {
-        true => break step.state
-        false => { step = surstep(step, source, mem) }
+    loop {
+        early emit.stopped(step) => break step.state
+        step = surstep(step, source, mem)
     }
 }
 
@@ -148,13 +164,29 @@ pub fn binding(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> 
     ready.stop = name.mark.end
     ready.kind = typed.kind
     let word = reader.take(reader.between(ready, source), source, "loop")
-    switch clash || typed.kind != 6 {
-        true => emit.rejected(word.state)
-        false => switch word.hit {
-            true => looping(word.state, source, mem, wish)
-            false => expr.exprat(word.state, source, mem, types.Ask { wish: wish, min: 0 })
-        }
-    }
+    early clash || typed.kind != 6 => emit.rejected(word.state)
+    early word.hit => looping(word.state, source, mem, wish)
+    expr.exprat(word.state, source, mem, types.Ask { wish: wish, min: 0 })
+}
+
+struct Branch {
+    leave: nodes.Flag
+    wish: u8
+}
+
+struct Tail {
+    leave: bool
+    edge: types.Repeat
+}
+
+fn firstarm(arm: types.State, source: &[u8], mem: &var [u64], branch: Branch) -> types.State {
+    early branch.leave.hit => expr.exprat(branch.leave.state, source, mem, types.Ask { wish: branch.wish, min: 0 }).state
+    increment(arm, source, mem)
+}
+
+fn secondarm(state: types.State, source: &[u8], mem: &var [u64], tail: Tail) -> types.Kinded {
+    early tail.leave => repeat(state, source, mem, tail.edge)
+    exitarm(state, source, mem, tail.edge.kind)
 }
 
 pub fn looping(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
@@ -166,24 +198,14 @@ pub fn looping(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> 
     let arm = reader.eat(first.state, source, "=>")
     let leave = reader.take(arm, source, "break")
     const begin = state.used
-    let left = switch leave.hit {
-        true => expr.exprat(leave.state, source, mem, types.Ask { wish: wish, min: 0 }).state
-        false => increment(arm, source, mem)
-    }
+    let left = firstarm(arm, source, mem, Branch { leave: leave, wish: wish })
     let jump = emit.emit(left, mem, 21, begin.into<u64>())
     let second = table.classify(reader.grab(reader.between(jump, source), source), source)
     let other = reader.eat(second.state, source, "=>")
-    switch !word.hit || other.bad || first.flag == second.flag {
-        true => emit.rejected(other)
-        false => {
-            nodes.patch(mem, cond.state.used, first.flag, jump.used)
-            let right = switch leave.hit {
-                false => exitarm(other, source, mem, wish)
-                true => repeat(other, source, mem, types.Repeat { begin: begin, patch: left.used, kind: wish })
-            }
-            types.Kinded { state: reader.eat(right.state, source, "}"), kind: right.kind }
-        }
-    }
+    early !word.hit || other.bad || first.flag == second.flag => emit.rejected(other)
+    nodes.patch(mem, cond.state.used, first.flag, jump.used)
+    let right = secondarm(other, source, mem, Tail { leave: leave.hit, edge: types.Repeat { begin: begin, patch: left.used, kind: wish } })
+    types.Kinded { state: reader.eat(right.state, source, "}"), kind: right.kind }
 }
 
 pub fn repeat(state: types.State, source: &[u8], mem: &var [u64], edge: types.Repeat) -> types.Kinded {
@@ -195,10 +217,8 @@ pub fn repeat(state: types.State, source: &[u8], mem: &var [u64], edge: types.Re
 
 pub fn exitarm(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
     let leave = reader.take(state, source, "break")
-    switch leave.hit {
-        true => expr.exprat(leave.state, source, mem, types.Ask { wish: wish, min: 0 })
-        false => emit.rejected(leave.state)
-    }
+    early leave.hit => expr.exprat(leave.state, source, mem, types.Ask { wish: wish, min: 0 })
+    emit.rejected(leave.state)
 }
 
 pub fn increment(state: types.State, source: &[u8], mem: &var [u64]) -> types.State {
@@ -206,28 +226,26 @@ pub fn increment(state: types.State, source: &[u8], mem: &var [u64]) -> types.St
     let start = reader.eat(name.state, source, "+=")
     let value = expr.exprat(start, source, mem, types.Ask { wish: state.kind, min: 0 })
     let end = reader.eat(value.state, source, "}")
-    switch nodes.spans(source, state.local, state.stop, name.mark) {
-        true => emit.emit(end, mem, 18, 0)
-        false => nodes.fail(end)
-    }
+    early nodes.spans(source, state.local, state.stop, name.mark) => emit.emit(end, mem, 18, 0)
+    nodes.fail(end)
+}
+
+fn blockvalue(state: types.State, source: &[u8], mem: &var [u64], branch: Branch) -> types.Kinded {
+    early state.routine && branch.leave.hit => binding(branch.leave.state, source, mem, branch.wish)
+    expr.exprat(state, source, mem, types.Ask { wish: branch.wish, min: 0 })
 }
 
 pub fn blockbody(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
     let ate = reader.eat(state, source, "{")
     let local = reader.take(ate, source, "let")
-    let kinded = switch state.routine && local.hit {
-        true => binding(local.state, source, mem, wish)
-        false => expr.exprat(ate, source, mem, types.Ask { wish: wish, min: 0 })
-    }
+    let kinded = blockvalue(ate, source, mem, Branch { leave: local, wish: wish })
     let closed = reader.eat(kinded.state, source, "}")
     types.Kinded { state: closed, kind: kinded.kind }
 }
 
 pub fn body(state: types.State, source: &[u8], mem: &var [u64], slot: types.Slot) -> types.Kinded {
-    switch slot.short {
-        true => expr.exprat(state, source, mem, types.Ask { wish: slot.ret, min: 0 })
-        false => blockbody(state, source, mem, slot.ret)
-    }
+    early slot.short => expr.exprat(state, source, mem, types.Ask { wish: slot.ret, min: 0 })
+    blockbody(state, source, mem, slot.ret)
 }
 
 pub fn lowerone(state: types.State, source: &[u8], mem: &var [u64], index: usize) -> types.State {
@@ -243,22 +261,15 @@ pub fn lowerone(state: types.State, source: &[u8], mem: &var [u64], index: usize
     next.local = 0
     next.stop = 0
     let arity = slot.arity.as<u64>()
-    let started = emit.emit(next, mem, 1, switch slot.param == 12 {
-        true => arity + 1
-        false => arity
-    })
+    let started = emit.emit(next, mem, 1, slots(slot.param, arity))
     let kinded = body(started, source, mem, slot)
-    switch kinded.kind == slot.ret && !kinded.state.bad {
-        true => emit.emit(kinded.state, mem, 14, 0)
-        false => nodes.fail(kinded.state)
-    }
+    early kinded.kind == slot.ret && !kinded.state.bad => emit.emit(kinded.state, mem, 14, 0)
+    nodes.fail(kinded.state)
 }
 
 pub fn paint(state: types.State, mem: &var [u64]) -> types.State {
-    switch state.bad {
-        true => state
-        false => painted(state, mem)
-    }
+    early state.bad => state
+    painted(state, mem)
 }
 
 pub fn painted(state: types.State, mem: &var [u64]) -> types.State {
@@ -268,8 +279,8 @@ pub fn painted(state: types.State, mem: &var [u64]) -> types.State {
 
 pub fn hunt(state: types.State, mem: &var [u64]) -> types.State {
     let step = state
-    loop switch step.top == 0 || step.bad {
-        true => break step
-        false => { step = skip.stepcycle(step, mem) }
+    loop {
+        early step.top == 0 || step.bad => break step
+        step = skip.stepcycle(step, mem)
     }
 }

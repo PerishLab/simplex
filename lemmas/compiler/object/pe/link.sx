@@ -7,24 +7,52 @@ import plan
 import relocation
 import sections
 
+enum Capacity {
+    fitting
+    short
+}
+
+inline capacity(required: usize, available: usize) bucket {
+    required <= available => Capacity.fitting
+    _ => Capacity.short
+}
+
+struct Export {
+    text: usize
+    data: usize
+}
+
+Export : Copy {}
+
+fn exportspan(shared: bool, size: usize) -> usize {
+    early shared => size
+    0
+}
+
+fn writeexports(spec: &[u64], blob: &[u8], order: &var [u64], place: Export) {
+    early order.len() < 2
+    let count = order.len() - 2
+    exports.sortexports(spec, blob, order)
+    order[count] = place.text.as<u64>()
+    order[count + 1] = place.data.as<u64>()
+}
+
+fn exportdata(spec: &[u64], blob: &[u8], order: &[u64], out: &var [u8]) {
+    early order.len() == 0
+    exports.writeedata(spec, blob, order, out)
+}
+
 fn finishsections(spec: &[u64], blob: &[u8], lay: &layout.Layout, out: &var [u8]) {
     let shared = spec[0] == 1
     let nexp = spec[7].as<usize>()
     let ocap = nexp + 2
     let order = List.filled(ocap, layout.zero)
-    switch shared && order.len() == ocap {
-        false => {}
-        true => {
-            exports.sortexports(spec, blob, &var order[0..ocap])
-            order[nexp] = lay.edatarva.as<u64>()
-            order[nexp + 1] = lay.datarva.as<u64>()
-            exports.writeedata(spec, blob, &order[0..ocap], &var out[lay.edataoff..lay.edataoff + lay.edataraw])
-        }
-    }
-    switch order.len() == ocap {
-        true => { layout.releasewords(&order[0], ocap * 8) }
-        false => {}
-    }
+    early order.len() != ocap
+    let span = exportspan(shared, ocap)
+    writeexports(spec, blob, &var order[0..span], Export { text: lay.edatarva, data: lay.datarva })
+    exportdata(spec, blob, &order[0..span], &var out[lay.edataoff..lay.edataoff + lay.edataraw])
+    early !(order.len() == ocap)
+    layout.releasewords(&order[0], ocap * 8)
 }
 
 fn patchall(out: &var [u8], lay: &layout.Layout, groups: &[u64], relocs: &[u64]) {
@@ -37,24 +65,18 @@ fn patchall(out: &var [u8], lay: &layout.Layout, groups: &[u64], relocs: &[u64])
 fn commitidata(spec: &[u64], blob: &[u8], groups: &var [u64], out: &var [u8]) {
     let nimp = spec[6].as<usize>()
     let idatarva = groups[nimp * 5 + 3].as<usize>()
-    switch nimp > 0 && idatarva > 0 {
-        true => iat.writedescs(spec, blob, groups, out)
-        false => {}
-    }
+    early !(nimp > 0 && idatarva > 0)
+    iat.writedescs(spec, blob, groups, out)
 }
 
 fn commitdata(blob: &[u8], codelen: usize, datalen: usize, out: &var [u8]) {
-    switch datalen > 0 {
-        true => layout.copybytes(out, 0, &blob[codelen..codelen + datalen])
-        false => {}
-    }
+    early !(datalen > 0)
+    layout.copybytes(out, 0, &blob[codelen..codelen + datalen])
 }
 
 fn commitreloc(fixes: &[u64], nfixes: usize, shared: bool, out: &var [u8]) {
-    switch out.len() > 0 {
-        true => relocation.writereloc(fixes, nfixes, shared, out)
-        false => {}
-    }
+    early !(out.len() > 0)
+    relocation.writereloc(fixes, nfixes, shared, out)
 }
 
 fn write(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
@@ -75,9 +97,8 @@ fn write(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
     let nfixes = relocation.collectfixes(relocs, &var fixes[0..fcap], prelim.datarva)
     groups[m + 4] = nfixes.as<u64>()
     let lay = plan.plan(spec, blob, &groups[0..gcap], &fixes[0..fcap])
-    let size = switch lay.total <= out.len() {
-        false => 0
-        true => {
+    let size = switch capacity(lay.total, out.len()) {
+        Capacity.fitting => {
             for i in 0..lay.total { out[i] = 0 }
             header.coff(out, lay.sections, shared)
             sections.writeopthdr(&var out[152..392], &lay, shared)
@@ -91,10 +112,21 @@ fn write(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
             commitreloc(&fixes[0..fcap], nfixes, shared, &var out[lay.relocoff..lay.relocoff + lay.relocraw])
             lay.total
         }
+        Capacity.short => 0
     }
     layout.releasewords(&groups[0], gcap * 8)
     layout.releasewords(&fixes[0], fcap * 8)
     size
+}
+
+fn emitimagestep(needed: bool, groups: &[u64], gcap: usize) {
+    early !needed
+    layout.releasewords(&groups[0], gcap * 8)
+}
+
+fn choose(needed: bool, fixes: &[u64], fcap: usize) {
+    early !needed
+    layout.releasewords(&fixes[0], fcap * 8)
 }
 
 fn emitimage(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
@@ -104,23 +136,13 @@ fn emitimage(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize
     let groups = List.filled(gcap, layout.zero)
     let fixes = List.filled(fcap, layout.zero)
     let ready = groups.len() == gcap && fixes.len() == fcap
-    switch groups.len() == gcap {
-        true => { layout.releasewords(&groups[0], gcap * 8) }
-        false => {}
-    }
-    switch fixes.len() == fcap {
-        true => { layout.releasewords(&fixes[0], fcap * 8) }
-        false => {}
-    }
-    switch ready {
-        false => 0
-        true => write(spec, blob, relocs, out)
-    }
+    emitimagestep(groups.len() == gcap, &groups[0..groups.len()], gcap)
+    choose(fixes.len() == fcap, &fixes[0..fixes.len()], fcap)
+    early ready => write(spec, blob, relocs, out)
+    0
 }
 
 pub fn link(spec: &[u64], blob: &[u8], relocs: &[u64], output: &var [u8]) -> usize {
-    switch spec.len() >= 8 && relocs.len() % 3 == 0 {
-        true => emitimage(spec, blob, relocs, output)
-        false => 0
-    }
+    early spec.len() >= 8 && relocs.len() % 3 == 0 => emitimage(spec, blob, relocs, output)
+    0
 }

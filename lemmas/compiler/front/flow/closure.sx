@@ -10,15 +10,7 @@ import lambda
 pub fn address(mem: &var [u64], row: usize) {
     let kind = arena.kind(mem, row)
     let slot = arena.slot(mem, row)
-    let local = slot
-    switch slot >= arena.argument {
-        true => {
-            local = stack.local(mem, 0, kind)
-            stack.load(mem, slot, kind)
-            stack.store(mem, local, kind)
-        }
-        false => {}
-    }
+    let local = spill(mem, slot, kind)
     lambda.pointer(mem, local, stack.width(mem, kind))
 }
 
@@ -28,20 +20,13 @@ pub fn environment(data: &[u8], mem: &var [u64], item: usize, shell: usize) {
     for lane in 0..count { stack.local(mem, 0, 3) }
     let at = item + arena.stride
     loop {
-        switch !(at < arena.cell(mem, arena.ceiling)) {
-            true => break
-            false => {}
-        }
-        switch mem[at] == 17 && mem[at + 7] == shell.as<u64>() {
-            true => bind(data, mem, at, base)
-            false => {}
-        }
+        early !(at < arena.cell(mem, arena.ceiling)) => break
+        let field = at
         at += arena.stride
+        early mem[field] != 17 || mem[field + 7] != shell.as<u64>() => continue
+        bind(data, mem, field, base)
     }
-    switch count > 0 {
-        true => lambda.pointer(mem, base, count)
-        false => { frame.emit(mem, instruction.literal, 0) }
-    }
+    emit(mem, base, count)
     frame.emit(mem, instruction.literal, shell.as<u64>())
 }
 
@@ -61,32 +46,15 @@ pub fn literal(data: &[u8], mem: &var [u64], param: usize) -> usize {
     let formal = arena.typeof(mem, param)
     let method = lambda.requirement(mem, formal)
     let write = table.take(data, mem, "&")
-    switch write {
-        true => { table.need(data, mem, "var") }
-        false => {}
-    }
+    need(write, data, mem)
     let delayed = table.take(data, mem, "async")
     let token = arena.pos(mem)
     let item = lambda.find(mem, token)
-    switch method == 0 {
-        true => { frame.diagnose(mem, token, 54) }
-        false => switch delayed != abi.isasync(mem, method) {
-            true => { frame.diagnose(mem, token, 62) }
-            false => {}
-        }
-    }
-    switch arena.good(mem) && item == 0 {
-        true => { item = lambda.build(data, mem, method, write && lambda.mutable(data, mem, method + arena.stride) && lambda.mutable(data, mem, param), delayed) }
-        false => {}
-    }
-    switch item > 0 && arena.good(mem) {
-        true => {
-            arena.seek(mem, arena.cell(mem, item + 6))
-            environment(data, mem, item, arena.cell(mem, item + 7))
-        }
-        false => {}
-    }
-    formal
+    signature(mem, method, token, delayed)
+    early !arena.good(mem) => formal
+    early item > 0 => established(data, mem, item, formal)
+    let fresh = lambda.build(data, mem, method, write && lambda.mutable(data, mem, method + arena.stride) && lambda.mutable(data, mem, param), delayed)
+    established(data, mem, fresh, formal)
 }
 
 pub fn load(mem: &var [u64], field: usize, count: usize) {
@@ -126,24 +94,71 @@ pub fn captures(mem: &var [u64], item: usize, writing: bool) {
     let count = arena.cell(mem, shell + 8)
     let field = item + arena.stride
     loop {
-        switch !(mem[item] == 16 && field < arena.cell(mem, arena.ceiling)) {
-            true => break
-            false => {}
-        }
-        switch mem[field] == 17 && mem[field + 7] == shell.as<u64>() {
-            true => transfer(mem, field, count, writing)
-            false => {}
-        }
+        early !(mem[item] == 16 && field < arena.cell(mem, arena.ceiling)) => break
+        let row = field
         field += arena.stride
+        early mem[row] != 17 || mem[row + 7] != shell.as<u64>() => continue
+        transfer(mem, row, count, writing)
     }
 }
 
 pub fn transfer(mem: &var [u64], field: usize, count: usize, writing: bool) {
-    switch writing {
-        false => restore(mem, field, count)
-        true => switch mem[field + 9] > 0 {
-            true => save(mem, field, count)
-            false => {}
-        }
-    }
+    const choice = writing
+    backup(choice, mem, field, count)
+    early choice
+    restore(mem, field, count)
+}
+
+fn backup(choice: bool, mem: &var [u64], field: usize, count: usize) {
+    early !choice
+    early mem[field + 9] == 0
+    save(mem, field, count)
+}
+
+fn check(item: usize, mem: &var [u64], data: &[u8]) {
+    early !(item > 0 && arena.good(mem))
+    arena.seek(mem, arena.cell(mem, item + 6))
+    environment(data, mem, item, arena.cell(mem, item + 7))
+}
+
+fn need(write: bool, data: &[u8], mem: &var [u64]) {
+    early !write
+    table.need(data, mem, "var")
+}
+
+fn spill(mem: &var [u64], slot: usize, kind: usize) -> usize {
+    early slot < arena.argument => slot
+    let local = stack.local(mem, 0, kind)
+    stack.load(mem, slot, kind)
+    stack.store(mem, local, kind)
+    local
+}
+
+fn emit(mem: &var [u64], base: usize, count: usize) {
+    const absent = count == 0
+    null(mem, absent)
+    early absent
+    lambda.pointer(mem, base, count)
+}
+
+fn null(mem: &var [u64], absent: bool) {
+    early !absent
+    frame.emit(mem, instruction.literal, 0)
+}
+
+fn signature(mem: &var [u64], method: usize, token: usize, delayed: bool) {
+    const missing = method == 0
+    missing(mem, token, missing)
+    early missing || delayed == abi.isasync(mem, method)
+    frame.diagnose(mem, token, 62)
+}
+
+fn missing(mem: &var [u64], token: usize, missing: bool) {
+    early !missing
+    frame.diagnose(mem, token, 54)
+}
+
+fn established(data: &[u8], mem: &var [u64], item: usize, formal: usize) -> usize {
+    check(item, mem, data)
+    formal
 }

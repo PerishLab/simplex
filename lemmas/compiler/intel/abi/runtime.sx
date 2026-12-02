@@ -7,15 +7,38 @@ import ir.instruction
 import ir.memory
 import signature
 
+enum Convention {
+    system
+    windows
+}
+
+inline convention(target: u64) bucket target {
+    0 => Convention.system
+    _ => Convention.windows
+}
+
+fn hostargs(bytes: &var [u8], pos: usize, count: usize) {
+    early threeargs(bytes, pos, count)
+    bytes[pos] = 0x90
+    bytes[pos + 1] = 0x90
+    bytes[pos + 2] = 0x90
+    bytes[pos + 3] = argtail(count)
+}
+
+fn threeargs(bytes: &var [u8], pos: usize, count: usize) -> bool {
+    early count != 3 => false
+    encoding.code(bytes, pos, [0x41, 0x58, 0x5a, 0x59])
+    true
+}
+
+fn argtail(count: usize) -> u8 {
+    early count == 1 => 0x59
+    0x90
+}
+
 fn winhostcall(bytes: &var [u8], pos: usize, symbol: u64, distance: u64) {
     let count = memory.hostarity(symbol)
-    switch count == 3 {
-        true => encoding.code(bytes, pos, [0x41, 0x58, 0x5a, 0x59])
-        false => switch count == 1 {
-            true => encoding.code(bytes, pos, [0x90, 0x90, 0x90, 0x59])
-            false => encoding.code(bytes, pos, [0x90, 0x90, 0x90, 0x90])
-        }
-    }
+    hostargs(bytes, pos, count)
     bytes[pos + 4] = 0xe8
     encoding.little(bytes, pos + 5, 4, 0 - distance - (pos + 9).into<u64>())
     bytes[pos + 9] = 0x50
@@ -64,39 +87,95 @@ fn iswinheap(op: u64, flavor: u64) -> bool {
 
 fn emithostop(bytes: &var [u8], pos: usize, arg: u64, meta: &[u64]) {
     let dist = meta[3 + arg.as<usize>()]
-    switch meta[0] == 0 {
-        true => operand.hostcall(bytes, pos, arg, dist)
-        false => winhostcall(bytes, pos, arg, dist)
+    switch convention(meta[0]) {
+        Convention.system => operand.hostcall(bytes, pos, arg, dist)
+        Convention.windows => winhostcall(bytes, pos, arg, dist)
     }
+}
+
+fn emitspecialfast(op: u64, bytes: &var [u8], pos: usize, arg: u64) -> bool {
+    early !(op == instruction.text) => false
+    encode.textop(bytes, pos, arg, bytes.len())
+    true
+}
+
+fn hostoperation(bytes: &var [u8], pos: usize, pair: &[u64], meta: &[u64]) -> bool {
+    early pair[0] != instruction.host => false
+    emithostop(bytes, pos, pair[1], meta)
+    true
 }
 
 fn emitspecial(bytes: &var [u8], pos: usize, pair: &[u64], meta: &[u64]) {
     let op = pair[0]
     let arg = pair[1]
-    switch op == instruction.text {
-        true => encode.textop(bytes, pos, arg, bytes.len())
-        false => switch op == instruction.host {
-            true => emithostop(bytes, pos, arg, meta)
-            false => winheapop(bytes, pos, op | (arg << 8), meta)
-        }
-    }
+    early emitspecialfast(op, bytes, pos, arg)
+    early hostoperation(bytes, pos, pair, meta)
+    winheapop(bytes, pos, op | (arg << 8), meta)
 }
 
 fn fixret(bytes: &var [u8], pos: usize, op: u64) {
-    switch op == instruction.exit {
-        true => { bytes[pos + 1] = 0xc9 }
-        false => {}
-    }
+    early !(op == instruction.exit)
+    bytes[pos + 1] = 0xc9
+}
+
+fn emitoperation(bytes: &var [u8], pos: usize, step: &[u64], meta: &[u64]) {
+    let op = step[0]
+    early special(bytes, pos, step, meta)
+    operation.plant(bytes, pos, op, step[2])
+}
+
+fn special(bytes: &var [u8], pos: usize, step: &[u64], meta: &[u64]) -> bool {
+    let op = step[0]
+    early !(op == instruction.text || op == instruction.host || iswinheap(op, meta[0])) => false
+    emitspecial(bytes, pos, step, meta)
+    true
 }
 
 fn emitmodone(bytes: &var [u8], pos: usize, step: &[u64], meta: &[u64]) {
     let op = step[0]
-    let special = op == instruction.text || op == instruction.host || iswinheap(op, meta[0])
-    switch special {
-        true => emitspecial(bytes, pos, step, meta)
-        false => operation.plant(bytes, pos, op, step[2])
-    }
+    emitoperation(bytes, pos, step, meta)
     fixret(bytes, pos, op)
+}
+
+struct Input {
+    cursor: operand.Cursor
+    arg: u64
+    pair: usize
+    skipping: bool
+    frames: usize
+    nimp: usize
+}
+
+Input : Copy {}
+
+struct Progress {
+    cursor: operand.Cursor
+    skipping: bool
+    frames: usize
+}
+
+Progress : Copy {}
+
+fn lowerstep(needed: bool, words: &[u64], meta: &[u64], context: Input) -> Progress {
+    let cursor = context.cursor
+    let arg = context.arg
+    let pair = context.pair
+    let skipping = context.skipping
+    let frames = context.frames
+    let nimp = context.nimp
+    early !needed => Progress { cursor: cursor, skipping: skipping, frames: frames }
+    cursor.arity = arg
+    cursor.slots = operand.slots(words, pair * 2)
+    skipping = signature.findimport(meta, frames) < nimp
+    frames += 1
+    Progress { cursor: cursor, skipping: skipping, frames: frames }
+}
+
+fn cursor(needed: bool, cursor: operand.Cursor, arg: u64) -> operand.Cursor {
+    early !needed => cursor
+    let cursor = cursor
+    cursor.rets = arg
+    cursor
 }
 
 pub fn lower(words: &[u64], meta: &[u64], offsets: &[usize], bytes: &var [u8]) {
@@ -110,28 +189,16 @@ pub fn lower(words: &[u64], meta: &[u64], offsets: &[usize], bytes: &var [u8]) {
         let op = words[pair * 2]
         let arg = words[pair * 2 + 1]
         let pos = offsets[pair]
-        switch op == instruction.frame {
-            false => {}
-            true => {
-                cursor.arity = arg
-                cursor.slots = operand.slots(words, pair * 2)
-                skipping = signature.findimport(meta, frames) < nimp
-                frames += 1
-            }
-        }
-        switch op == instruction.results {
-            true => { cursor.rets = arg }
-            false => {}
-        }
-        switch skipping {
-            true => {}
-            false => {
-                step[0] = op
-                step[1] = arg
-                step[2] = operand.operand(op, arg, cursor, offsets)
-                emitmodone(bytes, pos, &step[0..3], meta)
-            }
-        }
+        let change = lowerstep(op == instruction.frame, words, meta, Input { cursor: cursor, arg: arg, pair: pair, skipping: skipping, frames: frames, nimp: nimp })
+        cursor = change.cursor
+        skipping = change.skipping
+        frames = change.frames
+        cursor = cursor(op == instruction.results, cursor, arg)
+        early skipping => continue
+        step[0] = op
+        step[1] = arg
+        step[2] = operand.operand(op, arg, cursor, offsets)
+        emitmodone(bytes, pos, &step[0..3], meta)
     }
     binary.releasewords(&step[0], 24)
 }

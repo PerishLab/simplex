@@ -11,107 +11,65 @@ import ir.instruction
 import plan
 
 fn define(data: &[u8], mem: &var [u64], got: plan.Yield, token: usize, kind: usize) -> plan.Yield {
-    switch kind == 0 {
-        true => plan.pass(got.place, 0, false)
-        false => {
-            let slot = stack.local(mem, token, kind)
-            stack.store(mem, slot, kind)
-            ownership.initialize(mem, token, kind)
-            fiber.registerdrop(data, mem, slot, kind)
-            plan.pass(got.place, 0, false)
-        }
-    }
+    early kind == 0 => plan.pass(got.place, 0, false)
+    let slot = stack.local(mem, token, kind)
+    stack.store(mem, slot, kind)
+    ownership.initialize(mem, token, kind)
+    fiber.registerdrop(data, mem, slot, kind)
+    plan.pass(got.place, 0, false)
 }
 
 fn mismatch(mem: &var [u64], token: usize, noted: usize, got: usize) {
-    switch plan.integral(noted) && plan.integral(got) {
-        true => { frame.diagnose(mem, token, 63) }
-        false => { frame.fail(mem) }
-    }
+    const choice = plan.integral(noted) && plan.integral(got)
+    incompatible(choice, mem, token)
+    early choice
+    frame.fail(mem)
 }
 
 fn introduce(data: &[u8], mem: &var [u64], got: plan.Yield, token: usize, noted: usize) -> plan.Yield {
-    switch noted == 0 {
-        true => define(data, mem, got, token, got.kind)
-        false => switch arena.compatible(noted, got.kind) {
-            true => define(data, mem, got, token, noted)
-            false => {
-                plan.forget(mem, got.kind)
-                mismatch(mem, token, noted, got.kind)
-                plan.halt(got.place)
-            }
-        }
-    }
+    early noted == 0 => define(data, mem, got, token, got.kind)
+    early arena.compatible(noted, got.kind) => define(data, mem, got, token, noted)
+    plan.forget(mem, got.kind)
+    mismatch(mem, token, noted, got.kind)
+    plan.halt(got.place)
 }
 
 pub fn binding(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
     let token = stack.name(mem)
-    switch frame.spells(data, mem, token, "_") {
-        true => { frame.diagnose(mem, token, 65) }
-        false => {}
-    }
-    let noted = switch table.take(data, mem, ":") {
-        true => kinds.annotation(data, mem)
-        false => 0
-    }
+    diagnose(data, mem, token)
+    let noted = annotation(data, mem)
     table.need(data, mem, "=")
     let start = arena.pos(mem)
     let prior = mem[arena.hint]
     mem[arena.hint] = noted.as<u64>()
     let got = plan.evalvalue(driver, mem, form)
     mem[arena.hint] = prior
-    switch got.stop {
-        true => plan.halt(got.place)
-        false => {
-            let out = introduce(data, mem, got, token, noted)
-            infer.record(data, mem, token, start)
-            out
-        }
-    }
+    early got.stop => plan.halt(got.place)
+    let out = introduce(data, mem, got, token, noted)
+    infer.record(data, mem, token, start)
+    out
 }
 
 fn narrow(mem: &var [u64], at: usize, known: usize) {
-    switch known == 2 || known == 12 || known == 13 {
-        true => {
-            stack.load(mem, at, known)
-            stack.store(mem, at, known)
-        }
-        false => {}
-    }
+    early !(known == 2 || known == 12 || known == 13)
+    stack.load(mem, at, known)
+    stack.store(mem, at, known)
 }
 
 fn addlocal(mem: &var [u64], at: usize, known: usize) {
-    switch arena.cell(mem, arena.asyncbase) > 0 {
-        true => {
-            let level = arena.scope(mem)
-            let held = stack.local(mem, 0, 3)
-            stack.store(mem, held, 3)
-            stack.load(mem, at, known)
-            stack.load(mem, held, 3)
-            frame.emit(mem, instruction.add, 0)
-            stack.store(mem, at, known)
-            table.restore(mem, level)
-        }
-        false => {
-            frame.emit(mem, instruction.increment, at.as<u64>())
-            narrow(mem, at, known)
-        }
-    }
+    const choice = arena.cell(mem, arena.asyncbase) > 0
+    combine(choice, mem, at, known)
+    early choice
+    frame.emit(mem, instruction.increment, at.as<u64>())
+    narrow(mem, at, known)
 }
 
 pub fn revise(mem: &var [u64], got: plan.Yield, at: usize, known: usize) -> plan.Yield {
-    switch at < arena.argument && stack.width(mem, got.kind) == 1 &&
-        stack.width(mem, known) == 1 && arena.compatible(known, got.kind) {
-        true => {
-            addlocal(mem, at, known)
-            plan.pass(got.place, 0, false)
-        }
-        false => {
-            plan.forget(mem, got.kind)
-            frame.fail(mem)
-            plan.halt(got.place)
-        }
-    }
+    early at < arena.argument && stack.width(mem, got.kind) == 1 &&
+        stack.width(mem, known) == 1 && arena.compatible(known, got.kind) => compatible(mem, at, known, got)
+    plan.forget(mem, got.kind)
+    frame.fail(mem)
+    plan.halt(got.place)
 }
 
 fn add(mem: &var [u64], got: plan.Yield, row: usize) -> plan.Yield {
@@ -122,75 +80,45 @@ fn add(mem: &var [u64], got: plan.Yield, row: usize) -> plan.Yield {
 
 fn increment(driver: &var plan.Driver, mem: &var [u64], form: plan.Form, row: usize) -> plan.Yield {
     let got = plan.evalvalue(driver, mem, form)
-    switch got.stop {
-        true => plan.halt(got.place)
-        false => add(mem, got, row)
-    }
+    early got.stop => plan.halt(got.place)
+    add(mem, got, row)
 }
 
 fn replace(mem: &var [u64], got: plan.Yield, row: usize) -> plan.Yield {
     let slot = plan.rowslot(mem, row)
     let known = plan.rowkind(mem, row)
-    switch row > 0 && arena.compatible(known, got.kind) {
-        true => {
-            stack.store(mem, slot, known)
-            ownership.initialize(mem, arena.cell(mem, row), known)
-            plan.pass(got.place, 0, false)
-        }
-        false => {
-            plan.forget(mem, got.kind)
-            frame.fail(mem)
-            plan.halt(got.place)
-        }
-    }
+    early !(row > 0 && arena.compatible(known, got.kind)) => initialize(mem, got)
+    stack.store(mem, slot, known)
+    ownership.initialize(mem, arena.cell(mem, row), known)
+    plan.pass(got.place, 0, false)
 }
 
 fn rewrite(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, row: usize) -> plan.Yield {
     table.need(data, mem, "=")
     let got = plan.evalvalue(driver, mem, form)
-    switch got.stop {
-        true => plan.halt(got.place)
-        false => replace(mem, got, row)
-    }
+    early got.stop => plan.halt(got.place)
+    replace(mem, got, row)
 }
 
 fn deduct(mem: &var [u64], got: plan.Yield, row: usize) -> plan.Yield {
     let slot = plan.rowslot(mem, row)
     let known = plan.rowkind(mem, row)
-    switch row > 0 && slot < arena.argument && stack.width(mem, got.kind) == 1 &&
-        stack.width(mem, known) == 1 && arena.compatible(known, got.kind) {
-        true => {
-            let level = arena.scope(mem)
-            let held = stack.local(mem, 0, 3)
-            stack.store(mem, held, 3)
-            stack.load(mem, slot, known)
-            stack.load(mem, held, 3)
-            frame.emit(mem, instruction.subtract, 0)
-            stack.store(mem, slot, known)
-            table.restore(mem, level)
-            plan.pass(got.place, 0, false)
-        }
-        false => {
-            plan.forget(mem, got.kind)
-            frame.fail(mem)
-            plan.halt(got.place)
-        }
-    }
+    early row > 0 && slot < arena.argument && stack.width(mem, got.kind) == 1 &&
+        stack.width(mem, known) == 1 && arena.compatible(known, got.kind) => subtract(mem, slot, known, got)
+    plan.forget(mem, got.kind)
+    frame.fail(mem)
+    plan.halt(got.place)
 }
 
 fn decrease(driver: &var plan.Driver, mem: &var [u64], form: plan.Form, row: usize) -> plan.Yield {
     let got = plan.evalvalue(driver, mem, form)
-    switch got.stop {
-        true => plan.halt(got.place)
-        false => deduct(mem, got, row)
-    }
+    early got.stop => plan.halt(got.place)
+    deduct(mem, got, row)
 }
 
 fn reduce(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, row: usize) -> plan.Yield {
-    switch table.take(data, mem, "-=") {
-        true => decrease(driver, mem, form, row)
-        false => rewrite(driver, data, mem, form, row)
-    }
+    early table.take(data, mem, "-=") => decrease(driver, mem, form, row)
+    rewrite(driver, data, mem, form, row)
 }
 
 pub fn update(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
@@ -198,8 +126,56 @@ pub fn update(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan
     let row = stack.find(data, mem, token)
     borrow.require(data, mem, row, token)
     borrow.access(data, mem, row, token, true)
-    switch table.take(data, mem, "+=") {
-        true => increment(driver, mem, form, row)
-        false => reduce(driver, data, mem, form, row)
-    }
+    early table.take(data, mem, "+=") => increment(driver, mem, form, row)
+    reduce(driver, data, mem, form, row)
+}
+
+fn subtract(mem: &var [u64], slot: usize, known: usize, got: plan.Yield) -> plan.Yield {
+    let level = arena.scope(mem)
+    let held = stack.local(mem, 0, 3)
+    stack.store(mem, held, 3)
+    stack.load(mem, slot, known)
+    stack.load(mem, held, 3)
+    frame.emit(mem, instruction.subtract, 0)
+    stack.store(mem, slot, known)
+    table.restore(mem, level)
+    plan.pass(got.place, 0, false)
+}
+
+fn initialize(mem: &var [u64], got: plan.Yield) -> plan.Yield {
+    plan.forget(mem, got.kind)
+    frame.fail(mem)
+    plan.halt(got.place)
+}
+
+fn compatible(mem: &var [u64], at: usize, known: usize, got: plan.Yield) -> plan.Yield {
+    addlocal(mem, at, known)
+    plan.pass(got.place, 0, false)
+}
+
+fn combine(choice: bool, mem: &var [u64], at: usize, known: usize) {
+    early !choice
+    let level = arena.scope(mem)
+    let held = stack.local(mem, 0, 3)
+    stack.store(mem, held, 3)
+    stack.load(mem, at, known)
+    stack.load(mem, held, 3)
+    frame.emit(mem, instruction.add, 0)
+    stack.store(mem, at, known)
+    table.restore(mem, level)
+}
+
+fn annotation(data: &[u8], mem: &var [u64]) -> usize {
+    early table.take(data, mem, ":") => kinds.annotation(data, mem)
+    0
+}
+
+fn diagnose(data: &[u8], mem: &var [u64], token: usize) {
+    early !(frame.spells(data, mem, token, "_"))
+    frame.diagnose(mem, token, 65)
+}
+
+fn incompatible(choice: bool, mem: &var [u64], token: usize) {
+    early !choice
+    frame.diagnose(mem, token, 63)
 }

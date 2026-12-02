@@ -1,6 +1,16 @@
 import encoding
 import intel.abi.signature
 
+enum Placement {
+    registers
+    stack
+}
+
+inline placement(mask: u64, index: usize) bucket {
+    (mask & 255) == (index + 1).as<u64>() => Placement.registers
+    _ => Placement.stack
+}
+
 pub struct Entry {
     pub arity: u64
     pub registers: u64
@@ -9,37 +19,37 @@ pub struct Entry {
 
 Entry : Copy {}
 
+fn extra(count: usize) -> usize {
+    early count > 4 => count - 4
+    0
+}
+
 fn lead(entry: Entry) -> usize {
     let mask = entry.registers
     let count: usize = 0
-    loop switch mask > 0 {
-        true => {
-            mask = mask >> 8
-            count += 1
-        }
-        false => break
+    loop {
+        early !(mask > 0) => break
+        mask = mask >> 8
+        count += 1
     }
-    let extra = switch count > 4 {
-        true => count - 4
-        false => 0
-    }
+    let extra = extra(count)
     count + extra + (entry.arity.as<usize>() - count) * 7
+}
+
+fn shell(entry: Entry) -> usize {
+    early entry.heap => 41
+    6
 }
 
 pub fn prefix(entry: Entry) -> usize {
     let pad = padding(entry.arity, entry.heap)
-    let shell: usize = switch entry.heap {
-        true => 41
-        false => 6
-    }
+    let shell: usize = shell(entry)
     lead(entry) + shell + pad * 2
 }
 
 fn padding(arity: u64, heap: bool) -> usize {
-    switch (arity % 2 == 0) != heap {
-        true => 4
-        false => 0
-    }
+    early (arity % 2 == 0) != heap => 4
+    0
 }
 
 enum Reg {
@@ -97,13 +107,13 @@ fn pushall(bytes: &var [u8], pos: usize, entry: Entry, saved: usize) -> usize {
     let reg: usize = 0
     let stack = saved + 1
     for index in 0..entry.arity.as<usize>() {
-        switch (mask & 255) == (index + 1).as<u64>() {
-            true => {
+        switch placement(mask, index) {
+            Placement.registers => {
                 at = pushreg(bytes, at, reg)
                 reg += 1
                 mask = mask >> 8
             }
-            false => {
+            Placement.stack => {
                 encoding.code(bytes, at, [0xff, 0xb4, 0x24])
                 encoding.little(bytes, at + 3, 4, ((index + stack) * 8).as<u64>())
                 at += 7
@@ -120,36 +130,48 @@ fn cleanup(bytes: &var [u8], pos: usize) {
     encoding.code(bytes, pos + 22, [0x0f, 0x05, 0xeb, 0xe8, 0x5a, 0x58, 0x41, 0x5f, 0xc3])
 }
 
+fn pos(entry: Entry, bytes: &var [u8], pos: usize) -> usize {
+    early !entry.heap => pos
+    let pos = pos
+    encoding.code(bytes, 0, [0x41, 0x57, 0x45, 0x31, 0xff])
+    pos = 5
+    pos
+}
+
+fn trampolinestep(pad: usize, bytes: &var [u8], pos: usize) {
+    early !(pad == 4)
+    encoding.code(bytes, pos, [0x48, 0x83, 0xec, 0x08])
+}
+
+fn saved(entry: Entry) -> usize {
+    early entry.heap => 1
+    0
+}
+
+fn choose(pad: usize, bytes: &var [u8], rest: usize) {
+    early !(pad == 4)
+    encoding.code(bytes, rest, [0x48, 0x83, 0xc4, 0x08])
+}
+
+fn trampolinefast(entry: Entry, bytes: &var [u8], rest: usize, pad: usize) -> bool {
+    early !entry.heap => false
+    cleanup(bytes, rest + pad)
+    true
+}
+
 pub fn trampoline(bytes: &var [u8], entry: Entry, slot: usize) {
     let pad = padding(entry.arity, entry.heap)
     let pos: usize = 0
-    switch entry.heap {
-        true => {
-            encoding.code(bytes, 0, [0x41, 0x57, 0x45, 0x31, 0xff])
-            pos = 5
-        }
-        false => {}
-    }
-    switch pad == 4 {
-        true => encoding.code(bytes, pos, [0x48, 0x83, 0xec, 0x08])
-        false => {}
-    }
-    let saved: usize = switch entry.heap {
-        true => 1
-        false => 0
-    }
+    pos = pos(entry, bytes, pos)
+    trampolinestep(pad, bytes, pos)
+    let saved: usize = saved(entry)
     let at = pushall(bytes, pos + pad, entry, saved + pad / 4)
     bytes[at] = 0xe8
     encoding.little(bytes, at + 1, 4, (prefix(entry) + slot - at - 5).into<u64>())
     let rest = at + 5
-    switch pad == 4 {
-        true => encoding.code(bytes, rest, [0x48, 0x83, 0xc4, 0x08])
-        false => {}
-    }
-    switch entry.heap {
-        true => cleanup(bytes, rest + pad)
-        false => { bytes[rest + pad] = 0xc3 }
-    }
+    choose(pad, bytes, rest)
+    early trampolinefast(entry, bytes, rest, pad)
+    bytes[rest + pad] = 0xc3
 }
 
 pub fn pushsysvreg(bytes: &var [u8], pos: usize, gp: usize) -> usize {

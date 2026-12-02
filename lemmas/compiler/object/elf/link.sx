@@ -3,17 +3,36 @@ import names
 import relocate
 import tags
 
+enum Capacity {
+    fitting
+    short
+}
+
+inline capacity(required: usize, available: usize) bucket {
+    required <= available => Capacity.fitting
+    _ => Capacity.short
+}
+
+fn entry(shared: bool, code: usize, spec: &[u64]) -> u64 {
+    early shared => 0
+    code.as<u64>() + spec[1]
+}
+
+fn p(shared: bool, out: &var [u8], p: usize, geom: &[u64]) -> usize {
+    early shared => p
+    tags.pushphdr(out, p, tags.packph(3, 4, 0), tags.packsp(geom[1].as<usize>(), 28))
+}
+
+fn phcount(shared: bool) -> usize {
+    early shared => 6
+    7
+}
+
 fn writeelfhdrs(out: &var [u8], spec: &[u64], geom: &[u64]) {
     let shared = geom[0] == 1
-    let phcount = switch shared {
-        true => 6
-        false => 7
-    }
+    let phcount = phcount(shared)
     let code = geom[6].as<usize>()
-    let entry: u64 = switch shared {
-        true => 0
-        false => code.as<u64>() + spec[1]
-    }
+    let entry: u64 = entry(shared, code, spec)
     header.little(out, 0, 4, 0x464c457f)
     out[4] = 2
     out[5] = 1
@@ -27,10 +46,7 @@ fn writeelfhdrs(out: &var [u8], spec: &[u64], geom: &[u64]) {
     header.little(out, 54, 2, 56)
     header.little(out, 56, 2, phcount.as<u64>())
     let p = tags.pushphdr(out, 64, tags.packph(6, 4, 3), tags.packsp(64, phcount * 56))
-    switch !shared {
-        false => {}
-        true => { p = tags.pushphdr(out, p, tags.packph(3, 4, 0), tags.packsp(geom[1].as<usize>(), 28)) }
-    }
+    p = p(shared, out, p, geom)
     p = tags.pushphdr(out, p, tags.packph(1, 4, 12), tags.packsp(0, geom[12].as<usize>()))
     p = tags.pushphdr(out, p, tags.packph(1, 5, 12), tags.packsp(code, geom[13].as<usize>()))
     p = tags.pushphdr(out, p, tags.packph(1, 6, 12), tags.packsp(geom[8].as<usize>(), geom[14].as<usize>()))
@@ -40,35 +56,54 @@ fn writeelfhdrs(out: &var [u8], spec: &[u64], geom: &[u64]) {
 }
 
 fn putoptinterp(out: &var [u8], shared: bool, interp: usize) {
-    switch !shared {
-        false => {}
-        true => {
-            let iend = names.putinterp(out, interp)
-            out[iend] = 0
-        }
-    }
+    early shared
+    let iend = names.putinterp(out, interp)
+    out[iend] = 0
+}
+
+fn putelfcodefast(rawcode: usize, out: &var [u8], code: usize) -> bool {
+    early !(rawcode == 0) => false
+    out[code] = 0xc3
+    true
 }
 
 fn putelfcode(out: &var [u8], code: usize, blob: &[u8], rawcode: usize) {
-    switch rawcode == 0 {
-        true => { out[code] = 0xc3 }
-        false => {
-            let cw = names.copybytes(out, code, &blob[0..rawcode])
-            out[code] = out[code] + (cw - cw).as<u8>()
-        }
-    }
+    early putelfcodefast(rawcode, out, code)
+    let cw = names.copybytes(out, code, &blob[0..rawcode])
+    out[code] = out[code] + (cw - cw).as<u8>()
 }
 
 fn putelfdata(out: &var [u8], data: usize, blob: &[u8], spec: &[u64]) {
     let rawcode = spec[2].as<usize>()
     let datalen = spec[3].as<usize>()
-    switch datalen > 0 {
-        false => {}
-        true => {
-            let dw = names.copybytes(out, data, &blob[rawcode..rawcode + datalen])
-            out[data] = out[data] + (dw - dw).as<u8>()
-        }
-    }
+    early !(datalen > 0)
+    let dw = names.copybytes(out, data, &blob[rawcode..rawcode + datalen])
+    out[data] = out[data] + (dw - dw).as<u8>()
+}
+
+fn pubcount(shared: bool, nexp: usize) -> usize {
+    early shared => nexp
+    0
+}
+
+fn commitchoice(shared: bool) -> usize {
+    early shared => 0
+    28
+}
+
+fn stubs(nimp: usize, aftercode: usize) -> usize {
+    early nimp > 0 => names.align(aftercode, 16)
+    aftercode
+}
+
+fn codeend(nimp: usize, stubs: usize, aftercode: usize) -> usize {
+    early nimp > 0 => stubs + 16 * (1 + nimp)
+    aftercode
+}
+
+fn aftergot(nimp: usize, linkage: usize) -> usize {
+    early nimp > 0 => linkage + 8 * (3 + nimp)
+    linkage
 }
 
 fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
@@ -78,25 +113,16 @@ fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
     let datalen = spec[3].as<usize>()
     let nimp = spec[6].as<usize>()
     let nexp = spec[7].as<usize>()
-    let pubcount: usize = switch shared {
-        true => nexp
-        false => 0
-    }
+    let pubcount: usize = pubcount(shared, nexp)
     let pcap = 256 + blob.len() * 2
     let pool = List.filled(pcap, header.bytezero)
     let mcap = 32 + nimp * 2 + pubcount
     let meta = List.filled(mcap, header.wordzero)
     let poollen = names.buildpool(spec, blob, &var pool[0..pcap], &var meta[0..mcap])
-    let phcount: usize = switch shared {
-        true => 6
-        false => 7
-    }
+    let phcount: usize = phcount(shared)
     let cur = 64 + 56 * phcount
     let interp = cur
-    cur += switch shared {
-        true => 0
-        false => 28
-    }
+    cur += commitchoice(shared)
     let hash = names.align(cur, 4)
     let dummy = List.filled(1, header.bytezero)
     let hcounts = pubcount.as<u64>() | (nimp.as<u64>() << 32)
@@ -112,21 +138,12 @@ fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
     let front = cur
     let code = names.align(front, header.page)
     let aftercode = code + codelen
-    let stubs = switch nimp > 0 {
-        true => names.align(aftercode, 16)
-        false => aftercode
-    }
-    let codeend = switch nimp > 0 {
-        true => stubs + 16 * (1 + nimp)
-        false => aftercode
-    }
+    let stubs = stubs(nimp, aftercode)
+    let codeend = codeend(nimp, stubs, aftercode)
     let codespan = codeend - code
     let data = names.align(codeend, header.page)
     let linkage = names.align(data + datalen, 8)
-    let aftergot = switch nimp > 0 {
-        true => linkage + 8 * (3 + nimp)
-        false => linkage
-    }
+    let aftergot = aftergot(nimp, linkage)
     let dynamic = names.align(aftergot, 8)
     let geom = List.filled(16, header.wordzero)
     geom[0] = spec[0]
@@ -150,9 +167,8 @@ fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
     let total = dynamic + tagslen
     geom[14] = (total - data).as<u64>()
     geom[15] = tagslen.as<u64>()
-    let written = switch total <= out.len() {
-        false => 0
-        true => {
+    let written = switch capacity(total, out.len()) {
+        Capacity.fitting => {
             for z in 0..total { out[z] = 0 }
             writeelfhdrs(out, spec, &geom[0..16])
             putoptinterp(out, shared, interp)
@@ -171,6 +187,7 @@ fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
             }
             total
         }
+        Capacity.short => 0
     }
     header.dispose(&pool[0], pcap)
     header.releasewords(&meta[0], mcap * 8)
@@ -180,8 +197,6 @@ fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
 }
 
 pub fn link(spec: &[u64], blob: &[u8], relocs: &[u64], output: &var [u8]) -> usize {
-    switch spec.len() >= 8 && relocs.len() % 3 == 0 {
-        true => commit(spec, blob, relocs, output)
-        false => 0
-    }
+    early spec.len() >= 8 && relocs.len() % 3 == 0 => commit(spec, blob, relocs, output)
+    0
 }

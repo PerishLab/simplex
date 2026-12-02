@@ -29,18 +29,18 @@ pub fn align(size: usize, step: usize) -> usize {
 }
 
 pub fn maxsize(a: usize, b: usize) -> usize {
-    switch a > b {
-        true => a
-        false => b
-    }
+    early a > b => a
+    b
+}
+
+fn n(left: &[u8], right: &[u8]) -> usize {
+    early left.len() < right.len() => left.len()
+    right.len()
 }
 
 fn samebytes(left: &[u8], right: &[u8]) -> bool {
     let ok = left.len() == right.len()
-    let n = switch left.len() < right.len() {
-        true => left.len()
-        false => right.len()
-    }
+    let n = n(left, right)
     for idx in 0..n {
         ok = ok && left[idx] == right[idx]
     }
@@ -59,10 +59,13 @@ fn endsso(name: &[u8]) -> bool {
 
 fn normso(dest: &var [u8], at: usize, raw: &[u8]) -> usize {
     let p = copybytes(dest, at, raw)
-    switch endsso(raw) {
-        true => p
-        false => putsoext(dest, p)
-    }
+    early endsso(raw) => p
+    putsoext(dest, p)
+}
+
+fn scramblechoice(top: u64, state: u64, sh: u64) -> u64 {
+    early top != 0 => (state | sh) - (state & sh)
+    state
 }
 
 pub fn scramble(name: &[u8]) -> usize {
@@ -71,25 +74,18 @@ pub fn scramble(name: &[u8]) -> usize {
         state = ((state << 4) + name[idx].as<u64>()) & 0xffffffff
         let top = state & 0xf0000000
         let sh = top >> 24
-        state = switch top != 0 {
-            true => (state | sh) - (state & sh)
-            false => state
-        }
+        state = scramblechoice(top, state, sh)
         state = state & (0xffffffff - top)
     }
     state.as<usize>()
 }
 
 fn intern(pool: &var [u8], used: usize, text: &[u8]) -> u64 {
-    switch text.len() == 0 {
-        true => used.as<u64>() << 32
-        false => {
-            let off = used
-            let end = copybytes(pool, off, text)
-            pool[end] = 0
-            off.as<u64>() | ((end + 1).as<u64>() << 32)
-        }
-    }
+    early text.len() == 0 => used.as<u64>() << 32
+    let off = used
+    let end = copybytes(pool, off, text)
+    pool[end] = 0
+    off.as<u64>() | ((end + 1).as<u64>() << 32)
 }
 
 fn findlib(pool: &[u8], needed: &[u64], ncount: usize, cand: &[u8]) -> bool {
@@ -102,56 +98,59 @@ fn findlib(pool: &[u8], needed: &[u64], ncount: usize, cand: &[u8]) -> bool {
     found
 }
 
-fn addlibentry(pool: &var [u8], meta: &var [u64], state: &var [u64], raw: &[u8]) {
+fn remember(pool: &var [u8], meta: &var [u64], state: &var [u64], name: &[u8]) {
     let used = state[0].as<usize>()
     let ncount = state[1].as<usize>()
+    early findlib(&pool[0..used], &meta[8..8 + ncount], ncount, name)
+    let res = intern(pool, used, name)
+    let off = (res & 0xffffffff).as<usize>()
+    state[0] = res >> 32
+    meta[8 + ncount] = off.as<u64>() | ((off + name.len()).as<u64>() << 32)
+    state[1] = (ncount + 1).as<u64>()
+}
+
+fn addlibentry(pool: &var [u8], meta: &var [u64], state: &var [u64], raw: &[u8]) {
     let tmp = List.filled(256, header.bytezero)
     let slen = normso(&var tmp[0..256], 0, raw)
-    let exists = findlib(&pool[0..used], &meta[8..8 + ncount], ncount, &tmp[0..slen])
-    switch exists {
-        true => {}
-        false => {
-            let res = intern(pool, used, &tmp[0..slen])
-            let off = (res & 0xffffffff).as<usize>()
-            state[0] = res >> 32
-            meta[8 + ncount] = off.as<u64>() | ((off + slen).as<u64>() << 32)
-            state[1] = (ncount + 1).as<u64>()
-        }
-    }
+    remember(pool, meta, state, &tmp[0..slen])
     header.dispose(&tmp[0], 256)
+}
+
+fn pubcount(shared: bool, spec: &[u64]) -> usize {
+    early shared => spec[7].as<usize>()
+    0
+}
+
+fn origin(count: usize, used: usize) -> usize {
+    early count == 0 => 0
+    used
+}
+
+fn appendorigin(pool: &var [u8], offset: usize, used: usize, count: usize) -> usize {
+    early count == 0 => used
+    let end = putorigin(pool, offset)
+    pool[end] = 0
+    end + 1
 }
 
 pub fn buildpool(spec: &[u64], blob: &[u8], pool: &var [u8], meta: &var [u64]) -> usize {
     let shared = spec[0] == 1
     let nimp = spec[6].as<usize>()
-    let pubcount: usize = switch shared {
-        true => spec[7].as<usize>()
-        false => 0
-    }
+    let pubcount: usize = pubcount(shared, spec)
     pool[0] = 0
     let state = List.filled(2, header.wordzero)
     state[0] = 1
     for i in 0..nimp {
         let ls = spec[8 + i * 4].as<usize>()
         let le = spec[8 + i * 4 + 1].as<usize>()
-        switch le > ls {
-            true => addlibentry(pool, meta, &var state[0..2], &blob[ls..le])
-            false => {}
-        }
+        early !(le > ls) => continue
+        addlibentry(pool, meta, &var state[0..2], &blob[ls..le])
     }
     let used = state[0].as<usize>()
     let ncount = state[1].as<usize>()
     header.releasewords(&state[0], 16)
-    let originoff: usize = switch ncount > 0 {
-        false => 0
-        true => {
-            let ostart = used
-            let oend = putorigin(pool, ostart)
-            pool[oend] = 0
-            used = oend + 1
-            ostart
-        }
-    }
+    let originoff = origin(ncount, used)
+    used = appendorigin(pool, originoff, used, ncount)
     let expbase = 8 + nimp * 4
     let symtabbase = 8 + ncount
     for j in 0..pubcount {

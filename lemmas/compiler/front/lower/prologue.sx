@@ -21,12 +21,10 @@ pub fn isroutine(mem: &var [u64], item: usize) -> bool {
 
 pub fn routine(mem: &var [u64], ordinal: usize) -> usize {
     let item = arena.cell(mem, arena.symbols)
-    loop switch item < arena.cell(mem, arena.ceiling) {
-        false => break frame.fail(mem)
-        true => switch isroutine(mem, item) && arena.valueof(mem, item) == ordinal {
-            true => break item
-            false => { item += arena.stride }
-        }
+    loop {
+        early item >= arena.cell(mem, arena.ceiling) => break frame.fail(mem)
+        early isroutine(mem, item) && arena.valueof(mem, item) == ordinal => break item
+        item += arena.stride
     }
 }
 
@@ -34,15 +32,11 @@ pub fn localparams(mem: &var [u64], item: usize) -> usize {
     let offset: usize = 0
     loop {
         const member = frame.member(mem, item, offset)
-        switch member == 0 || !arena.good(mem) {
-            true => break offset
-            false => {
-                let name = arena.cell(mem, member + 2)
-                const kind = arena.typeof(mem, member)
-                stack.local(mem, name, kind)
-                offset += stack.width(mem, kind)
-            }
-        }
+        early member == 0 || !arena.good(mem) => break offset
+        let name = arena.cell(mem, member + 2)
+        const kind = arena.typeof(mem, member)
+        stack.local(mem, name, kind)
+        offset += stack.width(mem, kind)
     }
 }
 
@@ -50,16 +44,54 @@ pub fn parameters(mem: &var [u64], item: usize) -> usize {
     let offset: usize = 0
     loop {
         const member = frame.member(mem, item, offset)
-        switch member == 0 || !arena.good(mem) {
-            true => break offset
-            false => {
-                let name = arena.cell(mem, member + 2)
-                const kind = arena.typeof(mem, member)
-                stack.parameter(mem, name, kind, offset)
-                offset += stack.width(mem, kind)
-            }
-        }
+        early member == 0 || !arena.good(mem) => break offset
+        let name = arena.cell(mem, member + 2)
+        const kind = arena.typeof(mem, member)
+        stack.parameter(mem, name, kind, offset)
+        offset += stack.width(mem, kind)
     }
+}
+
+fn skip(ok: bool, next: usize) -> usize {
+    early ok => next + 1
+    next
+}
+
+struct Slot {
+    item: usize
+    member: usize
+    offset: usize
+}
+
+Slot : Copy {}
+
+fn copyin(data: &[u8], mem: &var [u64], slot: Slot) {
+    let kind = arena.typeof(mem, slot.member)
+    early !(kind >= 32 && mem[kind - 32] == 4 && addressed(data, mem, slot.item, slot.member))
+    let name = arena.cell(mem, slot.member + 2)
+    let place = stack.local(mem, name, kind)
+    stack.load(mem, arena.argument + slot.offset, kind)
+    stack.store(mem, place, kind)
+}
+
+fn cover(mask: u64, offset: usize, size: usize, used: usize) -> u64 {
+    early !(size <= 2 && used + size <= 6) => mask
+    mask | lanes(offset, size, used)
+}
+
+fn spent(used: usize, size: usize) -> usize {
+    early !(size <= 2 && used + size <= 6) => used
+    used + size
+}
+
+fn shed(mem: &var [u64], kind: usize) {
+    early !(layout.ishandle(mem, kind))
+    frame.diagnose(mem, arena.pos(mem) - 1, 58)
+}
+
+fn known(mem: &var [u64], declared: usize, kind: usize) -> usize {
+    early arena.compatible(declared, kind) => declared
+    frame.fail(mem)
 }
 
 pub fn addressed(data: &[u8], mem: &var [u64], item: usize, member: usize) -> bool {
@@ -68,41 +100,21 @@ pub fn addressed(data: &[u8], mem: &var [u64], item: usize, member: usize) -> bo
     let name = arena.cell(mem, member + 2)
     let token = start
     loop {
-        switch token >= stop {
-            true => break false
-            false => {}
-        }
-        let next = token + 1
-        switch frame.spells(data, mem, next, "var") {
-            true => { next += 1 }
-            false => {}
-        }
-        switch frame.spells(data, mem, token, "&") &&
-            frame.equal(data, mem, name, next) {
-            true => break true
-            false => { token += 1 }
-        }
+        early token >= stop => break false
+        let next = skip(frame.spells(data, mem, token + 1, "var"), token + 1)
+        early frame.spells(data, mem, token, "&") &&
+            frame.equal(data, mem, name, next) => break true
+        token += 1
     }
 }
 
 pub fn materialize(data: &[u8], mem: &var [u64], item: usize, count: usize) {
     let offset: usize = 0
     loop {
-        switch offset >= count {
-            true => break
-            false => {}
-        }
+        early offset >= count => break
         let member = frame.member(mem, item, offset)
         let kind = arena.typeof(mem, member)
-        switch kind >= 32 && mem[kind - 32] == 4 && addressed(data, mem, item, member) {
-            true => {
-                let name = arena.cell(mem, member + 2)
-                let slot = stack.local(mem, name, kind)
-                stack.load(mem, arena.argument + offset, kind)
-                stack.store(mem, slot, kind)
-            }
-            false => {}
-        }
+        copyin(data, mem, Slot { item: item, member: member, offset: offset })
         offset += stack.width(mem, kind)
     }
 }
@@ -118,25 +130,19 @@ pub fn lanes(offset: usize, size: usize, used: usize) -> u64 {
 pub fn aligned(mem: &var [u64], item: usize) -> bool {
     let field = item + arena.stride
     let valid = mem[item] == 4
-    loop switch valid && field < mem[arena.ceiling].as<usize>() && mem[field + 7] == item.as<u64>() {
-        false => break valid
-        true => {
-            let kind = arena.typeof(mem, field)
-            valid = kind == 3 || kind == 7
-            field += arena.stride
-        }
+    loop {
+        early !(valid && field < mem[arena.ceiling].as<usize>() && mem[field + 7] == item.as<u64>()) => break valid
+        let kind = arena.typeof(mem, field)
+        valid = kind == 3 || kind == 7
+        field += arena.stride
     }
 }
 
 pub fn external(mem: &var [u64], kind: usize) -> bool {
-    switch kind < 32 {
-        true => true
-        false => {
-            let item = kind - 32
-            item >= mem[arena.symbols].as<usize>() && item < mem[arena.ceiling].as<usize>() &&
-                aligned(mem, item)
-        }
-    }
+    early kind < 32 => true
+    let item = kind - 32
+    item >= mem[arena.symbols].as<usize>() && item < mem[arena.ceiling].as<usize>() &&
+        aligned(mem, item)
 }
 
 pub fn registers(data: &[u8], mem: &var [u64], item: usize, count: usize) -> u64 {
@@ -144,25 +150,14 @@ pub fn registers(data: &[u8], mem: &var [u64], item: usize, count: usize) -> u64
     let used: usize = 0
     let mask: u64 = 0
     loop {
-        switch offset == count {
-            true => break mask
-            false => {}
-        }
+        early offset == count => break mask
         let member = frame.member(mem, item, offset)
         let kind = arena.typeof(mem, member)
         let name = arena.cell(mem, member + 2)
-        switch external(mem, kind) || frame.spells(data, mem, name + 2, "&") {
-            false => break frame.fail(mem).as<u64>()
-            true => {}
-        }
+        early !(external(mem, kind) || frame.spells(data, mem, name + 2, "&")) => break frame.fail(mem).as<u64>()
         let size = stack.width(mem, kind)
-        switch size <= 2 && used + size <= 6 {
-            true => {
-                mask = mask | lanes(offset, size, used)
-                used += size
-            }
-            false => {}
-        }
+        mask = cover(mask, offset, size, used)
+        used = spent(used, size)
         offset += size
     }
 }
@@ -173,10 +168,7 @@ pub fn inferred(data: &[u8], mem: &var [u64], item: usize) -> bool {
 }
 
 pub fn discard(mem: &var [u64], kind: usize) -> usize {
-    switch layout.ishandle(mem, kind) {
-        true => { frame.diagnose(mem, arena.pos(mem) - 1, 58) }
-        false => {}
-    }
+    shed(mem, kind)
     let count = stack.width(mem, kind)
     for index in 0..count { frame.emit(mem, instruction.drop, 0) }
     0
@@ -184,19 +176,10 @@ pub fn discard(mem: &var [u64], kind: usize) -> usize {
 
 pub fn result(data: &[u8], mem: &var [u64], item: usize, kind: usize) -> usize {
     const declared = arena.typeof(mem, item)
-    switch declared > 0 {
-        true => switch arena.compatible(declared, kind) {
-            true => declared
-            false => frame.fail(mem)
-        }
-        false => switch inferred(data, mem, item) {
-            true => {
-                arena.set(mem, item + 3, kind)
-                kind
-            }
-            false => discard(mem, kind)
-        }
-    }
+    early declared > 0 => known(mem, declared, kind)
+    early !(inferred(data, mem, item)) => discard(mem, kind)
+    arena.set(mem, item + 3, kind)
+    kind
 }
 
 pub fn helperfn(mem: &var [u64], item: usize) {
@@ -226,15 +209,14 @@ pub fn begin(mem: &var [u64], count: usize) {
 pub fn mendtry(mem: &var [u64]) {
     let link = arena.cell(mem, arena.tryexit)
     let dest = arena.here(mem)
-    loop switch link == 0 || !arena.good(mem) {
-        true => break
-        false => {
-            let base = arena.cell(mem, arena.origin)
-            let next = arena.cell(mem, base + link + 1)
-            frame.patch(mem, link, dest)
-            link = next
-        }
+    loop {
+        early link == 0 || !arena.good(mem) => break
+        let base = arena.cell(mem, arena.origin)
+        let next = arena.cell(mem, base + link + 1)
+        frame.patch(mem, link, dest)
+        link = next
     }
+    mem[arena.tryexit] = 0
 }
 
 pub fn finish(mem: &var [u64], site: usize, kind: usize) {
@@ -249,11 +231,7 @@ pub fn finish(mem: &var [u64], site: usize, kind: usize) {
 }
 
 pub fn terminal(size: usize) -> u64 {
-    switch size == 1 {
-        true => instruction.exit
-        false => switch size == 2 {
-            true => instruction.pair
-            false => instruction.many
-        }
-    }
+    early size == 1 => instruction.exit
+    early size == 2 => instruction.pair
+    instruction.many
 }

@@ -7,6 +7,31 @@ import segments
 import symbols
 import trie
 
+enum Capacity {
+    fitting
+    short
+}
+
+inline capacity(required: usize, available: usize) bucket {
+    required <= available => Capacity.fitting
+    _ => Capacity.short
+}
+
+fn signed(ok: bool, size: usize) -> usize {
+    early ok => size
+    0
+}
+
+fn baseaddr(shared: bool) -> u64 {
+    early shared => 0
+    packing.vmbase.as<u64>()
+}
+
+fn pubcount(shared: bool, nexp: usize) -> usize {
+    early shared => nexp
+    0
+}
+
 fn writelinkeditdata(spec: &[u64], blob: &[u8], info: &var [u64], out: &var [u8]) {
     let shared = spec[0] == 1
     let nexp = spec[7].as<usize>()
@@ -16,14 +41,16 @@ fn writelinkeditdata(spec: &[u64], blob: &[u8], info: &var [u64], out: &var [u8]
     let exps = List.filled(nexp * 3 + 2, packing.wordzero)
     exps[nexp * 3] = info[1]
     let sbuflen = symbols.buildexptable(spec, blob, &var sbuf[0..sbuf.len()], &var exps[0..exps.len()])
-    let pubcount = switch shared {
-        true => nexp
-        false => 0
-    }
+    let pubcount = pubcount(shared, nexp)
     let ignored = trie.writetrie(&sbuf[0..sbuflen], &exps[0..exps.len()], pubcount, &var out[second..second + trielen])
     info[17] = symbols.writesymtab(&sbuf[0..sbuflen], &exps[0..exps.len()], info, out) + (ignored - ignored).as<u64>()
     packing.dispose(&sbuf[0], sbuf.len())
     packing.releasewords(&exps[0], exps.len() * 8)
+}
+
+fn volume(writable: bool, payload: usize, datalen: usize, segment: usize) -> usize {
+    early writable => packing.align(seal.maxsize((payload + datalen) - segment, 8), packing.page)
+    0
 }
 
 fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
@@ -44,16 +71,10 @@ fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
     let segment = text
     let payload = packing.align(segment + nimp * 8, 8)
     let writable = nimp > 0 || datalen > 0
-    let volume = switch writable {
-        true => packing.align(seal.maxsize((payload + datalen) - segment, 8), packing.page)
-        false => 0
-    }
+    let volume = volume(writable, payload, datalen, segment)
     let linkedit = segment + volume
     let info = List.filled(64 + lcount * 2, packing.wordzero)
-    info[0] = (switch shared {
-        true => 0
-        false => packing.vmbase
-    }).as<u64>()
+    info[0] = baseaddr(shared)
     info[1] = start.as<u64>()
     info[2] = jumps.as<u64>()
     info[3] = segment.as<u64>()
@@ -71,9 +92,8 @@ fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
     let cctx = List.filled(ccap, packing.wordzero)
     let ignoredn = seal.buildcctx(&info[0..info.len()], &lspans[0..lcap], relocs, &var cctx[0..ccap])
     let total = seal.measurelayout(spec, blob, &var info[0..info.len()], &cctx[0..ccap]) + ignoredn - ignoredn
-    let written = switch total <= out.len() {
-        false => 0
-        true => {
+    let written = switch capacity(total, out.len()) {
+        Capacity.fitting => {
             executable.clear(out, total)
             seal.setupcode(out, start, blob, rawcode)
             seal.setupdata(out, payload, blob, spec)
@@ -95,11 +115,9 @@ fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
             let me = spec[5].as<usize>()
             let ok = seal.writesignature(out, &sinfo[0..3], &blob[ms..me])
             packing.releasewords(&sinfo[0], 24)
-            switch ok {
-                true => total
-                false => 0
-            }
+            signed(ok, total)
         }
+        Capacity.short => 0
     }
     packing.dispose(&lbuf[0], lbuf.len())
     packing.releasewords(&lspans[0], lcap * 8)
@@ -109,8 +127,6 @@ fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
 }
 
 pub fn link(spec: &[u64], blob: &[u8], relocs: &[u64], output: &var [u8]) -> usize {
-    switch spec.len() >= 8 && relocs.len() % 3 == 0 {
-        true => commit(spec, blob, relocs, output)
-        false => 0
-    }
+    early spec.len() >= 8 && relocs.len() % 3 == 0 => commit(spec, blob, relocs, output)
+    0
 }

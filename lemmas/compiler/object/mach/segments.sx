@@ -3,6 +3,16 @@ import commands
 import names
 import packing
 
+enum Image {
+    shared
+    executable
+}
+
+inline image(kind: u64) bucket kind {
+    1 => Image.shared
+    _ => Image.executable
+}
+
 fn writedylibcmd(out: &var [u8], at: usize, cmd: usize, path: &[u8]) -> usize {
     let len = names.dylibcmdlen(path.len())
     packing.word(out, at, cmd)
@@ -22,6 +32,32 @@ fn writelinkeditcmd(out: &var [u8], at: usize, cmd: usize, span: u64) -> usize {
     packing.word(out, at + 8, (span & 0xffffffff).as<usize>())
     packing.word(out, at + 12, (span >> 32).as<usize>())
     at + 16
+}
+
+struct Context {
+    s1: usize
+    base: usize
+    jumps: usize
+    nimp: usize
+}
+
+Context : Copy {}
+
+fn writetextsegstep(needed: bool, out: &var [u8], context: Context) {
+    early !needed
+    let s1 = context.s1
+    let base = context.base
+    let jumps = context.jumps
+    let nimp = context.nimp
+    let s2 = s1 + 80
+    let u3 = commands.putsectstubs(out, s2)
+    let u4 = commands.putsegtext(out, s2 + 16)
+    packing.wide(out, s2 + 32, base + jumps + u3 - u3 + u4 - u4)
+    packing.wide(out, s2 + 40, nimp * 12)
+    packing.word(out, s2 + 48, jumps)
+    packing.word(out, s2 + 52, 2)
+    packing.word(out, s2 + 64, 0x80000408)
+    packing.word(out, s2 + 72, 12)
 }
 
 fn writetextseg(out: &var [u8], at: usize, geom: &[u64]) -> usize {
@@ -51,21 +87,34 @@ fn writetextseg(out: &var [u8], at: usize, geom: &[u64]) -> usize {
     packing.word(out, s1 + 48, start)
     packing.word(out, s1 + 52, 2)
     packing.word(out, s1 + 64, 0x80000400)
-    switch nimp > 0 {
-        false => {}
-        true => {
-            let s2 = s1 + 80
-            let u3 = commands.putsectstubs(out, s2)
-            let u4 = commands.putsegtext(out, s2 + 16)
-            packing.wide(out, s2 + 32, base + jumps + u3 - u3 + u4 - u4)
-            packing.wide(out, s2 + 40, nimp * 12)
-            packing.word(out, s2 + 48, jumps)
-            packing.word(out, s2 + 52, 2)
-            packing.word(out, s2 + 64, 0x80000408)
-            packing.word(out, s2 + 72, 12)
-        }
-    }
+    writetextsegstep(nimp > 0, out, Context { s1: s1, base: base, jumps: jumps, nimp: nimp })
     at + cmdlen
+}
+
+struct Input {
+    s: usize
+    base: usize
+    segment: usize
+    nimp: usize
+}
+
+Input : Copy {}
+
+fn writedatasectsstep(needed: bool, out: &var [u8], context: Input) -> usize {
+    let s = context.s
+    let base = context.base
+    let segment = context.segment
+    let nimp = context.nimp
+    early !needed => s
+    let u1 = commands.putsectgot(out, s)
+    let u2 = commands.putsegdata(out, s + 16)
+    packing.wide(out, s + 32, base + segment + u1 - u1 + u2 - u2)
+    packing.wide(out, s + 40, nimp * 8)
+    packing.word(out, s + 48, segment)
+    packing.word(out, s + 52, 3)
+    packing.word(out, s + 64, 6)
+    s += 80
+    s
 }
 
 fn writedatasects(out: &var [u8], start: usize, geom: &[u64]) {
@@ -75,30 +124,14 @@ fn writedatasects(out: &var [u8], start: usize, geom: &[u64]) {
     let nimp = geom[6].as<usize>()
     let datalen = geom[10].as<usize>()
     let s = start
-    switch nimp > 0 {
-        false => {}
-        true => {
-            let u1 = commands.putsectgot(out, s)
-            let u2 = commands.putsegdata(out, s + 16)
-            packing.wide(out, s + 32, base + segment + u1 - u1 + u2 - u2)
-            packing.wide(out, s + 40, nimp * 8)
-            packing.word(out, s + 48, segment)
-            packing.word(out, s + 52, 3)
-            packing.word(out, s + 64, 6)
-            s += 80
-        }
-    }
-    switch datalen > 0 {
-        false => {}
-        true => {
-            let u3 = commands.putsectdata(out, s)
-            let u4 = commands.putsegdata(out, s + 16)
-            packing.wide(out, s + 32, base + payload + u3 - u3 + u4 - u4)
-            packing.wide(out, s + 40, datalen)
-            packing.word(out, s + 48, payload)
-            packing.word(out, s + 52, 3)
-        }
-    }
+    s = writedatasectsstep(nimp > 0, out, Input { s: s, base: base, segment: segment, nimp: nimp })
+    early !(datalen > 0)
+    let u3 = commands.putsectdata(out, s)
+    let u4 = commands.putsegdata(out, s + 16)
+    packing.wide(out, s + 32, base + payload + u3 - u3 + u4 - u4)
+    packing.wide(out, s + 40, datalen)
+    packing.word(out, s + 48, payload)
+    packing.word(out, s + 52, 3)
 }
 
 fn writedataseg(out: &var [u8], at: usize, geom: &[u64]) -> usize {
@@ -108,24 +141,25 @@ fn writedataseg(out: &var [u8], at: usize, geom: &[u64]) -> usize {
     let datalen = geom[10].as<usize>()
     let volume = geom[11].as<usize>()
     let nsects = names.bcount(nimp > 0) + names.bcount(datalen > 0)
-    switch volume == 0 || nsects == 0 {
-        true => at
-        false => {
-            let cmdlen = 72 + nsects * 80
-            packing.word(out, at, 0x19)
-            packing.word(out, at + 4, cmdlen)
-            let u0 = commands.putsegdata(out, at + 8)
-            packing.wide(out, at + 24, base + segment + u0 - u0)
-            packing.wide(out, at + 32, volume)
-            packing.wide(out, at + 40, segment)
-            packing.wide(out, at + 48, volume)
-            packing.word(out, at + 56, 3)
-            packing.word(out, at + 60, 3)
-            packing.word(out, at + 64, nsects)
-            writedatasects(out, at + 72, geom)
-            at + cmdlen
-        }
-    }
+    early volume == 0 || nsects == 0 => at
+    let cmdlen = 72 + nsects * 80
+    packing.word(out, at, 0x19)
+    packing.word(out, at + 4, cmdlen)
+    let u0 = commands.putsegdata(out, at + 8)
+    packing.wide(out, at + 24, base + segment + u0 - u0)
+    packing.wide(out, at + 32, volume)
+    packing.wide(out, at + 40, segment)
+    packing.wide(out, at + 48, volume)
+    packing.word(out, at + 56, 3)
+    packing.word(out, at + 60, 3)
+    packing.word(out, at + 64, nsects)
+    writedatasects(out, at + 72, geom)
+    at + cmdlen
+}
+
+fn writeuuidstep(needed: bool, out: &var [u8], at: usize, scratch: &[u8]) {
+    early !needed
+    for idx in 0..16 { out[at + 8 + idx] = scratch[idx] }
 }
 
 fn writeuuid(out: &var [u8], at: usize, payload: &[u8]) -> usize {
@@ -133,13 +167,36 @@ fn writeuuid(out: &var [u8], at: usize, payload: &[u8]) -> usize {
     packing.word(out, at + 4, 24)
     let scratch = List.filled(32, packing.bytezero)
     let ok = digest.digest(payload, &var scratch[0..32])
-    switch ok {
-        false => {}
-        true => {
-            for idx in 0..16 { out[at + 8 + idx] = scratch[idx] }
-        }
-    }
+    writeuuidstep(ok, out, at, &scratch[0..scratch.len()])
     packing.dispose(&scratch[0], 32)
+    at + 24
+}
+
+struct Progress {
+    at: usize
+    ncmds: usize
+}
+
+Progress : Copy {}
+
+fn writeallcmdsstep(needed: bool, out: &var [u8], at: usize, ncmds: usize) -> Progress {
+    early !needed => Progress { at: at, ncmds: ncmds }
+    let at = at
+    let ncmds = ncmds
+    packing.word(out, at, 0x19)
+    packing.word(out, at + 4, 72)
+    let u0 = commands.putpagezero(out, at + 8)
+    packing.wide(out, at + 32, packing.vmbase + u0 - u0)
+    at += 72
+    ncmds += 1
+    Progress { at: at, ncmds: ncmds }
+}
+
+fn entrypoint(out: &var [u8], at: usize, target: usize, shared: bool) -> usize {
+    early shared => at
+    packing.word(out, at, 0x80000028)
+    packing.word(out, at + 4, 24)
+    packing.wide(out, at + 8, target)
     at + 24
 }
 
@@ -149,17 +206,9 @@ pub fn writeallcmds(out: &var [u8], spec: &[u64], blob: &[u8], info: &[u64]) -> 
     let start = info[1].as<usize>()
     let at: usize = 32
     let ncmds: usize = 0
-    switch !shared {
-        false => {}
-        true => {
-            packing.word(out, at, 0x19)
-            packing.word(out, at + 4, 72)
-            let u0 = commands.putpagezero(out, at + 8)
-            packing.wide(out, at + 32, packing.vmbase + u0 - u0)
-            at += 72
-            ncmds += 1
-        }
-    }
+    let change = writeallcmdsstep(!shared, out, at, ncmds)
+    at = change.at
+    ncmds = change.ncmds
     at = writetextseg(out, at, info)
     ncmds += 1
     let afterdata = writedataseg(out, at, info)
@@ -179,8 +228,8 @@ pub fn writeallcmds(out: &var [u8], spec: &[u64], blob: &[u8], info: &[u64]) -> 
     packing.word(out, at + 60, 1)
     at += 72
     ncmds += 1
-    switch shared {
-        true => {
+    switch image(spec[0]) {
+        Image.shared => {
             let tmp = List.filled(256, packing.bytezero)
             let ms = spec[4].as<usize>()
             let me = spec[5].as<usize>()
@@ -189,7 +238,7 @@ pub fn writeallcmds(out: &var [u8], spec: &[u64], blob: &[u8], info: &[u64]) -> 
             packing.dispose(&tmp[0], 256)
             ncmds += 1
         }
-        false => {
+        Image.executable => {
             packing.word(out, at, 0x0e)
             packing.word(out, at + 4, 32)
             packing.word(out, at + 8, 12)
@@ -208,17 +257,9 @@ pub fn writeallcmds(out: &var [u8], spec: &[u64], blob: &[u8], info: &[u64]) -> 
     packing.word(out, at + 16, 0x000e0000)
     at += 24
     ncmds += 1
-    switch !shared {
-        false => {}
-        true => {
-            packing.word(out, at, 0x80000028)
-            packing.word(out, at + 4, 24)
-            packing.wide(out, at + 8, start + spec[1].as<usize>())
-            at += 24
-            ncmds += 1
-        }
-    }
-    ncmds | (at << 16)
+    let entry = entrypoint(out, at, start + spec[1].as<usize>(), shared)
+    early shared => ncmds | (entry << 16)
+    (ncmds + 1) | (entry << 16)
 }
 
 pub fn writetailcmds(out: &var [u8], at: usize, lbuf: &[u8], info: &[u64]) -> usize {

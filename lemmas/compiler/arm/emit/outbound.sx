@@ -1,15 +1,25 @@
 import arm.word
 import calls
 
+enum Placement {
+    registers
+    stack
+}
+
+inline placement(reg: usize, count: usize) bucket {
+    reg + count <= 8 => Placement.registers
+    _ => Placement.stack
+}
+
 fn armexp1(code: &var [u8], pos: usize, state: &var [usize]) -> usize {
     let gp = state[0]
     let soff = state[1]
-    let at = switch gp < 8 {
-        true => {
+    let at = switch placement(gp, 1) {
+        Placement.registers => {
             state[0] = gp + 1
             word.pushw(code, pos, word.ldrfp(0, 32 + gp * 8))
         }
-        false => {
+        Placement.stack => {
             state[1] = soff + 8
             word.pushw(code, pos, word.ldrfp(0, 96 + soff))
         }
@@ -22,15 +32,15 @@ fn armexp2(code: &var [u8], pos: usize, state: &var [usize]) -> usize {
     let gp = state[0]
     let soff = state[1]
     let at = pos
-    switch gp + 2 <= 8 {
-        true => {
+    switch placement(gp, 2) {
+        Placement.registers => {
             at = word.pushw(code, at, word.ldrfp(0, 32 + gp * 8))
             at = word.pushreg(code, at, 0)
             at = word.pushw(code, at, word.ldrfp(0, 32 + (gp + 1) * 8))
             at = word.pushreg(code, at, 0)
             state[0] = gp + 2
         }
-        false => {
+        Placement.stack => {
             state[0] = 8
             at = word.pushw(code, at, word.ldrfp(0, 96 + soff))
             at = word.pushreg(code, at, 0)
@@ -46,12 +56,12 @@ fn armexp2(code: &var [u8], pos: usize, state: &var [usize]) -> usize {
 fn armexpn(code: &var [u8], pos: usize, w: usize, state: &var [usize]) -> usize {
     let gp = state[0]
     let soff = state[1]
-    let at = switch gp < 8 {
-        true => {
+    let at = switch placement(gp, 1) {
+        Placement.registers => {
             state[0] = gp + 1
             word.pushw(code, pos, word.ldrfp(9, 32 + gp * 8))
         }
-        false => {
+        Placement.stack => {
             state[1] = soff + 8
             word.pushw(code, pos, word.ldrfp(9, 96 + soff))
         }
@@ -65,13 +75,21 @@ fn armexpn(code: &var [u8], pos: usize, w: usize, state: &var [usize]) -> usize 
 }
 
 fn armexpstep(code: &var [u8], pos: usize, w: usize, state: &var [usize]) -> usize {
-    switch w == 1 {
-        true => armexp1(code, pos, state)
-        false => switch w == 2 {
-            true => armexp2(code, pos, state)
-            false => armexpn(code, pos, w, state)
-        }
-    }
+    early w == 1 => armexp1(code, pos, state)
+    early w == 2 => armexp2(code, pos, state)
+    armexpn(code, pos, w, state)
+}
+
+fn remaining(pushed: usize, arity: usize) -> usize {
+    early pushed == 0 => arity
+    0
+}
+
+fn armargsstep(arity: usize, at: usize, code: &var [u8], state: &var [usize]) -> usize {
+    early arity == 0 => at
+    let at = at
+    for idx in 0..arity { at = armexp1(code, at, &var state[0..3]) }
+    at
 }
 
 fn armargs(code: &var [u8], pos: usize, spec: calls.Spec) -> usize {
@@ -79,19 +97,34 @@ fn armargs(code: &var [u8], pos: usize, spec: calls.Spec) -> usize {
     let state = List.filled(3, word.sizezero)
     for p in 0..8 {
         let w = ((spec.shapes >> (p * 8).as<u64>()) & 127).as<usize>()
-        switch w > 0 {
-            true => { at = armexpstep(code, at, w, &var state[0..3]) }
-            false => {}
-        }
+        early !(w > 0) => continue
+        at = armexpstep(code, at, w, &var state[0..3])
     }
     let pushed = state[2]
-    switch pushed == 0 && spec.arity > 0 {
-        false => {}
-        true => {
-            for idx in 0..spec.arity { at = armexp1(code, at, &var state[0..3]) }
-        }
-    }
+    at = armargsstep(remaining(pushed, spec.arity), at, code, &var state[0..state.len()])
     word.release(&state[0], 24)
+    at
+}
+
+fn at(spec: calls.Spec, code: &var [u8], at: usize) -> usize {
+    early !(spec.rets > 2) => at
+    let at = at
+    at = word.pushw(code, at, word.ldrfp(8, 24))
+    for k in 0..spec.rets {
+        at = word.popreg(code, at, 0)
+        at = word.pushw(code, at, word.strx(0, 8, (spec.rets - 1 - k) * 8))
+    }
+    at = word.pushw(code, at, word.movrr(0, 8))
+    at
+}
+
+fn outboundstep(clean: usize, code: &var [u8], at: usize) -> usize {
+    early !(clean > 0) => at
+    let at = at
+    let cleanpos = 0 - clean
+    at = word.pushw(code, at, 0xa9bf07e0)
+    at = word.pushw(code, at, 0x94000000 | ((((0 - clean.as<u64>() - at.as<u64>()) >> 2).as<usize>()) & 0x03ffffff))
+    at = word.pushw(code, at, 0xa8c107e0 + cleanpos - cleanpos)
     at
 }
 
@@ -109,26 +142,8 @@ pub fn outbound(code: &var [u8], pos: usize, spec: calls.Spec, info: u64) -> usi
     at = word.pushw(code, at, 0xd280001c)
     at = armargs(code, at, spec)
     at = word.pushw(code, at, word.blrel(at, target))
-    switch spec.rets > 2 {
-        false => {}
-        true => {
-            at = word.pushw(code, at, word.ldrfp(8, 24))
-            for k in 0..spec.rets {
-                at = word.popreg(code, at, 0)
-                at = word.pushw(code, at, word.strx(0, 8, (spec.rets - 1 - k) * 8))
-            }
-            at = word.pushw(code, at, word.movrr(0, 8))
-        }
-    }
-    switch clean > 0 {
-        false => {}
-        true => {
-            let cleanpos = 0 - clean
-            at = word.pushw(code, at, 0xa9bf07e0)
-            at = word.pushw(code, at, 0x94000000 | ((((0 - clean.as<u64>() - at.as<u64>()) >> 2).as<usize>()) & 0x03ffffff))
-            at = word.pushw(code, at, 0xa8c107e0 + cleanpos - cleanpos)
-        }
-    }
+    at = at(spec, code, at)
+    at = outboundstep(clean, code, at)
     at = word.pushw(code, at, 0x910003bf)
     at = word.pushw(code, at, word.ldrfp(28, 16))
     at = word.pushw(code, at, 0xa8c67bfd)

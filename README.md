@@ -15,11 +15,11 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`d118e59ae9d35a236b2b2f9ddb428cdb51ed59992fedf7e6106e23c8bfaed93b`.
+`db04f8f41e6f0b5386823b8778702fdc07a3fae98e80801cc6495a43cc46e956`.
 Windows x86_64 seed SHA-256 is
-`aaf80cbde302d7d2d102c52c0768a3abd7d35dc3e6eb0af339fa074eead1505c`.
+`f91b43501aa2fc95e01e84a32d992ecd69bc82500aac9fa89b4c8a1333af1767`.
 macOS ARM64 seed SHA-256 is
-`f97d263843394f0af837b43e2a42ee3aeae700f14732d68011be5021d61f7557`.
+`378acaf091e1dc06a8a050b066036f3129904cf3ac3cd90509338c312fdf9781`.
 
 The workspace manifest selects the compiler Lemma, Simplex app and guard
 tool. With a schema-only manifest, the driver discovers Lemmas under

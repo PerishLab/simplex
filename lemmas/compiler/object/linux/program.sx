@@ -12,42 +12,50 @@ const bytezero: u8 = comptime { 0 }
 
 const zero: u64 = comptime { 0 }
 
+enum Linkage {
+    emitted
+    empty
+}
+
+inline linkage(size: usize) bucket size {
+    0 => Linkage.empty
+    _ => Linkage.emitted
+}
+
 pub dylib fn image(words: &[u64], bytes: &var [u8]) -> usize { binary.image(words, bytes) }
 
 fn limit(capacity: usize) -> usize {
-    switch capacity <= 0x7fffffff {
-        true => capacity
-        false => 0x7fffffff
-    }
+    early capacity <= 0x7fffffff => capacity
+    0x7fffffff
 }
 
 fn commit(words: &[u64], bytes: &var [u8], targets: &var [u64], origin: usize) -> usize {
     kernel.links(&var targets[0..targets.len()])
     const code = binary.linked(words, &var bytes[origin..limit(bytes.len())], &targets[0..8])
-    switch code == 0 {
-        true => 0
-        false => {
-            const size = origin + code
-            const start = header.prefix()
-            let base = header.process(&var bytes[0..start], size, kernel.state)
-            kernel.boot(&var bytes[start..start + kernel.startup], base)
-            kernel.install(&var bytes[start + kernel.startup..origin])
-            size
-        }
-    }
+    early code == 0 => 0
+    const size = origin + code
+    const start = header.prefix()
+    let base = header.process(&var bytes[0..start], size, kernel.state)
+    kernel.boot(&var bytes[start..start + kernel.startup], base)
+    kernel.install(&var bytes[start + kernel.startup..origin])
+    size
+}
+
+fn processstep(needed: bool, targets: &[u64]) {
+    early !needed
+    release(&targets[0], targets.len() * 8)
+}
+
+fn emitprocess(words: &[u64], bytes: &var [u8], targets: &var [u64], origin: usize) -> usize {
+    early bytes.len() < origin || targets.len() != 8 => 0
+    commit(words, bytes, targets, origin)
 }
 
 pub fn process(words: &[u64], bytes: &var [u8]) -> usize {
     const origin = header.prefix() + kernel.startup + kernel.size
     let targets = List.filled(8, zero)
-    let size: usize = switch bytes.len() >= origin && targets.len() == 8 {
-        true => commit(words, bytes, &var targets[0..8], origin)
-        false => 0
-    }
-    switch targets.len() > 0 {
-        true => { release(&targets[0], targets.len() * 8) }
-        false => {}
-    }
+    let size: usize = emitprocess(words, bytes, &var targets[0..targets.len()], origin)
+    processstep(targets.len() > 0, &targets[0..targets.len()])
     size
 }
 
@@ -57,25 +65,29 @@ fn plainboot(blob: &var [u8], modentry: usize) {
     encoding.code(blob, 8, [0x89, 0xc7, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x0f, 0x05])
 }
 
+fn emitlinuxprefixchoice(host: bool) -> usize {
+    early host => kernel.piestartup + kernel.size
+    32
+}
+
+fn modoff(shared: bool, host: bool) -> usize {
+    early shared => 0
+    emitlinuxprefixchoice(host)
+}
+
+fn emitlinuxprefixfast(host: bool, blob: &var [u8], modentry: usize, modoff: usize) -> bool {
+    early !host => false
+    kernel.pieboot(&var blob[0..kernel.piestartup], modentry)
+    kernel.install(&var blob[kernel.piestartup..modoff])
+    true
+}
+
 fn emitlinuxprefix(blob: &var [u8], shared: bool, host: bool, modentry: usize) {
-    let modoff: usize = switch shared {
-        true => 0
-        false => switch host {
-            true => kernel.piestartup + kernel.size
-            false => 32
-        }
-    }
+    let modoff: usize = modoff(shared, host)
     for idx in 0..modoff { blob[idx] = 0x90 }
-    switch !shared {
-        false => {}
-        true => switch host {
-            true => {
-                kernel.pieboot(&var blob[0..kernel.piestartup], modentry)
-                kernel.install(&var blob[kernel.piestartup..modoff])
-            }
-            false => plainboot(blob, modentry)
-        }
-    }
+    early shared
+    early emitlinuxprefixfast(host, blob, modentry, modoff)
+    plainboot(blob, modentry)
 }
 
 fn copyinto(dest: &var [u8], at: usize, src: &[u8]) {
@@ -92,31 +104,37 @@ fn probeir(words: &[u64], lmeta: &[u64]) -> u64 {
     flags
 }
 
+fn filllinuxtableschoice(host: bool) -> usize {
+    early host => kernel.piestartup + kernel.size
+    32
+}
+
+fn choose(shared: bool, host: bool) -> usize {
+    early shared => 0
+    filllinuxtableschoice(host)
+}
+
+fn r(host: bool, relocs: &var [u64], r: usize) -> usize {
+    early !host => r
+    let r = r
+    relocs[0] = 3
+    relocs[1] = 3
+    relocs[2] = 0
+    r = 1
+    r
+}
+
 fn filllinuxtables(meta: &[u64], modout: &[u64], spec: &var [u64], relocs: &var [u64]) -> usize {
     let shared = spec[0] == 1
     let codelen = spec[2].as<usize>()
     let datalen = spec[3].as<usize>()
     let namebase = codelen + datalen
     let host = !shared && (modout[1] & 2) != 0
-    let modoff: usize = switch shared {
-        true => 0
-        false => switch host {
-            true => kernel.piestartup + kernel.size
-            false => 32
-        }
-    }
+    let modoff: usize = choose(shared, host)
     let nexp = meta[2].as<usize>()
     let nimp = meta[3].as<usize>()
     let r: usize = 0
-    switch host {
-        false => {}
-        true => {
-            relocs[0] = 3
-            relocs[1] = 3
-            relocs[2] = 0
-            r = 1
-        }
-    }
+    r = r(host, relocs, r)
     for i in 0..nimp {
         let m = 16 + (nexp + i) * 8
         let so = meta[m + 4].as<usize>()
@@ -155,20 +173,26 @@ fn filllinuxtables(meta: &[u64], modout: &[u64], spec: &var [u64], relocs: &var 
     r
 }
 
+fn finishchoice(host: bool) -> usize {
+    early host => kernel.piestartup + kernel.size
+    32
+}
+
+fn select(shared: bool, host: bool) -> usize {
+    early shared => 0
+    finishchoice(host)
+}
+
+fn datalen(host: bool) -> usize {
+    early host => kernel.state
+    0
+}
+
 fn finish(meta: &[u64], modout: &[u64], blob: &var [u8], out: &var [u8]) -> usize {
     let shared = meta[1] == 1
     let host = !shared && (modout[1] & 2) != 0
-    let modoff: usize = switch shared {
-        true => 0
-        false => switch host {
-            true => kernel.piestartup + kernel.size
-            false => 32
-        }
-    }
-    let datalen: usize = switch host {
-        true => kernel.state
-        false => 0
-    }
+    let modoff: usize = select(shared, host)
+    let datalen: usize = datalen(host)
     let ocap = modout.len()
     let modlen = modout[ocap - 2].as<usize>()
     let totalblob = modout[ocap - 1].as<usize>()
@@ -192,6 +216,37 @@ fn finish(meta: &[u64], modout: &[u64], blob: &var [u8], out: &var [u8]) -> usiz
     written
 }
 
+fn assemblechoice(host: bool) -> usize {
+    early host => kernel.piestartup + kernel.size
+    32
+}
+
+fn resolve(shared: bool, host: bool) -> usize {
+    early shared => 0
+    assemblechoice(host)
+}
+
+fn decide(host: bool) -> usize {
+    early host => kernel.state
+    0
+}
+
+fn ccap(bytes: &var [u8], modoff: usize) -> usize {
+    early bytes.len() > modoff => bytes.len() - modoff
+    0
+}
+
+fn assemblestep(needed: bool, lmeta: &var [u64]) {
+    early !needed
+    kernel.links(&var lmeta[4..12])
+}
+
+fn refused(shared: bool, flags: u64, meta: &[u64]) -> bool {
+    early !shared || (flags & 2) == 0 => false
+    release(&meta[0], meta.len() * 8)
+    true
+}
+
 fn assemble(words: &[u64], meta: &[u64], names: &[u8], bytes: &var [u8]) -> usize {
     let shared = meta[1] == 1
     let nexp = meta[2].as<usize>()
@@ -201,43 +256,26 @@ fn assemble(words: &[u64], meta: &[u64], names: &[u8], bytes: &var [u8]) -> usiz
     for k in 0..mlen { lmeta[k] = meta[k] }
     lmeta[0] = 0
     let flags = probeir(words, &lmeta[0..mlen])
+    early refused(shared, flags, &lmeta[0..mlen]) => 0
     let host = !shared && (flags & 2) != 0
-    switch host {
-        false => {}
-        true => kernel.links(&var lmeta[4..12])
-    }
-    let modoff: usize = switch shared {
-        true => 0
-        false => switch host {
-            true => kernel.piestartup + kernel.size
-            false => 32
-        }
-    }
-    let datalen: usize = switch host {
-        true => kernel.state
-        false => 0
-    }
+    assemblestep(host, &var lmeta[0..lmeta.len()])
+    let modoff: usize = resolve(shared, host)
+    let datalen: usize = decide(host)
     let bcap = bytes.len() + datalen + names.len() + 4096
     let blob = List.filled(bcap, bytezero)
     let ocap = 10 + (nexp + nimp + 8) * 2
     let modout = List.filled(ocap, zero)
-    let ccap = switch bytes.len() > modoff {
-        true => bytes.len() - modoff
-        false => 0
-    }
-    let modlen = switch shared && (flags & 2) != 0 {
-        true => 0
-        false => module.modular(words, &lmeta[0..mlen], &var modout[0..ocap - 2], &var blob[modoff..modoff + ccap])
-    }
-    let size = switch modlen > 0 {
-        false => 0
-        true => {
+    let ccap = ccap(bytes, modoff)
+    let modlen = module.modular(words, &lmeta[0..mlen], &var modout[0..ocap - 2], &var blob[modoff..modoff + ccap])
+    let size = switch linkage(modlen) {
+        Linkage.emitted => {
             let namebase = modoff + modlen + datalen
             copyinto(&var blob[0..bcap], namebase, names)
             modout[ocap - 2] = modlen.as<u64>()
             modout[ocap - 1] = (namebase + names.len()).as<u64>()
             finish(meta, &modout[0..ocap], &var blob[0..bcap], bytes)
         }
+        Linkage.empty => 0
     }
     release(&lmeta[0], mlen * 8)
     release(&modout[0], ocap * 8)
@@ -246,11 +284,7 @@ fn assemble(words: &[u64], meta: &[u64], names: &[u8], bytes: &var [u8]) -> usiz
 }
 
 pub fn build(words: &[u64], meta: &[u64], names: &[u8], bytes: &var [u8]) -> usize {
-    switch meta.len() >= 16 {
-        false => 0
-        true => switch meta[1] == 0 && meta[3] == 0 {
-            true => process(words, bytes)
-            false => assemble(words, meta, names, bytes)
-        }
-    }
+    early !(meta.len() >= 16) => 0
+    early meta[1] == 0 && meta[3] == 0 => process(words, bytes)
+    assemble(words, meta, names, bytes)
 }

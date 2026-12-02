@@ -10,15 +10,30 @@ pub fn pickunit(query: store.Query, data: &[u8], spans: &[usize], dest: &var [u8
     let key = query.key
     let state = store.Search { seen: 0, want: want, size: 0 }
     let cursor: usize = 0
-    loop switch state.size > 0 || cursor >= spans.len() / 2 {
-        true => break state.size
-        false => {
-            let start = spans[cursor * 2]
-            let len = spans[cursor * 2 + 1]
-            select.consider(key, &data[start..start + len], &var state, dest)
-            cursor += 1
-        }
+    loop {
+        early state.size > 0 || cursor >= spans.len() / 2 => break state.size
+        let start = spans[cursor * 2]
+        let len = spans[cursor * 2 + 1]
+        select.consider(key, &data[start..start + len], &var state, dest)
+        cursor += 1
     }
+}
+
+fn freebytes(buf: &[u8], cap: usize) {
+    early buf.len() != cap
+    release(&buf[0], cap)
+}
+
+fn freewords(buf: &[usize], cap: usize) {
+    early buf.len() != cap
+    releasewords(&buf[0], cap * 8)
+}
+
+fn scanready(query: store.Query, dir: &var [u8], data: &var [u8], spans: &var [usize], dest: &var [u8]) -> usize {
+    let dlen = store.puttext(dir, 0, query.key)
+    let count = select.listdir(&dir[0..dlen], data, spans)
+    early count > store.poolslots / 2 => store.overflow
+    pickunit(query, data, &spans[0..count * 2], dest)
 }
 
 pub fn scandir(key: Text, index: usize, dest: &var [u8]) -> usize {
@@ -26,84 +41,71 @@ pub fn scandir(key: Text, index: usize, dest: &var [u8]) -> usize {
     let data = List.filled(store.poolbytes, store.blank)
     let spans = List.filled(store.poolslots, 0)
     let ready = dir.len() == 16 && data.len() == store.poolbytes && spans.len() == store.poolslots
-    let size = switch ready {
-        false => 0
-        true => {
-            let dlen = store.puttext(&var dir[0..16], 0, key)
-            let count = select.listdir(&dir[0..dlen], &var data[0..store.poolbytes], &var spans[0..store.poolslots])
-            switch count > store.poolslots / 2 {
-                true => store.overflow
-                false => pickunit(store.Query { key: key, index: index }, &data[0..store.poolbytes], &spans[0..count * 2], dest)
-            }
-        }
+    let size = bucket {
+        ready => scanready(store.Query { key: key, index: index }, &var dir[0..16], &var data[0..store.poolbytes], &var spans[0..store.poolslots], dest)
+        _ => 0
     }
-    switch dir.len() == 16 {
-        true => { release(&dir[0], 16) }
-        false => {}
-    }
-    switch data.len() == store.poolbytes {
-        true => { release(&data[0], store.poolbytes) }
-        false => {}
-    }
-    switch spans.len() == store.poolslots {
-        true => { releasewords(&spans[0], store.poolslots * 8) }
-        false => {}
-    }
+    freebytes(&dir[0..dir.len()], 16)
+    freebytes(&data[0..data.len()], store.poolbytes)
+    freewords(&spans[0..spans.len()], store.poolslots)
     size
 }
 
 pub fn resolveitem(key: Text, index: usize, text: &[u8], dest: &var [u8]) -> usize {
     let hit = select.manifestitem(key, index, text, dest)
-    switch hit.next == 1 {
-        true => hit.start
-        false => scandir(key, index, dest)
-    }
+    early hit.next == 1 => hit.start
+    scandir(key, index, dest)
+}
+
+fn loadeditem(key: Text, index: usize, text: &[u8], got: i64, dest: &var [u8]) -> usize {
+    early got <= 0 => 0
+    resolveitem(key, index, &text[0..got.as<usize>()], dest)
 }
 
 pub fn workspaceitem(key: Text, index: usize, dest: &var [u8]) -> usize {
     let text = List.filled(store.room, store.blank)
-    switch text.len() == store.room {
-        false => 0
-        true => {
-            let got = manifest.loadmanifest(&var text[0..store.room])
-            let size = switch got <= 0 {
-                true => 0
-                false => resolveitem(key, index, &text[0..got.as<usize>()], dest)
-            }
-            release(&text[0], store.room)
-            size
-        }
-    }
+    early text.len() != store.room => 0
+    let got = manifest.loadmanifest(&var text[0..store.room])
+    let size = loadeditem(key, index, &text[0..store.room], got, dest)
+    release(&text[0], store.room)
+    size
 }
 
 pub fn each(key: Text, index: usize, dest: &var [u8]) -> usize {
-    switch select.workspace() {
-        false => 0
-        true => workspaceitem(key, index, dest)
-    }
+    early !select.workspace() => 0
+    workspaceitem(key, index, dest)
+}
+
+fn visitfolder(path: &[u8], state: &var store.Walk, dest: &var [u8]) {
+    early manifest.subpackage(path)
+    descend(path, state, dest)
+}
+
+fn visitfile(path: &[u8], state: &var store.Walk, dest: &var [u8]) {
+    early !store.endsx(path)
+    manifest.record(path, state, dest)
 }
 
 pub fn visit(path: &[u8], state: &var store.Walk, dest: &var [u8]) {
-    switch store.folder(path) {
-        true => switch manifest.subpackage(path) {
-            false => descend(path, state, dest)
-            true => {}
-        }
-        false => switch store.endsx(path) {
-            true => manifest.record(path, state, dest)
-            false => {}
-        }
+    bucket {
+        store.folder(path) => visitfolder(path, state, dest)
+        _ => visitfile(path, state, dest)
     }
 }
 
 pub fn child(path: &[u8], name: &[u8], state: &var store.Walk, dest: &var [u8]) {
     let buf = List.filled(512, store.blank)
     let len = manifest.joinpath(path, name, &var buf[0..512])
-    switch len > 0 {
-        true => visit(&buf[0..len], state, dest)
-        false => { state.size = store.overflow }
+    bucket {
+        len > 0 => visit(&buf[0..len], state, dest)
+        _ => { state.size = store.overflow }
     }
     release(&buf[0], 512)
+}
+
+fn markfull(count: usize, state: &var store.Walk) {
+    early count <= store.poolslots / 2
+    state.size = store.overflow
 }
 
 pub fn descend(path: &[u8], state: &var store.Walk, dest: &var [u8]) {
@@ -111,28 +113,25 @@ pub fn descend(path: &[u8], state: &var store.Walk, dest: &var [u8]) {
     let spans = List.filled(store.poolslots, 0)
     let count = select.listdir(path, &var data[0..store.poolbytes], &var spans[0..store.poolslots])
     let cursor: usize = 0
-    switch count > store.poolslots / 2 {
-        true => { state.size = store.overflow }
-        false => {}
-    }
-    loop switch cursor == count || state.size > 0 {
-        true => break
-        false => {
-            let start = spans[cursor * 2]
-            let len = spans[cursor * 2 + 1]
-            child(path, &data[start..start + len], state, dest)
-            cursor += 1
-        }
+    markfull(count, state)
+    loop {
+        early cursor == count || state.size > 0 => break
+        let start = spans[cursor * 2]
+        let len = spans[cursor * 2 + 1]
+        child(path, &data[start..start + len], state, dest)
+        cursor += 1
     }
     release(&data[0], store.poolbytes)
     releasewords(&spans[0], store.poolslots * 8)
 }
 
+fn skipprefix(dir: &[u8], relative: bool) -> usize {
+    early relative => dir.len() + 1
+    0
+}
+
 pub fn querytree(dir: &[u8], index: usize, relative: bool, dest: &var [u8]) -> usize {
-    let skip = switch relative {
-        true => dir.len() + 1
-        false => 0
-    }
+    let skip = skipprefix(dir, relative)
     let state = store.Walk { seen: 0, want: index, size: 0, skip: skip }
     descend(dir, &var state, dest)
     state.size
@@ -148,8 +147,6 @@ pub fn relsource(dir: &[u8], index: usize, dest: &var [u8]) -> usize {
 
 pub fn item(text: &[u8], from: usize, path: &var [u8]) -> store.Item {
     let start = store.skip(text, from)
-    switch start >= text.len() {
-        true => store.Item { mode: 0, kind: 0, at: 0, next: text.len(), length: 0 }
-        false => select.parseitem(text, start, path)
-    }
+    early start >= text.len() => store.Item { mode: 0, kind: 0, at: 0, next: text.len(), length: 0 }
+    select.parseitem(text, start, path)
 }

@@ -12,33 +12,60 @@ import roles
 import slices
 import symbols
 
+enum Stage {
+    invalid
+    empty
+    ready
+}
+
+inline stage(ok: bool, count: usize) bucket {
+    !ok => Stage.invalid
+    count == 0 => Stage.empty
+    _ => Stage.ready
+}
+
+enum Module {
+    invalid
+    library
+    program
+}
+
+inline module(staged: u64, core: usize, capacity: usize, shared: u64) bucket {
+    staged != 1 || core < arena.header || capacity != core + 1040 => Module.invalid
+    shared == 1 => Module.library
+    _ => Module.program
+}
+
 fn dispatch(irwords: &[u64], meta: &[u64], names: &[u8], bytes: &var [u8]) -> usize {
-    switch meta[0] == 0 {
-        true => program.build(irwords, meta, names, bytes)
-        false => switch meta[0] == 1 {
-            true => image.build(irwords, meta, names, bytes)
-            false => darwin.build(irwords, meta, names, bytes)
-        }
-    }
+    early meta[0] == 0 => program.build(irwords, meta, names, bytes)
+    early meta[0] == 1 => image.build(irwords, meta, names, bytes)
+    darwin.build(irwords, meta, names, bytes)
+}
+
+fn localoffset(at: u64, file: usize, files: &[modules.File]) -> u64 {
+    early at >= arena.absolute && file < files.len() => at - arena.absolute - files[file].source.as<u64>()
+    at
+}
+
+fn savenotice(mem: &[u64], words: &var [u64], files: &[modules.File]) {
+    early !(mem.len() > arena.locus && mem[arena.notice] != 0 && words.len() >= 7)
+    let packed = mem[arena.notice]
+    let file = (packed / 256).as<usize>()
+    let at = mem[arena.locus]
+    words[3] = 1
+    words[4] = packed % 256
+    words[5] = packed / 256
+    words[6] = localoffset(at, file, files)
 }
 
 fn relaynotice(files: &[modules.File], mem: &[u64], words: &var [u64]) -> usize {
-    switch mem.len() > arena.locus && mem[arena.notice] != 0 && words.len() >= 7 {
-        false => {}
-        true => {
-            let packed = mem[arena.notice]
-            let file = (packed / 256).as<usize>()
-            let at = mem[arena.locus]
-            words[3] = 1
-            words[4] = packed % 256
-            words[5] = packed / 256
-            words[6] = switch at >= arena.absolute && file < files.len() {
-                true => at - arena.absolute - files[file].source.as<u64>()
-                false => at
-            }
-        }
-    }
+    savenotice(mem, words, files)
     0
+}
+
+fn keepwords(written: usize, irwords: &[u64], words: &var [u64]) {
+    early !(written > 0 && irwords.len() <= words.len())
+    for k in 0..irwords.len() { words[k] = irwords[k] }
 }
 
 fn emitstaticcross(irwords: &[u64], leafname: &[u8], words: &var [u64], bytes: &var [u8]) -> usize {
@@ -46,14 +73,19 @@ fn emitstaticcross(irwords: &[u64], leafname: &[u8], words: &var [u64], bytes: &
     meta[0] = words[8]
     meta[5] = leafname.len().as<u64>()
     let written = dispatch(irwords, &meta[0..16], leafname, bytes)
-    switch written > 0 && irwords.len() <= words.len() {
-        true => {
-            for k in 0..irwords.len() { words[k] = irwords[k] }
-        }
-        false => {}
-    }
+    keepwords(written, irwords, words)
     slices.disposewords(meta)
     written
+}
+
+fn origin(ready: bool, mem: &var [u64]) -> usize {
+    early !ready => 0
+    arena.cell(mem, arena.origin)
+}
+
+fn span(ready: bool, mem: &var [u64]) -> usize {
+    early !ready => 0
+    arena.here(mem)
 }
 
 fn staticcross(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
@@ -62,26 +94,18 @@ fn staticcross(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &v
     let mem = List.filled(mcap, slices.wordzero)
     let ok = mcap >= arena.header && input.prepare(data, files, &var mem[0..mcap]) &&
         lower.program(data, &var mem[0..mcap])
-    let base: usize = switch ok {
-        true => arena.cell(&var mem[0..mcap], arena.origin)
-        false => 0
-    }
-    let count: usize = switch ok {
-        true => arena.here(&var mem[0..mcap])
-        false => 0
-    }
-    let size = switch !ok {
-        true => relaynotice(files, &mem[0..mcap], words)
-        false => switch count == 0 {
-            true => 0
-            false => {
-                let names = List.filled(256, slices.bytezero)
-                let fv = symbols.fspath(data, files[0], rooted)
-                let slen = slices.fileleaf(&data[fv.start..fv.end], &var names[0..256])
-                let written = emitstaticcross(&mem[base..base + count], &names[0..slen], words, bytes)
-                slices.dispose(names)
-                written
-            }
+    let base = origin(ok, &var mem[0..mcap])
+    let count = span(ok, &var mem[0..mcap])
+    let size = switch stage(ok, count) {
+        Stage.invalid => relaynotice(files, &mem[0..mcap], words)
+        Stage.empty => 0
+        Stage.ready => {
+            let names = List.filled(256, slices.bytezero)
+            let fv = symbols.fspath(data, files[0], rooted)
+            let slen = slices.fileleaf(&data[fv.start..fv.end], &var names[0..256])
+            let written = emitstaticcross(&mem[base..base + count], &names[0..slen], words, bytes)
+            slices.dispose(names)
+            written
         }
     }
     slices.disposewords(mem)
@@ -97,14 +121,34 @@ fn emitdynamic(irwords: &[u64], packed: &[u64], words: &var [u64], bytes: &var [
         names[bi] = ((packed[wi] >> ((bi % 8) * 8).as<u64>()) & 255).as<u8>()
     }
     let written = dispatch(irwords, &packed[2..2 + mlen], &names[0..nlen], bytes)
-    switch written > 0 && irwords.len() <= words.len() {
-        true => {
-            for k in 0..irwords.len() { words[k] = irwords[k] }
-        }
-        false => {}
-    }
+    keepwords(written, irwords, words)
     slices.dispose(names)
     written
+}
+
+fn core(staged: u64, data: &[u8], files: &[modules.File], output: usize) -> usize {
+    early staged != 1 => 0
+    audit.memroom(data, files, output)
+}
+
+fn mcap(core: usize) -> usize {
+    early core > 0 => core + 1040
+    0
+}
+
+struct Input {
+    core: usize
+    mcap: usize
+}
+
+Input : Copy {}
+
+fn dynamicstep(needed: bool, mem: &var [u64], info: &[u64], context: Input) {
+    early !needed
+    let core = context.core
+    let mcap = context.mcap
+    for k in 0..1024 { mem[core + k] = info[k] }
+    mem[mcap - 1] = core.as<u64>()
 }
 
 fn dynamic(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
@@ -117,45 +161,26 @@ fn dynamic(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [
     let sfiles = roles.makefiles(&raw[0..raw.len()])
     let info = roles.stageall(data, files, &var sdata[0..scap], &var sfiles[0..files.len()])
     let sused = info[1].as<usize>()
-    let core = switch info[0] == 1 {
-        true => audit.memroom(&sdata[0..sused], &sfiles[0..files.len()], words.len())
-        false => 0
-    }
-    let mcap = switch core > 0 {
-        true => core + 1040
-        false => 0
-    }
+    let core = core(info[0], &sdata[0..sused], &sfiles[0..files.len()], words.len())
+    let mcap = mcap(core)
     let mem = List.filled(mcap, slices.wordzero)
-    switch mcap == core + 1040 && core > 0 {
-        false => {}
-        true => {
-            for k in 0..1024 { mem[core + k] = info[k] }
-            mem[mcap - 1] = core.as<u64>()
-        }
+    dynamicstep(mcap == core + 1040 && core > 0, &var mem[0..mem.len()], &info[0..info.len()], Input { core: core, mcap: mcap })
+    let ok = switch module(info[0], core, mcap, shared) {
+        Module.invalid => false
+        Module.library => input.library(&sdata[0..sused], &sfiles[0..files.len()], &var mem[0..core]) &&
+            audit.nohostruntime(&mem[0..core], &mem[core..core + 1024]) &&
+            audit.checkexports(data, files, &sdata[0..sused], &var mem[0..mcap]) &&
+            lower.routines(&sdata[0..sused], &var mem[0..core]) &&
+            metadata.appendanchor(&sdata[0..sused], &var mem[0..core])
+        Module.program => input.prepare(&sdata[0..sused], &sfiles[0..files.len()], &var mem[0..core]) &&
+            lower.program(&sdata[0..sused], &var mem[0..core])
     }
-    let ok = switch info[0] != 1 || core < arena.header || mcap != core + 1040 {
-        true => false
-        false => switch shared == 1 {
-            true => input.library(&sdata[0..sused], &sfiles[0..files.len()], &var mem[0..core]) &&
-                audit.nohostruntime(&mem[0..core], &mem[core..core + 1024]) &&
-                audit.checkexports(data, files, &sdata[0..sused], &var mem[0..mcap]) &&
-                lower.routines(&sdata[0..sused], &var mem[0..core]) &&
-                metadata.appendanchor(&sdata[0..sused], &var mem[0..core])
-            false => input.prepare(&sdata[0..sused], &sfiles[0..files.len()], &var mem[0..core]) &&
-                lower.program(&sdata[0..sused], &var mem[0..core])
-        }
-    }
-    let base: usize = switch ok {
-        true => arena.cell(&var mem[0..core], arena.origin)
-        false => 0
-    }
-    let count: usize = switch ok {
-        true => arena.here(&var mem[0..core])
-        false => 0
-    }
-    let size = switch !ok || count == 0 {
-        true => 0
-        false => {
+    let base = origin(ok, &var mem[0..core])
+    let count = span(ok, &var mem[0..core])
+    let size = switch stage(ok, count) {
+        Stage.invalid => 0
+        Stage.empty => 0
+        Stage.ready => {
             let tail = mcap - 8
             mem[tail] = shared
             mem[tail + 1] = rooted
@@ -176,8 +201,6 @@ fn dynamic(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [
 }
 
 pub fn compile(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
-    switch words[9] == 0 && !coordinate.hasdylib(data, files) {
-        true => staticcross(data, files, words, bytes)
-        false => dynamic(data, files, words, bytes)
-    }
+    early words[9] == 0 && !coordinate.hasdylib(data, files) => staticcross(data, files, words, bytes)
+    dynamic(data, files, words, bytes)
 }

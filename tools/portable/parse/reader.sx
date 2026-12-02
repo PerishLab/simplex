@@ -14,102 +14,124 @@ pub fn peek(state: types.State, source: &[u8]) -> nodes.Seen {
     let site = cursor.Site { at: state.at, gap: state.gap }
     let view = cursor.next(source, site)
     let next = state
-    switch cursor.clean(view.mark) {
-        false => { next.bad = true }
-        true => {}
-    }
+    next.bad = (!(cursor.clean(view.mark))) || next.bad
     let mark = nodes.snap(view.mark)
-    switch lead(state, source, mark) {
-        true => { next.bad = true }
-        false => {}
-    }
+    next.bad = (lead(state, source, mark)) || next.bad
     nodes.Seen { state: next, mark: mark }
 }
 
 pub fn grab(state: types.State, source: &[u8]) -> nodes.Seen {
     let seen = peek(state, source)
-    switch seen.state.bad {
-        true => seen
-        false => nodes.Seen { state: table.advance(seen.state, source, seen.mark), mark: seen.mark }
-    }
+    early seen.state.bad => seen
+    nodes.Seen { state: table.advance(seen.state, source, seen.mark), mark: seen.mark }
 }
 
 pub fn eat(state: types.State, source: &[u8], spelling: Text) -> types.State {
     let seen = peek(state, source)
     let hit: bool = cursor.sym(source, nodes.asmark(seen.mark), spelling) && !seen.state.bad
-    switch hit {
-        true => table.advance(seen.state, source, seen.mark)
-        false => nodes.fail(seen.state)
-    }
+    early hit => table.advance(seen.state, source, seen.mark)
+    nodes.fail(seen.state)
 }
 
 pub fn take(state: types.State, source: &[u8], spelling: Text) -> nodes.Flag {
     let seen = peek(state, source)
     let hit: bool = cursor.text(source, nodes.asmark(seen.mark), spelling) && !seen.state.bad
-    switch hit {
-        true => nodes.Flag { state: table.advance(seen.state, source, seen.mark), hit: true }
-        false => nodes.Flag { state: seen.state, hit: false }
-    }
+    early hit => nodes.Flag { state: table.advance(seen.state, source, seen.mark), hit: true }
+    nodes.Flag { state: seen.state, hit: false }
 }
 
 pub fn visible(state: types.State, source: &[u8], exported: bool) -> types.State {
     let seen = peek(state, source)
     let hit: bool = cursor.text(source, nodes.asmark(seen.mark), "dylib") && !seen.state.bad
-    switch hit && exported {
-        true => table.advance(seen.state, source, seen.mark)
-        false => emit.hidedylib(seen.state, hit)
-    }
+    early hit && exported => table.advance(seen.state, source, seen.mark)
+    emit.hidedylib(seen.state, hit)
 }
 
 pub fn rettype(state: types.State, source: &[u8]) -> nodes.Typed {
     let seen = grab(state, source)
     let kind: u8 = emit.kindof(source, seen.mark)
-    switch kind == 0 || seen.state.bad {
-        true => nodes.Typed { state: nodes.fail(seen.state), kind: 0 }
-        false => nodes.Typed { state: seen.state, kind: kind }
-    }
+    early kind == 0 || seen.state.bad => nodes.Typed { state: nodes.fail(seen.state), kind: 0 }
+    nodes.Typed { state: seen.state, kind: kind }
+}
+
+fn entry(state: types.State, source: &[u8], item: emit.Named) -> bool {
+    early state.routine => state.exported
+    cursor.text(source, nodes.asmark(item.mark), "main")
+}
+
+fn valid(state: types.State, shape: types.Shape, head: nodes.Head) -> bool {
+    early state.routine => shape.param == 12 && shape.second == 6 && head.ret == 6
+    shape.arity == 0
+}
+
+fn placestep(needed: bool, next: types.State, state: types.State) -> types.State {
+    early !needed => next
+    let next = next
+    next.found = true
+    next.entry = state.count
+    next
 }
 
 pub fn place(state: types.State, source: &[u8], mem: &var [u64], item: emit.Named) -> types.State {
     let head = item.head
     let shape = head.shape
     let dup: bool = table.duplicated(state, source, mem, item.mark)
-    let entry = switch state.routine {
-        true => state.exported
-        false => cursor.text(source, nodes.asmark(item.mark), "main")
-    }
-    let valid = switch state.routine {
-        true => shape.param == 12 && shape.second == 6 && head.ret == 6
-        false => shape.arity == 0
-    }
+    let entry = entry(state, source, item)
+    let valid = valid(state, shape, head)
     let next = state
-    switch dup || state.count >= 16 {
-        true => { next.bad = true }
-        false => {}
-    }
-    switch entry && (!valid || state.found) {
-        true => { next.bad = true }
-        false => {}
-    }
-    switch entry && valid && !state.found && !next.bad {
-        true => {
-            next.found = true
-            next.entry = state.count
-        }
-        false => {}
-    }
-    switch next.bad {
-        true => next
-        false => table.storefn(next, mem, item)
-    }
+    next.bad = (dup || state.count >= 16) || next.bad
+    next.bad = (entry && (!valid || state.found)) || next.bad
+    next = placestep(entry && valid && !state.found && !next.bad, next, state)
+    early next.bad => next
+    table.storefn(next, mem, item)
 }
 
 pub fn onbrace(step: nodes.Level, source: &[u8]) -> nodes.Level {
     let seen = grab(step.state, source)
-    switch seen.mark.tag == 0 || seen.state.bad {
-        true => nodes.Level { state: nodes.fail(seen.state), depth: step.depth }
-        false => table.recount(seen.state, source, seen.mark, step.depth)
-    }
+    early seen.mark.tag == 0 || seen.state.bad => nodes.Level { state: nodes.fail(seen.state), depth: step.depth }
+    table.recount(seen.state, source, seen.mark, step.depth)
+}
+
+fn pending(source: &[u8], mark: types.Token, paren: usize, pending: usize) -> usize {
+    early !(cursor.text(source, nodes.asmark(mark), "switch") && paren == 0) => pending
+    let pending = pending
+    pending += 1
+    pending
+}
+
+fn paren(source: &[u8], mark: types.Token, paren: usize) -> usize {
+    early !(cursor.sym(source, nodes.asmark(mark), "(")) => paren
+    let paren = paren
+    paren += 1
+    paren
+}
+
+fn onestepstep(source: &[u8], mark: types.Token, paren: usize) -> usize {
+    early !(cursor.sym(source, nodes.asmark(mark), ")") && paren > 0) => paren
+    let paren = paren
+    paren -= 1
+    paren
+}
+
+fn choose(source: &[u8], mark: types.Token, paren: usize, pending: usize) -> usize {
+    early !(cursor.sym(source, nodes.asmark(mark), "{") && paren == 0 && pending > 0) => pending
+    let pending = pending
+    pending -= 1
+    pending
+}
+
+fn brace(source: &[u8], mark: types.Token, brace: usize) -> usize {
+    early !(cursor.sym(source, nodes.asmark(mark), "{")) => brace
+    let brace = brace
+    brace += 1
+    brace
+}
+
+fn select(source: &[u8], mark: types.Token, brace: usize) -> usize {
+    early !(cursor.sym(source, nodes.asmark(mark), "}") && brace > 0) => brace
+    let brace = brace
+    brace -= 1
+    brace
 }
 
 pub fn onestep(step: nodes.Frame, source: &[u8]) -> nodes.Frame {
@@ -120,47 +142,18 @@ pub fn onestep(step: nodes.Frame, source: &[u8]) -> nodes.Frame {
     let paren: usize = nest.paren
     let held = seen.state
     let mark = seen.mark
-    switch mark.tag == 0 {
-        true => { held.bad = true }
-        false => {}
-    }
-    switch cursor.text(source, nodes.asmark(mark), "switch") && paren == 0 {
-        true => { pending += 1 }
-        false => {}
-    }
-    switch cursor.sym(source, nodes.asmark(mark), "(") {
-        true => { paren += 1 }
-        false => {}
-    }
-    switch cursor.sym(source, nodes.asmark(mark), ")") && paren == 0 {
-        true => { held.bad = true }
-        false => {}
-    }
-    switch cursor.sym(source, nodes.asmark(mark), ")") && paren > 0 {
-        true => { paren -= 1 }
-        false => {}
-    }
-    switch cursor.sym(source, nodes.asmark(mark), "{") && paren == 0 && pending > 0 {
-        true => { pending -= 1 }
-        false => {}
-    }
-    switch cursor.sym(source, nodes.asmark(mark), "{") {
-        true => { brace += 1 }
-        false => {}
-    }
-    switch cursor.sym(source, nodes.asmark(mark), "}") && brace == 0 {
-        true => { held.bad = true }
-        false => {}
-    }
-    switch cursor.sym(source, nodes.asmark(mark), "}") && brace > 0 {
-        true => { brace -= 1 }
-        false => {}
-    }
+    held.bad = (mark.tag == 0) || held.bad
+    pending = pending(source, mark, paren, pending)
+    paren = paren(source, mark, paren)
+    held.bad = (cursor.sym(source, nodes.asmark(mark), ")") && paren == 0) || held.bad
+    paren = onestepstep(source, mark, paren)
+    pending = choose(source, mark, paren, pending)
+    brace = brace(source, mark, brace)
+    held.bad = (cursor.sym(source, nodes.asmark(mark), "}") && brace == 0) || held.bad
+    brace = select(source, mark, brace)
     let built = types.Nest { pending: pending, brace: brace, paren: paren }
-    switch held.at == step.state.at && !held.bad {
-        true => nodes.Frame { state: nodes.fail(held), nest: built }
-        false => nodes.Frame { state: held, nest: built }
-    }
+    early held.at == step.state.at && !held.bad => nodes.Frame { state: nodes.fail(held), nest: built }
+    nodes.Frame { state: held, nest: built }
 }
 
 pub fn tighter(kinded: types.Kinded, source: &[u8], min: u8) -> emit.Gate {
@@ -173,45 +166,34 @@ pub fn tighter(kinded: types.Kinded, source: &[u8], min: u8) -> emit.Gate {
 
 pub fn applycmp(state: types.State, mem: &var [u64], pair: nodes.Sides, op: u64) -> types.Kinded {
     let ordered: bool = op >= 6
-    switch op == 0 || !emit.agree(pair.held, pair.other, ordered) || state.bad {
-        true => emit.rejected(state)
-        false => table.cmpemit(state, mem, op)
-    }
+    early op == 0 || !emit.agree(pair.held, pair.other, ordered) || state.bad => emit.rejected(state)
+    table.cmpemit(state, mem, op)
 }
 
 pub fn emitcall(state: types.State, mem: &var [u64], ordinal: usize, kind: u8) -> types.Kinded {
-    switch state.bad {
-        true => types.Kinded { state: state, kind: kind }
-        false => table.called(state, mem, ordinal, kind)
-    }
+    early state.bad => types.Kinded { state: state, kind: kind }
+    table.called(state, mem, ordinal, kind)
 }
 
 pub fn between(state: types.State, source: &[u8]) -> types.State {
     let seen = peek(state, source)
     let joined: bool = types.split(source, state.at, seen.mark.start)
-    switch joined && !seen.state.bad {
-        true => seen.state
-        false => nodes.fail(seen.state)
-    }
+    early joined && !seen.state.bad => seen.state
+    nodes.fail(seen.state)
 }
 
 pub fn finish(state: types.State, mem: &var [u64], left: types.Arm, right: types.Arm) -> types.Kinded {
     let kind: u8 = table.merged(left, right)
     let sum: u8 = left.flag + right.flag
     let next = state
-    switch kind == 0 || sum != 1 {
-        true => { next.bad = true }
-        false => {}
-    }
+    next.bad = (kind == 0 || sum != 1) || next.bad
     let shifted = maybeshift(next, mem, left, right)
     maybeselect(shifted, mem, kind)
 }
 
 pub fn maybeshift(state: types.State, mem: &var [u64], left: types.Arm, right: types.Arm) -> types.State {
-    switch left.flag == 0 && !state.bad {
-        true => shift(state, mem, left, right)
-        false => state
-    }
+    early left.flag == 0 && !state.bad => shift(state, mem, left, right)
+    state
 }
 
 pub fn shift(state: types.State, mem: &var [u64], low: types.Arm, high: types.Arm) -> types.State {
@@ -219,17 +201,13 @@ pub fn shift(state: types.State, mem: &var [u64], low: types.Arm, high: types.Ar
     let hlen: usize = types.width(high.start, high.end)
     let total: usize = hlen + llen
     let need: usize = high.end + total
-    switch need > 128 || low.end != high.start {
-        true => nodes.fail(state)
-        false => table.moved(state, mem, low, high)
-    }
+    early need > 128 || low.end != high.start => nodes.fail(state)
+    table.moved(state, mem, low, high)
 }
 
 pub fn maybeselect(state: types.State, mem: &var [u64], kind: u8) -> types.Kinded {
-    switch state.bad {
-        true => types.Kinded { state: state, kind: kind }
-        false => table.selected(state, mem, kind)
-    }
+    early state.bad => types.Kinded { state: state, kind: kind }
+    table.selected(state, mem, kind)
 }
 
 pub fn descend(state: types.State, mem: &var [u64]) -> types.State {
@@ -237,10 +215,8 @@ pub fn descend(state: types.State, mem: &var [u64]) -> types.State {
     let node: usize = types.getstack(mem, top - 1)
     let slot = nodes.load(mem, node)
     let off: usize = types.getchild(mem, top - 1)
-    switch off == slot.calls {
-        true => nodes.finishnode(state, mem, node, top)
-        false => enter(state, mem, slot, off)
-    }
+    early off == slot.calls => nodes.finishnode(state, mem, node, top)
+    enter(state, mem, slot, off)
 }
 
 pub fn enter(state: types.State, mem: &var [u64], slot: types.Slot, off: usize) -> types.State {
@@ -252,16 +228,12 @@ pub fn enter(state: types.State, mem: &var [u64], slot: types.Slot, off: usize) 
 }
 
 pub fn follow(state: types.State, mem: &var [u64], callee: usize) -> types.State {
-    switch callee >= state.count {
-        true => nodes.fail(state)
-        false => shade(state, mem, callee)
-    }
+    early callee >= state.count => nodes.fail(state)
+    shade(state, mem, callee)
 }
 
 pub fn shade(state: types.State, mem: &var [u64], callee: usize) -> types.State {
     let tone: u64 = types.getcolor(mem, callee)
-    switch tone == 1 {
-        true => nodes.fail(state)
-        false => table.white(state, mem, callee, tone)
-    }
+    early tone == 1 => nodes.fail(state)
+    table.white(state, mem, callee, tone)
 }

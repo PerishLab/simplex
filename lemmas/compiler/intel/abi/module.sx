@@ -10,6 +10,26 @@ import system
 import windows
 import wrappers
 
+enum Budget {
+    available
+    exceeded
+}
+
+inline budget(total: usize, buffer: usize) bucket {
+    total <= buffer && total <= 0x7fffffff => Budget.available
+    _ => Budget.exceeded
+}
+
+enum Convention {
+    system
+    windows
+}
+
+inline convention(target: u64) bucket target {
+    0 => Convention.system
+    _ => Convention.windows
+}
+
 fn emitimports(meta: &[u64], offsets: &[usize], out: &var [u64], bytes: &var [u8]) -> usize {
     let end = offsets.len()
     let lead = out[0].as<usize>()
@@ -20,32 +40,32 @@ fn emitimports(meta: &[u64], offsets: &[usize], out: &var [u64], bytes: &var [u8
     for idx in 0..nimp {
         let spec = signature.readspec(meta, nexp + idx)
         let pos = lead + offsets[end / 2 + spec.ordinal]
-        let span = switch meta[0] == 0 {
-            true => system.inbound(bytes, pos, spec, &var site[0..1])
-            false => windows.inbound(bytes, pos, spec, &var site[0..1])
+        let span = switch convention(meta[0]) {
+            Convention.system => system.inbound(bytes, pos, spec, &var site[0..1])
+            Convention.windows => windows.inbound(bytes, pos, spec, &var site[0..1])
         }
         let base = 3 + nexp * 2 + rcount * 2
-        switch span > 0 && base + 1 < out.len() {
-            true => {
-                out[base] = site[0]
-                out[base + 1] = idx.as<u64>()
-                rcount += 1
-            }
-            false => {}
-        }
+        early !(span > 0 && base + 1 < out.len()) => continue
+        out[base] = site[0]
+        out[base + 1] = idx.as<u64>()
+        rcount += 1
     }
     binary.releasewords(&site[0], 8)
     rcount
 }
 
+fn exportinfochoice(meta: &[u64]) -> u64 {
+    early meta[0] == 0 => 1
+    meta[15]
+}
+
+fn high(heap: bool, meta: &[u64]) -> u64 {
+    early heap => exportinfochoice(meta)
+    0
+}
+
 fn exportinfo(meta: &[u64], target: usize, heap: bool) -> u64 {
-    let high: u64 = switch heap {
-        false => 0
-        true => switch meta[0] == 0 {
-            true => 1
-            false => meta[15]
-        }
-    }
+    let high: u64 = high(heap, meta)
     target.as<u64>() | (high << 32)
 }
 
@@ -59,9 +79,9 @@ fn emitexports(meta: &[u64], offsets: &[usize], out: &var [u64], bytes: &var [u8
         let spec = signature.readspec(meta, idx)
         let target = lead + offsets[end / 2 + spec.ordinal]
         let info = exportinfo(meta, target, heap)
-        let stop = switch meta[0] == 0 {
-            true => arguments.outbound(bytes, at, spec, info)
-            false => wrappers.outbound(bytes, at, spec, info)
+        let stop = switch convention(meta[0]) {
+            Convention.system => arguments.outbound(bytes, at, spec, info)
+            Convention.windows => wrappers.outbound(bytes, at, spec, info)
         }
         let next = ((stop + 15) / 16) * 16
         for pad in stop..next { bytes[pad] = 0x90 }
@@ -74,10 +94,8 @@ fn emitexports(meta: &[u64], offsets: &[usize], out: &var [u64], bytes: &var [u8
 fn shiftmeta(meta: &[u64], shifted: &var [u64], lead: usize) {
     for k in 0..shifted.len() { shifted[k] = meta[k] }
     for h in 4..15 {
-        switch shifted[h] > 0 {
-            true => { shifted[h] += lead.as<u64>() }
-            false => {}
-        }
+        early !(shifted[h] > 0) => continue
+        shifted[h] += lead.as<u64>()
     }
 }
 
@@ -92,9 +110,8 @@ fn render(words: &[u64], meta: &[u64], out: &var [u64], bytes: &var [u8]) -> usi
     for idx in 0..nexp { lead += survey.exportwidth(meta, idx, heap) }
     let pool = binary.poolsize(words, end).as<usize>()
     let total = lead + surv.room + pool
-    let size = switch total <= bytes.len() && total <= 0x7fffffff {
-        false => 0
-        true => {
+    let size = switch budget(total, bytes.len()) {
+        Budget.available => {
             let mlen = 16 + (nexp + meta[3].as<usize>()) * 8
             let shifted = List.filled(mlen, binary.wordzero)
             shiftmeta(meta, &var shifted[0..mlen], lead)
@@ -110,9 +127,15 @@ fn render(words: &[u64], meta: &[u64], out: &var [u64], bytes: &var [u8]) -> usi
             out[2] = rcount.as<u64>()
             total
         }
+        Budget.exceeded => 0
     }
     binary.release(&offsets[0], end * 8)
     size
+}
+
+fn modularstep(needed: bool, check: &[usize], end: usize) {
+    early !needed
+    binary.release(&check[0], end * 8)
 }
 
 pub fn modular(words: &[u64], meta: &[u64], out: &var [u64], bytes: &var [u8]) -> usize {
@@ -120,12 +143,7 @@ pub fn modular(words: &[u64], meta: &[u64], out: &var [u64], bytes: &var [u8]) -
     let end = site.mark(words)
     let check = List.filled(end, binary.sizezero)
     let ready = verdict.live && effect.callable(words) && meta.len() >= 16 && out.len() >= 3 && end > 0 && check.len() == end
-    switch check.len() == end {
-        true => { binary.release(&check[0], end * 8) }
-        false => {}
-    }
-    switch ready {
-        false => 0
-        true => render(words, meta, out, bytes)
-    }
+    modularstep(check.len() == end, &check[0..check.len()], end)
+    early ready => render(words, meta, out, bytes)
+    0
 }

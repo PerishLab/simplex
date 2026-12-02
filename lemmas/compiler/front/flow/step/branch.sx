@@ -1,5 +1,6 @@
 import cover
 import front.flow.expr.expr
+import front.flow.policy
 import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.stack
@@ -18,10 +19,7 @@ fn arm(driver: &var plan.Driver, data: &[u8], mem: &var [u64], sub: plan.Subject
     let miss = cover.admit(mem, test, skip)
     let out = outcome.outcome(driver, data, mem, prior.place)
     let chain = plan.parked(prior.join, prior.slot, prior.wide)
-    switch out.stop {
-        false => { chain = outcome.park(mem, prior.place, out.kind, chain) }
-        true => {}
-    }
+    chain = park(out, mem, prior, chain)
     cover.plant(mem, test.wild, miss)
     table.restore(mem, level)
     let step = outcome.merge(mem, prior, out, chain)
@@ -32,23 +30,15 @@ fn arm(driver: &var plan.Driver, data: &[u8], mem: &var [u64], sub: plan.Subject
 
 fn pull(driver: &var plan.Driver, data: &[u8], mem: &var [u64], sub: plan.Subject, prior: plan.Yield) -> plan.Yield {
     let step = arm(driver, data, mem, sub, prior)
-    switch table.take(data, mem, ",") {
-        true => {
-            frame.fail(mem)
-            step
-        }
-        false => step
-    }
+    early !(table.take(data, mem, ",")) => step
+    frame.fail(mem)
+    step
 }
 
 fn advance(driver: &var plan.Driver, data: &[u8], mem: &var [u64], sub: plan.Subject, prior: plan.Yield) -> plan.Yield {
-    switch prior.wild || cover.crowded(mem, sub, prior.mask) {
-        true => {
-            frame.fail(mem)
-            prior
-        }
-        false => pull(driver, data, mem, sub, prior)
-    }
+    early !(prior.wild || cover.crowded(mem, sub, prior.mask)) => pull(driver, data, mem, sub, prior)
+    frame.fail(mem)
+    prior
 }
 
 fn select(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, open: usize) -> plan.Yield {
@@ -58,21 +48,16 @@ fn select(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.For
     table.need(data, mem, "{")
     let prior = plan.halt(ready.place)
     let count: usize = 0
-    loop switch !stack.at(data, mem, "}") && arena.good(mem) {
-        false => break
-        true => {
-            prior = advance(driver, data, mem, sub, prior)
-            count += 1
-        }
+    loop {
+        early !(!stack.at(data, mem, "}") && arena.good(mem)) => break
+        prior = advance(driver, data, mem, sub, prior)
+        count += 1
     }
     table.need(data, mem, "}")
     table.restore(mem, before)
     cover.punish(mem, ready.open, count, prior.wild)
     cover.covered(mem, sub, prior.mask)
-    switch prior.stop {
-        false => { outcome.drain(mem, prior) }
-        true => {}
-    }
+    drain(prior, mem)
     prior
 }
 
@@ -95,41 +80,33 @@ fn buckets(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Fo
 
 fn spin(driver: &var plan.Driver, mem: &var [u64], form: plan.Form, inner: plan.Form) -> plan.Yield {
     let got = plan.evalblock(driver, mem, inner)
-    switch got.stop {
-        false => {
-            plan.forget(mem, got.kind)
-            frame.emit(mem, instruction.jump, inner.head.as<u64>())
-        }
-        true => {}
-    }
+    let hasback = got.place.back || (!got.stop && !got.ended)
+    forget(got, mem, inner)
+    backedge(mem, hasback, inner)
     plan.mend(mem, got.place.breaks)
     plan.pass(form, got.place.kind, false)
 }
 
 fn around(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, inner: plan.Form) -> plan.Yield {
-    switch stack.at(data, mem, "{") {
-        true => spin(driver, mem, form, inner)
-        false => {
-            frame.fail(mem)
-            plan.halt(form)
-        }
-    }
+    early stack.at(data, mem, "{") => spin(driver, mem, form, inner)
+    frame.fail(mem)
+    plan.halt(form)
 }
 
 fn other(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, inner: plan.Form) -> plan.Yield {
-    switch table.take(data, mem, "bucket") {
-        true => buckets(driver, data, mem, form, inner)
-        false => around(driver, data, mem, form, inner)
-    }
+    early !(table.take(data, mem, "bucket")) => around(driver, data, mem, form, inner)
+    buckets(driver, data, mem, form, inner)
 }
 
 fn repeat(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    let mark = arena.pos(mem) - 1
     let head = arena.here(mem)
-    let inner = plan.Form { head: head, breaks: 0, kind: 0, kept: 0 }
-    switch table.take(data, mem, "switch") {
-        true => settle(driver, data, mem, form, inner)
-        false => other(driver, data, mem, form, inner)
-    }
+    let inner = plan.Form { head: head, breaks: 0, conts: 0, kind: 0, kept: 0, mark: mark, ranged: false, back: false }
+    let sw = arena.pos(mem)
+    early !(table.take(data, mem, "switch")) => other(driver, data, mem, form, inner)
+    early !policy.strict => settle(driver, data, mem, form, inner)
+    frame.diagnose(mem, sw, 30)
+    plan.halt(form)
 }
 
 fn compute(data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
@@ -138,22 +115,37 @@ fn compute(data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
 }
 
 fn looped(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    switch table.take(data, mem, "loop") {
-        true => repeat(driver, data, mem, form)
-        false => compute(data, mem, form)
-    }
+    early table.take(data, mem, "loop") => repeat(driver, data, mem, form)
+    compute(data, mem, form)
 }
 
 fn choice(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    switch table.take(data, mem, "bucket") {
-        true => express(driver, data, mem, form, 1)
-        false => looped(driver, data, mem, form)
-    }
+    early table.take(data, mem, "bucket") => express(driver, data, mem, form, 1)
+    looped(driver, data, mem, form)
 }
 
 pub fn value(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    switch table.take(data, mem, "switch") {
-        true => express(driver, data, mem, form, 0)
-        false => choice(driver, data, mem, form)
-    }
+    early table.take(data, mem, "switch") => express(driver, data, mem, form, 0)
+    choice(driver, data, mem, form)
+}
+
+fn backedge(mem: &var [u64], hasback: bool, inner: plan.Form) {
+    early !(policy.strict && arena.good(mem) && !hasback)
+    frame.diagnose(mem, inner.mark, 75)
+}
+
+fn forget(got: plan.Yield, mem: &var [u64], inner: plan.Form) {
+    early got.stop
+    plan.forget(mem, got.kind)
+    frame.emit(mem, instruction.jump, inner.head.as<u64>())
+}
+
+fn drain(prior: plan.Yield, mem: &var [u64]) {
+    early prior.stop
+    outcome.drain(mem, prior)
+}
+
+fn park(out: plan.Yield, mem: &var [u64], prior: plan.Yield, chain: plan.Park) -> plan.Park {
+    early out.stop => chain
+    outcome.park(mem, prior.place, out.kind, chain)
 }

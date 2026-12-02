@@ -6,6 +6,45 @@ import front.model.frame.table
 import routine
 import symbol
 
+fn blame(mem: &var [u64], tok: usize, bad: bool) {
+    early !bad
+    frame.diagnose(mem, tok, 69)
+}
+
+fn store(mem: &var [u64], item: usize, tok: usize, bad: bool) {
+    early bad
+    mem[item + 4] = tok.as<u64>()
+    mem[item + 5] = 4
+}
+
+fn typed(data: &[u8], mem: &var [u64], item: usize) {
+    early !(table.take(data, mem, ":"))
+    symbol.spec(data, mem, item)
+}
+
+fn embedif(data: &[u8], mem: &var [u64], item: usize, embed: bool) {
+    early !embed
+    embedded(data, mem, item)
+}
+
+fn later(data: &[u8], mem: &var [u64], item: usize, embed: bool) {
+    early embed
+    table.need(data, mem, "comptime")
+    let result = evaluate.block(data, mem)
+    mem[item + 4] = result.bits
+    mem[item + 5] = result.kind.as<u64>()
+}
+
+fn hostof(data: &[u8], mem: &var [u64], ok: bool) -> usize {
+    early ok => hostid(data, mem)
+    0
+}
+
+fn failif(mem: &var [u64], ok: bool) {
+    early ok
+    frame.fail(mem)
+}
+
 fn quoted(data: &[u8], mem: &var [u64], spelling: Text) -> bool {
     let tok = frame.next(mem)
     arena.tag(mem, tok) == 6 &&
@@ -15,21 +54,17 @@ fn quoted(data: &[u8], mem: &var [u64], spelling: Text) -> bool {
 pub fn constant(data: &[u8], mem: &var [u64], exposed: bool) {
     let name = stack.name(mem)
     let item = symbol.insert(data, mem, symbol.symbol(8, name, 0, exposed))
-    switch item > 0 {
-        true => initialize(data, mem, item)
-        false => {}
-    }
+    early item <= 0
+    initialize(data, mem, item)
 }
 
 fn badpath(data: &[u8], start: usize, end: usize) -> bool {
     let bad = start < end && data[start] == '/'
     let index = start
-    loop switch bad || index + 1 >= end {
-        true => break bad
-        false => {
-            bad = data[index] == '.' && data[index + 1] == '.'
-            index += 1
-        }
+    loop {
+        early bad || index + 1 >= end => break bad
+        bad = data[index] == '.' && data[index + 1] == '.'
+        index += 1
     }
 }
 
@@ -39,43 +74,26 @@ fn embedded(data: &[u8], mem: &var [u64], item: usize) {
     table.need(data, mem, ")")
     let start = arena.start(mem, tok) + 1
     let end = arena.end(mem, tok) - 1
-    switch arena.tag(mem, tok) != 6 || badpath(data, start, end) {
-        true => { frame.diagnose(mem, tok, 69) }
-        false => {
-            mem[item + 4] = tok.as<u64>()
-            mem[item + 5] = 4
-        }
-    }
+    let bad = arena.tag(mem, tok) != 6 || badpath(data, start, end)
+    blame(mem, tok, bad)
+    store(mem, item, tok, bad)
 }
 
 fn initialize(data: &[u8], mem: &var [u64], item: usize) {
-    switch table.take(data, mem, ":") {
-        true => symbol.spec(data, mem, item)
-        false => {}
-    }
+    typed(data, mem, item)
     table.need(data, mem, "=")
-    switch table.take(data, mem, "embed") {
-        true => embedded(data, mem, item)
-        false => {
-            table.need(data, mem, "comptime")
-            let result = evaluate.block(data, mem)
-            mem[item + 4] = result.bits
-            mem[item + 5] = result.kind.as<u64>()
-        }
-    }
+    let embed = table.take(data, mem, "embed")
+    embedif(data, mem, item, embed)
+    later(data, mem, item, embed)
 }
 
 fn anchor(data: &[u8], mem: &var [u64], exposed: bool, hostsym: usize) {
     table.need(data, mem, "fn")
     let name = stack.name(mem)
     let item = symbol.insert(data, mem, symbol.symbol(9, name, 0, exposed))
-    switch item > 0 {
-        true => {
-            routine.signature(data, mem, item)
-            mem[item + 4] = hostsym.as<u64>()
-        }
-        false => {}
-    }
+    early item <= 0
+    routine.signature(data, mem, item)
+    mem[item + 4] = hostsym.as<u64>()
 }
 
 fn runtime(data: &[u8], mem: &var [u64], tok: usize) -> usize {
@@ -95,20 +113,15 @@ fn runtime(data: &[u8], mem: &var [u64], tok: usize) -> usize {
 
 fn hostid(data: &[u8], mem: &var [u64]) -> usize {
     let tok = frame.next(mem)
-    switch arena.tag(mem, tok) == 6 {
-        true => runtime(data, mem, tok)
-        false => frame.fail(mem)
-    }
+    early arena.tag(mem, tok) == 6 => runtime(data, mem, tok)
+    frame.fail(mem)
 }
 
 pub fn external(data: &[u8], mem: &var [u64], exposed: bool) {
     let hostsym: usize = 0
-    switch quoted(data, mem, "\"c\"") {
-        true => { hostsym = hostid(data, mem) }
-        false => { frame.fail(mem) }
-    }
-    switch arena.good(mem) {
-        true => { anchor(data, mem, exposed, hostsym) }
-        false => {}
-    }
+    let ok = quoted(data, mem, "\"c\"")
+    hostsym = hostof(data, mem, ok)
+    failif(mem, ok)
+    early !(arena.good(mem))
+    anchor(data, mem, exposed, hostsym)
 }
