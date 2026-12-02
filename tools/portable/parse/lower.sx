@@ -14,15 +14,15 @@ fn slots(param: u8, arity: u64) -> u64 {
 
 pub fn params(state: types.State, source: &[u8]) -> nodes.Shaped {
     let seen = reader.peek(state, source)
-    early cursor.sym(source, nodes.asmark(seen.mark), ")") && !seen.state.bad => nodes.Shaped {
+    early cursor.sym(source, nodes.asmark(seen.mark), ")") && !types.asstatus(seen.state).bad => nodes.Shaped {
         state: table.advance(seen.state, source, seen.mark),
-        shape: types.Shape { arity: 0, param: 0, second: 0, fromnext: 0, tonext: 0, head: 0, tail: 0 },
+        shape: types.Shape { arity: 0, params: [types.Param { kind: 0, from: 0, to: 0 }; 2] },
     }
     oneparam(seen.state, source)
 }
 
 fn oneparamchoice(source: &[u8], shape: types.Shape, other: nodes.Seen, second: nodes.Typed) -> types.State {
-    early nodes.spans(source, shape.head, shape.tail, other.mark) => nodes.fail(second.state)
+    early nodes.spans(source, shape.params[0].from, shape.params[0].to, other.mark) => nodes.fail(second.state)
     second.state
 }
 
@@ -50,9 +50,9 @@ fn oneparamstep(needed: bool, source: &[u8], context: Input) -> Progress {
     let checked = table.acceptname(other, source)
     let second = reader.rettype(reader.eat(checked, source, ":"), source)
     shape.arity = 2
-    shape.second = second.kind
-    shape.fromnext = other.mark.start
-    shape.tonext = other.mark.end
+    shape.params[1].kind = second.kind
+    shape.params[1].from = other.mark.start
+    shape.params[1].to = other.mark.end
     ready = oneparamchoice(source, shape, other, second)
     Progress { shape: shape, ready: ready }
 }
@@ -61,10 +61,13 @@ pub fn oneparam(state: types.State, source: &[u8]) -> nodes.Shaped {
     let seen = reader.grab(state, source)
     let named = table.acceptname(seen, source)
     let typed = skip.paramtype(reader.eat(named, source, ":"), source)
-    let shape = types.Shape { arity: 1, param: typed.kind, second: 0, fromnext: 0, tonext: 0, head: seen.mark.start, tail: seen.mark.end }
+    let shape = types.Shape {
+        arity: 1,
+        params: [types.Param { kind: typed.kind, from: seen.mark.start, to: seen.mark.end }, types.Param { kind: 0, from: 0, to: 0 }],
+    }
     let next = reader.peek(typed.state, source)
     let ready = typed.state
-    let change = oneparamstep(state.routine && cursor.sym(source, nodes.asmark(next.mark), ","), source, Input { next: next, shape: shape, ready: ready })
+    let change = oneparamstep(state.mode.routine && cursor.sym(source, nodes.asmark(next.mark), ","), source, Input { next: next, shape: shape, ready: ready })
     shape = change.shape
     ready = change.ready
     nodes.Shaped { state: reader.eat(ready, source, ")"), shape: shape }
@@ -88,13 +91,13 @@ pub fn declare(state: types.State, source: &[u8], mem: &var [u64], start: usize)
     let head = nodes.Head {
         shape: shaped.shape,
         ret: typed.kind,
-        at: typedstate.at,
-        gap: typedstate.gap,
+        at: typedstate.cursor.at,
+        gap: typedstate.cursor.gap,
         short: form.short,
     }
     let item = emit.Named { mark: seen.mark, head: head }
     let placed = reader.place(typedstate, source, mem, item)
-    early placed.bad => placed
+    early placed.status.bad => placed
     skipbody(placed, source, form.short)
 }
 
@@ -102,20 +105,20 @@ pub fn signature(state: types.State, source: &[u8], mem: &var [u64]) -> types.St
     let first = reader.peek(state, source)
     let word = reader.take(state, source, "pub")
     let shown = reader.visible(word.state, source, word.hit)
-    shown.exported = shown.at != word.state.at
-    early shown.bad => shown
+    shown.mode.exported = shown.cursor.at != types.ascursor(word.state).at
+    early shown.status.bad => shown
     declare(shown, source, mem, first.mark.start)
 }
 
 pub fn braces(state: types.State, source: &[u8]) -> types.State {
     let seen = reader.peek(state, source)
-    early cursor.sym(source, nodes.asmark(seen.mark), "{") && !seen.state.bad => skip.walkbraces(reader.eat(seen.state, source, "{"), source, 1)
+    early cursor.sym(source, nodes.asmark(seen.mark), "{") && !types.asstatus(seen.state).bad => skip.walkbraces(reader.eat(seen.state, source, "{"), source, 1)
     nodes.fail(seen.state)
 }
 
 pub fn skipswitch(state: types.State, source: &[u8]) -> types.State {
     let seen = reader.peek(state, source)
-    early cursor.text(source, nodes.asmark(seen.mark), "switch") && !seen.state.bad => skip.walkswitch(table.advance(seen.state, source, seen.mark), source)
+    early cursor.text(source, nodes.asmark(seen.mark), "switch") && !types.asstatus(seen.state).bad => skip.walkswitch(table.advance(seen.state, source, seen.mark), source)
     nodes.fail(seen.state)
 }
 
@@ -126,21 +129,21 @@ pub fn skipbody(state: types.State, source: &[u8], short: bool) -> types.State {
 
 pub fn advanced(before: types.State, state: types.State, source: &[u8], mem: &var [u64]) -> nodes.Past {
     let after = signature(state, source, mem)
-    early after.at == before.at && !after.bad => nodes.Past { state: nodes.fail(after), past: true, stop: true }
+    early after.cursor.at == before.cursor.at && !after.status.bad => nodes.Past { state: nodes.fail(after), past: true, stop: true }
     nodes.Past { state: after, past: true, stop: false }
 }
 
 fn marked(jammed: bool, seen: nodes.Seen) -> types.State {
-    early jammed || seen.state.bad => nodes.fail(seen.state)
+    early jammed || types.asstatus(seen.state).bad => nodes.fail(seen.state)
     seen.state
 }
 
 pub fn surstep(step: nodes.Past, source: &[u8], mem: &var [u64]) -> nodes.Past {
     let seen = reader.peek(step.state, source)
     let here = step.state
-    let jammed: bool = step.past && seen.mark.tag != 0 && !types.split(source, here.at, seen.mark.start)
+    let jammed: bool = step.past && seen.mark.tag != 0 && !types.split(source, here.cursor.at, seen.mark.start)
     let marked = marked(jammed, seen)
-    early seen.mark.tag == 0 || marked.bad => nodes.Past { state: marked, past: true, stop: true }
+    early seen.mark.tag == 0 || marked.status.bad => nodes.Past { state: marked, past: true, stop: true }
     advanced(here, marked, source, mem)
 }
 
@@ -154,15 +157,15 @@ pub fn survey(state: types.State, source: &[u8], mem: &var [u64]) -> types.State
 
 pub fn binding(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
     let name = reader.grab(state, source)
-    let slot = nodes.load(mem, state.current)
-    let clash = nodes.spans(source, slot.head, slot.tail, name.mark) || nodes.spans(source, slot.fromnext, slot.tonext, name.mark)
+    let slot = nodes.load(mem, state.status.current)
+    let clash = nodes.spans(source, slot.params[0].from, slot.params[0].to, name.mark) || nodes.spans(source, slot.params[1].from, slot.params[1].to, name.mark)
     let named = table.acceptname(name, source)
     let typed = reader.rettype(reader.eat(named, source, ":"), source)
     let value = expr.exprat(reader.eat(typed.state, source, "="), source, mem, types.Ask { wish: typed.kind, min: 0 })
     let ready = emit.emit(value.state, mem, 16, 0)
-    ready.local = name.mark.start
-    ready.stop = name.mark.end
-    ready.kind = typed.kind
+    ready.bound.local = name.mark.start
+    ready.bound.stop = name.mark.end
+    ready.literal.kind = typed.kind
     let word = reader.take(reader.between(ready, source), source, "loop")
     early clash || typed.kind != 6 => emit.rejected(word.state)
     early word.hit => looping(word.state, source, mem, wish)
@@ -197,21 +200,21 @@ pub fn looping(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> 
     let first = table.classify(reader.grab(opened, source), source)
     let arm = reader.eat(first.state, source, "=>")
     let leave = reader.take(arm, source, "break")
-    const begin = state.used
+    const begin = state.status.used
     let left = firstarm(arm, source, mem, Branch { leave: leave, wish: wish })
     let jump = emit.emit(left, mem, 21, begin.into<u64>())
     let second = table.classify(reader.grab(reader.between(jump, source), source), source)
     let other = reader.eat(second.state, source, "=>")
-    early !word.hit || other.bad || first.flag == second.flag => emit.rejected(other)
-    nodes.patch(mem, cond.state.used, first.flag, jump.used)
-    let right = secondarm(other, source, mem, Tail { leave: leave.hit, edge: types.Repeat { begin: begin, patch: left.used, kind: wish } })
+    early !word.hit || other.status.bad || first.flag == second.flag => emit.rejected(other)
+    nodes.patch(mem, types.asstatus(cond.state).used, first.flag, jump.status.used)
+    let right = secondarm(other, source, mem, Tail { leave: leave.hit, edge: types.Repeat { begin: begin, patch: left.status.used, kind: wish } })
     types.Kinded { state: reader.eat(right.state, source, "}"), kind: right.kind }
 }
 
 pub fn repeat(state: types.State, source: &[u8], mem: &var [u64], edge: types.Repeat) -> types.Kinded {
     let updated = increment(state, source, mem)
     let closed = emit.emit(updated, mem, 21, edge.begin.into<u64>())
-    types.putir(mem, edge.patch + 1, closed.used.into<u64>())
+    types.putir(mem, edge.patch + 1, closed.status.used.into<u64>())
     types.Kinded { state: closed, kind: edge.kind }
 }
 
@@ -224,14 +227,14 @@ pub fn exitarm(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> 
 pub fn increment(state: types.State, source: &[u8], mem: &var [u64]) -> types.State {
     let name = reader.grab(reader.eat(state, source, "{"), source)
     let start = reader.eat(name.state, source, "+=")
-    let value = expr.exprat(start, source, mem, types.Ask { wish: state.kind, min: 0 })
+    let value = expr.exprat(start, source, mem, types.Ask { wish: state.literal.kind, min: 0 })
     let end = reader.eat(value.state, source, "}")
-    early nodes.spans(source, state.local, state.stop, name.mark) => emit.emit(end, mem, 18, 0)
+    early nodes.spans(source, state.bound.local, state.bound.stop, name.mark) => emit.emit(end, mem, 18, 0)
     nodes.fail(end)
 }
 
 fn blockvalue(state: types.State, source: &[u8], mem: &var [u64], branch: Branch) -> types.Kinded {
-    early state.routine && branch.leave.hit => binding(branch.leave.state, source, mem, branch.wish)
+    early state.mode.routine && branch.leave.hit => binding(branch.leave.state, source, mem, branch.wish)
     expr.exprat(state, source, mem, types.Ask { wish: branch.wish, min: 0 })
 }
 
@@ -244,31 +247,31 @@ pub fn blockbody(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -
 }
 
 pub fn body(state: types.State, source: &[u8], mem: &var [u64], slot: types.Slot) -> types.Kinded {
-    early slot.short => expr.exprat(state, source, mem, types.Ask { wish: slot.ret, min: 0 })
-    blockbody(state, source, mem, slot.ret)
+    early slot.stamp.short => expr.exprat(state, source, mem, types.Ask { wish: slot.stamp.ret, min: 0 })
+    blockbody(state, source, mem, slot.stamp.ret)
 }
 
 pub fn lowerone(state: types.State, source: &[u8], mem: &var [u64], index: usize) -> types.State {
-    let slot = emit.reopen(mem, index, state.links)
+    let slot = emit.reopen(mem, index, state.scope.links)
     let next = state
-    next.at = slot.body
-    next.gap = slot.space
-    next.current = index
-    next.plain = false
-    next.value = 0
-    next.depth = 0
-    next.rounds = 0
-    next.local = 0
-    next.stop = 0
-    let arity = slot.arity.as<u64>()
-    let started = emit.emit(next, mem, 1, slots(slot.param, arity))
+    next.cursor.at = slot.body
+    next.cursor.gap = slot.stamp.space
+    next.status.current = index
+    next.literal.plain = false
+    next.literal.value = 0
+    next.scope.depth = 0
+    next.scope.rounds = 0
+    next.bound.local = 0
+    next.bound.stop = 0
+    let arity = slot.stamp.arity.as<u64>()
+    let started = emit.emit(next, mem, 1, slots(slot.params[0].kind, arity))
     let kinded = body(started, source, mem, slot)
-    early kinded.kind == slot.ret && !kinded.state.bad => emit.emit(kinded.state, mem, 14, 0)
+    early kinded.kind == slot.stamp.ret && !types.asstatus(kinded.state).bad => emit.emit(kinded.state, mem, 14, 0)
     nodes.fail(kinded.state)
 }
 
 pub fn paint(state: types.State, mem: &var [u64]) -> types.State {
-    early state.bad => state
+    early state.status.bad => state
     painted(state, mem)
 }
 
@@ -280,7 +283,7 @@ pub fn painted(state: types.State, mem: &var [u64]) -> types.State {
 pub fn hunt(state: types.State, mem: &var [u64]) -> types.State {
     let step = state
     loop {
-        early step.top == 0 || step.bad => break step
+        early step.scope.top == 0 || step.status.bad => break step
         step = skip.stepcycle(step, mem)
     }
 }

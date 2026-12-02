@@ -2,8 +2,11 @@ import assign
 import bail
 import front.fiber.cancel
 import front.fiber.layout
+import front.flow.expr.coerce
 import front.flow.expr.expr
+import front.flow.expr.walk.index
 import front.model.frame.arena
+import front.model.frame.array
 import front.model.frame.frame
 import front.model.frame.stack
 import front.model.frame.table
@@ -34,9 +37,10 @@ fn bump(mem: &var [u64], cursor: usize, kind: usize) {
 
 fn stepback(mem: &var [u64], got: plan.Yield, cursor: usize, kind: usize) {
     forget(got, mem)
-    plan.mend(mem, got.place.conts)
+    const cycle = got.place.cycle
+    plan.mend(mem, cycle.conts)
     bump(mem, cursor, kind)
-    frame.emit(mem, instruction.jump, got.place.head.as<u64>())
+    frame.emit(mem, instruction.jump, cycle.head.as<u64>())
 }
 
 fn course(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, spec: plan.Range) -> plan.Yield {
@@ -53,12 +57,13 @@ fn course(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.For
     let leave = frame.emit(mem, instruction.nonzero, 0)
     stack.load(mem, cursor, spec.kind)
     stack.store(mem, slot, spec.kind)
-    let inner = plan.Form { head: head, breaks: 0, conts: 0, kind: 0, kept: 0, mark: 0, ranged: true, back: false }
+    let inner = plan.Form { kind: 0, kept: 0, mark: 0, cycle: plan.Cycle { head: head, breaks: 0, conts: 0, ranged: true, back: false } }
     let got = block(driver, data, mem, inner)
     repeat(got, mem, cursor, spec)
     let land = arena.here(mem)
     frame.patch(mem, leave, land)
-    plan.mend(mem, got.place.breaks)
+    const cycle = got.place.cycle
+    plan.mend(mem, cycle.breaks)
     table.restore(mem, outer)
     early !arena.good(mem) => plan.halt(form)
     plan.pass(form, 0, false)
@@ -72,14 +77,93 @@ fn bounded(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Fo
     plan.halt(form)
 }
 
+struct Iter {
+    ptr: usize
+    len: usize
+    elem: usize
+    token: usize
+    outer: usize
+}
+
+Iter : Copy {}
+
+fn prepareiter(mem: &var [u64], low: usize, token: usize, outer: usize) -> Iter {
+    early array.isarray(mem, low) => iterarray(mem, low, token, outer)
+    let inner = array.targetarr(mem, low)
+    early inner > 0 => iterref(mem, inner, token, outer)
+    early coerce.rows(mem, low) => iterslice(mem, low, token, outer)
+    Iter { ptr: 0, len: 0, elem: 0, token: token, outer: outer }
+}
+
+fn iterarray(mem: &var [u64], kind: usize, token: usize, outer: usize) -> Iter {
+    let buf = stack.local(mem, 0, kind)
+    stack.store(mem, buf, kind)
+    let ptr = stack.local(mem, 0, 3)
+    stack.localaddr(mem, buf, stack.width(mem, kind))
+    stack.store(mem, ptr, 3)
+    let len = stack.local(mem, 0, 3)
+    frame.emit(mem, instruction.literal, array.lenof(mem, kind).as<u64>())
+    stack.store(mem, len, 3)
+    Iter { ptr: ptr, len: len, elem: array.elemof(mem, kind), token: token, outer: outer }
+}
+
+fn iterref(mem: &var [u64], inner: usize, token: usize, outer: usize) -> Iter {
+    let ptr = stack.local(mem, 0, 3)
+    stack.store(mem, ptr, 3)
+    let len = stack.local(mem, 0, 3)
+    frame.emit(mem, instruction.literal, array.lenof(mem, inner).as<u64>())
+    stack.store(mem, len, 3)
+    Iter { ptr: ptr, len: len, elem: array.elemof(mem, inner), token: token, outer: outer }
+}
+
+fn iterslice(mem: &var [u64], kind: usize, token: usize, outer: usize) -> Iter {
+    let pair = stack.local(mem, 0, kind)
+    stack.store(mem, pair, kind)
+    Iter { ptr: pair, len: pair + 1, elem: array.elemof(mem, kind), token: token, outer: outer }
+}
+
+fn walkiter(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, it: Iter) -> plan.Yield {
+    let cursor = stack.local(mem, 0, 3)
+    frame.emit(mem, instruction.literal, 0)
+    stack.store(mem, cursor, 3)
+    let slot = stack.local(mem, it.token, it.elem)
+    let head = arena.here(mem)
+    stack.load(mem, cursor, 3)
+    stack.load(mem, it.len, 3)
+    frame.emit(mem, instruction.ge, 0)
+    let leave = frame.emit(mem, instruction.nonzero, 0)
+    stack.load(mem, it.ptr, 3)
+    stack.load(mem, it.len, 3)
+    stack.load(mem, cursor, 3)
+    index.emitread(mem, it.elem)
+    stack.store(mem, slot, it.elem)
+    let inner = plan.Form { kind: 0, kept: 0, mark: 0, cycle: plan.Cycle { head: head, breaks: 0, conts: 0, ranged: true, back: false } }
+    let got = block(driver, data, mem, inner)
+    repeat(got, mem, cursor, plan.Range { token: it.token, low: 0, kind: 3 })
+    frame.patch(mem, leave, arena.here(mem))
+    const cycle = got.place.cycle
+    plan.mend(mem, cycle.breaks)
+    table.restore(mem, it.outer)
+    early !arena.good(mem) => plan.halt(form)
+    plan.pass(form, 0, false)
+}
+
+fn iterate(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, spec: plan.Range) -> plan.Yield {
+    let outer = arena.scope(mem)
+    let it = prepareiter(mem, spec.low, spec.token, outer)
+    early it.elem > 0 => walkiter(driver, data, mem, form, it)
+    table.restore(mem, outer)
+    plan.forget(mem, spec.low)
+    frame.fail(mem)
+    plan.halt(form)
+}
+
 fn counting(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
     let token = stack.name(mem)
     table.need(data, mem, "in")
     let low = expr.value(data, mem)
     early table.take(data, mem, "..") => bounded(driver, data, mem, form, plan.Range { token: token, low: low, kind: 0 })
-    plan.forget(mem, low)
-    frame.fail(mem)
-    plan.halt(form)
+    iterate(driver, data, mem, form, plan.Range { token: token, low: low, kind: 0 })
 }
 
 fn statement(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
@@ -135,11 +219,13 @@ pub fn block(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.
     loop {
         early !(!stack.at(data, mem, "}") && arena.good(mem) &&
             !prior.stop) => break
-        let wasback = prior.place.back
+        const cycle = prior.place.cycle
+        let wasback = cycle.back
         discard(mem, prior.kind, seen)
         prior = statement(driver, data, mem, prior.place)
         let next = prior.place
-        next.back = wasback || (!ended && next.back)
+        const change = wasback || (!ended && next.cycle.back)
+        plan.backward(&var next.cycle, change)
         prior.place = next
         ended = ended || prior.ended || prior.stop
         seen = true
@@ -173,7 +259,8 @@ fn diagnose(seen: bool, mem: &var [u64], kind: usize) {
 }
 
 fn repeat(got: plan.Yield, mem: &var [u64], cursor: usize, spec: plan.Range) {
-    early !(!got.stop || got.place.conts != 0)
+    const cycle = got.place.cycle
+    early !(!got.stop || cycle.conts != 0)
     stepback(mem, got, cursor, spec.kind)
 }
 

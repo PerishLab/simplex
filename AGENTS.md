@@ -60,11 +60,11 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`db04f8f41e6f0b5386823b8778702fdc07a3fae98e80801cc6495a43cc46e956`.
+`2f5a95447bebfc1d4e5e03eb6e43d36b64929c59902ef038511b64b2473456ee`.
 Windows x86_64 seed SHA-256 is
-`f91b43501aa2fc95e01e84a32d992ecd69bc82500aac9fa89b4c8a1333af1767`.
+`129b91f038ea9318c62c35c9a7ec746b171cf34f5dbf2721b768ff212c853f3d`.
 macOS ARM64 seed SHA-256 is
-`378acaf091e1dc06a8a050b066036f3129904cf3ac3cd90509338c312fdf9781`.
+`6d05ebeb64560768b91b7bb38b9aca9a1570386560f712d673409a2be100d7b1`.
 
 ```sh
 <seed> build lemmas/compiler/cli/process.sx -o ./sxc
@@ -163,6 +163,13 @@ or reads a data binding across a dylib, reports `module.storage`.
   dispatches over named `enum` values only. `switch <bool>`, `loop switch`,
   `bucket` of `bool` or `enum`, and a `loop` with no reachable back-edge are
   refused (`model.switch`, `control.switch`, `model.bucket`, `control.loop`).
+- **Fixed-size arrays & struct width (`#140`)**: `[T; N]` is a first-class
+  fixed-size inline value array (stack-resident, `Copy` iff `T : Copy`,
+  borrowing as `&[T]`/`&var [T]` and indexing without heap allocation). Array
+  literals `[e1, e2, ...]` and `[v; N]` unconditionally produce `[T; N]`
+  (never `List<T>`), and `[v; N]` with `N > 1` requires `T : Copy`
+  (`borrow.copy`). Every `struct` declaration admits at most 6 fields
+  (`field <= 6`); excess fields are refused with `model.field` (exit 7).
 - **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
   x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable

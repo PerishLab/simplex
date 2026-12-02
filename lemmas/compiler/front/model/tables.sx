@@ -1,0 +1,193 @@
+import front.model.frame.arena
+import front.model.frame.array
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+
+pub struct Ref {
+    pub site: usize
+    pub item: usize
+    pub offset: usize
+}
+
+Ref : Copy {}
+
+struct Span {
+    elem: usize
+    count: usize
+    offset: usize
+}
+
+Span : Copy {}
+
+fn pad(mem: &var [u64], index: usize) {
+    early index % 8 != 0
+    frame.raw(mem, 0)
+}
+
+fn append(mem: &var [u64], index: usize, byte: u8) -> usize {
+    pad(mem, index)
+    early !arena.good(mem) => index
+    let tail = mem[arena.origin].as<usize>() + mem[arena.used].as<usize>() - 1
+    mem[tail] = mem[tail] | (byte.as<u64>() << ((index % 8) * 8).as<u64>())
+    index + 1
+}
+
+fn appendword(mem: &var [u64], offset: usize, bits: u64) -> usize {
+    let next = offset
+    for lane in 0..8 {
+        next = append(mem, next, (bits >> (lane * 8).as<u64>()).as<u8>())
+    }
+    next
+}
+
+fn zeroalign(mem: &var [u64], offset: usize, target: usize) -> usize {
+    let next = offset
+    loop {
+        early !(next < target && arena.good(mem)) => break next
+        next = append(mem, next, 0)
+    }
+}
+
+fn aligned(mem: &var [u64], offset: usize) -> usize {
+    let rem = offset % 8
+    early rem == 0 => offset
+    zeroalign(mem, offset, offset + 8 - rem)
+}
+
+fn isrepeat(data: &[u8], mem: &var [u64]) -> bool {
+    let saved = arena.pos(mem)
+    let depth: usize = 0
+    let hit = loop {
+        let tok = arena.pos(mem)
+        let tag = arena.tag(mem, tok)
+        early tag == 0 || !arena.good(mem) => break false
+        early depth == 0 && frame.spells(data, mem, tok, ";") => break true
+        early depth == 0 && frame.spells(data, mem, tok, "]") => break false
+        depth = bumpdepth(data, mem, tok, depth)
+        frame.next(mem)
+    }
+    arena.seek(mem, saved)
+    hit
+}
+
+fn bumpdepth(data: &[u8], mem: &var [u64], tok: usize, depth: usize) -> usize {
+    bucket {
+        frame.spells(data, mem, tok, "[") || frame.spells(data, mem, tok, "(") || frame.spells(data, mem, tok, "{") => depth + 1
+        depth > 0 && (frame.spells(data, mem, tok, "]") || frame.spells(data, mem, tok, ")") || frame.spells(data, mem, tok, "}")) => depth - 1
+        _ => depth
+    }
+}
+
+fn packval(data: &[u8], mem: &var [u64], elem: usize, offset: usize) -> usize {
+    early array.isarray(mem, elem) => packarray(data, mem, elem, offset)
+    let bits = array.evalconst(data, mem)
+    early elem == 2 => append(mem, offset, bits.as<u8>())
+    appendword(mem, offset, bits)
+}
+
+fn packrepeat(data: &[u8], mem: &var [u64], span: Span) -> usize {
+    early array.isarray(mem, span.elem) => repeatnested(data, mem, span)
+    let bits = array.evalconst(data, mem)
+    table.need(data, mem, ";")
+    let n = array.constlen(data, mem)
+    table.need(data, mem, "]")
+    early n != span.count => frame.fail(mem)
+    let next = span.offset
+    for idx in 0..span.count {
+        next = emitscalar(mem, span.elem, bits, next)
+    }
+    next
+}
+
+fn emitscalar(mem: &var [u64], elem: usize, bits: u64, offset: usize) -> usize {
+    early elem == 2 => append(mem, offset, bits.as<u8>())
+    appendword(mem, offset, bits)
+}
+
+fn repeatnested(data: &[u8], mem: &var [u64], span: Span) -> usize {
+    let start = arena.pos(mem)
+    let next = span.offset
+    let after: usize = start
+    for idx in 0..span.count {
+        arena.seek(mem, start)
+        next = packarray(data, mem, span.elem, next)
+        after = arena.pos(mem)
+    }
+    early span.count == 0 => skipzero(data, mem, next)
+    arena.seek(mem, after)
+    table.need(data, mem, ";")
+    let n = array.constlen(data, mem)
+    table.need(data, mem, "]")
+    early n != span.count => frame.fail(mem)
+    next
+}
+
+fn skipzero(data: &[u8], mem: &var [u64], offset: usize) -> usize {
+    let depth: usize = 0
+    loop {
+        let tok = arena.pos(mem)
+        early arena.tag(mem, tok) == 0 || !arena.good(mem) => break offset
+        let stop = depth == 0 && frame.spells(data, mem, tok, "]")
+        frame.next(mem)
+        early stop => break offset
+        depth = bumpdepth(data, mem, tok, depth)
+    }
+}
+
+fn packlist(data: &[u8], mem: &var [u64], span: Span) -> usize {
+    let next = span.offset
+    for idx in 0..span.count {
+        next = packval(data, mem, span.elem, next)
+        sep(data, mem, idx + 1 < span.count)
+    }
+    table.need(data, mem, "]")
+    next
+}
+
+fn needcomma(data: &[u8], mem: &var [u64], need: bool) {
+    early !need
+    table.need(data, mem, ",")
+}
+
+fn sep(data: &[u8], mem: &var [u64], need: bool) {
+    needcomma(data, mem, need)
+    early need
+    table.take(data, mem, ",")
+}
+
+fn packarray(data: &[u8], mem: &var [u64], kind: usize, offset: usize) -> usize {
+    table.need(data, mem, "[")
+    let span = Span { elem: array.elemof(mem, kind), count: array.lenof(mem, kind), offset: offset }
+    let words = stack.width(mem, kind)
+    let next = body(data, mem, span)
+    zeroalign(mem, next, offset + words * 8)
+}
+
+fn body(data: &[u8], mem: &var [u64], span: Span) -> usize {
+    early isrepeat(data, mem) => packrepeat(data, mem, span)
+    packlist(data, mem, span)
+}
+
+pub fn pack(data: &[u8], mem: &var [u64], target: Ref) -> usize {
+    early mem[target.item + 12] == 1 => cached(mem, target)
+    let start = aligned(mem, target.offset)
+    let savedpos = arena.pos(mem)
+    let savedown = mem[arena.owner]
+    mem[arena.owner] = mem[target.item + 1]
+    arena.seek(mem, arena.valueof(mem, target.item))
+    let kind = arena.typeof(mem, target.item)
+    let next = packarray(data, mem, kind, start)
+    mem[arena.owner] = savedown
+    arena.seek(mem, savedpos)
+    let packed = start.as<u64>() | ((next - start).as<u64>() << 32)
+    mem[target.item + 9] = packed
+    mem[target.item + 12] = 1
+    mem[target.site + 1] = packed
+    next
+}
+
+fn cached(mem: &var [u64], target: Ref) -> usize {
+    mem[target.site + 1] = mem[target.item + 9]
+    target.offset
+}

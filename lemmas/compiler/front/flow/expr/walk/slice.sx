@@ -6,10 +6,14 @@ import front.flow.expr.lookup
 import front.flow.expr.rules
 import front.flow.expr.stock
 import front.model.frame.arena
+import front.model.frame.array
 import front.model.frame.frame
 import front.model.frame.stack
 import front.model.frame.table
+import front.model.projection
+import index
 import ir.instruction
+import view
 
 fn advance(eval: &var driver.Eval, mem: &var [u64], kind: usize, seen: bool) -> usize {
     discard(seen, mem, kind)
@@ -122,23 +126,85 @@ fn orient(eval: &var driver.Eval, data: &[u8], mem: &var [u64], base: usize, kin
 }
 
 fn sliceat(eval: &var driver.Eval, data: &[u8], mem: &var [u64], base: usize, kind: usize) -> usize {
-    early kind == 4 || kind == 8 || kind == 10 || rules.recordslice(mem, kind) => orient(eval, data, mem, base, kind)
+    early kind == 4 || kind == 8 || kind == 10 || rules.recordslice(mem, kind) || array.isplain(mem, kind) => orient(eval, data, mem, base, kind)
     frame.fail(mem)
+}
+
+struct Field {
+    slot: usize
+    base: usize
+    offset: usize
+    kind: usize
+    indirect: bool
+}
+
+Field : Copy {}
+
+fn lookupconst(data: &[u8], mem: &var [u64], name: usize) -> usize {
+    let item = table.lookup(data, mem, name)
+    early !(item > 0 && arena.cell(mem, item) == 1 && table.take(data, mem, ".")) => item
+    let target = stack.name(mem)
+    stack.resolve(data, mem, arena.Domain { module: arena.valueof(mem, item), parent: 0 }, target)
+}
+
+fn borrowglobal(eval: &var driver.Eval, data: &[u8], mem: &var [u64], name: usize, start: usize, write: bool) -> usize {
+    let item = lookupconst(data, mem, name)
+    early !(item > 0 && arena.cell(mem, item) == 8 && mem[item + 6] == 1) => frame.fail(mem)
+    early write => frame.diagnose(mem, start, 46)
+    view.borrowstatic(eval, data, mem, item)
+}
+
+fn borrowfield(eval: &var driver.Eval, data: &[u8], mem: &var [u64], f: Field) -> usize {
+    early !f.indirect => view.borrowplace(eval, data, mem, index.Place { slot: f.slot + f.offset, kind: f.kind, indirect: false, row: 0 })
+    let level = arena.scope(mem)
+    let ptr = stack.local(mem, 0, 3)
+    stack.load(mem, f.slot, 3)
+    frame.emit(mem, instruction.literal, stack.width(mem, f.base).as<u64>())
+    frame.emit(mem, instruction.literal, f.offset.as<u64>())
+    frame.emit(mem, instruction.address, 8)
+    stack.store(mem, ptr, 3)
+    let out = view.borrowplace(eval, data, mem, index.Place { slot: ptr, kind: f.kind, indirect: true, row: 0 })
+    table.restore(mem, level)
+    out
+}
+
+fn targetof(mem: &var [u64], kind: usize, isref: bool) -> usize {
+    early isref => arena.valueof(mem, kind - 32) + 32
+    kind
+}
+
+fn localborrow(eval: &var driver.Eval, data: &[u8], mem: &var [u64], base: usize, kind: usize) -> usize {
+    early array.isarray(mem, kind) => view.borrowplace(eval, data, mem, index.Place { slot: base, kind: kind, indirect: false, row: 0 })
+    let target = array.targetarr(mem, kind)
+    early target > 0 => view.borrowplace(eval, data, mem, index.Place { slot: base, kind: target, indirect: true, row: 0 })
+    early stack.at(data, mem, "[") => sliceat(eval, data, mem, base, kind)
+    early (rules.structure(mem, kind) || rules.reference(mem, kind)) && stack.at(data, mem, ".") => tryfield(eval, data, mem, base, kind)
+    stock.located(data, mem, base, kind)
+}
+
+fn tryfield(eval: &var driver.Eval, data: &[u8], mem: &var [u64], base: usize, kind: usize) -> usize {
+    let saved = arena.pos(mem)
+    let isref = rules.reference(mem, kind)
+    let root = targetof(mem, kind, isref)
+    let proj = projection.path(data, mem, root)
+    early proj.member > 0 && array.isarray(mem, proj.kind) => borrowfield(eval, data, mem, Field { slot: base, base: root, offset: proj.offset, kind: proj.kind, indirect: isref })
+    arena.seek(mem, saved)
+    stock.located(data, mem, base, kind)
 }
 
 pub fn borrowed(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
     let start = arena.pos(mem) - 1
     let write = table.take(data, mem, "var")
+    early stack.at(data, mem, "[") => view.borrowlit(eval, data, mem)
     let name = stack.name(mem)
     const row = stack.find(data, mem, name)
+    early !(row > 0) => borrowglobal(eval, data, mem, name, start, write)
     let kind = arena.kind(mem, row)
-    early !(row > 0) => frame.fail(mem)
     rules.permission(data, mem, row, start, write)
     infer.escape(data, mem, row, start)
     ownership.useat(mem, row, name, false)
     let base = arena.slot(mem, row)
-    early stack.at(data, mem, "[") => sliceat(eval, data, mem, base, kind)
-    stock.located(data, mem, base, kind)
+    localborrow(eval, data, mem, base, kind)
 }
 
 fn bound(eval: &var driver.Eval, mem: &var [u64], slot: usize) {
@@ -171,7 +237,7 @@ fn reject(mem: &var [u64], got: usize, bad: bool) {
 }
 
 fn bounds(mem: &var [u64], spec: rules.Borrow, high: usize) {
-    const wide = spec.kind == 8 || spec.kind == 10 || stock.single(mem, spec.kind)
+    const wide = spec.kind == 8 || spec.kind == 10 || array.isplain(mem, spec.kind) || stock.single(mem, spec.kind)
     wide(mem, spec, high, wide)
     early wide
     lookup.narrow(mem, spec, high)

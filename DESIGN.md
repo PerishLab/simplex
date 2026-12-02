@@ -85,14 +85,15 @@ accumulate.
   accept an optional type annotation. `comptime` selects compile-time
   evaluation, and `&var` denotes a mutable borrow.
 - **Bounded topology and canonical form**: Compiler limits cap block nesting
-  depth (`block <= 4`), parameter count (`param <= 4`) and member access chains
-  (`path <= 3`), refusing anonymous tuples across boundaries, paired with one
-  canonical formatting representation per syntax tree. A `check` or `build`
-  loads at most 300 newline bytes per `.sx` source, including imports, and
-  reports `module.file` at line 301, column 1 when the limit is exceeded.
-  Each source directory in `lemmas`, `apps` and `tools` admits at most
-  10 direct non-hidden entries. Workspace checks walk these trees, and
-  targeted loads check the source directory and its ancestors within the
+  depth (`block <= 4`), parameter count (`param <= 4`), `struct` field count
+  (`field <= 6`, reporting `model.field` (`76`) with zero exemptions), and
+  member access chains (`path <= 3`), refusing anonymous tuples across
+  boundaries, paired with one canonical formatting representation per syntax
+  tree. A `check` or `build` loads at most 300 newline bytes per `.sx` source,
+  including imports, and reports `module.file` at line 301, column 1 when the
+  limit is exceeded. Each source directory in `lemmas`, `apps` and `tools`
+  admits at most 10 direct non-hidden entries. Workspace checks walk these trees,
+  and targeted loads check the source directory and its ancestors within the
   tree. The `tools/corpus` subtree is exempt from directory checks.
   `module.fanout` points to line 1, column 1 of the offending directory.
   Both topology diagnostics exit 7.
@@ -122,6 +123,22 @@ accumulate.
   lexical frame (`borrow.escape`).
 - **Errors as values**: Failure is represented as ordinary typed values
   decomposed through `switch`, with no exception unwinding.
+- **Zero-heap fixed-length arrays (`[T; N]`)**: Fixed-length arrays use `[T; N]`
+  type syntax (where `N` is a compile-time `usize` constant, valid in bindings,
+  parameters, returns, `struct` fields, `enum` payloads, generic arguments,
+  module `const` declarations and nested `[[T; M]; N]`), `[value; N]` repeat
+  construction (requiring `T: Copy` when `N > 1`, otherwise reporting
+  `borrow.copy`), and `[e1, e2, ...]` element literals defaulting to `[T; N]`
+  (with dynamic heap lists constructed explicitly via `List.filled` /
+  `List.empty`). Arrays lay out contiguously inline with size `N * sizeof(T)`
+  and alignment `alignof(T)` on the stack, inside structs/enums/Fiber frames,
+  and across `pub dylib` transparent ABI boundaries (with `pack` ABI seal
+  hashing distinguishing both element type `T` and length `N`). `[T; N]` is
+  automatically `Copy` iff `T: Copy`; `&arr` / `&var arr` and `&[e1, e2, ...]`
+  perform zero-cost fat-slice borrows to `&[T]` / `&var [T]` (or `&[T; N]` /
+  `&var [T; N]` when expected); and module-level `const` arrays with
+  compile-time constant elements emit directly into read-only binary data across
+  ELF64, PE32+ and Mach-O 64 without triggering `module.storage`.
 - **Ownership and low-noise `borrow` model**: Memory and resource safety follow
   a deterministic move-by-default ownership and borrow-checking model without a
   garbage collector or `'a` lifetime sigils. Pure scalar-field value types opt

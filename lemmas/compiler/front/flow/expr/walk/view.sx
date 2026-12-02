@@ -1,0 +1,140 @@
+import driver
+import fixed
+import front.flow.expr.rules
+import front.model.frame.arena
+import front.model.frame.array
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import index
+import ir.instruction
+
+const statictag: u64 = comptime { 9223372036854775808 }
+
+struct Part {
+    place: index.Place
+    low: usize
+}
+
+Part : Copy {}
+
+struct Static {
+    ptr: usize
+    kind: usize
+}
+
+Static : Copy {}
+
+pub fn borrowlit(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    table.need(data, mem, "[")
+    let kind = fixed.literal(eval, data, mem, true)
+    early kind == 0 || !arena.good(mem) => 0
+    let slot = stack.local(mem, 0, kind)
+    stack.store(mem, slot, kind)
+    emitborrow(mem, index.Place { slot: slot, kind: kind, indirect: false, row: 0 })
+}
+
+pub fn emitborrow(mem: &var [u64], place: index.Place) -> usize {
+    let hinted = arena.cell(mem, arena.hint)
+    index.pushptr(mem, place)
+    early array.targetarr(mem, hinted) == place.kind => table.pointer(mem, place.kind)
+    frame.emit(mem, instruction.literal, array.lenof(mem, place.kind).as<u64>())
+    array.sliceof(mem, array.elemof(mem, place.kind))
+}
+
+pub fn borrowplace(eval: &var driver.Eval, data: &[u8], mem: &var [u64], place: index.Place) -> usize {
+    early !table.take(data, mem, "[") => emitborrow(mem, place)
+    let level = arena.scope(mem)
+    let low = stack.local(mem, 0, 3)
+    let got = eval.value(mem)
+    rules.require(mem, arena.compatible(got, 3))
+    stack.store(mem, low, 3)
+    let out = borrowpart(eval, data, mem, Part { place: place, low: low })
+    table.restore(mem, level)
+    out
+}
+
+fn borrowpart(eval: &var driver.Eval, data: &[u8], mem: &var [u64], p: Part) -> usize {
+    let elem = array.elemof(mem, p.place.kind)
+    let count = array.lenof(mem, p.place.kind)
+    early table.take(data, mem, "..") => borrowspan(eval, data, mem, p)
+    table.need(data, mem, "]")
+    index.pushptr(mem, p.place)
+    frame.emit(mem, instruction.literal, count.as<u64>())
+    stack.load(mem, p.low, 3)
+    index.emitaddr(mem, elem, p.low)
+    finishpoint(mem, elem)
+}
+
+fn finishslice(mem: &var [u64], elem: usize) -> usize {
+    frame.emit(mem, instruction.literal, array.lenof(mem, elem).as<u64>())
+    array.sliceof(mem, array.elemof(mem, elem))
+}
+
+fn finishpoint(mem: &var [u64], elem: usize) -> usize {
+    let hinted = arena.cell(mem, arena.hint)
+    early array.isarray(mem, elem) && array.targetarr(mem, hinted) != elem => finishslice(mem, elem)
+    early elem >= 32 => table.pointer(mem, elem)
+    3
+}
+
+fn borrowspan(eval: &var driver.Eval, data: &[u8], mem: &var [u64], p: Part) -> usize {
+    let elem = array.elemof(mem, p.place.kind)
+    let count = array.lenof(mem, p.place.kind)
+    let high = eval.value(mem)
+    rules.require(mem, arena.compatible(high, 3))
+    let hslot = stack.local(mem, 0, 3)
+    stack.store(mem, hslot, 3)
+    table.need(data, mem, "]")
+    index.pushptr(mem, p.place)
+    frame.emit(mem, instruction.literal, count.as<u64>())
+    stack.load(mem, p.low, 3)
+    stack.load(mem, hslot, 3)
+    index.emitslice(mem, elem)
+    array.sliceof(mem, elem)
+}
+
+pub fn staticref(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
+    let kind = arena.typeof(mem, item)
+    let next = arena.pos(mem) + 1
+    early stack.at(data, mem, ".") && frame.spells(data, mem, next, "len") => staticlen(data, mem, kind)
+    let level = arena.scope(mem)
+    let ptr = stack.local(mem, 0, 3)
+    frame.emit(mem, instruction.text, item.as<u64>() | statictag)
+    frame.emit(mem, instruction.drop, 0)
+    stack.store(mem, ptr, 3)
+    let out = statictail(eval, data, mem, Static { ptr: ptr, kind: kind })
+    table.restore(mem, level)
+    out
+}
+
+fn staticlen(data: &[u8], mem: &var [u64], kind: usize) -> usize {
+    frame.next(mem)
+    frame.next(mem)
+    table.need(data, mem, "(")
+    table.need(data, mem, ")")
+    frame.emit(mem, instruction.literal, array.lenof(mem, kind).as<u64>())
+    3
+}
+
+fn statictail(eval: &var driver.Eval, data: &[u8], mem: &var [u64], st: Static) -> usize {
+    early table.take(data, mem, "[") => index.indexplace(eval, data, mem, index.Place { slot: st.ptr, kind: st.kind, indirect: true, row: 0 })
+    let words = stack.width(mem, st.kind)
+    stack.load(mem, st.ptr, 3)
+    frame.emit(mem, instruction.literal, 1)
+    frame.emit(mem, instruction.literal, 0)
+    frame.emit(mem, instruction.record, words.as<u64>())
+    st.kind
+}
+
+pub fn borrowstatic(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
+    let kind = arena.typeof(mem, item)
+    let level = arena.scope(mem)
+    let ptr = stack.local(mem, 0, 3)
+    frame.emit(mem, instruction.text, item.as<u64>() | statictag)
+    frame.emit(mem, instruction.drop, 0)
+    stack.store(mem, ptr, 3)
+    let out = borrowplace(eval, data, mem, index.Place { slot: ptr, kind: kind, indirect: true, row: 0 })
+    table.restore(mem, level)
+    out
+}

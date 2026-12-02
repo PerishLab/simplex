@@ -9,9 +9,12 @@ import front.flow.expr.rules
 import front.flow.expr.stock
 import front.model.dispatch
 import front.model.frame.arena
+import front.model.frame.array
 import front.model.frame.frame
 import front.model.frame.stack
 import front.model.frame.table
+import front.model.projection
+import index
 import invoke
 import ir.instruction
 
@@ -48,8 +51,54 @@ fn local(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> us
     const kind = arena.kind(mem, row)
     let slot = arena.slot(mem, row)
     cleardrop(whole, mem, slot)
-    early table.take(data, mem, "[") => index(eval, data, mem, slot, kind)
+    early array.isarray(mem, kind) && table.take(data, mem, "[") => index.indexplace(eval, data, mem, index.Place { slot: slot, kind: kind, indirect: false, row: row })
+    let target = array.targetarr(mem, kind)
+    early target > 0 && table.take(data, mem, "[") => index.indexplace(eval, data, mem, index.Place { slot: slot, kind: target, indirect: true, row: row })
+    early table.take(data, mem, "[") => sliceindex(eval, data, mem, slot, kind)
+    early (rules.structure(mem, kind) || rules.reference(mem, kind)) && stack.at(data, mem, ".") => fieldindex(eval, data, mem, row)
     read(eval, data, mem, slot, kind)
+}
+
+fn fieldindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> usize {
+    let kind = arena.kind(mem, row)
+    let slot = arena.slot(mem, row)
+    let saved = arena.pos(mem)
+    let isref = rules.reference(mem, kind)
+    let base = targetof(mem, kind, isref)
+    let proj = projection.path(data, mem, base)
+    early proj.member > 0 && array.isarray(mem, proj.kind) && table.take(data, mem, "[") => fieldarr(eval, data, mem, Origin { slot: slot, base: base, offset: proj.offset, kind: proj.kind, row: row, indirect: isref })
+    arena.seek(mem, saved)
+    read(eval, data, mem, slot, kind)
+}
+
+struct Origin {
+    slot: usize
+    base: usize
+    offset: usize
+    kind: usize
+    row: usize
+    indirect: bool
+}
+
+Origin : Copy {}
+
+fn targetof(mem: &var [u64], kind: usize, isref: bool) -> usize {
+    early isref => arena.valueof(mem, kind - 32) + 32
+    kind
+}
+
+fn fieldarr(eval: &var driver.Eval, data: &[u8], mem: &var [u64], f: Origin) -> usize {
+    early !f.indirect => index.indexplace(eval, data, mem, index.Place { slot: f.slot + f.offset, kind: f.kind, indirect: false, row: f.row })
+    let level = arena.scope(mem)
+    let ptr = stack.local(mem, 0, 3)
+    stack.load(mem, f.slot, 3)
+    frame.emit(mem, instruction.literal, stack.width(mem, f.base).as<u64>())
+    frame.emit(mem, instruction.literal, f.offset.as<u64>())
+    frame.emit(mem, instruction.address, 8)
+    stack.store(mem, ptr, 3)
+    let out = index.indexplace(eval, data, mem, index.Place { slot: ptr, kind: f.kind, indirect: true, row: f.row })
+    table.restore(mem, level)
+    out
 }
 
 fn assign(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
@@ -70,9 +119,17 @@ fn revise(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kin
     let token = stack.name(mem)
     let member = table.variant(data, mem, kind, token)
     table.need(data, mem, "=")
+    let prior = mem[arena.hint]
+    mem[arena.hint] = hintof(mem, member)
     let got = eval.value(mem)
+    mem[arena.hint] = prior
     early member > 0 && slot < arena.argument => atom.plant(mem, slot, member, got)
     frame.fail(mem)
+}
+
+fn hintof(mem: &var [u64], member: usize) -> u64 {
+    early member > 0 => mem[member + 3]
+    0
 }
 
 fn read(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
@@ -80,7 +137,7 @@ fn read(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind:
     lookup.load(data, mem, slot, kind)
 }
 
-fn index(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+fn sliceindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
     let at = eval.value(mem)
     table.need(data, mem, "]")
     early arena.compatible(at, 3) => access(eval, data, mem, slot, kind)
