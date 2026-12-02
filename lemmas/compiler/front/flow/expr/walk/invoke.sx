@@ -10,6 +10,7 @@ import front.flow.expr.shape.record
 import front.flow.lambda
 import front.model.dispatch
 import front.model.frame.arena
+import front.model.frame.builtin
 import front.model.frame.frame
 import front.model.frame.kinds
 import front.model.frame.stack
@@ -22,6 +23,7 @@ import view
 
 pub fn global(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
     const item = table.lookup(data, mem, token)
+    early item == 0 => builtinenum(eval, data, mem, token)
     early !(item > 0 && arena.cell(mem, item) == 1) => construct(eval, data, mem, item)
     table.need(data, mem, ".")
     let domain = arena.Domain { module: arena.valueof(mem, item), parent: 0 }
@@ -29,6 +31,12 @@ pub fn global(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize
     const symbol = stack.resolve(data, mem, domain, target)
     early symbol > 0 && arena.cell(mem, symbol + 8) > 0 => construct(eval, data, mem, symbol)
     frame.fail(mem)
+}
+
+fn builtinenum(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
+    let concrete = coerce.resolvebuiltin(data, mem, token)
+    early concrete > 0 => enumeration(eval, data, mem, concrete)
+    0
 }
 
 fn genericenum(eval: &var driver.Eval, data: &[u8], mem: &var [u64], tmpl: usize) -> usize {
@@ -50,13 +58,12 @@ fn construct(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) 
     early form == 19 => specialize(eval, data, mem, real)
     early form == 32 => genericenum(eval, data, mem, real)
     early form == 33 => genericstruct(eval, data, mem, real)
-    early form == 2 => call(eval, data, mem, real)
+    early form == 2 || form == 9 => arguments(eval, data, mem, real, 0)
     early form == 3 => enumeration(eval, data, mem, real)
     early form == 4 => record.build(eval, data, mem, real)
     early form == 8 && mem[real + 6] == 1 => view.staticref(eval, data, mem, real)
     early form == 8 && mem[real + 6] == 2 => lower.literal(mem, arena.valueof(mem, real))
     early form == 8 => coerce.steady(mem, real)
-    early form == 9 => call(eval, data, mem, real)
     frame.fail(mem)
 }
 
@@ -80,7 +87,7 @@ fn specialize(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize)
     table.restore(mem, depth)
     mem[arena.used] = checkpoint.as<u64>()
     arena.seek(mem, start)
-    early arena.good(mem) => call(eval, data, mem, concrete)
+    early arena.good(mem) => arguments(eval, data, mem, concrete, 0)
     0
 }
 
@@ -96,17 +103,13 @@ fn argument(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, o
     frame.fail(mem)
 }
 
-fn call(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
-    arguments(eval, data, mem, item, 0)
-}
-
 pub fn arguments(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, start: usize) -> usize {
     table.need(data, mem, "(")
     let offset = start
     let begin = arena.pos(mem)
     let first = frame.member(mem, item, start)
     let level = arena.scope(mem)
-    let delayed = arena.cell(mem, arena.asyncbase) > 0
+    let delayed = arena.cell(mem, arena.asyncbase) > 0 || builtin.istrappable(mem, arena.cell(mem, arena.returns))
     let total = atom.demand(mem, item)
     let argsbase = arena.cell(mem, arena.slots)
     reserve(mem, argsbase, start, total)
@@ -167,7 +170,8 @@ fn actual(eval: &var driver.Eval, data: &[u8], mem: &var [u64], param: usize) ->
 }
 
 fn reserve(mem: &var [u64], argsbase: usize, start: usize, total: usize) {
-    early arena.cell(mem, arena.asyncbase) == 0 || total == 0
+    let delayed = arena.cell(mem, arena.asyncbase) > 0 || builtin.istrappable(mem, arena.cell(mem, arena.returns))
+    early !delayed || total == 0
     for lane in 0..total { stack.local(mem, 0, 3) }
     atom.spillwords(mem, argsbase, start)
 }

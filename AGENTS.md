@@ -65,7 +65,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`541fce5f59b18f1fe9652fb7c0f207fe963ed4195dc2c675bcc8b0bd611190d4`.
+`14ca082ec2fbf1cd6afdb4da95404e29a36f2921b859045a7f2a0ec7ada5894b`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -211,6 +211,18 @@ or reads a data binding across a dylib, reports `module.storage`.
   `&var T` when `T : Copy` (refusing non-`Copy` with `borrow.copy`), and
   `*slot = value` writes a complete `T` through `&var T` under existing
   mutability, borrow-conflict and move checks.
+- **Direct module `const`, built-in `Option`/`Result` and `?` (`#147`)**:
+  Module-level `const` directly accepts compile-time literals and pure constant
+  expressions without `comptime { ... }` wrappers; redundant `comptime { <lit> }`
+  shells on module-level `const` are refused with `surface.constant` (`88`,
+  exit 7) while genuine multi-statement or computed `comptime { ... }` blocks
+  remain legal. `Option<T>` (`Option.none`, `Option.some(T)`) and
+  `Result<T, E>` (`Result.ok(T)`, `Result.err(E)`) are zero-import first-class
+  built-ins (`Copy` iff payloads are `Copy`), wired through postfix `?` across
+  `Option<T> -> Option<U>` and `Result<T, E> -> Result<U, E>` (same `E`),
+  interoperating with `early`, `#148` scope-exit auto-drop, and `async`
+  (`.await?`) and refusing mismatched return or error types (`model.type`,
+  exit 7).
 - **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
   x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable

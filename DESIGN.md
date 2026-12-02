@@ -88,9 +88,15 @@ accumulate.
   declared name. Interface and conformance methods use `fn` only (`bucket` and
   retired `inline` are refused). Fields keep `name: Type`. Visibility precedes
   the declaration, as in `pub dylib fn scan(...)` or
-  `pub dylib bucket classify(...) -> Rule on value`. A `const` binding takes its value once. Inside a function its initializer
-  may depend on runtime inputs. A `let` binding permits reassignment. Both
-  accept an optional type annotation. `comptime` selects compile-time
+  `pub dylib bucket classify(...) -> Rule on value`. A `const` binding takes its value once. Module-level
+  `const` accepts direct compile-time literals and pure constant expressions
+  (integers, booleans, strings, regexps, fixed-size arrays, and constant
+  arithmetic) without a redundant `comptime { ... }` wrapper; wrapping a pure
+  literal or constant expression in `comptime { ... }` on a module-level `const`
+  is refused with `surface.constant` (`88`), while genuine multi-statement or
+  computed `comptime { ... }` blocks remain valid. Inside a function its
+  initializer may depend on runtime inputs. A `let` binding permits reassignment.
+  Both accept an optional type annotation. `comptime` selects compile-time
   evaluation, and `&var` denotes a mutable borrow.
 - **Bounded topology and canonical form**: Compiler limits cap block nesting
   depth (`block <= 4`), parameter count (`param <= 4`), `struct` field count
@@ -138,8 +144,16 @@ accumulate.
   of mutated captures (`borrow.conflict` / `async.borrow`), and stack SAM
   closures cannot be stored in structs/enums (`borrow.storage`) or escape their
   lexical frame (`borrow.escape`).
-- **Errors as values**: Failure is represented as ordinary typed values
-  decomposed through `switch`, with no exception unwinding.
+- **Errors as values (`Option<T>`, `Result<T, E>` and postfix `?`)**: Failure
+  and absence are represented as ordinary typed values decomposed through
+  `switch`, with no exception unwinding. `Option<T>` (`Option.none`,
+  `Option.some(T)`) and `Result<T, E>` (`Result.ok(T)`, `Result.err(E)`) are
+  zero-import first-class built-in generic enums (`Copy` iff their payload
+  types are `Copy`). Postfix `?` unwraps `Option.some(v)` or `Result.ok(v)` and
+  short-circuit returns `Option.none` (into any `Option<U>`) or `Result.err(e)`
+  (into any `Result<U, E>` with the same error type `E`), interoperating with
+  `early` and `async` (`.await?`) and refusing mismatched target or error types
+  with `model.type`.
 - **Zero-heap fixed-length arrays (`[T; N]`)**: Fixed-length arrays use `[T; N]`
   type syntax (where `N` is a compile-time `usize` constant, valid in bindings,
   parameters, returns, `struct` fields, `enum` payloads, generic arguments,

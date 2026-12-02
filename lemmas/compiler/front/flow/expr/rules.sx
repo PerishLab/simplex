@@ -4,6 +4,7 @@ import front.fiber.abi
 import front.fiber.fiber
 import front.model.frame.arena
 import front.model.frame.array
+import front.model.frame.builtin
 import front.model.frame.frame
 import front.model.frame.stack
 import front.model.frame.table
@@ -126,12 +127,36 @@ pub fn dropn(mem: &var [u64], count: usize) {
     for index in 0..count { frame.emit(mem, instruction.drop, 0) }
 }
 
-pub fn tryop(mem: &var [u64], kind: usize) -> usize {
-    let ret = arena.cell(mem, arena.returns)
-    let item = apply(kind, mem)
-    let okvar = variant(item, mem)
-    early !(item > 0 && okvar > 0 && ret == kind) => frame.fail(mem)
-    let payload = arena.typeof(mem, okvar)
+fn tryjump(mem: &var [u64]) {
+    let prior = arena.cell(mem, arena.tryexit)
+    let jump = frame.emit(mem, instruction.jump, prior.as<u64>())
+    arena.set(mem, arena.tryexit, jump)
+}
+
+fn tryoption(mem: &var [u64], kind: usize, ret: usize) -> usize {
+    early !builtin.isoption(mem, ret) => frame.fail(mem)
+    let payload = builtin.optpayload(mem, kind)
+    let level = arena.scope(mem)
+    let saved = stack.local(mem, 0, kind)
+    stack.store(mem, saved, kind)
+    stack.load(mem, saved, 3)
+    frame.emit(mem, instruction.literal, 1)
+    frame.emit(mem, instruction.equal, 0)
+    let good = frame.emit(mem, instruction.nonzero, 0)
+    cleanup.dropscope(mem, arena.cell(mem, arena.paramfloor), level)
+    frame.emit(mem, instruction.literal, 0)
+    for pad in 1..stack.width(mem, ret) { frame.emit(mem, instruction.literal, 0) }
+    tryjump(mem)
+    frame.patch(mem, good, arena.here(mem))
+    stack.load(mem, saved + 1, payload)
+    table.restore(mem, level)
+    payload
+}
+
+fn tryresult(mem: &var [u64], kind: usize, ret: usize) -> usize {
+    let err = builtin.reserr(mem, kind)
+    early !builtin.isresult(mem, ret) || err != builtin.reserr(mem, ret) => frame.fail(mem)
+    let payload = builtin.resok(mem, kind)
     let level = arena.scope(mem)
     let saved = stack.local(mem, 0, kind)
     stack.store(mem, saved, kind)
@@ -140,14 +165,21 @@ pub fn tryop(mem: &var [u64], kind: usize) -> usize {
     frame.emit(mem, instruction.equal, 0)
     let good = frame.emit(mem, instruction.nonzero, 0)
     cleanup.dropscope(mem, arena.cell(mem, arena.paramfloor), level)
-    stack.load(mem, saved, kind)
-    let prior = arena.cell(mem, arena.tryexit)
-    let jump = frame.emit(mem, instruction.jump, prior.as<u64>())
-    arena.set(mem, arena.tryexit, jump)
+    frame.emit(mem, instruction.literal, 1)
+    stack.load(mem, saved + 1, err)
+    for pad in (1 + stack.width(mem, err))..stack.width(mem, ret) { frame.emit(mem, instruction.literal, 0) }
+    tryjump(mem)
     frame.patch(mem, good, arena.here(mem))
     stack.load(mem, saved + 1, payload)
     table.restore(mem, level)
     payload
+}
+
+pub fn tryop(mem: &var [u64], kind: usize) -> usize {
+    let ret = arena.cell(mem, arena.returns)
+    early builtin.isoption(mem, kind) => tryoption(mem, kind, ret)
+    early builtin.isresult(mem, kind) => tryresult(mem, kind, ret)
+    frame.fail(mem)
 }
 
 pub fn spill(mem: &var [u64], kind: usize, offset: usize, field: usize) -> usize {
@@ -244,29 +276,11 @@ pub fn land(mem: &var [u64], jump: usize) {
     frame.patch(mem, jump, target)
 }
 
-Census : Copy {}
-
-Borrow : Copy {}
-
-Mask : Copy {}
-
-Place : Copy {}
-
 fn allocate(choice: bool, mem: &var [u64], slot: usize, listkind: usize) {
     early !choice
     frame.emit(mem, instruction.literal, 0)
     frame.emit(mem, instruction.fill, 8)
     stack.store(mem, slot, listkind)
-}
-
-fn variant(item: usize, mem: &var [u64]) -> usize {
-    early item > 0 => frame.member(mem, item, 0)
-    0
-}
-
-fn apply(kind: usize, mem: &var [u64]) -> usize {
-    early kind >= 32 && arena.cell(mem, kind - 32) == 3 => kind - 32
-    0
 }
 
 fn authorize(data: &[u8], mem: &var [u64], access: Authorization) {

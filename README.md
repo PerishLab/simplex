@@ -13,7 +13,7 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`541fce5f59b18f1fe9652fb7c0f207fe963ed4195dc2c675bcc8b0bd611190d4`.
+`14ca082ec2fbf1cd6afdb4da95404e29a36f2921b859045a7f2a0ec7ada5894b`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -75,4 +75,8 @@ and whole-value `*ref` borrow reads/writes (`surface.record`, `85`). Issue #152
 retires `inline` (`surface.inline`, `86`), anonymous `bucket` expressions, and
 `loop bucket`, converging `bucket` onto top-level pure `enum` classifier
 declarations (`[pub] [dylib] bucket name(params) -> Enum [on <subject>] { ... }`,
-`surface.bucket`, `87`).
+`surface.bucket`, `87`). Issue #147 allows direct compile-time literals and
+constant expressions on module-level `const` while refusing redundant
+`comptime { ... }` literal shells (`surface.constant`, `88`), and introduces
+zero-import built-in `Option<T>` and `Result<T, E>` wired through postfix `?`
+error propagation.
