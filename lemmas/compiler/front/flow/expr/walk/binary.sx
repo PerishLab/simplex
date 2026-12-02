@@ -122,22 +122,33 @@ fn symbyte(data: &[u8], mem: &var [u64]) -> u8 {
 
 pub fn atom(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
     let b = symbyte(data, mem)
-    bucket b {
-        0x21 => {
-            mem[arena.position] += 1
-            invert(eval, data, mem)
-        }
-        0x2d => {
-            mem[arena.position] += 1
-            minus(eval, data, mem)
-        }
-        0x2a => {
-            let star = mem[arena.position].as<usize>()
-            mem[arena.position] += 1
-            deref.read(mem, atom(eval, data, mem), star)
-        }
-        _ => prefix(eval, data, mem)
-    }
+    early b == 0x21 => bumpinvert(eval, data, mem)
+    early b == 0x2d => bumpminus(eval, data, mem)
+    early b == 0x2a => bumpderef(eval, data, mem)
+    prefix(eval, data, mem)
+}
+
+fn bumpinvert(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    mem[arena.position] += 1
+    invert(eval, data, mem)
+}
+
+fn bumpminus(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    mem[arena.position] += 1
+    minus(eval, data, mem)
+}
+
+fn bumpderef(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    let star = mem[arena.position].as<usize>()
+    mem[arena.position] += 1
+    deref.read(mem, atom(eval, data, mem), star)
+}
+
+fn poststep(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize, b: u8, start: usize) -> usize {
+    mem[arena.position] += 1
+    early b == 0x2e => method(eval, data, mem, kind)
+    early b == 0x5b => postindex(eval, data, mem, kind, start)
+    rules.tryop(mem, kind)
 }
 
 fn postindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize, start: usize) -> usize {
@@ -150,22 +161,16 @@ fn postfix(eval: &var driver.Eval, data: &[u8], mem: &var [u64], initial: usize,
     loop {
         early mem[arena.fault] != 0 => break kind
         let b = symbyte(data, mem)
-        bucket b {
-            0x2e => {
-                mem[arena.position] += 1
-                kind = method(eval, data, mem, kind)
-            }
-            0x5b => {
-                mem[arena.position] += 1
-                kind = postindex(eval, data, mem, kind, start)
-            }
-            0x3f => {
-                mem[arena.position] += 1
-                kind = rules.tryop(mem, kind)
-            }
-            _ => break kind
-        }
+        early b != 0x2e && b != 0x5b && b != 0x3f => break kind
+        kind = poststep(eval, data, mem, kind, b, start)
     }
+}
+
+fn lencall(data: &[u8], mem: &var [u64], kind: usize, tok: usize) -> usize {
+    early policy.regexpstrict && kind == 5 => frame.diagnose(mem, tok, 78)
+    table.need(data, mem, "(")
+    table.need(data, mem, ")")
+    stock.length(mem, kind)
 }
 
 fn method(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
@@ -175,30 +180,23 @@ fn method(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> 
     let len = mem[arena.header + 3 * tok + 1].as<usize>() - s
     let c = data[s]
     early len < 2 || len > 5 || (c != 0x61 && c != 0x72 && c != 0x6c && c != 0x69 && c != 0x6d) => lookup.project(data, mem, kind)
-    bucket {
-        c == 0x61 && len == 5 && table.take(data, mem, "await") => rules.awaited(mem, kind, tok)
-        c == 0x61 && len == 3 && table.take(data, mem, "all") => stock.batchop(data, mem, kind, 28)
-        c == 0x72 && len == 4 && table.take(data, mem, "race") => stock.batchop(data, mem, kind, 29)
-        c == 0x6c && len == 3 && table.take(data, mem, "len") => {
-            early policy.regexpstrict && kind == 5 => frame.diagnose(mem, tok, 78)
-            table.need(data, mem, "(")
-            table.need(data, mem, ")")
-            stock.length(mem, kind)
-        }
-        (c == 0x69 || c == 0x61) && (table.take(data, mem, "into") || table.take(data, mem, "as")) => coerce.cast(data, mem, kind)
-        c == 0x6d && len == 3 && table.take(data, mem, "map") => range.mapping(eval, data, mem, kind)
-        _ => lookup.project(data, mem, kind)
-    }
+    early c == 0x61 && len == 5 && table.take(data, mem, "await") => rules.awaited(mem, kind, tok)
+    early c == 0x61 && len == 3 && table.take(data, mem, "all") => stock.batchop(data, mem, kind, 28)
+    early c == 0x72 && len == 4 && table.take(data, mem, "race") => stock.batchop(data, mem, kind, 29)
+    early c == 0x6c && len == 3 && table.take(data, mem, "len") => lencall(data, mem, kind, tok)
+    early (c == 0x69 || c == 0x61) && (table.take(data, mem, "into") || table.take(data, mem, "as")) => coerce.cast(data, mem, kind)
+    early c == 0x6d && len == 3 && table.take(data, mem, "map") => range.mapping(eval, data, mem, kind)
+    lookup.project(data, mem, kind)
+}
+
+fn bumpborrow(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    mem[arena.position] += 1
+    slice.borrowed(eval, data, mem)
 }
 
 fn operand(data: &[u8], mem: &var [u64], eval: &var driver.Eval) -> usize {
-    bucket {
-        symbyte(data, mem) == 0x26 => {
-            mem[arena.position] += 1
-            slice.borrowed(eval, data, mem)
-        }
-        _ => primary.operand(eval, data, mem)
-    }
+    early symbyte(data, mem) == 0x26 => bumpborrow(eval, data, mem)
+    primary.operand(eval, data, mem)
 }
 
 fn spill(delayed: bool, mem: &var [u64], level: usize) {

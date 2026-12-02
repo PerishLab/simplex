@@ -3,23 +3,24 @@ import token
 
 const blank: u8 = comptime { 0 }
 
-pub fn put(dest: &var [u8], pen: &var state.Pen, value: u8) {
-    early pen.output.code != 0
-    bucket {
-        pen.used < pen.output.capacity => {
-            dest[pen.used] = value
-            pen.used += 1
-        }
-        _ => token.fail(pen, 8)
-    }
+fn failfull(pen: &var state.Pen) -> bool {
+    token.fail(pen, 8)
+    true
 }
 
-fn writeslow(dest: &var [u8], pen: &var state.Pen, spelling: Text) {
+pub fn put(dest: &var [u8], pen: &var state.Pen, value: u8) {
+    early pen.output.code != 0
+    early pen.used >= pen.output.capacity && failfull(pen)
+    dest[pen.used] = value
+    pen.used += 1
+}
+
+fn writeslow(dest: &var [u8], pen: &var state.Pen, spelling: Text) -> bool {
     let buf: [u8; 64] = [blank; 64]
     const size = spelling.write(&var buf, 0)
     let index: usize = 0
     loop {
-        early pen.output.code != 0 || index >= size => break
+        early pen.output.code != 0 || index >= size => break true
         put(dest, pen, buf[index])
         index += 1
     }
@@ -27,35 +28,25 @@ fn writeslow(dest: &var [u8], pen: &var state.Pen, spelling: Text) {
 
 pub fn write(dest: &var [u8], pen: &var state.Pen, spelling: Text) {
     early pen.output.code != 0
-    bucket {
-        pen.used + 64 <= pen.output.capacity => { pen.used = spelling.write(dest, pen.used) }
-        _ => writeslow(dest, pen, spelling)
-    }
+    early pen.used + 64 > pen.output.capacity && writeslow(dest, pen, spelling)
+    pen.used = spelling.write(dest, pen.used)
 }
 
 pub fn paste(source: &[u8], dest: &var [u8], pen: &var state.Pen, tok: state.Tok) {
     early pen.output.code != 0 || tok.at >= tok.end || tok.end > source.len()
     let len = tok.end - tok.at
-    bucket {
-        pen.used + len <= pen.output.capacity => {
-            let used = pen.used
-            for i in 0..len { dest[used + i] = source[tok.at + i] }
-            pen.used = used + len
-        }
-        _ => token.fail(pen, 8)
-    }
+    early pen.used + len > pen.output.capacity && failfull(pen)
+    let used = pen.used
+    for i in 0..len { dest[used + i] = source[tok.at + i] }
+    pen.used = used + len
 }
 
 fn spaces(dest: &var [u8], pen: &var state.Pen, count: usize) {
     early pen.output.code != 0 || count == 0
-    bucket {
-        pen.used + count <= pen.output.capacity => {
-            let used = pen.used
-            for i in 0..count { dest[used + i] = 0x20 }
-            pen.used = used + count
-        }
-        _ => token.fail(pen, 8)
-    }
+    early pen.used + count > pen.output.capacity && failfull(pen)
+    let used = pen.used
+    for i in 0..count { dest[used + i] = 0x20 }
+    pen.used = used + count
 }
 
 pub fn margin(dest: &var [u8], pen: &var state.Pen) {
@@ -104,22 +95,26 @@ fn isdotfield(source: &[u8], toks: &[state.Tok], pen: &state.Pen, next: state.To
     iscloser(source, token.look(toks, pen, 3))
 }
 
+fn fastplain(source: &[u8], toks: &[state.Tok], dest: &var [u8], pen: &var state.Pen, tok: state.Tok) -> bool {
+    paste(source, dest, pen, tok)
+    token.bump(toks, pen)
+    true
+}
+
+fn fastfield(source: &[u8], toks: &[state.Tok], dest: &var [u8], pen: &var state.Pen, tok: state.Tok) -> bool {
+    paste(source, dest, pen, tok)
+    put(dest, pen, 0x2e)
+    paste(source, dest, pen, token.look(toks, pen, 2))
+    pen.at += 3
+    true
+}
+
 pub fn fastvalue(source: &[u8], toks: &[state.Tok], dest: &var [u8], driver: &var state.Driver, pen: &var state.Pen) {
     let tok = token.peek(toks, pen)
     let next = token.look(toks, pen, 1)
     let lit = tok.kind == 4 || tok.kind == 6 || tok.kind == 7 || tok.kind == 24
     let plain = lit || (tok.kind == 3 && isatomword(source, tok))
-    bucket {
-        plain && iscloser(source, next) => {
-            paste(source, dest, pen, tok)
-            token.bump(toks, pen)
-        }
-        plain && isdotfield(source, toks, pen, next) => {
-            paste(source, dest, pen, tok)
-            put(dest, pen, 0x2e)
-            paste(source, dest, pen, token.look(toks, pen, 2))
-            pen.at += 3
-        }
-        _ => state.exchange(driver, dest, state.Task.value, pen)
-    }
+    early plain && iscloser(source, next) && fastplain(source, toks, dest, pen, tok)
+    early plain && isdotfield(source, toks, pen, next) && fastfield(source, toks, dest, pen, tok)
+    state.exchange(driver, dest, state.Task.value, pen)
 }

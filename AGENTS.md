@@ -65,7 +65,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`f478513cf435efdaebbc0e1fd727259b85c2c780920ef8750f2723e43acea86d`.
+`541fce5f59b18f1fe9652fb7c0f207fe963ed4195dc2c675bcc8b0bd611190d4`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -166,10 +166,16 @@ or reads a data binding across a dylib, reports `module.storage`.
   and a targeted load checks its source directory and ancestors in the tree.
   The `tools/corpus` subtree is exempt from directory checks. Excess entries
   report `module.fanout` at line 1, column 1 of the directory. Both rules exit 7.
-- **Control law (`#141`)**: `early` is the only guard-style exit. `switch`
-  dispatches over named `enum` values only. `switch <bool>`, `loop switch`,
-  `bucket` of `bool` or `enum`, and a `loop` with no reachable back-edge are
-  refused (`model.switch`, `control.switch`, `model.bucket`, `control.loop`).
+- **Control & pure `bucket` law (`#141`, `#152`)**: `early` is the only
+  guard-style exit. `switch` dispatches over named `enum` values only. `inline`
+  is retired (`surface.inline`, `86`). `bucket` is strictly a top-level pure
+  `enum` classifier declaration (`[pub] [dylib] bucket name(params) -> Enum [on <subject>] { ... }`)
+  requiring an explicit named `-> Enum` return type and final `_ => expr` arm,
+  and forbidding anonymous expression `bucket`, `loop bucket`, `&var` mutable
+  parameters/borrows, `{ ... }` block arms, and method/async `bucket` forms
+  (`surface.bucket`, `87`). `switch <bool>`, `loop switch`, `bucket ... on` of
+  `bool` or `enum`, and a `loop` with no reachable back-edge are refused
+  (`model.switch`, `control.switch`, `model.bucket`, `control.loop`).
 - **Fixed-size arrays & struct width (`#140`)**: `[T; N]` is a first-class
   fixed-size inline value array (stack-resident, `Copy` iff `T : Copy`,
   borrowing as `&[T]`/`&var [T]` and indexing without heap allocation). Array

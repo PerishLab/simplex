@@ -101,7 +101,7 @@ fn bumpidx(mem: &var [u64], idx: usize, head: usize) {
     frame.emit(mem, instruction.jump, head.as<u64>())
 }
 
-fn droplist(mem: &var [u64], slot: usize, kind: usize) {
+fn droplist(mem: &var [u64], slot: usize, kind: usize) -> bool {
     stack.load(mem, slot, 3)
     frame.emit(mem, instruction.literal, 0)
     frame.emit(mem, instruction.equal, 0)
@@ -113,9 +113,10 @@ fn droplist(mem: &var [u64], slot: usize, kind: usize) {
     scalebytes(mem, elem)
     frame.emit(mem, instruction.free, 0)
     frame.patch(mem, skip, arena.here(mem))
+    true
 }
 
-fn dropstruct(mem: &var [u64], slot: usize, item: usize) {
+fn dropstruct(mem: &var [u64], slot: usize, item: usize) -> bool {
     const ceil = arena.cell(mem, arena.ceiling)
     let rows: [usize; 6] = [0; 6]
     let count: usize = 0
@@ -129,7 +130,7 @@ fn dropstruct(mem: &var [u64], slot: usize, item: usize) {
     }
     let idx = count
     loop {
-        early idx == 0 => break
+        early idx == 0 => break true
         idx -= 1
         const f = rows[idx]
         emitvalue(mem, slot + arena.valueof(mem, f), arena.typeof(mem, f))
@@ -146,11 +147,11 @@ fn pickrow(ok: bool, row: usize, cur: usize) -> usize {
     cur
 }
 
-fn dropenum(mem: &var [u64], slot: usize, item: usize) {
+fn dropenum(mem: &var [u64], slot: usize, item: usize) -> bool {
     const ceil = arena.cell(mem, arena.ceiling)
     let row = item + arena.stride
     loop {
-        early row >= ceil || arena.cell(mem, row + 7) != item => break
+        early row >= ceil || arena.cell(mem, row + 7) != item => break true
         dropvariant(mem, slot, row)
         row += arena.stride
     }
@@ -192,34 +193,34 @@ fn droparray(mem: &var [u64], slot: usize, kind: usize) {
     table.restore(mem, level)
 }
 
+fn dropbyform(mem: &var [u64], slot: usize, kind: usize, item: usize, form: usize) {
+    early form == 39 && droplist(mem, slot, kind)
+    early form == 4 && dropstruct(mem, slot, item)
+    early form == 3 && dropenum(mem, slot, item)
+    early form != 37
+    droparray(mem, slot, kind)
+}
+
 pub fn emitvalue(mem: &var [u64], slot: usize, kind: usize) {
     early !needsdrop(mem, kind)
     const item = kind - 32
-    const form = arena.cell(mem, item)
-    bucket form {
-        39 => droplist(mem, slot, kind)
-        4 => dropstruct(mem, slot, item)
-        3 => dropenum(mem, slot, item)
-        37 => droparray(mem, slot, kind)
-        _ => {}
-    }
+    dropbyform(mem, slot, kind, item, arena.cell(mem, item))
 }
 
-fn dropguarded(mem: &var [u64], row: usize, flag: usize) {
+fn dropguarded(mem: &var [u64], row: usize, flag: usize) -> bool {
     stack.load(mem, flag, 1)
     const skip = frame.emit(mem, instruction.zero, 0)
     frame.emit(mem, instruction.literal, 0)
     stack.store(mem, flag, 1)
     emitvalue(mem, arena.slot(mem, row), arena.kind(mem, row))
     frame.patch(mem, skip, arena.here(mem))
+    true
 }
 
 pub fn droprow(mem: &var [u64], row: usize) {
     const raw = (mem[row + 4] >> 16).as<usize>()
-    bucket {
-        raw == 0 => emitvalue(mem, arena.slot(mem, row), arena.kind(mem, row))
-        _ => dropguarded(mem, row, raw - 1)
-    }
+    early raw != 0 && dropguarded(mem, row, raw - 1)
+    emitvalue(mem, arena.slot(mem, row), arena.kind(mem, row))
 }
 
 pub fn hasdrops(mem: &var [u64], floor: usize) -> bool {
@@ -247,22 +248,20 @@ fn dropflagged(mem: &var [u64], row: usize) {
     droprow(mem, row)
 }
 
-fn unwindkept(mem: &var [u64], floor: usize, top: usize, kind: usize) {
+fn unwindkept(mem: &var [u64], floor: usize, top: usize, kind: usize) -> bool {
     const saved = stack.local(mem, 0, kind)
     stack.store(mem, saved, kind)
     dropscope(mem, floor, top)
     stack.load(mem, saved, kind)
     table.restore(mem, top)
+    true
 }
 
 pub fn unwind(mem: &var [u64], floor: usize, kind: usize) {
     early !hasdrops(mem, floor)
     const top = arena.scope(mem)
-    const words = stack.width(mem, kind)
-    bucket {
-        words == 0 => dropscope(mem, floor, top)
-        _ => unwindkept(mem, floor, top, kind)
-    }
+    early stack.width(mem, kind) != 0 && unwindkept(mem, floor, top, kind)
+    dropscope(mem, floor, top)
 }
 
 fn dropplain(mem: &var [u64], kind: usize) {
@@ -270,19 +269,18 @@ fn dropplain(mem: &var [u64], kind: usize) {
     for index in 0..count { frame.emit(mem, instruction.drop, 0) }
 }
 
-fn dropowned(mem: &var [u64], kind: usize) {
+fn dropowned(mem: &var [u64], kind: usize) -> bool {
     const level = arena.scope(mem)
     const saved = stack.local(mem, 0, kind)
     stack.store(mem, saved, kind)
     emitvalue(mem, saved, kind)
     table.restore(mem, level)
+    true
 }
 
 pub fn discard(mem: &var [u64], kind: usize) {
-    bucket {
-        needsdrop(mem, kind) => dropowned(mem, kind)
-        _ => dropplain(mem, kind)
-    }
+    early needsdrop(mem, kind) && dropowned(mem, kind)
+    dropplain(mem, kind)
 }
 
 pub fn zerofield(mem: &var [u64], slot: usize, kind: usize) {

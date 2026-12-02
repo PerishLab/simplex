@@ -1,4 +1,5 @@
 import expr
+import front.flow.policy
 import front.lex.operators
 import front.lex.stream
 import plan
@@ -12,16 +13,27 @@ fn iteration(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [
     block(driver, data, words, slots, depth + 1)
 }
 
+fn iterfor(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> bool {
+    iteration(driver, data, words, slots, depth)
+    true
+}
+
+fn compfor(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> bool {
+    slots[0] += 1
+    iteration(driver, data, words, slots, depth)
+    true
+}
+
+fn callrep(driver: &var plan.Driver, slots: &var [usize], depth: usize) -> bool {
+    plan.call(driver, slots, plan.taskrep, depth, 0)
+    true
+}
+
 pub fn action(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
-    bucket {
-        stream.same(data, words, slots[0], "for") => iteration(driver, data, words, slots, depth)
-        stream.same(data, words, slots[0], "comptime") && stream.same(data, words, slots[0] + 1, "for") => {
-            slots[0] += 1
-            iteration(driver, data, words, slots, depth)
-        }
-        stream.same(data, words, slots[0], "loop") => { plan.call(driver, slots, plan.taskrep, depth, 0) }
-        _ => assign(driver, data, words, slots, depth)
-    }
+    early stream.same(data, words, slots[0], "for") && iterfor(driver, data, words, slots, depth)
+    early stream.same(data, words, slots[0], "comptime") && stream.same(data, words, slots[0] + 1, "for") && compfor(driver, data, words, slots, depth)
+    early stream.same(data, words, slots[0], "loop") && callrep(driver, slots, depth)
+    assign(driver, data, words, slots, depth)
 }
 
 fn assign(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
@@ -50,16 +62,34 @@ fn breaking(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [u
     payload(driver, data, words, slots, depth)
 }
 
+fn leavecur(slots: &var [usize], code: usize) -> bool {
+    stream.current(slots, code)
+    true
+}
+
+fn leavefault(slots: &var [usize], code: usize, at: usize) -> bool {
+    stream.fault(slots, code, at)
+    true
+}
+
+fn leavebreak(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> bool {
+    breaking(driver, data, words, slots, depth)
+    true
+}
+
+fn leavecont(data: &[u8], words: &[u64], slots: &var [usize]) -> bool {
+    boundary(data, words, slots)
+    true
+}
+
 fn leave(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
     let start = slots[0]
     slots[0] += 1
-    bucket {
-        stream.same(data, words, slots[0], "{") => stream.current(slots, operators.bail)
-        stream.same(data, words, slots[0], "break") => breaking(driver, data, words, slots, depth)
-        stream.take(data, words, slots, "continue") => boundary(data, words, slots)
-        stream.kind(words, slots[0]) <= 2 || stream.same(data, words, slots[0], "}") => stream.fault(slots, operators.bail, start)
-        _ => { expr.expression(driver, data, words, slots, depth) }
-    }
+    early stream.same(data, words, slots[0], "{") && leavecur(slots, operators.bail)
+    early stream.same(data, words, slots[0], "break") && leavebreak(driver, data, words, slots, depth)
+    early stream.take(data, words, slots, "continue") && leavecont(data, words, slots)
+    early (stream.kind(words, slots[0]) <= 2 || stream.same(data, words, slots[0], "}")) && leavefault(slots, operators.bail, start)
+    expr.expression(driver, data, words, slots, depth)
 }
 
 fn finish(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
@@ -93,36 +123,42 @@ fn stmtkey(b: u8) -> bool {
         b == 0x63 || b == 0x6c || b == 0x61 || b == 0x66 || b == 0x73 || (b >= 0x41 && b <= 0x5a)
 }
 
+fn assignstmt(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> bool {
+    assign(driver, data, words, slots, depth)
+    true
+}
+
+fn guardstmt(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> bool {
+    guard(driver, data, words, slots, depth)
+    true
+}
+
 fn wordstmt(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
     let start = slots[0]
     let s = stream.origin(words, start)
     let len = stream.endof(words, start) - s
     let c = data[s]
-    bucket {
-        !stmtkey(c) || (c >= 0x61 && (len < 2 || len > 9)) => assign(driver, data, words, slots, depth)
-        c == 0x70 && len == 3 && stream.same(data, words, start, "pub") => stream.fault(slots, operators.visibility, start)
-        c == 0x69 && len == 6 && stream.same(data, words, start, "import") => stream.fault(slots, operators.importation, start)
-        c == 0x64 && len == 5 && stream.same(data, words, start, "dylib") => stream.fault(slots, operators.boundary, start)
-        c == 0x69 && len == 4 && stream.same(data, words, start, "impl") => stream.fault(slots, operators.nominal, start)
-        c == 0x74 && operators.test(data, words, start) => stream.fault(slots, operators.testing, start)
-        c == 0x65 && len == 5 && stream.same(data, words, start, "early") => guard(driver, data, words, slots, depth)
-        c == 0x62 && len == 5 && stream.same(data, words, start, "break") => breaking(driver, data, words, slots, depth)
-        _ => {
-            early c == 0x63 && len == 8 && stream.take(data, words, slots, "continue")
-            early declstart(data, words, start) && plan.call(driver, slots, plan.taskdecl, depth, 0) != 0
-            action(driver, data, words, slots, depth)
-        }
-    }
+    early (!stmtkey(c) || (c >= 0x61 && (len < 2 || len > 9))) && assignstmt(driver, data, words, slots, depth)
+    early c == 0x70 && len == 3 && stream.same(data, words, start, "pub") && leavefault(slots, operators.visibility, start)
+    early c == 0x69 && len == 6 && stream.same(data, words, start, "import") && leavefault(slots, operators.importation, start)
+    early c == 0x64 && len == 5 && stream.same(data, words, start, "dylib") && leavefault(slots, operators.boundary, start)
+    early c == 0x69 && len == 4 && stream.same(data, words, start, "impl") && leavefault(slots, operators.nominal, start)
+    early c == 0x74 && operators.test(data, words, start) && leavefault(slots, operators.testing, start)
+    early c == 0x65 && len == 5 && stream.same(data, words, start, "early") && guardstmt(driver, data, words, slots, depth)
+    early c == 0x62 && len == 5 && stream.same(data, words, start, "break") && leavebreak(driver, data, words, slots, depth)
+    early policy.bucketstrict && c == 0x62 && len == 6 && stream.same(data, words, start, "bucket") && leavefault(slots, operators.surfacebucket, start)
+    early policy.bucketstrict && c == 0x69 && len == 6 && stream.same(data, words, start, "inline") && leavefault(slots, operators.surfaceinline, start)
+    early c == 0x63 && len == 8 && stream.take(data, words, slots, "continue")
+    early declstart(data, words, start) && plan.call(driver, slots, plan.taskdecl, depth, 0) != 0
+    action(driver, data, words, slots, depth)
 }
 
 fn statement(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
     let start = slots[0]
     let tag = stream.kind(words, start)
-    bucket {
-        tag == 5 && stream.symbyte(data, words, start, 0x40) => stream.fault(slots, operators.placement, start)
-        tag != 3 => assign(driver, data, words, slots, depth)
-        _ => wordstmt(driver, data, words, slots, depth)
-    }
+    early tag == 5 && stream.symbyte(data, words, start, 0x40) && leavefault(slots, operators.placement, start)
+    early tag != 3 && assignstmt(driver, data, words, slots, depth)
+    wordstmt(driver, data, words, slots, depth)
 }
 
 struct Tail {

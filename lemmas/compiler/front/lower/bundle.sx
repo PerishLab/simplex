@@ -83,15 +83,22 @@ fn machine(ir: &[u64], words: &var [u64], bytes: &var [u8]) -> usize {
     size
 }
 
+fn deliverif(ready: bool, mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
+    early ready => deliver(mem, words, bytes)
+    0
+}
+
+fn acceptif(ready: bool, mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
+    early ready => accept(mem, words, bytes)
+    0
+}
+
 pub fn image(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
     let mem = List.filled(room(data, files, words.len()), zero)
     const size = mem.len()
     let ready = size >= arena.header && input.survey(data, files, &var mem[..size]) &&
         lower.program(data, &var mem[..size])
-    bucket {
-        ready => deliver(&var mem[..size], words, bytes)
-        _ => 0
-    }
+    deliverif(ready, &var mem[..size], words, bytes)
 }
 
 pub fn process(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
@@ -99,10 +106,7 @@ pub fn process(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &v
     const size = mem.len()
     let ready = size >= arena.header && input.prepare(data, files, &var mem[..size]) &&
         lower.program(data, &var mem[..size])
-    bucket {
-        ready => accept(&var mem[..size], words, bytes)
-        _ => 0
-    }
+    acceptif(ready, &var mem[..size], words, bytes)
 }
 
 pub const mark: u64 = comptime { 1 }
@@ -131,23 +135,25 @@ fn pickowner(mem: &[u64], limit: usize) -> usize {
     0
 }
 
+fn clampfault(raw: usize, total: usize) -> usize {
+    early raw < total => raw
+    total - 1
+}
+
+fn fileoff(file: modules.File, start: usize) -> u64 {
+    early start >= file.source && start <= file.end => (start - file.source).as<u64>()
+    0
+}
+
 fn fallback(files: &[modules.File], mem: &var [u64], words: &var [u64]) -> usize {
     early words.len() < 8 || words[7] == 2 || files.len() == 0 => 0
     let fault = mem[arena.fault].as<usize>()
     let total = mem[arena.tokens].as<usize>()
     early fault == 0 || total == 0 => reveal(words, (pickowner(mem, files.len()) * 256 + 79).as<u64>(), 0)
-    let raw = fault - 1
-    let tok = bucket {
-        raw < total => raw
-        _ => total - 1
-    }
+    let tok = clampfault(fault - 1, total)
     let start = arena.start(mem, tok)
     let owner = locatefile(files, start, mem[arena.owner].as<usize>())
-    let off = bucket {
-        start >= files[owner].source && start <= files[owner].end => (start - files[owner].source).as<u64>()
-        _ => 0
-    }
-    reveal(words, (owner * 256 + 79).as<u64>(), off)
+    reveal(words, (owner * 256 + 79).as<u64>(), fileoff(files[owner], start))
 }
 
 fn stamp(files: &[modules.File], mem: &var [u64], words: &var [u64]) -> usize {
@@ -181,15 +187,22 @@ fn emitaccept(mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
     size
 }
 
-fn output(mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
+fn emitimage(mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
     let base = arena.cell(mem, arena.origin)
     let count = arena.here(mem)
-    let size = bucket {
-        count > words.len() => program.emit(&mem[base..base + count], bytes)
-        _ => emitaccept(mem, words, bytes)
-    }
+    early count > words.len() => program.emit(&mem[base..base + count], bytes)
+    emitaccept(mem, words, bytes)
+}
+
+fn output(mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
+    let size = emitimage(mem, words, bytes)
     early size > 0 => size
     capfault(words)
+}
+
+fn outputif(ready: bool, files: &[modules.File], mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
+    early ready => output(mem, words, bytes)
+    keep(files, mem, words)
 }
 
 fn commitstatic(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
@@ -197,10 +210,7 @@ fn commitstatic(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &
     const size = mem.len()
     let ready = size >= arena.header && input.preparefast(data, files, &var mem[..size]) &&
         lower.program(data, &var mem[..size])
-    bucket {
-        ready => output(&var mem[..size], words, bytes)
-        _ => keep(files, &var mem[..size], words)
-    }
+    outputif(ready, files, &var mem[..size], words, bytes)
 }
 
 pub fn commit(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
@@ -209,15 +219,22 @@ pub fn commit(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &va
     commitstatic(data, files, words, bytes)
 }
 
+fn keepif(ready: bool, files: &[modules.File], mem: &var [u64], words: &var [u64]) -> usize {
+    early ready => 1
+    keep(files, mem, words)
+}
+
+fn checkirif(ready: bool, files: &[modules.File], mem: &var [u64], words: &var [u64]) -> usize {
+    early ready => checkir(mem, words)
+    keep(files, mem, words)
+}
+
 fn verifystatic(data: &[u8], files: &[modules.File], words: &var [u64]) -> usize {
     let mem = List.filled(room(data, files, words.len()), zero)
     let size = mem.len()
     let ready = size >= arena.header && input.libraryfast(data, files, &var mem[..size]) &&
         lower.routines(data, &var mem[..size])
-    bucket {
-        ready => 1
-        _ => keep(files, &var mem[..size], words)
-    }
+    keepif(ready, files, &var mem[..size], words)
 }
 
 fn checkir(mem: &var [u64], words: &var [u64]) -> usize {
@@ -232,10 +249,7 @@ pub fn check(data: &[u8], files: &[modules.File], words: &var [u64]) -> usize {
     const size = mem.len()
     let ready = size >= arena.header && input.preparefast(data, files, &var mem[..size]) &&
         lower.program(data, &var mem[..size])
-    bucket {
-        ready => checkir(&var mem[..size], words)
-        _ => keep(files, &var mem[..size], words)
-    }
+    checkirif(ready, files, &var mem[..size], words)
 }
 
 pub fn workspace(data: &[u8], files: &[modules.File], entries: &[usize], words: &var [u64]) -> usize {
@@ -243,10 +257,7 @@ pub fn workspace(data: &[u8], files: &[modules.File], entries: &[usize], words: 
     const size = mem.len()
     let ready = size >= arena.header && input.workspace(data, files, entries, &var mem[..size]) &&
         lower.routines(data, &var mem[..size])
-    bucket {
-        ready => 1
-        _ => keep(files, &var mem[..size], words)
-    }
+    keepif(ready, files, &var mem[..size], words)
 }
 
 pub fn workspaceemit(data: &[u8], files: &[modules.File], entries: &[usize], words: &var [u64], bytes: &var [u8]) -> usize {
@@ -257,10 +268,7 @@ pub fn workspaceemit(data: &[u8], files: &[modules.File], entries: &[usize], wor
         lower.routines(data, &var mem[..size]) &&
         input.selectentry(data, &var mem[..size], entries[1]) &&
         lower.entry(data, &var mem[..size])
-    bucket {
-        ready => output(&var mem[..size], words, bytes)
-        _ => keep(files, &var mem[..size], words)
-    }
+    outputif(ready, files, &var mem[..size], words, bytes)
 }
 
 pub fn verify(data: &[u8], files: &[modules.File], words: &var [u64]) -> usize {
