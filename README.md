@@ -13,7 +13,7 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`e81a618aeee5cea0135d1ccd02dfd932cc889aca6dd448f349da96ceb559a3b0`.
+`f478513cf435efdaebbc0e1fd727259b85c2c780920ef8750f2723e43acea86d`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is

@@ -1,0 +1,118 @@
+import front.check.borrow
+import front.flow.expr.rules
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import ir.instruction
+import ir.limits
+
+fn readone(mem: &var [u64], target: usize) -> usize {
+    frame.emit(mem, instruction.literal, 1)
+    frame.emit(mem, instruction.literal, 0)
+    frame.emit(mem, instruction.read, rules.grain(target))
+    stack.clip(mem, target)
+    target
+}
+
+fn readrow(mem: &var [u64], target: usize, words: usize) -> usize {
+    frame.emit(mem, instruction.literal, 1)
+    frame.emit(mem, instruction.literal, 0)
+    frame.emit(mem, instruction.record, words.as<u64>())
+    target
+}
+
+fn readwide(mem: &var [u64], target: usize, words: usize) -> usize {
+    let level = arena.scope(mem)
+    let ptr = stack.local(mem, 0, 3)
+    stack.store(mem, ptr, 3)
+    for lane in 0..words {
+        stack.load(mem, ptr, 3)
+        frame.emit(mem, instruction.literal, words.as<u64>())
+        frame.emit(mem, instruction.literal, lane.as<u64>())
+        frame.emit(mem, instruction.read, 8)
+    }
+    table.restore(mem, level)
+    target
+}
+
+fn readzero(mem: &var [u64], target: usize) -> usize {
+    frame.emit(mem, instruction.drop, 0)
+    target
+}
+
+fn badcopy(mem: &var [u64], star: usize) -> usize {
+    frame.emit(mem, instruction.drop, 0)
+    frame.diagnose(mem, star, 56)
+}
+
+fn badref(mem: &var [u64], kind: usize) -> usize {
+    rules.shed(mem, kind)
+    frame.fail(mem)
+}
+
+pub fn read(mem: &var [u64], kind: usize, star: usize) -> usize {
+    let target = rules.pointee(mem, kind)
+    early target == 0 => badref(mem, kind)
+    early !borrow.duplicable(mem, target) => badcopy(mem, star)
+    let words = stack.width(mem, target)
+    early words == 0 => readzero(mem, target)
+    early words == 1 => readone(mem, target)
+    early words <= limits.parameters.as<usize>() => readrow(mem, target, words)
+    readwide(mem, target, words)
+}
+
+fn writeone(mem: &var [u64], slot: usize, target: usize) {
+    stack.clip(mem, target)
+    let level = arena.scope(mem)
+    let held = stack.local(mem, 0, 3)
+    stack.store(mem, held, 3)
+    stack.load(mem, slot, 3)
+    frame.emit(mem, instruction.literal, 1)
+    frame.emit(mem, instruction.literal, 0)
+    stack.load(mem, held, 3)
+    frame.emit(mem, instruction.write, rules.grain(target))
+    table.restore(mem, level)
+}
+
+fn writerow(mem: &var [u64], slot: usize, target: usize, words: usize) {
+    let level = arena.scope(mem)
+    let saved = stack.local(mem, 0, target)
+    stack.store(mem, saved, target)
+    stack.load(mem, slot, 3)
+    frame.emit(mem, instruction.literal, 1)
+    frame.emit(mem, instruction.literal, 0)
+    for lane in 0..words { stack.load(mem, saved + lane, 3) }
+    frame.emit(mem, instruction.row, words.as<u64>())
+    table.restore(mem, level)
+}
+
+fn writewide(mem: &var [u64], slot: usize, target: usize, words: usize) {
+    let level = arena.scope(mem)
+    let saved = stack.local(mem, 0, target)
+    stack.store(mem, saved, target)
+    for lane in 0..words {
+        stack.load(mem, slot, 3)
+        frame.emit(mem, instruction.literal, words.as<u64>())
+        frame.emit(mem, instruction.literal, lane.as<u64>())
+        stack.load(mem, saved + lane, 3)
+        frame.emit(mem, instruction.write, 8)
+    }
+    table.restore(mem, level)
+}
+
+pub fn write(mem: &var [u64], slot: usize, target: usize) {
+    let words = stack.width(mem, target)
+    early words == 0
+    bucket {
+        words == 1 => writeone(mem, slot, target)
+        words <= limits.parameters.as<usize>() => writerow(mem, slot, target, words)
+        _ => writewide(mem, slot, target, words)
+    }
+}
+
+pub fn assigned(data: &[u8], mem: &var [u64], token: usize) -> bool {
+    frame.spells(data, mem, token, "*") &&
+        arena.tag(mem, token + 1) == 3 &&
+        frame.spells(data, mem, token + 2, "=")
+}

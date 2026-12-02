@@ -1,5 +1,7 @@
 import assign
 import front.check.borrow
+import front.flow.expr.rules
+import front.flow.expr.shape.deref
 import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.stack
@@ -70,7 +72,7 @@ fn sketch(mem: &var [u64], aim: plan.Aim, op: u64) -> plan.Edit {
     let kind = plan.rowkind(mem, aim.row)
     let item = arena.valueof(mem, kind - 32)
     let size = stack.width(mem, item + 32)
-    plan.Edit { slot: plan.rowslot(mem, aim.row), field: field, offset: offset, size: size, op: op }
+    plan.Edit { slot: plan.rowslot(mem, aim.row), field, offset, size, op }
 }
 
 fn recall(mem: &var [u64], edit: plan.Edit) {
@@ -130,7 +132,7 @@ pub fn fieldup(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: pla
     let op = mutation(data, mem)
     access(row, data, mem, token)
     update(row > 0 && referred(mem, kind) && !permit(data, mem, row), mem, token)
-    let aim = plan.Aim { row: row, member: field.member, offset: field.offset }
+    let aim = plan.Aim { row, member: field.member, offset: field.offset }
     early usable(data, mem, aim) => borrowadd(driver, mem, form, sketch(mem, aim, op))
     early op == instruction.add || op == instruction.subtract => usual(driver, mem, form, aim, op)
     frame.fail(mem)
@@ -171,4 +173,37 @@ fn field(mem: &var [u64], got: plan.Yield) -> plan.Yield {
     plan.forget(mem, got.kind)
     frame.fail(mem)
     plan.halt(got.place)
+}
+
+fn commitderef(mem: &var [u64], got: plan.Yield, slot: usize, target: usize) -> plan.Yield {
+    early !(arena.compatible(target, got.kind) && stack.width(mem, target) == stack.width(mem, got.kind)) => refuse(mem, got)
+    deref.write(mem, slot, target)
+    plan.pass(got.place, 0, false)
+}
+
+fn writederef(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, row: usize, target: usize) -> plan.Yield {
+    table.need(data, mem, "=")
+    let prior = mem[arena.hint]
+    mem[arena.hint] = target.as<u64>()
+    let got = plan.evalvalue(driver, mem, form)
+    mem[arena.hint] = prior
+    early got.stop => plan.halt(got.place)
+    commitderef(mem, got, plan.rowslot(mem, row), target)
+}
+
+fn failderef(mem: &var [u64], form: plan.Form) -> plan.Yield {
+    frame.fail(mem)
+    plan.halt(form)
+}
+
+pub fn derefup(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    table.need(data, mem, "*")
+    let token = stack.name(mem)
+    let row = stack.find(data, mem, token)
+    let kind = plan.rowkind(mem, row)
+    let target = rules.pointee(mem, kind)
+    early row == 0 || target == 0 => failderef(mem, form)
+    borrow.require(data, mem, row, token)
+    borrow.access(data, mem, row, token, true)
+    writederef(driver, data, mem, form, row, target)
 }
