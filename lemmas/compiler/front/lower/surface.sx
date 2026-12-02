@@ -48,18 +48,16 @@ pub struct Piece {
     pub kind: usize
 }
 
-pub fn push(words: &var [u64], cursor: &Cursor, piece: Piece) -> usize {
-    let at = 3 * cursor.count
-    early !(at + 2 < words.len() && piece.end >= piece.start) => cursor.count
-    words[at] = piece.start.as<u64>()
-    words[at + 1] = piece.end.as<u64>()
-    words[at + 2] = piece.kind.as<u64>() | marks.flag(cursor.spaced) << 8
-    cursor.count + 1
+pub fn push(tokens: &var Pool<marks.Mark>, cursor: &Cursor, piece: Piece) -> usize {
+    early piece.end < piece.start => cursor.count
+    let tag = piece.kind.as<u64>() | marks.flag(cursor.spaced) << 8
+    let pushed = tokens <- marks.Mark { start: piece.start, end: piece.end, tag }
+    pushed.index() + 1
 }
 
-pub fn newline(words: &var [u64], cursor: &var Cursor) {
+pub fn newline(tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
     let piece = Piece { start: cursor.at, end: cursor.at + 1, kind: 2 }
-    let next = push(words, cursor, piece)
+    let next = push(tokens, cursor, piece)
     cursor.ok = next > cursor.count
     cursor.count = next
     cursor.at += 1
@@ -87,9 +85,9 @@ pub fn space(cursor: &var Cursor, value: u8) {
     spoilif(gap, cursor)
 }
 
-fn breakline(ok: bool, words: &var [u64], cursor: &var Cursor) {
+fn breakline(ok: bool, tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
     early !ok
-    newline(words, cursor)
+    newline(tokens, cursor)
 }
 
 fn rest(skip: bool, cursor: &var Cursor, value: u8) {
@@ -97,16 +95,16 @@ fn rest(skip: bool, cursor: &var Cursor, value: u8) {
     space(cursor, value)
 }
 
-pub fn split(data: &[u8], words: &var [u64], cursor: &var Cursor) {
+pub fn split(data: &[u8], tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
     let value = data[cursor.at]
     let nl = value == 0x0a
-    breakline(nl, words, cursor)
+    breakline(nl, tokens, cursor)
     rest(nl, cursor, value)
 }
 
-fn feed(ok: bool, data: &[u8], words: &var [u64], cursor: &var Cursor) {
+fn feed(ok: bool, data: &[u8], tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
     early !ok
-    split(data, words, cursor)
+    split(data, tokens, cursor)
 }
 
 fn denyunless(ok: bool, cursor: &var Cursor) {
@@ -114,22 +112,22 @@ fn denyunless(ok: bool, cursor: &var Cursor) {
     deny(cursor)
 }
 
-pub fn consume(data: &[u8], words: &var [u64], cursor: &var Cursor) {
+pub fn consume(data: &[u8], tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
     let ready = cursor.at < data.len()
-    feed(ready, data, words, cursor)
+    feed(ready, data, tokens, cursor)
     denyunless(ready, cursor)
 }
 
-pub fn gap(data: &[u8], words: &var [u64], cursor: &var Cursor, stop: usize) {
+pub fn gap(data: &[u8], tokens: &var Pool<marks.Mark>, cursor: &var Cursor, stop: usize) {
     loop {
         early !(cursor.ok && cursor.at < stop) => break
-        consume(data, words, cursor)
+        consume(data, tokens, cursor)
     }
 }
 
-pub fn place(words: &var [u64], cursor: &var Cursor, piece: Piece) {
+pub fn place(tokens: &var Pool<marks.Mark>, cursor: &var Cursor, piece: Piece) {
     let stop = piece.end
-    let next = push(words, cursor, piece)
+    let next = push(tokens, cursor, piece)
     cursor.ok = next > cursor.count
     cursor.count = next
     cursor.at = stop
@@ -145,7 +143,7 @@ pub fn deny(cursor: &var Cursor) {
     cursor.ok = false
 }
 
-pub fn take(data: &[u8], mem: &var [u64], words: &var [u64], cursor: &var Cursor) {
+pub fn take(data: &[u8], mem: &var [u64], tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
     let piece = Piece {
         start: arena.start(mem, cursor.band.slot),
         end: arena.end(mem, cursor.band.slot),
@@ -153,33 +151,33 @@ pub fn take(data: &[u8], mem: &var [u64], words: &var [u64], cursor: &var Cursor
     }
     early piece.kind == 0
     let start = piece.start
-    gap(data, words, cursor, start)
+    gap(data, tokens, cursor, start)
     let ok = cursor.ok && owned(cursor, &piece)
-    keep(ok, words, cursor, piece)
+    keep(ok, tokens, cursor, piece)
     denyunless(ok, cursor)
 }
 
-fn keep(ok: bool, words: &var [u64], cursor: &var Cursor, piece: Piece) {
+fn keep(ok: bool, tokens: &var Pool<marks.Mark>, cursor: &var Cursor, piece: Piece) {
     early !ok
-    place(words, cursor, piece)
+    place(tokens, cursor, piece)
 }
 
-pub fn walk(data: &[u8], mem: &var [u64], words: &var [u64], cursor: &var Cursor) {
+pub fn walk(data: &[u8], mem: &var [u64], tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
     loop {
         early !(cursor.ok && cursor.band.slot < cursor.band.last) => break
-        take(data, mem, words, cursor)
+        take(data, mem, tokens, cursor)
         cursor.band.slot += 1
     }
     let stop = cursor.band.stop
     early !(cursor.ok)
-    gap(data, words, cursor, stop)
+    gap(data, tokens, cursor, stop)
 }
 
 fn carry(found: marks.Fault) -> Fault {
     Fault { code: found.code, at: found.at, hit: found.hit }
 }
 
-fn judged(data: &[u8], words: &[u64]) -> Fault {
+fn judged(data: &[u8], words: &[marks.Mark]) -> Fault {
     carry(clause.examine(data, words))
 }
 
@@ -190,16 +188,18 @@ pub fn note(mem: &var [u64], cursor: Cursor, fault: Fault) -> bool {
     false
 }
 
-pub fn decide(data: &[u8], mem: &var [u64], words: &[u64], cursor: Cursor) -> bool {
+pub fn decide(data: &[u8], mem: &var [u64], words: &[marks.Mark], cursor: Cursor) -> bool {
     note(mem, cursor, judged(data, words))
 }
 
-pub fn finish(data: &[u8], mem: &var [u64], words: &var [u64], cursor: Cursor) -> bool {
+pub fn finish(data: &[u8], mem: &var [u64], tokens: &Pool<marks.Mark>, cursor: Cursor) -> bool {
     early cursor.count == 0 => true
-    decide(data, mem, &words[..3 * cursor.count], cursor)
+    let span = tokens.all()
+    decide(data, mem, tokens[span], cursor)
 }
 
-pub fn settle(data: &[u8], mem: &var [u64], words: &var [u64], spec: Spec) -> bool {
+pub fn settle(data: &[u8], mem: &var [u64], spec: Spec) -> bool {
+    let tokens: Pool<marks.Mark> = Pool.empty()
     let cursor = Cursor {
         at: spec.source,
         spaced: true,
@@ -207,32 +207,9 @@ pub fn settle(data: &[u8], mem: &var [u64], words: &var [u64], spec: Spec) -> bo
         ok: true,
         band: Tokens { slot: spec.from, last: spec.to, file: spec.index, source: spec.source, stop: spec.end },
     }
-    walk(data, mem, words, &var cursor)
-    early cursor.ok => finish(data, mem, words, cursor)
+    walk(data, mem, &var tokens, &var cursor)
+    early cursor.ok => finish(data, mem, &tokens, cursor)
     false
-}
-
-pub fn hold(data: &[u8], mem: &var [u64], spec: Spec, size: usize) -> bool {
-    let words = List.filled(size, marks.zero)
-    held(data, mem, Hold { spec, ok: words.len() == size }, &var words[..size])
-}
-
-struct Hold {
-    spec: Spec
-    ok: bool
-}
-
-Hold : Copy {}
-
-fn held(data: &[u8], mem: &var [u64], hold: Hold, words: &var [u64]) -> bool {
-    early hold.ok => settle(data, mem, words, hold.spec)
-    false
-}
-
-pub fn material(data: &[u8], mem: &var [u64], spec: Spec) -> bool {
-    let size = marks.budget(spec.source, spec.end)
-    early size == 0 => false
-    hold(data, mem, spec, size)
 }
 
 pub fn audit(data: &[u8], mem: &var [u64], band: Band) -> bool {
@@ -244,8 +221,19 @@ pub fn audit(data: &[u8], mem: &var [u64], band: Band) -> bool {
         index: band.index,
     }
     early spec.source <= spec.end && spec.from <= spec.to &&
-        spec.to <= arena.cell(mem, arena.tokens) && mem[arena.notice] == 0 => material(data, mem, spec)
+        spec.to <= arena.cell(mem, arena.tokens) && mem[arena.notice] == 0 => settle(data, mem, spec)
     false
+}
+
+pub fn examinewords(data: &[u8], words: &[u64]) -> marks.Fault {
+    let tokens: Pool<marks.Mark> = Pool.empty()
+    let total = words.len() / 3
+    for i in 0..total {
+        let off = i * 3
+        tokens <- marks.Mark { start: words[off].as<usize>(), end: words[off + 1].as<usize>(), tag: words[off + 2] }
+    }
+    let span = tokens.all()
+    clause.examine(data, tokens[span])
 }
 
 Band : Copy {}

@@ -1,0 +1,229 @@
+import front.check.borrow
+import front.flow.expr.rules
+import front.flow.expr.walk.driver
+import front.model.frame.arena
+import front.model.frame.array
+import front.model.frame.frame
+import front.model.frame.kinds
+import front.model.frame.stack
+import front.model.frame.table
+import ir.instruction
+import ops
+import runtime
+import types
+
+pub struct Place {
+    pub row: usize
+    pub slot: usize
+    pub kind: usize
+    pub write: bool
+    pub tok: usize
+}
+
+Place : Copy {}
+
+struct Read {
+    p: Place
+    paddr: usize
+    kslot: usize
+    elem: usize
+}
+
+Read : Copy {}
+
+pub fn empty(data: &[u8], mem: &var [u64], tok: usize) -> usize {
+    table.need(data, mem, ".")
+    let ok = table.take(data, mem, "empty") || table.take(data, mem, "new")
+    early !ok => frame.fail(mem)
+    let elem = emptytype(data, mem)
+    table.need(data, mem, "(")
+    table.need(data, mem, ")")
+    early elem == 0 => frame.fail(mem)
+    early !types.duplicable(mem, elem) => frame.diagnose(mem, tok, 91)
+    runtime.ensure(mem)
+    frame.emit(mem, instruction.literal, 0)
+    frame.emit(mem, instruction.literal, 0)
+    frame.emit(mem, instruction.literal, 0)
+    types.makepool(mem, elem, tok)
+}
+
+fn parseangle(data: &[u8], mem: &var [u64]) -> usize {
+    let elem = kinds.annotation(data, mem)
+    table.need(data, mem, ">")
+    elem
+}
+
+fn emptytype(data: &[u8], mem: &var [u64]) -> usize {
+    early table.take(data, mem, "<") => parseangle(data, mem)
+    let hinted = arena.cell(mem, arena.hint)
+    early types.ispool(mem, hinted) => types.elemof(mem, hinted)
+    0
+}
+
+fn badwrite(mem: &var [u64], got: usize) -> usize {
+    rules.shed(mem, got)
+    frame.fail(mem)
+}
+
+fn indexwrite(eval: &var driver.Eval, data: &[u8], mem: &var [u64], r: Read) -> usize {
+    borrow.require(data, mem, r.p.row, r.p.tok)
+    borrow.access(data, mem, r.p.row, r.p.tok, true)
+    let prior = mem[arena.hint]
+    mem[arena.hint] = r.elem.as<u64>()
+    let got = eval.value(mem)
+    mem[arena.hint] = prior
+    early !rules.sameish(mem, r.elem, got) => badwrite(mem, got)
+    let vslot = stack.local(mem, 0, r.elem)
+    stack.store(mem, vslot, r.elem)
+    ops.writeone(mem, ops.Write { paddr: r.paddr, id: r.kslot, val: vslot, elem: r.elem })
+    0
+}
+
+fn indexid(eval: &var driver.Eval, data: &[u8], mem: &var [u64], r: Read) -> usize {
+    early table.take(data, mem, "=") => indexwrite(eval, data, mem, r)
+    borrow.access(data, mem, r.p.row, r.p.tok, false)
+    ops.readone(mem, r.paddr, r.kslot, r.elem)
+    r.elem
+}
+
+fn reqwrite(data: &[u8], mem: &var [u64], p: Place) {
+    early !p.write
+    borrow.require(data, mem, p.row, p.tok)
+}
+
+fn indexspan(data: &[u8], mem: &var [u64], r: Read) -> usize {
+    reqwrite(data, mem, r.p)
+    borrow.access(data, mem, r.p.row, r.p.tok, r.p.write)
+    ops.sliceview(mem, r.paddr, r.kslot, r.elem)
+    array.sliceof(mem, r.elem)
+}
+
+fn indexkey(eval: &var driver.Eval, data: &[u8], mem: &var [u64], r: Read, key: usize) -> usize {
+    early types.isid(mem, key) && types.elemof(mem, key) == r.elem => indexid(eval, data, mem, r)
+    early types.isspan(mem, key) && types.elemof(mem, key) == r.elem => indexspan(data, mem, r)
+    early types.isid(mem, key) || types.isspan(mem, key) => frame.diagnose(mem, r.p.tok, 91)
+    frame.fail(mem)
+}
+
+pub fn index(eval: &var driver.Eval, data: &[u8], mem: &var [u64], p: Place) -> usize {
+    let pkind = types.poolref(mem, p.kind)
+    let elem = types.elemof(mem, pkind)
+    let level = arena.scope(mem)
+    let paddr = stack.local(mem, 0, 3)
+    ops.pushaddr(mem, p.slot, p.kind)
+    stack.store(mem, paddr, 3)
+    let key = eval.value(mem)
+    table.need(data, mem, "]")
+    let kslot = stack.local(mem, 0, 3)
+    stack.store(mem, kslot, 3)
+    let out = indexkey(eval, data, mem, Read { p, paddr, kslot, elem }, key)
+    table.restore(mem, level)
+    out
+}
+
+pub fn method(data: &[u8], mem: &var [u64], kind: usize) -> usize {
+    early types.ispool(mem, kind) && table.take(data, mem, "len") => poollen(data, mem, 1)
+    early types.ispool(mem, kind) && table.take(data, mem, "cap") => poollen(data, mem, 2)
+    early types.ispool(mem, kind) && table.take(data, mem, "all") => poolall(data, mem, kind, false)
+    early types.poolref(mem, kind) > 0 && table.take(data, mem, "len") => reflen(data, mem, 1)
+    early types.poolref(mem, kind) > 0 && table.take(data, mem, "cap") => reflen(data, mem, 2)
+    early types.poolref(mem, kind) > 0 && table.take(data, mem, "all") => poolall(data, mem, kind, true)
+    early types.isspan(mem, kind) && table.take(data, mem, "len") => spanlen(data, mem, true)
+    early types.isspan(mem, kind) && table.take(data, mem, "start") => spanlen(data, mem, false)
+    early types.isid(mem, kind) && table.take(data, mem, "index") => spanlen(data, mem, false)
+    0
+}
+
+fn readalllen(data: &[u8], mem: &var [u64], isref: bool) -> usize {
+    early isref => reflen(data, mem, 1)
+    poollen(data, mem, 1)
+}
+
+fn poolall(data: &[u8], mem: &var [u64], kind: usize, isref: bool) -> usize {
+    let elem = types.elemof(mem, types.poolref(mem, kind))
+    readalllen(data, mem, isref)
+    frame.emit(mem, instruction.literal, 32)
+    frame.emit(mem, instruction.left, 0)
+    types.makespan(mem, elem, arena.pos(mem) - 1)
+}
+
+fn loadone(mem: &var [u64], slot: usize) -> bool {
+    stack.load(mem, slot, 3)
+    true
+}
+
+fn loadlane(mem: &var [u64], second: usize, third: usize, lane: usize) {
+    early lane == 1 && loadone(mem, second)
+    stack.load(mem, third, 3)
+}
+
+fn poollen(data: &[u8], mem: &var [u64], lane: usize) -> usize {
+    table.need(data, mem, "(")
+    table.need(data, mem, ")")
+    let level = arena.scope(mem)
+    let tmp = stack.local(mem, 0, 3)
+    let second = stack.local(mem, 0, 3)
+    let third = stack.local(mem, 0, 3)
+    stack.store(mem, third, 3)
+    stack.store(mem, second, 3)
+    stack.store(mem, tmp, 3)
+    loadlane(mem, second, third, lane)
+    table.restore(mem, level)
+    3
+}
+
+fn reflen(data: &[u8], mem: &var [u64], lane: u64) -> usize {
+    table.need(data, mem, "(")
+    table.need(data, mem, ")")
+    frame.emit(mem, instruction.literal, 3)
+    frame.emit(mem, instruction.literal, lane)
+    frame.emit(mem, instruction.read, 8)
+    3
+}
+
+fn shifthigh(mem: &var [u64]) -> bool {
+    frame.emit(mem, instruction.literal, 32)
+    frame.emit(mem, instruction.right, 0)
+    true
+}
+
+fn shiftpart(mem: &var [u64], high: bool) {
+    early high && shifthigh(mem)
+    frame.emit(mem, instruction.mask, types.nonebits)
+}
+
+fn spanlen(data: &[u8], mem: &var [u64], high: bool) -> usize {
+    table.need(data, mem, "(")
+    table.need(data, mem, ")")
+    shiftpart(mem, high)
+    3
+}
+
+fn skipif(data: &[u8], mem: &var [u64], at: usize, word: Text) -> usize {
+    early frame.spells(data, mem, at, word) => 1
+    0
+}
+
+pub fn spanroot(data: &[u8], mem: &var [u64], start: usize) -> usize {
+    let at = start
+    at += skipif(data, mem, at, "&")
+    at += skipif(data, mem, at, "var")
+    early !(arena.tag(mem, at) == 3 && frame.spells(data, mem, at + 1, "[")) => 0
+    let root = stack.find(data, mem, at)
+    early root == 0 => 0
+    early types.poolref(mem, arena.kind(mem, root)) > 0 => root
+    0
+}
+
+pub fn spanwrite(data: &[u8], mem: &var [u64], tok: usize) -> bool {
+    frame.spells(data, mem, tok, "&") && frame.spells(data, mem, tok + 1, "var")
+}
+
+pub fn piniter(data: &[u8], mem: &var [u64], start: usize) {
+    let root = spanroot(data, mem, start)
+    early root == 0
+    stack.local(mem, 0, 3)
+    let holder = mem.len() - arena.scope(mem) * arena.binding
+    borrow.link(mem, holder, root, spanwrite(data, mem, start))
+    mem[holder + 4] = mem[holder + 4] | 4
+}
