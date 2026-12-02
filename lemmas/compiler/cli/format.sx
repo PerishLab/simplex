@@ -1,0 +1,166 @@
+import cli.site.modules
+import cli.site.notice
+import cli.site.output
+import front.lower.input
+import ink.render
+import ink.state
+
+extern "c" "sx$rt$free" fn freebytes(base: &u8, size: usize)
+extern "c" "sx$rt$free" fn freewords(base: &usize, size: usize)
+extern "c" "sx$rt$free" fn freetoks(base: &state.Tok, size: usize)
+
+const blank: u8 = comptime { 0 }
+const room: usize = comptime { 32768 }
+const dcap: usize = comptime { 262144 }
+
+fn firstdiff(left: &[u8], right: &[u8]) -> usize {
+    let index: usize = 0
+    loop {
+        early index >= left.len() || index >= right.len() => break index
+        early left[index] != right[index] => break index
+        index += 1
+    }
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && firstdiff(left, right) == left.len()
+}
+
+fn zlen(buf: &[u8]) -> usize {
+    let index: usize = 0
+    loop {
+        early index >= buf.len() || buf[index] == 0 => break index
+        index += 1
+    }
+}
+
+fn trimslash(buf: &[u8], len: usize) -> usize {
+    let end = len
+    loop {
+        early end == 0 || buf[end - 1] != 0x2f => break end
+        end -= 1
+    }
+}
+
+fn iscache(path: &[u8], home: &[u8]) -> bool {
+    let hlen = trimslash(home, zlen(home))
+    early hlen == 0 || path.len() <= hlen + 7 => false
+    early !same(&path[0..hlen], &home[0..hlen]) || path[hlen] != 0x2f => false
+    let rest = &path[hlen + 1..path.len()]
+    (rest.len() >= 6 && &rest[0..6] == "cache/") || (rest.len() >= 6 && &rest[0..6] == "store/")
+}
+
+fn dropbytes(buf: &[u8], cap: usize) {
+    early buf.len() != cap
+    freebytes(&buf[0], cap)
+}
+
+fn dropwords(buf: &[usize], cap: usize) {
+    early buf.len() != cap
+    freewords(&buf[0], cap * 8)
+}
+
+fn droptoks(buf: &[state.Tok], cap: usize) {
+    early buf.len() != cap
+    freetoks(&buf[0], cap * 32)
+}
+
+fn failparse(path: &[u8], source: &[u8], diag: input.Diagnosis) -> i64 {
+    notice.report(path, source, diag.kind, diag.at)
+    7
+}
+
+fn failsurface(path: &[u8], source: &[u8], at: usize) -> i64 {
+    notice.report(path, source, notice.surface, at)
+    7
+}
+
+fn checkrendered(path: &[u8], source: &[u8], rendered: &[u8], code: i64) -> i64 {
+    early code == 8 => 8
+    early code != 0 => failsurface(path, source, 0)
+    let diff = firstdiff(source, rendered)
+    early source.len() == rendered.len() && diff == source.len() => 0
+    failsurface(path, source, diff)
+}
+
+fn assertbuf(path: &[u8], source: &[u8]) -> i64 {
+    let cap = source.len() * 4 + 128
+    let dest = List.filled(cap, blank)
+    early dest.len() != cap => 8
+    let page = render.render(source, &var dest[0..cap])
+    let code = checkrendered(path, source, &dest[0..page.size], page.code)
+    dropbytes(&dest[0..dest.len()], cap)
+    code
+}
+
+pub fn formatassert(path: &[u8], source: &[u8]) -> i64 {
+    let diag = input.diagnose(source, 0, source.len())
+    early diag.stage >= 1 && diag.stage <= 4 => failparse(path, source, diag)
+    early diag.stage == 255 => 8
+    assertbuf(path, source)
+}
+
+fn savepage(path: &[u8], source: &[u8], dest: &[u8], page: render.Page) -> i64 {
+    early page.code != 0 => page.code
+    early same(source, &dest[0..page.size]) => 0
+    output.store(path, &dest[0..page.size])
+}
+
+fn formatlarge(path: &[u8], source: &[u8], toks: &var [state.Tok]) -> i64 {
+    let cap = source.len() * 4 + 128
+    let dest = List.filled(cap, blank)
+    early dest.len() != cap => 8
+    let page = render.renderwith(source, toks, &var dest[0..cap])
+    let code = savepage(path, source, &dest[0..cap], page)
+    dropbytes(&dest[0..dest.len()], cap)
+    code
+}
+
+fn formatone(path: &[u8], source: &[u8], toks: &var [state.Tok], dest: &var [u8]) -> i64 {
+    early source.len() * 4 + 128 > dest.len() => formatlarge(path, source, toks)
+    let page = render.renderwith(source, toks, dest)
+    savepage(path, source, dest, page)
+}
+
+fn pathstart(file: modules.File, rooted: bool) -> usize {
+    early rooted && file.path < file.start => file.path + 1
+    file.path
+}
+
+fn stepfile(data: &[u8], file: modules.File, rooted: bool, home: &[u8], toks: &var [state.Tok], dest: &var [u8]) -> i64 {
+    early modules.synthetic(data, file) => 0
+    let start = pathstart(file, rooted)
+    early start >= file.start || file.start > data.len() || file.source > file.end || file.end > data.len() => 0
+    let path = &data[start..file.start]
+    early iscache(path, home) => 0
+    formatone(path, &data[file.source..file.end], toks, dest)
+}
+
+fn runbatch(data: &[u8], table: &[modules.File], count: usize, rooted: bool, home: &[u8], toks: &var [state.Tok], dest: &var [u8]) -> i64 {
+    let index: usize = 0
+    let code: i64 = 0
+    loop {
+        early code != 0 || index >= count => break code
+        code = stepfile(data, table[index], rooted, home, toks, dest)
+        index += 1
+    }
+}
+
+pub fn formatbatch(data: &[u8], table: &[modules.File], count: usize, rooted: bool, home: &[u8]) -> i64 {
+    early count == 0 => 0
+    let raw = List.filled(room, 0)
+    let toks = raw.map((word) {
+        word
+        state.Tok { kind: 0, gap: false, at: 0, end: 0 }
+    })
+    let dest = List.filled(dcap, blank)
+    let ready = raw.len() == room && toks.len() == room && dest.len() == dcap
+    let code = bucket {
+        ready => runbatch(data, table, count, rooted, home, &var toks[0..room], &var dest[0..dcap])
+        _ => 8
+    }
+    dropwords(&raw[0..raw.len()], room)
+    droptoks(&toks[0..toks.len()], room)
+    dropbytes(&dest[0..dest.len()], dcap)
+    code
+}

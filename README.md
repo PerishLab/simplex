@@ -4,8 +4,6 @@ The prototype contains a native compiler and its sources. Unpack the
 matching fixed-digest seed as `./simplex` and run the following commands.
 
 ```sh
-./simplex check
-./simplex format
 ./simplex build
 ./simplex guard
 ./simplex guard tools/corpus/fault   # expected exit 7
@@ -15,7 +13,7 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`ee20cd503e181670eb237518d71c275ae2eda791196c8a07bd566a55ced1885c`.
+`71ca0c9ea8ac01f22cd830e52ab3b969eb7b0f6531bcec798b0ef3e9e57d2486`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -24,8 +22,15 @@ macOS ARM64 seed SHA-256 is
 The workspace manifest selects the compiler Lemma, Simplex app and guard
 tool. With a schema-only manifest, the driver discovers Lemmas under
 `lemmas/`, app entries at `apps/*/main.sx` and private tools at `tools/*.sx`.
-A root build writes each application to the workspace root. Root formatting
-updates sources in place. Single-file formatting writes to standard output.
+Daily lifecycle verbs are `build`, `seal` and `publish`. A root `build`
+verifies the whole-Bailiwick shared graph (`lemmas/*`, `apps/*`, `tools/*.sx`),
+formats valid sources in place with zero redundant writes, leaves parse-failing
+files unchanged, writes each application to the workspace root, and exits 0 in
+a pure Lemma with no `apps/`. Skeleton stubs (`...`) are planned under `#153`
+and currently fail with `control.syntax` without modifying the source. `seal` and `publish` keep the worktree
+read-only and refuse unformatted files with `surface.format` (exit 7).
+Unknown subcommands including `check` and `format` return usage exit 2.
+Repository-private tools such as `tools/guard.sx` still run as `./simplex guard`.
 `--target` accepts `linux-x86_64`, `windows-x86_64` and `darwin-aarch64`.
 
 `tools/workspace` is an ordinary workspace with two apps sharing a Lemma.
@@ -54,6 +59,7 @@ unconditionally produce `[T; N]`, never `List<T>`) and enforces `field <= 6`
 while refusing single-quoted character literals (`lexical.character`) and raw
 `Text` byte-indexing, slicing, `.len()` or `""` equality (`model.text`).
 Issue #156 introduces O(1) front-end indexing, single-pass lowering and
-code generation, shared-graph workspace `check`, and non-silent diagnostics
-(`model.coercion`, `model.type`, `module.capacity`) for every `check`/`build`
-rejection.
+code generation, shared-graph workspace `build`, and non-silent diagnostics
+(`model.coercion`, `model.type`, `module.capacity`) for every `build`
+rejection. Issue #158 registers `surface.format` (`81`) for read-only
+`seal`/`publish` canonical format refusal.

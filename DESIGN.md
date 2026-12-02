@@ -89,17 +89,18 @@ accumulate.
   (`field <= 6`, reporting `model.field` (`76`) with zero exemptions), and
   member access chains (`path <= 3`), refusing anonymous tuples across
   boundaries, paired with one canonical formatting representation per syntax
-  tree. A `check` or `build` loads at most 300 newline bytes per `.sx` source,
+  tree. A `build` loads at most 300 newline bytes per `.sx` source,
   including imports, and reports `module.file` at line 301, column 1 when the
   limit is exceeded. Each source directory in `lemmas`, `apps` and `tools`
-  admits at most 10 direct non-hidden entries. Workspace checks walk these trees,
+  admits at most 10 direct non-hidden entries. Workspace builds walk these trees,
   and targeted loads check the source directory and its ancestors within the
   tree. The `tools/corpus` subtree is exempt from directory checks.
   `module.fanout` points to line 1, column 1 of the offending directory.
-  Both topology diagnostics exit 7. Every `check` or `build` rejection emits a
+  Both topology diagnostics exit 7. Every `build` rejection emits a
   `path:line:col: rule` diagnostic on stderr, using `model.type` (`79`) as the
   semantic fallback and `module.capacity` (`80`) when an arena, IR, or emission
-  buffer overflows.
+  buffer overflows. `seal` and `publish` keep the worktree read-only and refuse
+  unformatted files with `surface.format` (`81`, exit 7).
 
 ### 3. Types, abstraction, memory and control
 
@@ -383,12 +384,20 @@ The compiler CLI lives in `apps/simplex/` and consumes compiler modules from
 another application. Each has its own entry and output and may share the same
 Lemma. Changing a worker must allow building and running that worker alone.
 
-In daily development, run format, check and build on the selected member or
-the workspace. Check resolves the selected source and its dependencies.
-Repository tools exercise the public commands and resulting binaries. The
-original nine-domain corpus supplies the migration baseline for acceptance,
-refusal, diagnostic positions and formatting. Transfer those checks to native
-verification as the top-level `cases/` convention is retired.
+In daily development, run `build`, `seal` and `publish` on the selected member
+or the workspace. `build` loads the whole-Bailiwick shared graph
+(`lemmas/*`, `apps/*`, `tools/*.sx`), verifies topology, syntax, types and
+borrows, formats valid sources in place with zero redundant writes, leaves
+parse-failing files unchanged, emits `apps/*` or `--target` artifacts, and
+exits 0 in a pure Lemma with no `apps/`. Once skeleton stubs (`...`, `#153`)
+land, they follow the same verification and formatting path. `seal` and
+`publish` keep the worktree read-only and refuse unformatted files with
+`surface.format` (`81`, exit 7). Unknown subcommands including `check` and `format` return
+usage exit 2. Repository-private tools such as `tools/guard.sx` run as
+`./simplex guard`. Repository tools exercise the public commands and resulting
+binaries. The original nine-domain corpus supplies the migration baseline for
+acceptance, refusal, diagnostic positions and formatting. Transfer those checks
+to native verification as the top-level `cases/` convention is retired.
 
 ## Cold-start method
 

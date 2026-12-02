@@ -17,10 +17,10 @@ manifests, `{ workspace = "pkg.sub" }`, directory-wide `surface::extract`,
 mechanical `simplex.seal/v1` 3-tier `x.y.z` API/ABI gate, Create-Only S3 SigV4
 distribution, cross-Lemma `import alias.mod` & `<16hex>.{so,dll,dylib}` zero-`lib`-prefix
 compilation with hash/output collision guards, and
-`simplex {check, format, build, seal, publish}`) are live and hardware-verified
+`simplex {build, seal, publish}`) are live and hardware-verified
 across Linux, Windows 11, and Apple Silicon (`M4`); a released Depot `SKILL.md`
 promise remains `unknown` until formal release. The Rust crates workspace is
-retired. Daily compilation, format, guard, seal and publish run through the
+retired. Daily compilation, guard, seal and publish run through the
 native `.sx` driver.
 
 ## Explored question
@@ -42,7 +42,7 @@ Simplex owns the `.sx` general-purpose language specification, the native worksp
 
 Root `simplex.toml` (`schema = "simplex.workspace/v1"`) names the workspace.
 `lemmas/<name>/` is a reusable package with its own `simplex.toml`.
-`apps/<name>/main.sx` is one program that can be checked, built, run, and
+`apps/<name>/main.sx` is one program that can be built, run, and
 delivered on its own. `tools/<name>.sx` is a repository-private tool, run by
 name, and it may import Lemmas. A workspace build does not emit tools.
 An ordinary repository uses the same discovery. A bare name opens
@@ -50,8 +50,13 @@ An ordinary repository uses the same discovery. A bare name opens
 A path that contains `/` or ends in `.sx` is a file. `build` with no entry
 writes one executable per app at the workspace root. The workspace schema
 alone enables directory discovery. An explicit list for a category selects
-its members. Root checks include each Lemma source, app source and private tool.
-Root format writes formatted sources in place. File format prints to stdout.
+its members. Root `build` verifies the whole-Bailiwick shared graph
+(`lemmas/*`, `apps/*`, `tools/*.sx`), formats valid sources in place with
+zero redundant writes, leaves parse-failing files unchanged, and emits
+`apps/*` artifacts. A pure Lemma with no `apps/` still exits 0.
+Skeleton stubs (`...`) are planned under `#153`; until implemented, a
+brace-body ellipsis is refused with `control.syntax` and leaves the source
+file untouched.
 
 The production members are the compiler Lemma, the Simplex app and the guard
 tool. The isolated workspace under `tools/workspace` contains two programs
@@ -60,7 +65,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`ee20cd503e181670eb237518d71c275ae2eda791196c8a07bd566a55ced1885c`.
+`71ca0c9ea8ac01f22cd830e52ab3b969eb7b0f6531bcec798b0ef3e9e57d2486`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -76,12 +81,11 @@ Successive builds from the same sources are byte-identical. Changing one
 observable source changes the result. The driver defaults to its host target
 and accepts explicit `--target` values `linux-x86_64`, `windows-x86_64` and
 `darwin-aarch64`. All three backends emit their binaries directly without a
-system linker. Daily commands include `check`, `format`, `build`, `prove`,
-`seal` and `publish`.
+system linker. Daily lifecycle verbs are `build`, `seal` and `publish`.
+Unknown subcommands including `check` and `format` return usage exit 2.
+Repository-private tools such as `tools/guard.sx` still run as `./simplex guard`.
 
 ```
-./simplex check <target>
-./simplex format <target>
 ./simplex build <target> -o <path>
 ./simplex build
 ./simplex prove
@@ -106,11 +110,13 @@ a sibling `pass/` directory. It then tries that file's Lemma root
 (`lemmas/<name>/`) and `lemmas/` plus the dotted path (`import witness.mark`
 opens `lemmas/witness/mark.sx`). The driver resolves a manifest's
 exact external dependencies from `--home` or `SIMPLEX_HOME` and verifies the
-archive digest before unpacking under `<home>/cache`. Every `check` or `build`
+archive digest before unpacking under `<home>/cache`. Every `build`
 rejection exits 7 with a `path:line:col: rule` diagnostic on stderr (including
 fallback `model.type` for uncategorized type/borrow failures and `module.capacity`
-for arena or output-buffer overflow); `format` still exits 0 on semantic failures
-that record no syntax diagnostic. An unresolved import exits 9. Usage exits 2.
+for arena or output-buffer overflow). `seal` and `publish` keep the worktree
+read-only and refuse unformatted files with `surface.format` (exit 7).
+An unresolved import exits 9. Usage exits 2. Unknown subcommands including
+`check` and `format` return that usage exit.
 `List.filled` of a byte buffer needs a `u8` fill value. A bare integer `0`
 is not a `[u8]` slice.
 
@@ -153,10 +159,10 @@ or reads a data binding across a dylib, reports `module.storage`.
   transitions via `simplex.seal/v1`, writes S3 objects strictly with
   `If-None-Match: "*"`, and fetches dependencies with SHA-256 verification and
   zero fallback.
-- **Compiler topology (`#139`)**: `check` and `build` count newline bytes in every loaded
+- **Compiler topology (`#139`)**: `build` counts newline bytes in every loaded
   `.sx` source, including imported modules. More than 300 reports `module.file`
   at line 301, column 1 (`file <= 300`). Source directories in `lemmas`, `apps` and `tools`
-  admit up to 10 direct non-hidden entries (`fanout <= 10`). A workspace check walks those trees
+  admit up to 10 direct non-hidden entries (`fanout <= 10`). A workspace build walks those trees
   and a targeted load checks its source directory and ancestors in the tree.
   The `tools/corpus` subtree is exempt from directory checks. Excess entries
   report `module.fanout` at line 1, column 1 of the directory. Both rules exit 7.
@@ -220,8 +226,8 @@ or reads a data binding across a dylib, reports `module.storage`.
 
 ## Verification
 
-Daily Linux verification is `./simplex check`, `./simplex format`,
-`./simplex build`, `./simplex prove` or `./simplex guard`, plus `seal` and local
+Daily Linux verification is `./simplex build`,
+`./simplex prove` or `./simplex guard`, plus `seal` and local
 `publish` on `tools/workspace/lemmas/sealbox`. `./simplex guard tools/corpus/fault` must fail.
 `plumb doctor .` and `ectropy .` check the native workspace seats. The daily
 path is the native `.sx` driver.

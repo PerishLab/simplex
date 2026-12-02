@@ -10,6 +10,9 @@ import ink.text.sort
 import ink.text.token
 import state
 
+extern "c" "sx$rt$free" fn freewords(base: &usize, size: usize)
+extern "c" "sx$rt$free" fn freetoks(base: &state.Tok, size: usize)
+
 const room: usize = comptime { 32768 }
 
 pub struct Page {
@@ -17,26 +20,26 @@ pub struct Page {
     pub size: usize
 }
 
-fn gap(driver: &var state.Driver, pen: &var state.Pen) {
+fn gap(dest: &var [u8], pen: &var state.Pen) {
     early pen.layout.dent == 0
-    output.nl(driver, pen)
-    output.nl(driver, pen)
+    output.nl(dest, pen)
+    output.nl(dest, pen)
 }
 
-fn rest(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
-    gap(driver, pen)
+fn rest(source: &[u8], toks: &[state.Tok], dest: &var [u8], driver: &var state.Driver, pen: &var state.Pen) {
+    gap(dest, pen)
     pen.layout.dent = 0
-    items.items(source, toks, driver, pen)
+    items.items(source, toks, dest, driver, pen)
 }
 
-fn tail(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
+fn tail(source: &[u8], toks: &[state.Tok], dest: &var [u8], driver: &var state.Driver, pen: &var state.Pen) {
     early pen.output.code != 0 || pen.at >= pen.len
-    rest(source, toks, driver, pen)
+    rest(source, toks, dest, driver, pen)
 }
 
-fn newline(driver: &var state.Driver, pen: &var state.Pen) {
+fn newline(dest: &var [u8], pen: &var state.Pen) {
     early pen.output.code != 0 || pen.used == 0
-    output.nl(driver, pen)
+    output.nl(dest, pen)
 }
 
 fn checkend(pen: &var state.Pen) {
@@ -44,18 +47,8 @@ fn checkend(pen: &var state.Pen) {
     token.fail(pen, 7)
 }
 
-fn failroom(pen: &var state.Pen) -> usize {
-    token.fail(pen, 8)
-    0
-}
-
-fn emituses(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) -> usize {
-    let raw = List.filled(state.many, 0)
-    let uses = raw.map((word) {
-        word
-        sort.Use { at: 0, end: 0, dynamic: false }
-    })
-    early uses.len() != state.many => failroom(pen)
+fn emituses(source: &[u8], toks: &[state.Tok], dest: &var [u8], pen: &var state.Pen) -> usize {
+    let uses: [sort.Use; 64] = [sort.Use { at: 0, end: 0, dynamic: false }; 64]
     let count = directives.fill(source, toks, pen, &var uses[0..state.many])
     let index: usize = 0
     loop {
@@ -64,29 +57,40 @@ fn emituses(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &
         pen.phrase.mark = uses[index].at
         pen.phrase.stop = uses[index].end
         state.bare(&var pen.layout, uses[index].dynamic)
-        directives.render(source, toks, driver, pen)
+        directives.render(source, toks, dest, pen)
         index = pen.layout.dent + 1
     }
     count
 }
 
-fn program(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
-    let count = emituses(source, toks, driver, pen)
+fn program(source: &[u8], toks: &[state.Tok], dest: &var [u8], driver: &var state.Driver, pen: &var state.Pen) {
+    let count = emituses(source, toks, dest, pen)
     state.bare(&var pen.layout, false)
     pen.phrase.mark = 0
     pen.phrase.stop = 0
     pen.layout.dent = count
-    tail(source, toks, driver, pen)
-    newline(driver, pen)
+    tail(source, toks, dest, driver, pen)
+    newline(dest, pen)
     checkend(pen)
 }
 
-pub fn render(source: &[u8], dest: &var [u8]) -> Page {
-    let raw = List.filled(room, 0)
-    let toks = raw.map((word) {
-        word
-        state.Tok { kind: 0, gap: false, at: 0, end: 0 }
-    })
+fn tokcap(size: usize) -> usize {
+    let need = size + 64
+    early need < room => need
+    room
+}
+
+fn dropwords(buf: &[usize], cap: usize) {
+    early buf.len() != cap
+    freewords(&buf[0], cap * 8)
+}
+
+fn droptoks(buf: &[state.Tok], cap: usize) {
+    early buf.len() != cap
+    freetoks(&buf[0], cap * 32)
+}
+
+pub fn renderwith(source: &[u8], toks: &var [state.Tok], dest: &var [u8]) -> Page {
     let pen = state.Pen {
         at: 0,
         len: 0,
@@ -95,39 +99,62 @@ pub fn render(source: &[u8], dest: &var [u8]) -> Page {
         layout: state.Layout { dent: 0, brace: false, bare: false },
         phrase: state.Phrase { lower: false, predicate: false, ready: true, minimum: 0, mark: 0, stop: 0 },
     }
-    early toks.len() != room => Page { code: 8, size: 0 }
-    finish(source, &var toks[0..room], dest, &var pen)
+    finish(source, toks, dest, &var pen)
+}
+
+pub fn render(source: &[u8], dest: &var [u8]) -> Page {
+    let cap = tokcap(source.len())
+    let raw = List.filled(cap, 0)
+    let toks = raw.map((word) {
+        word
+        state.Tok { kind: 0, gap: false, at: 0, end: 0 }
+    })
+    let page = bucket {
+        toks.len() == cap => renderwith(source, &var toks[0..cap], dest)
+        _ => Page { code: 8, size: 0 }
+    }
+    dropwords(&raw[0..raw.len()], cap)
+    droptoks(&toks[0..toks.len()], cap)
+    page
 }
 
 fn finish(source: &[u8], toks: &var [state.Tok], dest: &var [u8], pen: &var state.Pen) -> Page {
     lex.collect(source, toks, pen)
     early pen.output.code != 0 => Page { code: pen.output.code, size: pen.used }
-    const request = state.Request { task: state.Task.program, pen: state.snapshot(pen), byte: 0 }
-    const rendered = run(source, &toks[0..pen.len], dest, request)
-    Page { code: rendered.output.code, size: rendered.used }
+    let slots: [usize; 14] = [0; 14]
+    state.packpen(pen, &var slots)
+    run(source, &toks[0..pen.len], dest, &var slots, state.Task.program)
+    state.unpackpen(&slots, pen)
+    Page { code: pen.output.code, size: pen.used }
 }
 
-fn dispatch(driver: &var state.Driver, source: &[u8], toks: &[state.Tok], request: state.Request) -> state.Pen {
-    let pen = request.pen
+fn dispatch(driver: &var state.Driver, source: &[u8], toks: &[state.Tok], dest: &var [u8], slots: &var [usize], task: state.Task) {
+    let pen = state.Pen {
+        at: 0,
+        len: 0,
+        used: 0,
+        output: state.Output { capacity: 0, code: 0 },
+        layout: state.Layout { dent: 0, brace: false, bare: false },
+        phrase: state.Phrase { lower: false, predicate: false, ready: true, minimum: 0, mark: 0, stop: 0 },
+    }
+    state.unpackpen(slots, &var pen)
     bucket {
-        request.task == state.Task.program => program(source, toks, driver, &var pen)
-        request.task == state.Task.expression => precedence.expr(source, toks, driver, &var pen)
-        request.task == state.Task.value => precedence.value(source, toks, driver, &var pen)
-        request.task == state.Task.prefix => leading.prefix(source, toks, driver, &var pen)
-        request.task == state.Task.statement => statement.statement(source, toks, driver, &var pen)
-        request.task == state.Task.body => routine.body(source, toks, driver, &var pen)
-        request.task == state.Task.block => items.block(source, toks, driver, &var pen)
+        task == state.Task.program => program(source, toks, dest, driver, &var pen)
+        task == state.Task.expression => precedence.expr(source, toks, dest, driver, &var pen)
+        task == state.Task.value => precedence.value(source, toks, dest, driver, &var pen)
+        task == state.Task.prefix => leading.prefix(source, toks, dest, driver, &var pen)
+        task == state.Task.statement => statement.statement(source, toks, dest, driver, &var pen)
+        task == state.Task.body => routine.body(source, toks, dest, driver, &var pen)
+        task == state.Task.block => items.block(source, toks, dest, driver, &var pen)
         _ => token.fail(&var pen, 7)
     }
-    pen
+    state.packpen(&pen, slots)
 }
 
-fn writebyte(dest: &var [u8], request: state.Request) -> state.Pen {
-    dest[request.pen.used] = request.byte
-    request.pen
-}
-
-fn run(source: &[u8], toks: &[state.Tok], dest: &var [u8], request: state.Request) -> state.Pen {
-    early request.task == state.Task.byte => writebyte(dest, request)
-    dispatch(&var (next) { run(source, toks, dest, next) }, source, toks, request)
+fn run(source: &[u8], toks: &[state.Tok], dest: &var [u8], slots: &var [usize], task: state.Task) {
+    dispatch(&var (buf, cur, next) {
+        let out = buf
+        let active = cur
+        run(source, toks, out, active, next)
+    }, source, toks, dest, slots, task)
 }

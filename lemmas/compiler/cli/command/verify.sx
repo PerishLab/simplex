@@ -1,11 +1,10 @@
 import buffer
+import cli.format
 import cli.query
 import cli.select
 import cli.site.modules
 import cli.site.output
 import cli.store
-import front.lex.scan
-import front.regex.runtime
 import loader
 import modes
 import object.dylib.coordinate
@@ -36,60 +35,21 @@ pub fn perform(data: &var [u8], table: &var [modules.File], words: &var [u64], b
     early words[0].as<usize>() >= 1024 => 8
     let code = loaded(data, table, words, &var entry)
     early code != 0 => code
-    const count = stagepatterns(data, table, words)
+    let used = words[0].as<usize>()
+    let orig = words[2].as<usize>()
+    let mode = words[7]
+    let rooted = words[10] != 0
+    let skipfmt = words[11] != 0
+    const count = stage.stagepatterns(data, table, words)
     early count == 0 => 8
-    stage.produce(data, &table[0..count], words, bytes)
-}
-
-fn patterns(data: &[u8], files: &[modules.File]) -> bool {
-    let index: usize = 0
-    loop {
-        early index >= files.len() => break false
-        const file = files[index]
-        early contains(&data[file.source..file.end]) => break true
-        index += 1
-    }
-}
-
-fn candidate(source: &[u8], at: usize) -> bool {
-    const byte = source[at]
-    early byte == 0x60 || byte == 0x7e => true
-    byte == 0x52 && at + 6 <= source.len() && &source[at..at + 6] == "Regexp"
-}
-
-fn contains(source: &[u8]) -> bool {
-    let at: usize = 0
-    loop {
-        early at >= source.len() => break false
-        early candidate(source, at) => break needed(source)
-        at += 1
-    }
-}
-
-fn needed(source: &[u8]) -> bool {
-    let at: usize = 0
-    let gap = true
-    loop {
-        early at >= source.len() => break false
-        const lex = scan.scan(source, at, gap)
-        const kind = scan.tag(lex.kind)
-        early !scan.legal(kind) || lex.end <= at => break false
-        early kind == 24 || (kind == 5 && source[at] == 0x7e) => break true
-        early kind == 3 && &source[at..lex.end] == "Regexp" => break true
-        gap = kind == 1 || kind == 2
-        at = lex.end
-    }
+    let out = stage.produce(data, &table[0..count], words, bytes)
+    early out != 0 || mode != 0 || skipfmt => out
+    let home = spec.room + spec.limit * 2
+    format.formatbatch(&data[0..used], &table[0..orig], orig, rooted, &data[home..home + spec.limit])
 }
 
 pub fn stagepatterns(data: &var [u8], table: &var [modules.File], words: &var [u64]) -> usize {
-    const count = words[2].as<usize>()
-    early !patterns(data, &table[0..count]) => count
-    const used = words[0].as<usize>()
-    early count >= table.len() || used > spec.room || spec.room - used < 16384 => 0
-    const file = runtime.stage(&var data[0..spec.room], used)
-    table[count] = file
-    words[0] = file.end.as<u64>()
-    count + 1
+    stage.stagepatterns(data, table, words)
 }
 
 pub fn drive(entry: &[u8], dest: &[u8], cfg: u64) -> i64 {
@@ -136,8 +96,14 @@ fn bytecap(mode: u64) -> usize {
     spec.extent
 }
 
+fn gateflag(mode: u64, verified: bool) -> u8 {
+    early verified => 3
+    byteflag(mode == 2)
+}
+
 pub fn drivehome(entry: &[u8], dest: &[u8], cfg: u64, home: &[u8]) -> i64 {
     let mode = cfg & 255
+    let verified = ((cfg >> 24) & 1) != 0
     let wcap = wordcap(mode)
     let bcap = bytecap(mode)
     let data = List.filled(spec.storage, spec.blank)
@@ -152,13 +118,14 @@ pub fn drivehome(entry: &[u8], dest: &[u8], cfg: u64, home: &[u8]) -> i64 {
             spec.copyinto(dest, &var data[spec.room + spec.limit..data.len()])
             let at = spec.room + spec.limit * 2
             environment.install(home, &var data[at..at + spec.limit])
-            data[spec.storage - 1] = byteflag(mode == 2)
+            data[spec.storage - 1] = gateflag(mode, verified)
             words[0] = entry.len().as<u64>()
             words[1] = dest.len().as<u64>()
             words[7] = mode
             words[8] = (cfg >> 8) & 255
             words[9] = (cfg >> 16) & 255
             words[10] = wordflag(entry.len() > 0 && entry[0] != 0x2f)
+            words[11] = wordflag(verified)
             perform(&var data[0..spec.storage], &var table[0..spec.ceiling], &var words[0..wcap], &var bytes[0..bcap])
         }
         _ => 8
@@ -265,14 +232,14 @@ pub fn runimplicit(token: &var [u8], entry: &var [u8]) -> i64 {
     launchtool(&token[0..len], entry)
 }
 
-pub fn finishapp(job: spec.App, entry: &[u8], leaf: &[u8], plat: u64) -> spec.Built {
+pub fn finishapp(job: spec.App, entry: &[u8], leaf: &[u8], cfg: u64) -> spec.Built {
     early !job.ready => modes.built(8, false)
     early job.nlen == 0 => modes.built(0, false)
     early job.elen == 0 => modes.built(2, true)
-    modes.built(drive(&entry[0..job.elen], &leaf[0..job.nlen], plat << 8), true)
+    modes.built(drive(&entry[0..job.elen], &leaf[0..job.nlen], cfg), true)
 }
 
-pub fn oneapp(index: usize, plat: u64) -> spec.Built {
+fn oneappcfg(index: usize, plat: u64, cfg: u64) -> spec.Built {
     let name: [u8; 256] = [0; 256]
     let entry: [u8; 1024] = [spec.blank; 1024]
     let leaf: [u8; 256] = [0; 256]
@@ -281,7 +248,15 @@ pub fn oneapp(index: usize, plat: u64) -> spec.Built {
     let elen = select.app(name[0..nlen], &var entry)
     early elen == 0 => modes.built(0, false)
     let olen = coordinate.defaultout(name[0..nlen], plat, 0, &var leaf)
-    finishapp(modes.appof(true, olen, elen), &entry, &leaf, plat)
+    finishapp(modes.appof(true, olen, elen), &entry, &leaf, cfg)
+}
+
+pub fn oneapp(index: usize, plat: u64) -> spec.Built {
+    oneappcfg(index, plat, plat << 8)
+}
+
+pub fn oneappfast(index: usize, plat: u64) -> spec.Built {
+    oneappcfg(index, plat, (plat << 8) | 16777216)
 }
 
 pub fn single(entry: &var [u8], output: &var [u8], choice: spec.Lens) -> i64 {
