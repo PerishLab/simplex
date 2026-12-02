@@ -1,6 +1,7 @@
 import compiler.cli.command.session
 import compiler.cli.manifest
 import compiler.cli.site.digest
+import compiler.front.flow.policy
 import compiler.host
 import harness.limits
 import harness.parcel
@@ -14,49 +15,45 @@ pub fn cleanall() {
     let tlen = runner.filltext(&var tbuf[0..16], "/tmp")
     let fd = host.open(&tbuf[0..tlen], 3)
     runner.dispose(tbuf)
-    switch fd < 0 {
-        true => {}
-        false => {
-            runner.unlinkleaf(fd, "sxgdhost.sx")
-            runner.unlinkleaf(fd, "sxgdhost.exe")
-            runner.unlinkleaf(fd, "sxgdhost.mach")
-            runner.unlinkleaf(fd, "sxgdcodec.sx")
-            runner.unlinkleaf(fd, "sxgdcodec.dll")
-            runner.unlinkleaf(fd, "sxgdcodec.dylib")
-            runner.unlinkleaf(fd, "sxgdcodec.so")
-            runner.unlinkleaf(fd, "sxgdmain.sx")
-            runner.unlinkleaf(fd, "sxgdrunner")
-            runner.unlinkleaf(fd, "sxgdbad.so")
-            runner.unlinkleaf(fd, "sxgdbad.dll")
-            runner.unlinkleaf(fd, "sxgdbad.dylib")
-            host.close(fd)
-        }
-    }
+    early fd < 0
+    runner.unlinkleaf(fd, "sxgdhost.sx")
+    runner.unlinkleaf(fd, "sxgdhost.exe")
+    runner.unlinkleaf(fd, "sxgdhost.mach")
+    runner.unlinkleaf(fd, "sxgdcodec.sx")
+    runner.unlinkleaf(fd, "sxgdcodec.dll")
+    runner.unlinkleaf(fd, "sxgdcodec.dylib")
+    runner.unlinkleaf(fd, "sxgdcodec.so")
+    runner.unlinkleaf(fd, "sxgdmain.sx")
+    runner.unlinkleaf(fd, "sxgdrunner")
+    runner.unlinkleaf(fd, "sxgdbad.so")
+    runner.unlinkleaf(fd, "sxgdbad.dll")
+    runner.unlinkleaf(fd, "sxgdbad.dylib")
+    host.close(fd)
+}
+
+fn cdoff(sboff: usize, img: &[u8]) -> usize {
+    early sboff + 20 <= img.len() => sboff + runner.be32(img, sboff + 16).as<usize>()
+    img.len()
+}
+
+fn plen(limit: usize) -> usize {
+    early limit < 16384 => limit
+    16384
 }
 
 pub fn verifycdhash(img: &[u8]) -> bool {
     let sboff = runner.findbe32(img, 0xfade0cc0)
-    let cdoff = switch sboff + 20 <= img.len() {
-        true => sboff + runner.be32(img, sboff + 16).as<usize>()
-        false => img.len()
-    }
-    switch cdoff + 44 <= img.len() && runner.be32(img, cdoff) == 0xfade0c02 {
-        false => false
-        true => {
-            let hashoff = runner.be32(img, cdoff + 16).as<usize>()
-            let limit = runner.be32(img, cdoff + 32).as<usize>()
-            let plen = switch limit < 16384 {
-                true => limit
-                false => 16384
-            }
-            let sum = List.filled(32, runner.blank)
-            let valid = plen > 0 && plen <= img.len() && cdoff + hashoff + 32 <= img.len()
-            let ok = valid && digest.digest(&img[0..plen], &var sum[0..32]) &&
-                runner.same32(&sum[0..32], &img[cdoff + hashoff..cdoff + hashoff + 32])
-            runner.dispose(sum)
-            ok
-        }
-    }
+    let cdoff = cdoff(sboff, img)
+    early !(cdoff + 44 <= img.len() && runner.be32(img, cdoff) == 0xfade0c02) => false
+    let hashoff = runner.be32(img, cdoff + 16).as<usize>()
+    let limit = runner.be32(img, cdoff + 32).as<usize>()
+    let plen = plen(limit)
+    let sum = List.filled(32, runner.blank)
+    let valid = plen > 0 && plen <= img.len() && cdoff + hashoff + 32 <= img.len()
+    let ok = valid && digest.digest(&img[0..plen], &var sum[0..32]) &&
+        runner.same32(&sum[0..32], &img[cdoff + hashoff..cdoff + hashoff + 32])
+    runner.dispose(sum)
+    ok
 }
 
 pub fn checkrefuse() -> bool {
@@ -74,57 +71,69 @@ pub fn validpe(img: &[u8], dll: bool) -> bool {
     hdr && isdll == dll
 }
 
+fn checkwinchoice(b1: bool, buf: &var [u8]) -> usize {
+    early b1 => runner.readfile("/tmp/sxgdhost.exe", buf)
+    0
+}
+
+fn choose(b2: bool, buf: &var [u8]) -> usize {
+    early b2 => runner.readfile("/tmp/sxgdcodec.dll", buf)
+    0
+}
+
 pub fn checkwin(buf: &var [u8]) -> bool {
     let b1 = runner.buildpath("/tmp/sxgdhost.sx", "/tmp/sxgdhost.exe", 256) == 0
-    let n1 = switch b1 {
-        true => runner.readfile("/tmp/sxgdhost.exe", buf)
-        false => 0
-    }
+    let n1 = checkwinchoice(b1, buf)
     let ok1 = n1 > 0 && validpe(&buf[0..n1], false) &&
         runner.hasbytes(&buf[0..n1], "KERNEL32.dll") &&
         runner.hasbytes(&buf[0..n1], "msvcrt.dll") &&
         runner.hasbytes(&buf[0..n1], "ucrtbase.dll")
     let b2 = ok1 && runner.buildpath("/tmp/sxgdcodec.sx", "/tmp/sxgdcodec.dll", 65792) == 0
-    let n2 = switch b2 {
-        true => runner.readfile("/tmp/sxgdcodec.dll", buf)
-        false => 0
-    }
+    let n2 = choose(b2, buf)
     n2 > 0 && validpe(&buf[0..n2], true) && runner.hasbytes(&buf[0..n2], "sx$app$sxgdcodec$compute")
+}
+
+fn checkmacchoice(b1: bool, buf: &var [u8]) -> usize {
+    early b1 => runner.readfile("/tmp/sxgdhost.mach", buf)
+    0
+}
+
+fn select(b2: bool, buf: &var [u8]) -> usize {
+    early b2 => runner.readfile("/tmp/sxgdcodec.dylib", buf)
+    0
 }
 
 pub fn checkmac(buf: &var [u8]) -> bool {
     let b1 = runner.buildpath("/tmp/sxgdhost.sx", "/tmp/sxgdhost.mach", 512) == 0
-    let n1 = switch b1 {
-        true => runner.readfile("/tmp/sxgdhost.mach", buf)
-        false => 0
-    }
+    let n1 = checkmacchoice(b1, buf)
     let ok1 = n1 > 0 && runner.le32(&buf[0..n1], 0) == 0xfeedfacf &&
         runner.le32(&buf[0..n1], 4) == 0x0100000c && runner.le32(&buf[0..n1], 12) == 2 &&
         runner.hasbytes(&buf[0..n1], "/usr/lib/libSystem.B.dylib") && verifycdhash(&buf[0..n1])
     let b2 = ok1 && runner.buildpath("/tmp/sxgdcodec.sx", "/tmp/sxgdcodec.dylib", 66048) == 0
-    let n2 = switch b2 {
-        true => runner.readfile("/tmp/sxgdcodec.dylib", buf)
-        false => 0
-    }
+    let n2 = select(b2, buf)
     n2 > 0 && runner.le32(&buf[0..n2], 0) == 0xfeedfacf && runner.le32(&buf[0..n2], 12) == 6 &&
         runner.hasbytes(&buf[0..n2], "@executable_path/sxgdcodec.dylib") &&
         runner.hasbytes(&buf[0..n2], "_sx$app$sxgdcodec$compute") && verifycdhash(&buf[0..n2])
 }
 
+fn checklinuxchoice(b2: bool, buf: &var [u8]) -> usize {
+    early b2 => runner.readfile("/tmp/sxgdcodec.so", buf)
+    0
+}
+
+fn resolve(okso: bool, buf: &var [u8]) -> usize {
+    early okso => runner.readfile("/tmp/sxgdrunner", buf)
+    0
+}
+
 pub fn checklinux(buf: &var [u8]) -> bool {
     let b1 = runner.buildpath("/tmp/sxgdcodec.sx", "/tmp/sxgdcodec.so", 65536) == 0
     let b2 = b1 && runner.buildpath("/tmp/sxgdmain.sx", "/tmp/sxgdrunner", 0) == 0
-    let n1 = switch b2 {
-        true => runner.readfile("/tmp/sxgdcodec.so", buf)
-        false => 0
-    }
+    let n1 = checklinuxchoice(b2, buf)
     let okso = n1 > 0 && runner.le32(&buf[0..n1], 0) == 0x464c457f && runner.le16(&buf[0..n1], 16) == 3 &&
         !runner.hasbytes(&buf[0..n1], "/lib64/ld-linux-x86-64.so.2") &&
         runner.hasbytes(&buf[0..n1], "sx$app$sxgdcodec$compute")
-    let n2 = switch okso {
-        true => runner.readfile("/tmp/sxgdrunner", buf)
-        false => 0
-    }
+    let n2 = resolve(okso, buf)
     let okpie = n2 > 0 && runner.le32(&buf[0..n2], 0) == 0x464c457f && runner.le16(&buf[0..n2], 16) == 3 &&
         runner.hasbytes(&buf[0..n2], "/lib64/ld-linux-x86-64.so.2") &&
         runner.hasbytes(&buf[0..n2], "sxgdcodec.so") &&
@@ -143,52 +152,38 @@ pub fn targetsok() -> i64 {
         checkmac(&var ibuf[0..runner.imgcap]) && checklinux(&var ibuf[0..runner.imgcap])
     runner.dispose(ibuf)
     cleanall()
-    switch ok {
-        true => 0
-        false => 7
-    }
+    early ok => 0
+    7
 }
 
 pub fn line(list: &[u8], start: usize) -> usize {
     let index = start
     let status: i64 = 0
-    loop switch index < list.len() && list[index] >= '0' && list[index] <= '9' {
-        false => break
-        true => {
-            status = status * 10 + (list[index] - '0').into<i64>()
-            index += 1
-        }
+    loop {
+        early !(index < list.len() && list[index] >= '0' && list[index] <= '9') => break
+        status = status * 10 + (list[index] - '0').into<i64>()
+        index += 1
     }
-    switch index > start && status <= 255 && index < list.len() && list[index] == ' ' {
-        true => check(list, index + 1, status)
-        false => 0
-    }
+    early index > start && status <= 255 && index < list.len() && list[index] == ' ' => check(list, index + 1, status)
+    0
 }
 
 pub fn check(list: &[u8], start: usize, status: i64) -> usize {
     let end = start
-    loop switch end < list.len() && list[end] != '\n' {
-        true => { end += 1 }
-        false => break
+    loop {
+        early !(end < list.len() && list[end] != '\n') => break
+        end += 1
     }
-    switch end > start && runner.specimen(&list[start..end], status) {
-        true => end + 1
-        false => 0
-    }
+    early end > start && runner.specimen(&list[start..end], status) => end + 1
+    0
 }
 
 pub fn cases(list: &[u8]) -> i64 {
     let index: usize = 0
     loop {
-        switch index >= list.len() {
-            true => break 0
-            false => {}
-        }
+        early index >= list.len() => break 0
         index = line(list, index)
-        switch index == 0 {
-            true => break 7
-            false => {}
-        }
+        early index == 0 => break 7
     }
 }
 
@@ -197,65 +192,57 @@ pub fn runtime(path: Text) -> i64 {
     let name = List.filled(path.len(), runner.blank)
     for index in 0..path.len() { name[index] = path[index] }
     let size = manifest.load(&name[0..name.len()], &var buf[0..buf.len()])
-    switch size > 0 && size.as<usize>() < buf.len() {
-        true => cases(&buf[0..size.as<usize>()])
-        false => 7
-    }
+    early size > 0 && size.as<usize>() < buf.len() => cases(&buf[0..size.as<usize>()])
+    7
 }
 
 pub fn runall(buf: &[u8]) -> i64 {
     let status = session.proveat(&buf[0..0])
-    switch status == 0 {
-        false => status
-        true => {
-            let exec = runtime("tools/corpus/execution")
-            switch exec == 0 {
-                true => platform()
-                false => exec
-            }
-        }
-    }
+    early !(status == 0) => status
+    let strict = stricter()
+    early strict != 0 => strict
+    let exec = runtime("tools/corpus/execution")
+    early exec == 0 => platform()
+    exec
+}
+
+fn stricter() -> i64 {
+    early !policy.strict => 0
+    let path = "tools/corpus/strict"
+    let name = List.filled(path.len(), runner.blank)
+    for index in 0..path.len() { name[index] = path[index] }
+    let status = session.proveat(&name[0..name.len()])
+    runner.dispose(name)
+    status
 }
 
 fn platform() -> i64 {
     let code = limits.check()
-    switch code == 0 {
-        true => packages()
-        false => code
-    }
+    early code == 0 => packages()
+    code
 }
 
 fn packages() -> i64 {
     let code = targetsok()
-    switch code == 0 {
-        true => parcel.check()
-        false => code
-    }
+    early code == 0 => parcel.check()
+    code
 }
 
 pub fn finish(buf: &[u8], got: i64) -> i64 {
-    switch got == 0 {
-        true => runall(buf)
-        false => session.proveat(&buf[0..got.as<usize>()])
-    }
+    early got == 0 => runall(buf)
+    session.proveat(&buf[0..got.as<usize>()])
 }
 
 pub fn provebuf(buf: &[u8], got: i64) -> i64 {
-    switch got < 0 {
-        true => 2
-        false => finish(buf, got)
-    }
+    early got < 0 => 2
+    finish(buf, got)
 }
 
 pub fn main() -> i64 {
     let buf = List.filled(4096, runner.blank)
-    switch buf.len() == 4096 {
-        false => 9
-        true => {
-            let got = runner.argument(&var buf[0..4096])
-            let rc = provebuf(&buf[0..4096], got)
-            runner.dispose(buf)
-            rc
-        }
-    }
+    early !(buf.len() == 4096) => 9
+    let got = runner.argument(&var buf[0..4096])
+    let rc = provebuf(&buf[0..4096], got)
+    runner.dispose(buf)
+    rc
 }

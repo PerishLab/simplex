@@ -8,66 +8,111 @@ import system
 import windows
 import wrappers
 
-inline winwidth(op: u64) bucket op {
-    53 => 12
-    58 => 15
-    59 => 7
-    64 => 10
-    _ => operation.cwidth(op)
+enum Convention {
+    system
+    windows
+}
+
+inline convention(target: u64) bucket target {
+    0 => Convention.system
+    _ => Convention.windows
+}
+
+fn winwidth(op: u64) -> usize {
+    early op == 53 => 12
+    early op == 58 => 15
+    early op == 59 => 7
+    early op == 64 => 10
+    operation.cwidth(op)
 }
 
 fn modwidth(op: u64, flavor: u64) -> usize {
-    switch flavor == 0 {
-        true => operation.cwidth(op)
-        false => winwidth(op)
-    }
+    early flavor == 0 => operation.cwidth(op)
+    winwidth(op)
 }
 
 fn importwidth(meta: &[u64], impidx: usize) -> usize {
     let dummy = List.filled(1, binary.bytezero)
     let site = List.filled(1, binary.wordzero)
     let spec = signature.readspec(meta, meta[2].as<usize>() + impidx)
-    let len = switch meta[0] == 0 {
-        true => system.inbound(&var dummy[0..0], 0, spec, &var site[0..1])
-        false => windows.inbound(&var dummy[0..0], 0, spec, &var site[0..1])
+    let len = switch convention(meta[0]) {
+        Convention.system => system.inbound(&var dummy[0..0], 0, spec, &var site[0..1])
+        Convention.windows => windows.inbound(&var dummy[0..0], 0, spec, &var site[0..1])
     }
     encoding.dispose(&dummy[0], 1)
     binary.releasewords(&site[0], 8)
     len
 }
 
+fn info(heap: bool) -> u64 {
+    early heap => 1 << 32
+    0
+}
+
 pub fn exportwidth(meta: &[u64], expidx: usize, heap: bool) -> usize {
     let dummy = List.filled(1, binary.bytezero)
     let spec = signature.readspec(meta, expidx)
-    let info: u64 = switch heap {
-        true => 1 << 32
-        false => 0
-    }
-    let len = switch meta[0] == 0 {
-        true => arguments.outbound(&var dummy[0..0], 0, spec, info)
-        false => wrappers.outbound(&var dummy[0..0], 0, spec, info)
+    let info: u64 = info(heap)
+    let len = switch convention(meta[0]) {
+        Convention.system => arguments.outbound(&var dummy[0..0], 0, spec, info)
+        Convention.windows => wrappers.outbound(&var dummy[0..0], 0, spec, info)
     }
     encoding.dispose(&dummy[0], 1)
     ((len + 15) / 16) * 16
 }
 
+fn flagopchoice(op: u64) -> u64 {
+    early op == instruction.allocate || op == instruction.fill || op == instruction.free => 1
+    0
+}
+
+fn choose(op: u64, arg: u64) -> u64 {
+    early op == instruction.host => 2 | (1 << (arg + 1))
+    0
+}
+
 fn flagop(flags: u64, op: u64, arg: u64) -> u64 {
-    let h1: u64 = switch op == instruction.allocate || op == instruction.fill || op == instruction.free {
-        true => 1
-        false => 0
-    }
-    let h2: u64 = switch op == instruction.host {
-        true => 2 | (1 << (arg + 1))
-        false => 0
-    }
+    let h1: u64 = flagopchoice(op)
+    let h2: u64 = choose(op, arg)
     flags | h1 | h2
 }
 
 fn framewidth(meta: &[u64], imp: usize, nimp: usize) -> usize {
-    switch imp < nimp {
-        true => importwidth(meta, imp)
-        false => 0
-    }
+    early imp < nimp => importwidth(meta, imp)
+    0
+}
+
+struct Input {
+    end: usize
+    frames: usize
+    room: usize
+    skipping: bool
+    nimp: usize
+}
+
+Input : Copy {}
+
+struct Progress {
+    frames: usize
+    room: usize
+    skipping: bool
+}
+
+Progress : Copy {}
+
+fn surveyirstep(needed: bool, offsets: &var [usize], meta: &[u64], context: Input) -> Progress {
+    let end = context.end
+    let frames = context.frames
+    let room = context.room
+    let skipping = context.skipping
+    let nimp = context.nimp
+    early !needed => Progress { frames: frames, room: room, skipping: skipping }
+    offsets[end / 2 + frames] = room
+    let imp = signature.findimport(meta, frames)
+    skipping = imp < nimp
+    room += framewidth(meta, imp, nimp)
+    frames += 1
+    Progress { frames: frames, room: room, skipping: skipping }
 }
 
 pub fn surveyir(words: &[u64], meta: &[u64], offsets: &var [usize], end: usize) -> signature.Survey {
@@ -81,23 +126,13 @@ pub fn surveyir(words: &[u64], meta: &[u64], offsets: &var [usize], end: usize) 
         let op = words[pair * 2]
         let arg = words[pair * 2 + 1]
         offsets[pair] = room
-        switch op == instruction.frame {
-            false => {}
-            true => {
-                offsets[end / 2 + frames] = room
-                let imp = signature.findimport(meta, frames)
-                skipping = imp < nimp
-                room += framewidth(meta, imp, nimp)
-                frames += 1
-            }
-        }
-        switch skipping {
-            true => {}
-            false => {
-                flags = flagop(flags, op, arg)
-                room += modwidth(op, flavor)
-            }
-        }
+        let change = surveyirstep(op == instruction.frame, offsets, meta, Input { end: end, frames: frames, room: room, skipping: skipping, nimp: nimp })
+        frames = change.frames
+        room = change.room
+        skipping = change.skipping
+        early skipping => continue
+        flags = flagop(flags, op, arg)
+        room += modwidth(op, flavor)
     }
     signature.Survey { room: room, flags: flags }
 }

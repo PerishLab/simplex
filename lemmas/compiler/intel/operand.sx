@@ -13,10 +13,8 @@ pub struct Cursor {
 Cursor : Copy {}
 
 pub fn slots(words: &[u64], index: usize) -> u64 {
-    switch index + 5 < words.len() && words[index + 2] == instruction.results {
-        true => words[index + 5]
-        false => 1
-    }
+    early index + 5 < words.len() && words[index + 2] == instruction.results => words[index + 5]
+    1
 }
 
 enum Address {
@@ -66,23 +64,66 @@ pub fn operand(op: u64, arg: u64, cursor: Cursor, offsets: &[usize]) -> u64 {
     }
 }
 
+fn hostcallchoice(count: usize) -> u8 {
+    early count == 3 => 0x5a
+    0x90
+}
+
+fn choose(count: usize) -> u8 {
+    early count == 3 => 0x5e
+    0x90
+}
+
+fn select(count: usize) -> u8 {
+    early count > 0 => 0x5f
+    0x90
+}
+
 pub fn hostcall(bytes: &var [u8], pos: usize, symbol: u64, distance: u64) {
     const count = memory.hostarity(symbol)
-    bytes[pos] = switch count == 3 {
-        true => 0x5a
-        false => 0x90
-    }
-    bytes[pos + 1] = switch count == 3 {
-        true => 0x5e
-        false => 0x90
-    }
-    bytes[pos + 2] = switch count > 0 {
-        true => 0x5f
-        false => 0x90
-    }
+    bytes[pos] = hostcallchoice(count)
+    bytes[pos + 1] = choose(count)
+    bytes[pos + 2] = select(count)
     bytes[pos + 3] = 0xe8
     encoding.little(bytes, pos + 4, 4, 0 - distance - (pos + 8).into<u64>())
     bytes[pos + 8] = 0x50
+}
+
+struct Input {
+    cursor: Cursor
+    arg: u64
+    pair: usize
+}
+
+Input : Copy {}
+
+fn widestep(needed: bool, words: &[u64], context: Input) -> Cursor {
+    let cursor = context.cursor
+    let arg = context.arg
+    let pair = context.pair
+    early !needed => cursor
+    cursor.arity = arg
+    cursor.slots = slots(words, pair * 2)
+    cursor
+}
+
+fn cursor(needed: bool, cursor: Cursor, arg: u64) -> Cursor {
+    early !needed => cursor
+    let cursor = cursor
+    cursor.rets = arg
+    cursor
+}
+
+enum Dispatch {
+    text
+    host
+    instruction
+}
+
+inline dispatch(op: u64) bucket {
+    op == instruction.text => Dispatch.text
+    op == instruction.host => Dispatch.host
+    _ => Dispatch.instruction
 }
 
 pub fn wide(words: &[u64], bytes: &var [u8], offsets: &[usize], hosts: &[u64]) {
@@ -92,28 +133,15 @@ pub fn wide(words: &[u64], bytes: &var [u8], offsets: &[usize], hosts: &[u64]) {
     for pair in 0..(end / 2) {
         const op = words[pair * 2]
         const arg = words[pair * 2 + 1]
-        switch op == instruction.frame {
-            true => {
-                cursor.arity = arg
-                cursor.slots = slots(words, pair * 2)
-            }
-            false => {}
-        }
-        switch op == instruction.results {
-            true => { cursor.rets = arg }
-            false => {}
-        }
+        cursor = widestep(op == instruction.frame, words, Input { cursor: cursor, arg: arg, pair: pair })
+        cursor = cursor(op == instruction.results, cursor, arg)
         const pos = offsets[pair]
-        switch op == instruction.text {
-            true => encode.textop(bytes, pos, arg, room)
-            false => switch op == instruction.host {
-                true => hostcall(bytes, pos, arg, hosts[arg.as<usize>() - 1] + 5)
-                false => operation.plant(bytes, pos, op, operand(op, arg, cursor, offsets))
-            }
+        switch dispatch(op) {
+            Dispatch.text => encode.textop(bytes, pos, arg, room)
+            Dispatch.host => hostcall(bytes, pos, arg, hosts[arg.as<usize>() - 1] + 5)
+            Dispatch.instruction => operation.plant(bytes, pos, op, operand(op, arg, cursor, offsets))
         }
-        switch op == instruction.exit {
-            true => { bytes[pos + 1] = 0xc9 }
-            false => {}
-        }
+        early !(op == instruction.exit) => continue
+        bytes[pos + 1] = 0xc9
     }
 }

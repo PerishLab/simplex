@@ -1,11 +1,27 @@
 import header
 import layout
 
+fn base(shared: bool) -> u64 {
+    early shared => 0x180000000
+    0x140000000
+}
+
+fn writeopthdrstep(shared: bool, out: &var [u8], lay: &layout.Layout) {
+    early !shared
+    layout.word(out, 112, lay.edatarva)
+    layout.word(out, 116, lay.edataspan)
+}
+
+fn choose(lay: &layout.Layout, out: &var [u8]) {
+    early !(lay.idatarva > 0)
+    layout.word(out, 120, lay.descrva)
+    layout.word(out, 124, lay.descsize)
+    layout.word(out, 208, lay.iatslot)
+    layout.word(out, 212, lay.iatsize)
+}
+
 pub fn writeopthdr(out: &var [u8], lay: &layout.Layout, shared: bool) {
-    let base: u64 = switch shared {
-        true => 0x180000000
-        false => 0x140000000
-    }
+    let base: u64 = base(shared)
     layout.short(out, 0, 0x020b)
     out[2] = 14
     layout.word(out, 4, lay.textraw)
@@ -25,29 +41,38 @@ pub fn writeopthdr(out: &var [u8], lay: &layout.Layout, shared: bool) {
     layout.quad(out, 88, 0x100000)
     layout.quad(out, 96, 0x1000)
     layout.word(out, 108, 16)
-    switch shared {
-        false => {}
-        true => {
-            layout.word(out, 112, lay.edatarva)
-            layout.word(out, 116, lay.edataspan)
-        }
-    }
-    switch lay.idatarva > 0 {
-        false => {}
-        true => {
-            layout.word(out, 120, lay.descrva)
-            layout.word(out, 124, lay.descsize)
-            layout.word(out, 208, lay.iatslot)
-            layout.word(out, 212, lay.iatsize)
-        }
-    }
-    switch lay.relocrva > 0 {
-        false => {}
-        true => {
-            layout.word(out, 152, lay.relocrva)
-            layout.word(out, 156, lay.relocspan)
-        }
-    }
+    writeopthdrstep(shared, out, lay)
+    choose(lay, out)
+    early !(lay.relocrva > 0)
+    layout.word(out, 152, lay.relocrva)
+    layout.word(out, 156, lay.relocspan)
+}
+
+fn at(datalen: usize, out: &var [u8], lay: &layout.Layout, at: usize) -> usize {
+    early !(datalen > 0) => at
+    let at = at
+    header.putdata(out, at)
+    header.section(&var out[at..at + 40], layout.Section { size: datalen, address: lay.datarva, offset: lay.dataoff, flags: 0xc0000040 })
+    at += 40
+    at
+}
+
+fn writesectionsstep(lay: &layout.Layout, out: &var [u8], at: usize) -> usize {
+    early !(lay.idatarva > 0) => at
+    let at = at
+    header.putidata(out, at)
+    header.section(&var out[at..at + 40], layout.Section { size: lay.idataspan, address: lay.idatarva, offset: lay.idataoff, flags: 0xc0000040 })
+    at += 40
+    at
+}
+
+fn select(lay: &layout.Layout, out: &var [u8], at: usize) -> usize {
+    early !(lay.edatarva > 0) => at
+    let at = at
+    header.putedata(out, at)
+    header.section(&var out[at..at + 40], layout.Section { size: lay.edataspan, address: lay.edatarva, offset: lay.edataoff, flags: 0x40000040 })
+    at += 40
+    at
 }
 
 pub fn writesections(out: &var [u8], lay: &layout.Layout, datalen: usize) {
@@ -55,48 +80,27 @@ pub fn writesections(out: &var [u8], lay: &layout.Layout, datalen: usize) {
     header.puttext(out, at)
     header.section(&var out[at..at + 40], layout.Section { size: lay.textspan, address: layout.page, offset: lay.headers, flags: 0x60000020 })
     at += 40
-    switch datalen > 0 {
-        false => {}
-        true => {
-            header.putdata(out, at)
-            header.section(&var out[at..at + 40], layout.Section { size: datalen, address: lay.datarva, offset: lay.dataoff, flags: 0xc0000040 })
-            at += 40
-        }
-    }
-    switch lay.idatarva > 0 {
-        false => {}
-        true => {
-            header.putidata(out, at)
-            header.section(&var out[at..at + 40], layout.Section { size: lay.idataspan, address: lay.idatarva, offset: lay.idataoff, flags: 0xc0000040 })
-            at += 40
-        }
-    }
-    switch lay.edatarva > 0 {
-        false => {}
-        true => {
-            header.putedata(out, at)
-            header.section(&var out[at..at + 40], layout.Section { size: lay.edataspan, address: lay.edatarva, offset: lay.edataoff, flags: 0x40000040 })
-            at += 40
-        }
-    }
-    switch lay.relocrva > 0 {
-        false => {}
-        true => {
-            header.putreloc(out, at)
-            header.section(&var out[at..at + 40], layout.Section { size: lay.relocspan, address: lay.relocrva, offset: lay.relocoff, flags: 0x42000040 })
-        }
-    }
+    at = at(datalen, out, lay, at)
+    at = writesectionsstep(lay, out, at)
+    at = select(lay, out, at)
+    early !(lay.relocrva > 0)
+    header.putreloc(out, at)
+    header.section(&var out[at..at + 40], layout.Section { size: lay.relocspan, address: lay.relocrva, offset: lay.relocoff, flags: 0x42000040 })
+}
+
+fn resolve(lay: &layout.Layout) -> u64 {
+    early lay.edatarva > 0 => 0x180000000
+    0x140000000
+}
+
+fn rva(arg: u64, lay: &layout.Layout) -> u64 {
+    early (arg >> 63) == 1 => lay.datarva.as<u64>() + (arg & 0x7fffffff)
+    layout.page.as<u64>() + arg
 }
 
 fn patchdir64(out: &var [u8], lay: &layout.Layout, off: usize, arg: u64) {
-    let base: u64 = switch lay.edatarva > 0 {
-        true => 0x180000000
-        false => 0x140000000
-    }
-    let rva: u64 = switch (arg >> 63) == 1 {
-        true => lay.datarva.as<u64>() + (arg & 0x7fffffff)
-        false => layout.page.as<u64>() + arg
-    }
+    let base: u64 = resolve(lay)
+    let rva: u64 = rva(arg, lay)
     layout.quad(out, lay.dataoff + off, base + rva)
 }
 
@@ -130,7 +134,7 @@ pub fn patchone(out: &var [u8], lay: &layout.Layout, groups: &[u64], item: &[u64
         Patch.slot => patchcode(out, lay, off, groups[nimp * 3 + nimp + arg.as<usize>()].as<usize>())
         Patch.data => patchcode(out, lay, off, lay.datarva + arg.as<usize>())
         Patch.dir => patchdir64(out, lay, off, arg)
-        Patch.none => {}
+        Patch.none => { early true }
     }
 }
 
@@ -147,13 +151,9 @@ pub fn writetext(out: &var [u8], lay: &layout.Layout, blob: &[u8], groups: &[u64
         out[at + 1] = 0x25
         layout.word(out, at + 2, slot - (origin + 6))
     }
-    switch lay.edatarva > 0 {
-        false => {}
-        true => {
-            let stub = lay.headers + (lay.entry - layout.page)
-            out[stub] = 0xb8
-            layout.word(out, stub + 1, 1)
-            out[stub + 5] = 0xc3
-        }
-    }
+    early !(lay.edatarva > 0)
+    let stub = lay.headers + (lay.entry - layout.page)
+    out[stub] = 0xb8
+    layout.word(out, stub + 1, 1)
+    out[stub + 5] = 0xc3
 }

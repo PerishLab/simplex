@@ -46,17 +46,36 @@ accumulate.
 - **`no comment`**: The `.sx` grammar has no line or block comments. Intent that
   cannot be expressed through names, types, exhaustive structure and contracts
   belongs in governed design or Issue records, never inline excuses.
-- **`bucket` + `switch` and first-class functions (`no-if`, `no-while`, `no-return`)**:
+- **`#141` `early`, enum-only `switch`, `bucket` and first-class functions (`no-if`, `no-while`, `no-return`)**:
   There is no `if`, `while` or `return` construct. Open conditions and
   continuous ranges are partitioned into discrete `enum` states through
   `bucket` (whose final `_ =>` arm is the sole legal meaning of `_` across the
   entire language — value, parameter, payload and `switch` discards are
-  forbidden), while `switch` exhaustively dispatches over closed `enum` and
-  `bool` values without `_` or fallthrough. A named block function starts
-  with `fn name(...)`. A named short function starts with `inline name(...)`
-  and takes a `switch`, `bucket` or `loop` body. Both forms retain their
-  existing result-type rules. Anonymous function values keep their parameter
-  list and body, including the contextual inference used by closures.
+  forbidden; `bucket <subject>` forbids `bool` and `enum` subjects with
+  `model.bucket`, and its result remains a named `enum`), while `switch`
+  exhaustively dispatches over closed named `enum` values without `_` or
+  fallthrough (refusing `bool` and other non-`enum` subjects with
+  `model.switch`, and retiring `loop switch` with `control.switch`).
+  Guard-style early exits inside `{ ... }` blocks use the statement-only
+  `early` keyword when its `bool` condition evaluates to `true`:
+  `early <bool> => <expr>` returns from the innermost enclosing
+  value-returning function or block closure; `early <bool>` returns `()` from
+  the innermost enclosing void (`-> ()`) function or block closure; and
+  `early <bool> => break`, `early <bool> => break <expr>`, and
+  `early <bool> => continue` exit or continue the innermost enclosing `loop`
+  or `for` without crossing a closure boundary. Invalid `early` placement,
+  syntax or typing — including `early` in expression position, block outcomes
+  (`early <bool> => { ... }`), `early <bool> => <void_expr>` in a void
+  function, bare `early <bool>` in a value-returning function, or loop
+  `break`/`continue` outside a loop — reports `control.early` (`74`). Every
+  `loop { ... }` body must retain at least one reachable back-edge to the loop
+  header (not terminated along every path by unconditional `break`,
+  `early true`, or diverging arms), otherwise it reports `control.loop`
+  (`75`). A named block function starts with `fn name(...)`. A named short
+  function starts with `inline name(...)` and takes a `switch`, `bucket` or
+  `loop` body. Both forms retain their existing result-type rules. Anonymous
+  function values keep their parameter list and body, including the
+  contextual inference used by closures.
 - **Declarations** begin with their kind. Types use `struct Name`, `enum Name`,
   `interface Name` and `type Name = Target`; generic parameters follow the
   declared name. Interface method signatures use `fn`. Fields keep

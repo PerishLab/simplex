@@ -40,14 +40,8 @@ inline classify(data: &[u8], words: &[u64], index: usize, public: bool) bucket {
 fn binding(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], scope: plan.Scope) {
     slots[0] += 1
     stream.name(words, slots)
-    switch stream.same(data, words, slots[0], ":=") {
-        true => stream.current(slots, operators.declaration)
-        false => {}
-    }
-    switch stream.take(data, words, slots, ":") {
-        true => shape.spec(data, words, slots)
-        false => {}
-    }
+    check(data, words, slots)
+    annotation(data, words, slots)
     stream.need(data, words, slots, "=")
     bucket {
         scope.public && stream.same(data, words, slots[0], "import") => stream.current(slots, plan.reexport)
@@ -59,23 +53,11 @@ fn binding(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [us
 
 fn named(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
     stream.take(data, words, slots, "async")
-    let mode: usize = switch stream.take(data, words, slots, "inline") {
-        true => 1
-        false => 0
-    }
-    switch mode == 0 && !stream.take(data, words, slots, "fn") {
-        true => stream.current(slots, operators.signature)
-        false => {}
-    }
+    let mode: usize = prepare(data, words, slots)
+    handle(mode, data, words, slots)
     stream.name(words, slots)
-    switch stream.same(data, words, slots[0], ".") {
-        true => stream.current(slots, operators.nominal)
-        false => {}
-    }
-    switch operators.tight(data, words, slots[0], "<") {
-        true => shape.clauses(data, words, slots)
-        false => {}
-    }
+    current(data, words, slots)
+    mode(data, words, slots)
     shape.signature(data, words, slots)
     plan.call(driver, slots, plan.taskrout, depth, mode)
 }
@@ -85,12 +67,10 @@ fn supplied(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [u
     let mark = slots[4]
     stream.need(data, words, slots, "(")
     let more: bool = true
-    loop switch slots[1] == 0 && more && stream.kind(words, slots[0]) != 0 && !stream.same(data, words, slots[0], ")") {
-        false => break
-        true => {
-            plan.call(driver, slots, plan.taskexpr, 0, 0)
-            more = stream.take(data, words, slots, ",")
-        }
+    loop {
+        early !(slots[1] == 0 && more && stream.kind(words, slots[0]) != 0 && !stream.same(data, words, slots[0], ")")) => break
+        plan.call(driver, slots, plan.taskexpr, 0, 0)
+        more = stream.take(data, words, slots, ",")
     }
     stream.need(data, words, slots, ")")
     slots[3] = control
@@ -98,27 +78,17 @@ fn supplied(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [u
 }
 
 fn arguments(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], mark: usize) {
-    switch operators.tight(data, words, slots[0], "(") {
-        true => supplied(driver, data, words, slots)
-        false => {}
-    }
-    switch stream.lines(words, slots) != 1 {
-        true => stream.current(slots, operators.formatting)
-        false => switch stream.kind(words, slots[0]) == 0 || stream.same(data, words, slots[0], "}") {
-            true => stream.fault(slots, operators.placement, mark)
-            false => {}
-        }
-    }
+    apply(data, words, slots, driver)
+    const choice = stream.lines(words, slots) != 1
+    marshal(choice, slots)
+    early choice
+    fault(words, slots, data, mark)
 }
 
 fn selector(data: &[u8], words: &[u64], slots: &var [usize]) -> bool {
-    switch stream.gap(words, slots[0]) || stream.kind(words, slots[0]) != 3 || stream.upper(data, words, slots[0]) {
-        true => false
-        false => {
-            slots[0] += 1
-            true
-        }
-    }
+    early stream.gap(words, slots[0]) || stream.kind(words, slots[0]) != 3 || stream.upper(data, words, slots[0]) => false
+    slots[0] += 1
+    true
 }
 
 fn known(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], mark: usize) {
@@ -131,105 +101,191 @@ fn known(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usiz
 }
 
 fn attribute(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], mark: usize) {
-    switch !stream.gap(words, slots[0]) && stream.same(data, words, slots[0], ".") {
-        true => {
+    const kind = bucket {
+        !stream.gap(words, slots[0]) && stream.same(data, words, slots[0], ".") => Attribute.qualified
+        _ => Attribute.local
+    }
+    switch kind {
+        Attribute.qualified => {
             slots[0] += 1
-            switch selector(data, words, slots) {
-                false => stream.fault(slots, operators.placement, mark)
-                true => arguments(driver, data, words, slots, mark)
-            }
+            const selected = selector(data, words, slots)
+            placement(slots, mark, selected)
+            early !selected
+            arguments(driver, data, words, slots, mark)
         }
-        false => known(driver, data, words, slots, mark)
+        Attribute.local => known(driver, data, words, slots, mark)
     }
 }
 
 fn decorator(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize]) {
     let mark = slots[0]
     slots[0] += 1
-    switch selector(data, words, slots) {
-        false => stream.fault(slots, operators.placement, mark)
-        true => attribute(driver, data, words, slots, mark)
-    }
+    const option = !(selector(data, words, slots))
+    selected(option, slots, mark)
+    early option
+    attribute(driver, data, words, slots, mark)
 }
 
 pub fn decorators(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize]) {
-    loop switch slots[1] == 0 && stream.same(data, words, slots[0], "@") {
-        false => break
-        true => decorator(driver, data, words, slots)
+    loop {
+        early !(slots[1] == 0 && stream.same(data, words, slots[0], "@")) => break
+        decorator(driver, data, words, slots)
     }
 }
 
 fn row(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], rows: Rows) {
-    switch rows.kind == Class.layout || rows.kind == Class.choices {
-        true => decorators(driver, data, words, slots)
-        false => {}
-    }
     switch rows.kind {
-        Class.layout => header.field(data, words, slots)
-        Class.choices => header.variant(data, words, slots)
+        Class.layout => {
+            decorators(driver, data, words, slots)
+            header.field(data, words, slots)
+        }
+        Class.choices => {
+            decorators(driver, data, words, slots)
+            header.variant(data, words, slots)
+        }
         Class.contract => header.requirement(data, words, slots)
         Class.conform => named(driver, data, words, slots, rows.depth + 1)
-        Class.none | Class.binding | Class.named | Class.alias | Class.foreign => {}
+        Class.none | Class.binding | Class.named | Class.alias | Class.foreign => unexpected(slots)
     }
 }
 
 fn entries(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], rows: Rows) {
-    loop switch slots[1] == 0 && stream.kind(words, slots[0]) != 0 && !stream.same(data, words, slots[0], "}") {
-        false => break
-        true => {
-            row(driver, data, words, slots, rows)
-            header.delimit(data, words, slots)
-        }
+    loop {
+        early !(slots[1] == 0 && stream.kind(words, slots[0]) != 0 && !stream.same(data, words, slots[0], "}")) => break
+        row(driver, data, words, slots, rows)
+        header.delimit(data, words, slots)
     }
     stream.need(data, words, slots, "}")
 }
 
 fn opening(words: &[u64], slots: &var [usize], open: usize) {
-    switch stream.lines(words, slots) == 0 {
-        true => stream.fault(slots, operators.formatting, open)
-        false => {}
-    }
+    early !(stream.lines(words, slots) == 0)
+    stream.fault(slots, operators.formatting, open)
 }
 
 fn members(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], rows: Rows) {
     let open = slots[0]
     stream.need(data, words, slots, "{")
     let compact = rows.kind == Class.layout || rows.kind == Class.conform
-    switch compact && stream.take(data, words, slots, "}") {
-        true => {}
-        false => {
-            opening(words, slots, open)
-            entries(driver, data, words, slots, rows)
-        }
-    }
+    early compact && stream.take(data, words, slots, "}")
+    opening(words, slots, open)
+    entries(driver, data, words, slots, rows)
 }
 
 fn aggregate(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], rows: Rows) {
-    switch rows.kind == Class.conform {
-        true => header.conformance(data, words, slots)
-        false => header.nominal(data, words, slots, rows.kind == Class.layout)
-    }
-    switch rows.kind == Class.alias {
-        true => header.alias(data, words, slots)
-        false => members(driver, data, words, slots, rows)
-    }
+    heading(data, words, slots, rows.kind)
+    const choice = rows.kind == Class.alias
+    aliased(choice, data, words, slots)
+    early choice
+    members(driver, data, words, slots, rows)
 }
 
 pub fn declaration(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], scope: plan.Scope) -> usize {
     let kind = classify(data, words, slots[0], scope.public)
     switch kind {
-        Class.none => {}
-        Class.binding => binding(driver, data, words, slots, scope)
-        Class.named => named(driver, data, words, slots, scope.depth)
-        Class.foreign => header.foreign(data, words, slots)
-        Class.layout | Class.choices | Class.contract | Class.alias | Class.conform => aggregate(driver, data, words, slots, Rows { kind: kind, depth: scope.depth })
-    }
-    switch kind {
         Class.none => 0
-        Class.binding => plan.rolebind
-        Class.named => plan.rolebind
-        Class.layout => plan.rolelayout
-        Class.choices => plan.roleenum
-        Class.contract | Class.alias | Class.foreign | Class.conform => plan.roleother
+        Class.binding => {
+            binding(driver, data, words, slots, scope)
+            plan.rolebind
+        }
+        Class.named => {
+            named(driver, data, words, slots, scope.depth)
+            plan.rolebind
+        }
+        Class.foreign => {
+            header.foreign(data, words, slots)
+            plan.roleother
+        }
+        Class.layout | Class.choices | Class.contract | Class.alias | Class.conform => {
+            aggregate(driver, data, words, slots, Rows { kind: kind, depth: scope.depth })
+            role(kind)
+        }
     }
+}
+
+fn aliased(choice: bool, data: &[u8], words: &[u64], slots: &var [usize]) {
+    early !choice
+    header.alias(data, words, slots)
+}
+
+fn selected(option: bool, slots: &var [usize], mark: usize) {
+    early !option
+    stream.fault(slots, operators.placement, mark)
+}
+
+fn marshal(choice: bool, slots: &var [usize]) {
+    early !choice
+    stream.current(slots, operators.formatting)
+}
+
+fn fault(words: &[u64], slots: &var [usize], data: &[u8], mark: usize) {
+    early !(stream.kind(words, slots[0]) == 0 || stream.same(data, words, slots[0], "}"))
+    stream.fault(slots, operators.placement, mark)
+}
+
+fn apply(data: &[u8], words: &[u64], slots: &var [usize], driver: &var plan.Driver) {
+    early !(operators.tight(data, words, slots[0], "("))
+    supplied(driver, data, words, slots)
+}
+
+fn mode(data: &[u8], words: &[u64], slots: &var [usize]) {
+    early !(operators.tight(data, words, slots[0], "<"))
+    shape.clauses(data, words, slots)
+}
+
+fn current(data: &[u8], words: &[u64], slots: &var [usize]) {
+    early !(stream.same(data, words, slots[0], "."))
+    stream.current(slots, operators.nominal)
+}
+
+fn handle(mode: usize, data: &[u8], words: &[u64], slots: &var [usize]) {
+    early !(mode == 0 && !stream.take(data, words, slots, "fn"))
+    stream.current(slots, operators.signature)
+}
+
+fn prepare(data: &[u8], words: &[u64], slots: &var [usize]) -> usize {
+    early stream.take(data, words, slots, "inline") => 1
+    0
+}
+
+fn annotation(data: &[u8], words: &[u64], slots: &var [usize]) {
+    early !(stream.take(data, words, slots, ":"))
+    shape.spec(data, words, slots)
+}
+
+fn check(data: &[u8], words: &[u64], slots: &var [usize]) {
+    early !(stream.same(data, words, slots[0], ":="))
+    stream.current(slots, operators.declaration)
+}
+
+fn placement(slots: &var [usize], mark: usize, selected: bool) {
+    early selected
+    stream.fault(slots, operators.placement, mark)
+}
+
+fn heading(data: &[u8], words: &[u64], slots: &var [usize], kind: Class) {
+    const conform = kind == Class.conform
+    conformance(data, words, slots, conform)
+    early conform
+    header.nominal(data, words, slots, kind == Class.layout)
+}
+
+fn conformance(data: &[u8], words: &[u64], slots: &var [usize], active: bool) {
+    early !active
+    header.conformance(data, words, slots)
+}
+
+fn unexpected(slots: &var [usize]) {
+    stream.current(slots, operators.syntax)
+}
+
+enum Attribute {
+    qualified
+    local
+}
+
+fn role(kind: Class) -> usize {
+    early kind == Class.layout => plan.rolelayout
+    early kind == Class.choices => plan.roleenum
+    plan.roleother
 }

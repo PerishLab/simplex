@@ -18,15 +18,9 @@ import ir.instruction
 pub fn variable(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> usize {
     let kind = arena.kind(mem, row)
     let at = arena.pos(mem)
-    let call = kind >= 32 && stack.at(data, mem, ".") && frame.spells(data, mem, at + 2, "(")
-    let item = switch call {
-        true => dispatch.lookup(data, mem, kind, at + 1)
-        false => 0
-    }
-    switch item > 0 {
-        true => receiver(eval, data, mem, row, item)
-        false => local(eval, data, mem, row)
-    }
+    let item = method(data, mem, kind, at)
+    early item > 0 => receiver(eval, data, mem, row, item)
+    local(eval, data, mem, row)
 }
 
 fn receiver(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize, item: usize) -> usize {
@@ -36,19 +30,10 @@ fn receiver(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize, it
     let pointer = formal >= 32 && mem[formal - 32] == 10
     let name = arena.cell(mem, item + arena.stride + 2)
     let write = frame.spells(data, mem, name + 3, "var")
-    switch write {
-        true => borrow.require(data, mem, row, arena.pos(mem) - 1)
-        false => {}
-    }
+    pos(write, data, mem, row)
     borrow.access(data, mem, row, arena.pos(mem) - 1, write)
     ownership.useat(mem, row, arena.pos(mem) - 1, !pointer)
-    let actual = switch pointer && rules.structure(mem, kind) {
-        true => coerce.residing(mem, slot, kind)
-        false => {
-            stack.load(mem, slot, kind)
-            kind
-        }
-    }
+    let actual = prepare(pointer, mem, kind, slot)
     rules.require(mem, arena.compatible(actual, formal))
     frame.next(mem)
     frame.next(mem)
@@ -62,14 +47,9 @@ fn local(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> us
     ownership.useat(mem, row, token, whole)
     const kind = arena.kind(mem, row)
     let slot = arena.slot(mem, row)
-    switch whole && arena.cell(mem, arena.asyncitem) > 0 {
-        true => { fiber.cleardrop(mem, slot) }
-        false => {}
-    }
-    switch table.take(data, mem, "[") {
-        true => index(eval, data, mem, slot, kind)
-        false => read(eval, data, mem, slot, kind)
-    }
+    cleardrop(whole, mem, slot)
+    early table.take(data, mem, "[") => index(eval, data, mem, slot, kind)
+    read(eval, data, mem, slot, kind)
 }
 
 fn assign(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
@@ -79,46 +59,32 @@ fn assign(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kin
     let member = table.variant(data, mem, item + 32, token)
     table.need(data, mem, "=")
     let got = eval.value(mem)
-    switch member == 0 {
-        true => frame.fail(mem)
-        false => switch atom.wordlike(mem, member, got) {
-            true => atom.put(mem, slot, item, member)
-            false => frame.fail(mem)
-        }
-    }
+    early member == 0 => frame.fail(mem)
+    early atom.wordlike(mem, member, got) => atom.put(mem, slot, item, member)
+    frame.fail(mem)
 }
 
 fn revise(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    switch rules.reference(mem, kind) {
-        true => assign(eval, data, mem, slot, kind)
-        false => {
-            table.need(data, mem, ".")
-            let token = stack.name(mem)
-            let member = table.variant(data, mem, kind, token)
-            table.need(data, mem, "=")
-            let got = eval.value(mem)
-            switch member > 0 && slot < arena.argument {
-                true => atom.plant(mem, slot, member, got)
-                false => frame.fail(mem)
-            }
-        }
-    }
+    early rules.reference(mem, kind) => assign(eval, data, mem, slot, kind)
+    table.need(data, mem, ".")
+    let token = stack.name(mem)
+    let member = table.variant(data, mem, kind, token)
+    table.need(data, mem, "=")
+    let got = eval.value(mem)
+    early member > 0 && slot < arena.argument => atom.plant(mem, slot, member, got)
+    frame.fail(mem)
 }
 
 fn read(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    switch atom.writing(data, mem) {
-        true => revise(eval, data, mem, slot, kind)
-        false => lookup.load(data, mem, slot, kind)
-    }
+    early atom.writing(data, mem) => revise(eval, data, mem, slot, kind)
+    lookup.load(data, mem, slot, kind)
 }
 
 fn index(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
     let at = eval.value(mem)
     table.need(data, mem, "]")
-    switch arena.compatible(at, 3) {
-        false => frame.fail(mem)
-        true => access(eval, data, mem, slot, kind)
-    }
+    early arena.compatible(at, 3) => access(eval, data, mem, slot, kind)
+    frame.fail(mem)
 }
 
 fn plusat(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
@@ -128,39 +94,16 @@ fn plusat(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kin
     let got = eval.value(mem)
     let words = stack.width(mem, got)
     let open = stock.accept(mem, kind, got)
-    switch open {
-        true => {
-            let saved = stack.local(mem, 0, 3)
-            stack.store(mem, saved, 3)
-            stack.load(mem, slot, kind)
-            stack.load(mem, held, 3)
-            frame.emit(mem, instruction.read, rules.unit(kind))
-            stack.load(mem, saved, 3)
-            frame.emit(mem, instruction.add, 0)
-            stack.clip(mem, atom.cellof(kind))
-            stack.store(mem, saved, 3)
-            stack.load(mem, slot, kind)
-            stack.load(mem, held, 3)
-            stack.load(mem, saved, 3)
-            frame.emit(mem, instruction.write, rules.unit(kind))
-        }
-        false => {
-            rules.dropn(mem, words)
-            frame.fail(mem)
-        }
-    }
+    reject(mem, words, !open)
+    plus(mem, slot, kind, Position { index: held, fit: open })
     table.restore(mem, level)
     0
 }
 
 fn access(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    switch table.take(data, mem, "=") {
-        true => deposit(eval, data, mem, slot, kind)
-        false => switch table.take(data, mem, "+=") {
-            true => plusat(eval, data, mem, slot, kind)
-            false => lookup.fetch(mem, slot, kind)
-        }
-    }
+    early table.take(data, mem, "=") => deposit(eval, data, mem, slot, kind)
+    early table.take(data, mem, "+=") => plusat(eval, data, mem, slot, kind)
+    lookup.fetch(mem, slot, kind)
 }
 
 fn inscribe(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
@@ -168,10 +111,9 @@ fn inscribe(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, k
     let held = stack.local(mem, 0, 3)
     stack.store(mem, held, 3)
     let got = eval.value(mem)
-    switch stock.accept(mem, kind, got) {
-        true => { coerce.commit(mem, slot, kind, held) }
-        false => { frame.fail(mem) }
-    }
+    const fit = stock.accept(mem, kind, got)
+    rules.require(mem, fit)
+    commit(mem, slot, kind, Position { index: held, fit: fit })
     table.restore(mem, level)
     0
 }
@@ -182,22 +124,75 @@ fn engrave(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, ki
     let elem = coerce.itemof(mem, kind)
     let got = eval.value(mem)
     let fit = rules.sameish(mem, elem, got)
-    switch fit && elem != 0 {
-        true => {
-            let saved = stack.local(mem, 0, elem)
-            stack.store(mem, saved, elem)
-            coerce.bury(mem, rules.Place { base: slot, index: held }, saved, elem)
-        }
-        false => {
-            rules.shed(mem, got)
-            frame.fail(mem)
-        }
-    }
+    early fit && elem != 0 => write(mem, elem, slot, held)
+    rules.shed(mem, got)
+    frame.fail(mem)
 }
 
 fn deposit(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    switch rules.recordslice(mem, kind) {
-        true => engrave(eval, data, mem, slot, kind)
-        false => inscribe(eval, data, mem, slot, kind)
-    }
+    early rules.recordslice(mem, kind) => engrave(eval, data, mem, slot, kind)
+    inscribe(eval, data, mem, slot, kind)
 }
+
+fn write(mem: &var [u64], elem: usize, slot: usize, held: usize) -> usize {
+    let saved = stack.local(mem, 0, elem)
+    stack.store(mem, saved, elem)
+    coerce.bury(mem, rules.Place { base: slot, index: held }, saved, elem)
+}
+
+fn cleardrop(whole: bool, mem: &var [u64], slot: usize) {
+    early !(whole && arena.cell(mem, arena.asyncitem) > 0)
+    fiber.cleardrop(mem, slot)
+}
+
+fn prepare(pointer: bool, mem: &var [u64], kind: usize, slot: usize) -> usize {
+    early pointer && rules.structure(mem, kind) => coerce.residing(mem, slot, kind)
+    stack.load(mem, slot, kind)
+    kind
+}
+
+fn pos(write: bool, data: &[u8], mem: &var [u64], row: usize) {
+    early !write
+    borrow.require(data, mem, row, arena.pos(mem) - 1)
+}
+
+fn method(data: &[u8], mem: &var [u64], kind: usize, at: usize) -> usize {
+    early kind < 32 || !stack.at(data, mem, ".") || !frame.spells(data, mem, at + 2, "(") => 0
+    dispatch.lookup(data, mem, kind, at + 1)
+}
+
+fn plus(mem: &var [u64], slot: usize, kind: usize, place: Position) {
+    early !place.fit
+    let held = place.index
+    let saved = stack.local(mem, 0, 3)
+    stack.store(mem, saved, 3)
+    stack.load(mem, slot, kind)
+    stack.load(mem, held, 3)
+    frame.emit(mem, instruction.read, rules.unit(kind))
+    stack.load(mem, saved, 3)
+    frame.emit(mem, instruction.add, 0)
+    stack.clip(mem, atom.cellof(kind))
+    stack.store(mem, saved, 3)
+    stack.load(mem, slot, kind)
+    stack.load(mem, held, 3)
+    stack.load(mem, saved, 3)
+    frame.emit(mem, instruction.write, rules.unit(kind))
+}
+
+fn reject(mem: &var [u64], words: usize, failed: bool) {
+    early !failed
+    rules.dropn(mem, words)
+    frame.fail(mem)
+}
+
+fn commit(mem: &var [u64], slot: usize, kind: usize, place: Position) {
+    early !place.fit
+    coerce.commit(mem, slot, kind, place.index)
+}
+
+struct Position {
+    index: usize
+    fit: bool
+}
+
+Position : Copy {}

@@ -4,73 +4,33 @@ import foreign
 import ir.instruction
 import outbound
 
-inline armopwidth(op: u64) bucket op {
-    1 => 16
-    2 => 20
-    3 => 8
-    4 => 20
-    5 => 20
-    6 => 20
-    7 => 20
-    8 => 20
-    9 => 20
-    10 => 16
-    11 => 16
-    12 => 8
-    13 => 24
-    14 => 20
-    16 => 16
-    17 => 16
-    18 => 24
-    19 => 32
-    20 => 12
-    21 => 4
-    22 => 12
-    27 => 24
-    28 => 12
-    30 => 16
-    31 => 16
-    32 => 16
-    33 => 36
-    35 => 12
-    36 => 4
-    37 => 20
-    46 => 60
-    47 => 4
-    48 => 16
-    49 => 28
-    50 => 32
-    51 => 32
-    52 => 52
-    53 => 20
-    54 => 16
-    55 => 16
-    56 => 24
-    57 => 28
-    58 => 24
-    59 => 12
-    60 => 32
-    62 => 56
-    63 => 12
-    64 => 20
-    65 => 60
-    66 => 80
-    67 => 16
-    _ => 0
+fn armopwidth(op: u64) -> usize {
+    early op == 1 || op == 10 || op == 11 || op == 16 || op == 17 || op == 30 || op == 31 ||
+        op == 32 || op == 48 || op == 54 || op == 55 || op == 67 => 16
+    early op == 2 || op == 4 || op == 5 || op == 6 || op == 7 || op == 8 || op == 9 || op == 14 ||
+        op == 37 || op == 53 || op == 64 => 20
+    early op == 3 || op == 12 => 8
+    early op == 13 || op == 18 || op == 27 || op == 56 || op == 58 => 24
+    early op == 19 || op == 50 || op == 51 || op == 60 => 32
+    early op == 20 || op == 22 || op == 28 || op == 35 || op == 59 || op == 63 => 12
+    early op == 21 || op == 36 || op == 47 => 4
+    early op == 33 => 36
+    early op == 46 || op == 65 => 60
+    early op == 49 || op == 57 => 28
+    early op == 52 => 52
+    early op == 62 => 56
+    early op == 66 => 80
+    0
 }
 
 fn litwidth(val: u64) -> usize {
-    switch (val >> 16) == 0 {
-        true => 8
-        false => 20
-    }
+    early (val >> 16) == 0 => 8
+    20
 }
 
 fn irwidth(op: u64, arg: u64) -> usize {
-    switch op == instruction.literal {
-        true => litwidth(arg)
-        false => armopwidth(op)
-    }
+    early op == instruction.literal => litwidth(arg)
+    armopwidth(op)
 }
 
 fn armimpwidth(meta: &[u64], impidx: usize) -> usize {
@@ -83,35 +43,72 @@ fn armimpwidth(meta: &[u64], impidx: usize) -> usize {
     len
 }
 
+fn info(heap: bool) -> u64 {
+    early heap => 1 << 32
+    0
+}
+
 pub fn armexpwidth(meta: &[u64], expidx: usize, heap: bool) -> usize {
     let dummy = List.filled(1, word.bytezero)
     let spec = calls.readspec(meta, expidx)
-    let info: u64 = switch heap {
-        true => 1 << 32
-        false => 0
-    }
+    let info: u64 = info(heap)
     let len = outbound.outbound(&var dummy[0..0], 0, spec, info)
     word.dispose(&dummy[0], 1)
     ((len + 15) / 16) * 16
 }
 
+fn flagopchoice(op: u64) -> u64 {
+    early op == instruction.allocate || op == instruction.fill || op == instruction.free => 1
+    0
+}
+
+fn choose(op: u64, arg: u64) -> u64 {
+    early op == instruction.host => 2 | (1 << (arg + 1))
+    0
+}
+
 fn flagop(flags: u64, op: u64, arg: u64) -> u64 {
-    let h1: u64 = switch op == instruction.allocate || op == instruction.fill || op == instruction.free {
-        true => 1
-        false => 0
-    }
-    let h2: u64 = switch op == instruction.host {
-        true => 2 | (1 << (arg + 1))
-        false => 0
-    }
+    let h1: u64 = flagopchoice(op)
+    let h2: u64 = choose(op, arg)
     flags | h1 | h2
 }
 
 fn framewidth(meta: &[u64], imp: usize, nimp: usize) -> usize {
-    switch imp < nimp {
-        true => armimpwidth(meta, imp)
-        false => 0
-    }
+    early imp < nimp => armimpwidth(meta, imp)
+    0
+}
+
+struct Input {
+    end: usize
+    frames: usize
+    room: usize
+    skipping: bool
+    nimp: usize
+}
+
+Input : Copy {}
+
+struct Progress {
+    frames: usize
+    room: usize
+    skipping: bool
+}
+
+Progress : Copy {}
+
+fn surveyirstep(needed: bool, offsets: &var [usize], meta: &[u64], context: Input) -> Progress {
+    let end = context.end
+    let frames = context.frames
+    let room = context.room
+    let skipping = context.skipping
+    let nimp = context.nimp
+    early !needed => Progress { frames: frames, room: room, skipping: skipping }
+    offsets[end / 2 + frames] = room
+    let imp = calls.findimport(meta, frames)
+    skipping = imp < nimp
+    room += framewidth(meta, imp, nimp)
+    frames += 1
+    Progress { frames: frames, room: room, skipping: skipping }
 }
 
 pub fn surveyir(words: &[u64], meta: &[u64], offsets: &var [usize], end: usize) -> calls.Survey {
@@ -124,23 +121,13 @@ pub fn surveyir(words: &[u64], meta: &[u64], offsets: &var [usize], end: usize) 
         let op = words[pair * 2]
         let arg = words[pair * 2 + 1]
         offsets[pair] = room
-        switch op == instruction.frame {
-            false => {}
-            true => {
-                offsets[end / 2 + frames] = room
-                let imp = calls.findimport(meta, frames)
-                skipping = imp < nimp
-                room += framewidth(meta, imp, nimp)
-                frames += 1
-            }
-        }
-        switch skipping {
-            true => {}
-            false => {
-                flags = flagop(flags, op, arg)
-                room += irwidth(op, arg)
-            }
-        }
+        let change = surveyirstep(op == instruction.frame, offsets, meta, Input { end: end, frames: frames, room: room, skipping: skipping, nimp: nimp })
+        frames = change.frames
+        room = change.room
+        skipping = change.skipping
+        early skipping => continue
+        flags = flagop(flags, op, arg)
+        room += irwidth(op, arg)
     }
     calls.Survey { room: room, flags: flags }
 }

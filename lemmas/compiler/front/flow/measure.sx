@@ -17,10 +17,7 @@ pub fn integer(bits: u64) -> Value {
 }
 
 pub fn truth(flag: bool) -> Value {
-    let bits: u64 = switch flag {
-        true => 1
-        false => 0
-    }
+    let bits: u64 = bits(flag)
     Value { bits: bits, kind: 1 }
 }
 
@@ -42,32 +39,21 @@ inline primitive(data: &[u8], mem: &var [u64], token: usize) -> usize bucket {
 
 pub fn measure(data: &[u8], mem: &var [u64], token: usize, depth: usize) -> usize {
     let size = primitive(data, mem, token)
-    switch size > 0 {
-        true => size
-        false => {
-            let item = table.lookup(data, mem, token)
-            switch item > 0 && mem[item] == 4 && depth < 64 {
-                true => fields(data, mem, item, depth + 1)
-                false => frame.diagnose(mem, token, 49)
-            }
-        }
-    }
+    early size > 0 => size
+    let item = table.lookup(data, mem, token)
+    early item > 0 && mem[item] == 4 && depth < 64 => fields(data, mem, item, depth + 1)
+    frame.diagnose(mem, token, 49)
 }
 
 pub fn fields(data: &[u8], mem: &var [u64], item: usize, depth: usize) -> usize {
     let row = item + arena.stride
     let total: usize = 0
-    loop switch arena.good(mem) && row < mem[arena.ceiling].as<usize>() &&
-        mem[row + 7] == item.as<u64>() {
-        false => break total
-        true => {
-            let token = mem[row + 2].as<usize>() + 2
-            total += switch depth == 0 {
-                true => 1
-                false => measure(data, mem, token, depth)
-            }
-            row += arena.stride
-        }
+    loop {
+        early !(arena.good(mem) && row < mem[arena.ceiling].as<usize>() &&
+            mem[row + 7] == item.as<u64>()) => break total
+        let token = mem[row + 2].as<usize>() + 2
+        total += width(data, mem, token, depth)
+        row += arena.stride
     }
 }
 
@@ -78,19 +64,13 @@ pub fn reflect(data: &[u8], mem: &var [u64], op: usize, form: usize) -> Value {
     table.need(data, mem, "(")
     table.need(data, mem, ")")
     let item = table.lookup(data, mem, token)
-    switch form == 0 {
-        true => integer(measure(data, mem, token, 0).as<u64>())
-        false => switch item > 0 && mem[item] == form.as<u64>() {
-            true => {
-                table.need(data, mem, ".")
-                table.need(data, mem, "len")
-                table.need(data, mem, "(")
-                table.need(data, mem, ")")
-                integer(fields(data, mem, item, 0).as<u64>())
-            }
-            false => failed(mem, op, 49)
-        }
-    }
+    early form == 0 => integer(measure(data, mem, token, 0).as<u64>())
+    early !(item > 0 && mem[item] == form.as<u64>()) => failed(mem, op, 49)
+    table.need(data, mem, ".")
+    table.need(data, mem, "len")
+    table.need(data, mem, "(")
+    table.need(data, mem, ")")
+    integer(fields(data, mem, item, 0).as<u64>())
 }
 
 pub fn effectful(mem: &var [u64], item: usize) -> bool {
@@ -158,32 +138,23 @@ pub fn binary(data: &[u8], mem: &var [u64], min: usize) -> Value {
     let result = atom(data, mem)
     loop {
         let op = infix.operator(data, mem)
-        switch !arena.good(mem) || op.rank < min {
-            true => break result
-            false => {
-                frame.next(mem)
-                let right = binary(data, mem, op.rank + 1)
-                result = compute(mem, result, op, right)
-            }
-        }
+        early !arena.good(mem) || op.rank < min => break result
+        frame.next(mem)
+        let right = binary(data, mem, op.rank + 1)
+        result = compute(mem, result, op, right)
     }
 }
 
 pub fn assertion(data: &[u8], mem: &var [u64], token: usize) -> Value {
     table.need(data, mem, "(")
     let got = group(data, mem)
-    switch got.kind == 1 && got.bits == 1 {
-        true => Value { bits: 0, kind: 0 }
-        false => failed(mem, token, 48)
-    }
+    early got.kind == 1 && got.bits == 1 => Value { bits: 0, kind: 0 }
+    failed(mem, token, 48)
 }
 
 pub fn bindlocal(data: &[u8], mem: &var [u64]) -> Value {
     let name = stack.name(mem)
-    switch table.take(data, mem, ":") {
-        true => { let typed = stack.name(mem) }
-        false => {}
-    }
+    annotation(data, mem)
     table.need(data, mem, "=")
     let got = binary(data, mem, 1)
     stack.local(mem, name, got.kind)
@@ -193,24 +164,16 @@ pub fn bindlocal(data: &[u8], mem: &var [u64]) -> Value {
 }
 
 pub fn assignval(mem: &var [u64], row: usize, plus: bool, bits: u64) {
-    mem[row + 3] = switch plus {
-        true => mem[row + 3] + bits
-        false => bits
-    }
+    mem[row + 3] = assigned(mem, row, plus, bits)
 }
 
 pub fn updatelocal(data: &[u8], mem: &var [u64], name: usize) -> Value {
     let row = stack.find(data, mem, name)
     let plus = table.take(data, mem, "+=")
-    switch !plus {
-        true => { table.need(data, mem, "=") }
-        false => {}
-    }
+    update(plus, data, mem)
     let got = binary(data, mem, 1)
-    switch row > 0 {
-        true => assignval(mem, row, plus, got.bits)
-        false => { let err = frame.diagnose(mem, name, 51) }
-    }
+    early row == 0 => unknown(mem, name)
+    assignval(mem, row, plus, got.bits)
     Value { bits: 0, kind: 0 }
 }
 
@@ -218,10 +181,7 @@ pub fn skipblock(data: &[u8], mem: &var [u64]) {
     table.need(data, mem, "{")
     let depth: usize = 1
     loop {
-        switch !arena.good(mem) || depth == 0 {
-            true => break
-            false => {}
-        }
+        early !arena.good(mem) || depth == 0 => break
         let at = frame.next(mem)
         depth = bucket {
             frame.spells(data, mem, at, "{") => depth + 1
@@ -235,4 +195,34 @@ pub fn skipblock(data: &[u8], mem: &var [u64]) {
 pub fn isassign(data: &[u8], mem: &var [u64], token: usize) -> bool {
     arena.tag(mem, token) == 3 &&
         (frame.spells(data, mem, token + 1, "=") || frame.spells(data, mem, token + 1, "+="))
+}
+
+fn update(plus: bool, data: &[u8], mem: &var [u64]) {
+    early plus
+    table.need(data, mem, "=")
+}
+
+fn annotation(data: &[u8], mem: &var [u64]) {
+    early !(table.take(data, mem, ":"))
+    let typed = stack.name(mem)
+}
+
+fn bits(flag: bool) -> u64 {
+    early flag => 1
+    0
+}
+
+fn width(data: &[u8], mem: &var [u64], token: usize, depth: usize) -> usize {
+    early depth == 0 => 1
+    measure(data, mem, token, depth)
+}
+
+fn assigned(mem: &var [u64], row: usize, plus: bool, bits: u64) -> u64 {
+    early plus => mem[row + 3] + bits
+    bits
+}
+
+fn unknown(mem: &var [u64], name: usize) -> Value {
+    frame.diagnose(mem, name, 51)
+    Value { bits: 0, kind: 0 }
 }

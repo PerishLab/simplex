@@ -14,29 +14,33 @@ fn dotrec(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &va
     record.render(source, toks, driver, pen)
 }
 
+fn indent(driver: &var state.Driver, pen: &var state.Pen, wrapped: bool) {
+    early !wrapped
+    output.nl(driver, pen)
+    pen.dent += 1
+    output.margin(driver, pen)
+}
+
+fn dedent(pen: &var state.Pen, wrapped: bool) {
+    early !wrapped
+    pen.dent = pen.dent - 1
+}
+
+fn typeargs(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
+    let tok = token.peek(toks, pen)
+    early !token.sym(source, toks, pen, "<") || tok.gap
+    types.arguments(source, toks, driver, pen)
+}
+
 fn plainmem(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
     let wrapped = pen.lower
     let field = token.peek(toks, pen)
     output.put(driver, pen, '.')
-    switch wrapped {
-        true => {
-            output.nl(driver, pen)
-            pen.dent += 1
-            output.margin(driver, pen)
-        }
-        false => {}
-    }
+    indent(driver, pen, wrapped)
     output.paste(source, driver, pen, field)
     token.bump(toks, pen)
-    let tok = token.peek(toks, pen)
-    switch token.sym(source, toks, pen, "<") && !tok.gap {
-        true => types.arguments(source, toks, driver, pen)
-        false => {}
-    }
-    switch wrapped {
-        true => { pen.dent = pen.dent - 1 }
-        false => {}
-    }
+    typeargs(source, toks, driver, pen)
+    dedent(pen, wrapped)
 }
 
 fn member(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
@@ -44,27 +48,27 @@ fn member(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &va
     let wrapped = token.lines(toks, pen) > 0
     let field = token.peek(toks, pen)
     let qualify = !wrapped && pen.bare && pen.lower && token.upper(source, field) && look.recordat(source, toks, pen)
-    switch qualify {
-        true => { dotrec(source, toks, driver, pen) }
-        false => {
+    bucket {
+        qualify => dotrec(source, toks, driver, pen)
+        _ => {
             pen.lower = wrapped
             plainmem(source, toks, driver, pen)
         }
     }
 }
 
+fn rangeend(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
+    early !token.sym(source, toks, pen, "..")
+    token.bump(toks, pen)
+    output.write(driver, pen, "..")
+    state.exchange(driver, state.Task.value, pen)
+}
+
 fn index(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
     token.bump(toks, pen)
     output.put(driver, pen, '[')
     state.exchange(driver, state.Task.value, pen)
-    switch token.sym(source, toks, pen, "..") {
-        true => {
-            token.bump(toks, pen)
-            output.write(driver, pen, "..")
-            state.exchange(driver, state.Task.value, pen)
-        }
-        false => {}
-    }
+    rangeend(source, toks, driver, pen)
     token.demand(source, toks, pen, "]")
     token.bump(toks, pen)
     output.put(driver, pen, ']')
@@ -85,94 +89,71 @@ struct Scan {
 Scan : Copy {}
 
 fn steptern(source: &[u8], tok: state.Tok, cursor: Scan) -> Scan {
-    let newline = tok.kind == 2
-    let colon = tok.kind == 5 && token.same(source, tok, ":")
-    switch newline {
-        true => Scan { index: cursor.index, found: false, stop: true }
-        false => switch colon {
-            true => Scan { index: cursor.index, found: true, stop: true }
-            false => Scan { index: cursor.index + 1, found: false, stop: false }
-        }
-    }
+    early tok.kind == 2 => Scan { index: cursor.index, found: false, stop: true }
+    early tok.kind == 5 && token.same(source, tok, ":") => Scan { index: cursor.index, found: true, stop: true }
+    Scan { index: cursor.index + 1, found: false, stop: false }
 }
 
 fn ternary(source: &[u8], toks: &[state.Tok], pen: &state.Pen) -> bool {
     let cursor = Scan { index: pen.at + 1, found: false, stop: false }
-    loop switch !cursor.stop && cursor.index < pen.len {
-        false => break cursor.found
-        true => { cursor = steptern(source, toks[cursor.index], cursor) }
+    loop {
+        early cursor.stop || cursor.index >= pen.len => break cursor.found
+        cursor = steptern(source, toks[cursor.index], cursor)
     }
 }
 
 fn trymark(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
-    switch ternary(source, toks, pen) {
-        true => token.fail(pen, 7)
-        false => {
+    bucket {
+        ternary(source, toks, pen) => token.fail(pen, 7)
+        _ => {
             token.bump(toks, pen)
             output.put(driver, pen, '?')
         }
     }
 }
 
-fn classify(source: &[u8], toks: &[state.Tok], pen: &state.Pen) -> u8 {
+enum Post {
+    stop
+    member
+    index
+    generic
+    call
+    trymark
+}
+
+Post : Copy {}
+
+fn classify(source: &[u8], toks: &[state.Tok], pen: &state.Pen) -> Post {
     let tok = token.peek(toks, pen)
-    let out: u8 = 0
-    switch tok.kind == 5 && token.same(source, tok, ".") {
-        true => { out = 1 }
-        false => {}
-    }
-    switch out == 0 && tok.kind == 5 && token.same(source, tok, "[") && !tok.gap {
-        true => { out = 2 }
-        false => {}
-    }
-    switch out == 0 && tok.kind == 5 && token.same(source, tok, "<") && !tok.gap {
-        true => { out = 3 }
-        false => {}
-    }
-    switch out == 0 && tok.kind == 5 && token.same(source, tok, "(") && !tok.gap {
-        true => { out = 4 }
-        false => {}
-    }
-    switch out == 0 && tok.kind == 5 && token.same(source, tok, "?") && !tok.gap {
-        true => { out = 5 }
-        false => {}
-    }
-    out
+    early tok.kind != 5 => Post.stop
+    early token.same(source, tok, ".") => Post.member
+    early tok.gap => Post.stop
+    early token.same(source, tok, "[") => Post.index
+    early token.same(source, tok, "<") => Post.generic
+    early token.same(source, tok, "(") => Post.call
+    early token.same(source, tok, "?") => Post.trymark
+    Post.stop
 }
 
 fn step(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) -> bool {
     let mode = classify(source, toks, pen)
-    switch mode == 1 {
-        true => member(source, toks, driver, pen)
-        false => {}
+    early mode == Post.stop => false
+    switch mode {
+        Post.member => member(source, toks, driver, pen)
+        Post.index => index(source, toks, driver, pen)
+        Post.generic => generic(source, toks, driver, pen)
+        Post.call => call.render(source, toks, driver, pen)
+        Post.trymark => trymark(source, toks, driver, pen)
+        Post.stop => token.fail(pen, 7)
     }
-    switch mode == 2 {
-        true => index(source, toks, driver, pen)
-        false => {}
-    }
-    switch mode == 3 {
-        true => generic(source, toks, driver, pen)
-        false => {}
-    }
-    switch mode == 4 {
-        true => call.render(source, toks, driver, pen)
-        false => {}
-    }
-    switch mode == 5 {
-        true => trymark(source, toks, driver, pen)
-        false => {}
-    }
-    switch mode != 0 {
-        true => { pen.bare = false }
-        false => {}
-    }
-    mode != 0 && pen.code == 0
+    pen.bare = false
+    pen.code == 0
 }
 
 pub fn postfix(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
     let live = true
-    loop switch live && pen.code == 0 {
-        false => break
-        true => { live = step(source, toks, driver, pen) }
+    loop {
+        early !live || pen.code != 0 => break
+        live = step(source, toks, driver, pen)
     }
 }

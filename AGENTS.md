@@ -60,11 +60,11 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`d118e59ae9d35a236b2b2f9ddb428cdb51ed59992fedf7e6106e23c8bfaed93b`.
+`db04f8f41e6f0b5386823b8778702fdc07a3fae98e80801cc6495a43cc46e956`.
 Windows x86_64 seed SHA-256 is
-`aaf80cbde302d7d2d102c52c0768a3abd7d35dc3e6eb0af339fa074eead1505c`.
+`f91b43501aa2fc95e01e84a32d992ecd69bc82500aac9fa89b4c8a1333af1767`.
 macOS ARM64 seed SHA-256 is
-`f97d263843394f0af837b43e2a42ee3aeae700f14732d68011be5021d61f7557`.
+`378acaf091e1dc06a8a050b066036f3129904cf3ac3cd90509338c312fdf9781`.
 
 ```sh
 <seed> build lemmas/compiler/cli/process.sx -o ./sxc
@@ -159,6 +159,10 @@ or reads a data binding across a dylib, reports `module.storage`.
   and a targeted load checks its source directory and ancestors in the tree.
   The `tools/corpus` subtree is exempt from directory checks. Excess entries
   report `module.fanout` at line 1, column 1 of the directory. Both rules exit 7.
+- **Control law (`#141`)**: `early` is the only guard-style exit. `switch`
+  dispatches over named `enum` values only. `switch <bool>`, `loop switch`,
+  `bucket` of `bool` or `enum`, and a `loop` with no reachable back-edge are
+  refused (`model.switch`, `control.switch`, `model.bucket`, `control.loop`).
 - **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
   x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable
