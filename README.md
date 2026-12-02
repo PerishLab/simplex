@@ -13,7 +13,7 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`f478513cf435efdaebbc0e1fd727259b85c2c780920ef8750f2723e43acea86d`.
+`541fce5f59b18f1fe9652fb7c0f207fe963ed4195dc2c675bcc8b0bd611190d4`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -70,4 +70,9 @@ symbols (`foreign.duplicate`). Issue #145 adds half-open `[..end]` / `[start..]`
 slice ranges, refuses redundant `0` lower / same-base `.len()` upper / full
 `[..]` bounds (`surface.slice`, `84`), and enables zero-cost `&buf`/`&var buf`
 borrowing and cross-module `&var` reborrowing across local, static-import and
-`dylib` calls.
+`dylib` calls. Issue #146 adds struct field shorthand, `..base` struct update,
+and whole-value `*ref` borrow reads/writes (`surface.record`, `85`). Issue #152
+retires `inline` (`surface.inline`, `86`), anonymous `bucket` expressions, and
+`loop bucket`, converging `bucket` onto top-level pure `enum` classifier
+declarations (`[pub] [dylib] bucket name(params) -> Enum [on <subject>] { ... }`,
+`surface.bucket`, `87`).

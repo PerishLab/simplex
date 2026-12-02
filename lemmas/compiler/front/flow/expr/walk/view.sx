@@ -82,22 +82,20 @@ fn openborrow(eval: &var driver.Eval, data: &[u8], mem: &var [u64], place: index
     borrowspan(eval, data, mem, Part { place, low, baseend, lowstart, lowend: lowstart, dotdot })
 }
 
+fn borrowtail(eval: &var driver.Eval, data: &[u8], mem: &var [u64], place: index.Place, baseend: usize) -> usize {
+    early stack.at(data, mem, "..") => openborrow(eval, data, mem, place, baseend)
+    let low = stack.local(mem, 0, 3)
+    let lowstart = arena.pos(mem)
+    rules.require(mem, arena.compatible(eval.value(mem), 3))
+    stack.store(mem, low, 3)
+    borrowpart(eval, data, mem, Part { place, low, baseend, lowstart, lowend: arena.pos(mem), dotdot: 0 })
+}
+
 pub fn borrowplace(eval: &var driver.Eval, data: &[u8], mem: &var [u64], place: index.Place) -> usize {
     let baseend = arena.pos(mem)
     early !table.take(data, mem, "[") => emitborrow(mem, place)
     let level = arena.scope(mem)
-    let out = bucket {
-        stack.at(data, mem, "..") => openborrow(eval, data, mem, place, baseend)
-        _ => {
-            let low = stack.local(mem, 0, 3)
-            let lowstart = arena.pos(mem)
-            let got = eval.value(mem)
-            rules.require(mem, arena.compatible(got, 3))
-            stack.store(mem, low, 3)
-            let lowend = arena.pos(mem)
-            borrowpart(eval, data, mem, Part { place, low, baseend, lowstart, lowend, dotdot: 0 })
-        }
-    }
+    let out = borrowtail(eval, data, mem, place, baseend)
     table.restore(mem, level)
     out
 }
@@ -127,17 +125,16 @@ fn finishpoint(mem: &var [u64], elem: usize) -> usize {
     stack.share(mem, 40, elem)
 }
 
+fn storelit(mem: &var [u64], hslot: usize, count: usize) -> bool {
+    frame.emit(mem, instruction.literal, count.as<u64>())
+    stack.store(mem, hslot, 3)
+    true
+}
+
 fn loadhigh(eval: &var driver.Eval, data: &[u8], mem: &var [u64], hslot: usize, count: usize) {
-    bucket {
-        stack.at(data, mem, "]") => {
-            frame.emit(mem, instruction.literal, count.as<u64>())
-            stack.store(mem, hslot, 3)
-        }
-        _ => {
-            rules.require(mem, arena.compatible(eval.value(mem), 3))
-            stack.store(mem, hslot, 3)
-        }
-    }
+    early stack.at(data, mem, "]") && storelit(mem, hslot, count)
+    rules.require(mem, arena.compatible(eval.value(mem), 3))
+    stack.store(mem, hslot, 3)
 }
 
 fn borrowspan(eval: &var driver.Eval, data: &[u8], mem: &var [u64], p: Part) -> usize {
@@ -203,29 +200,29 @@ pub fn borrowstatic(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: 
     out
 }
 
+fn storeslot(mem: &var [u64], slot: usize, hslot: usize) -> bool {
+    stack.load(mem, slot + 1, 3)
+    stack.store(mem, hslot, 3)
+    true
+}
+
 fn slicehigh(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, hslot: usize) {
-    bucket {
-        stack.at(data, mem, "]") => {
-            stack.load(mem, slot + 1, 3)
-            stack.store(mem, hslot, 3)
-        }
-        _ => {
-            rules.require(mem, arena.compatible(eval.value(mem), 3))
-            stack.store(mem, hslot, 3)
-        }
-    }
+    early stack.at(data, mem, "]") && storeslot(mem, slot, hslot)
+    rules.require(mem, arena.compatible(eval.value(mem), 3))
+    stack.store(mem, hslot, 3)
+}
+
+fn emitbyteslice(mem: &var [u64], slot: usize, idx: usize, hslot: usize) -> usize {
+    coerce.bounds(mem, slot, idx, hslot)
+    4
 }
 
 fn emitsliceval(mem: &var [u64], slot: usize, kind: usize, idx: usize, hslot: usize) -> usize {
-    bucket {
-        kind == 4 => coerce.bounds(mem, slot, idx, hslot)
-        _ => {
-            stack.load(mem, slot, kind)
-            stack.load(mem, idx, 3)
-            stack.load(mem, hslot, 3)
-            index.emitslice(mem, array.elemof(mem, kind))
-        }
-    }
+    early kind == 4 => emitbyteslice(mem, slot, idx, hslot)
+    stack.load(mem, slot, kind)
+    stack.load(mem, idx, 3)
+    stack.load(mem, hslot, 3)
+    index.emitslice(mem, array.elemof(mem, kind))
     early array.islist(mem, kind) => array.sliceof(mem, array.elemof(mem, kind))
     kind
 }
@@ -280,17 +277,18 @@ fn droptemp(mem: &var [u64], slot: usize, idx: usize, kind: usize) {
     stack.load(mem, out, elem)
 }
 
+fn pickslice(eval: &var driver.Eval, data: &[u8], mem: &var [u64], info: Slot) -> usize {
+    early stack.at(data, mem, "..") => sliceopen(eval, data, mem, info)
+    sliceat(eval, data, mem, info)
+}
+
 pub fn sliceval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize, basestart: usize) -> usize {
     early policy.regexpstrict && kind == 5 => frame.diagnose(mem, arena.pos(mem) - 1, 78)
     let baseend = arena.pos(mem) - 1
     let level = arena.scope(mem)
     let slot = stack.local(mem, 0, kind)
     stack.store(mem, slot, kind)
-    let info = Slot { slot, kind, basestart, baseend }
-    let out = bucket {
-        stack.at(data, mem, "..") => sliceopen(eval, data, mem, info)
-        _ => sliceat(eval, data, mem, info)
-    }
+    let out = pickslice(eval, data, mem, Slot { slot, kind, basestart, baseend })
     table.restore(mem, level)
     out
 }

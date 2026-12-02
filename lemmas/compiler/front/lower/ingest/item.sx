@@ -11,7 +11,7 @@ import symbol
 struct Body {
     item: usize
     delayed: bool
-    inferred: bool
+    mode: usize
     dynamic: bool
 }
 
@@ -19,9 +19,9 @@ Body : Copy {}
 
 fn body(data: &[u8], mem: &var [u64], body: Body, fnlike: bool) {
     early !fnlike
-    markasync(mem, body.item, body.delayed)
-    symbol.expose(mem, body.item, body.dynamic && !body.inferred)
-    routine.routine(data, mem, body.item, body.inferred)
+    routine.bucketdelay(mem, body.item, body.delayed, body.mode)
+    symbol.expose(mem, body.item, body.dynamic && body.mode != 1)
+    routine.routine(data, mem, body.item, body.mode)
 }
 
 struct Other {
@@ -35,7 +35,7 @@ Other : Copy {}
 
 fn other(data: &[u8], mem: &var [u64], other: Other) {
     early other.skip
-    refuseasync(mem, other.delayed)
+    routine.refuseasync(mem, other.delayed)
     attach(data, mem, other.item, other.class)
 }
 
@@ -147,30 +147,20 @@ fn bodyif(data: &[u8], mem: &var [u64], item: usize, class: usize) {
     attachbody(data, mem, item, class)
 }
 
-fn markasync(mem: &var [u64], item: usize, delayed: bool) {
-    early !delayed
-    mem[item + 13] = 1
-}
-
-fn refuseasync(mem: &var [u64], delayed: bool) {
-    early !delayed
-    frame.fail(mem)
-}
-
-fn defineitem(data: &[u8], mem: &var [u64], item: usize, class: usize, delayed: bool, inferred: bool, dynamic: bool) {
+fn defineitem(data: &[u8], mem: &var [u64], item: usize, class: usize, delayed: bool, mode: usize, dynamic: bool) {
     let fnlike = class == 2
-    body(data, mem, Body { item, delayed, inferred, dynamic }, fnlike)
+    body(data, mem, Body { item, delayed, mode, dynamic }, fnlike)
     other(data, mem, Other { item, class, delayed, skip: fnlike })
 }
 
 fn ordinary(data: &[u8], mem: &var [u64], exposed: bool, dynamic: bool) {
     const delayed = table.take(data, mem, "async")
-    const inferred = table.take(data, mem, "inline")
-    const class: usize = classof(data, mem, inferred)
+    const mode = routine.headmode(data, mem)
+    const class: usize = classof(data, mem, mode > 0)
     let name = stack.name(mem)
     const item = symbol.insert(data, mem, symbol.symbol(class, name, 0, exposed))
     early item == 0
-    defineitem(data, mem, item, class, delayed, inferred, dynamic)
+    defineitem(data, mem, item, class, delayed, mode, dynamic)
 }
 
 fn declared(data: &[u8], mem: &var [u64], exposed: bool) {
@@ -197,11 +187,9 @@ fn decorator(data: &[u8], mem: &var [u64]) -> usize {
 }
 
 fn attribute(data: &[u8], mem: &var [u64]) -> usize {
-    bucket {
-        table.take(data, mem, "caller") => 1
-        stack.at(data, mem, "derive") => contracts(data, mem)
-        _ => 1000000 + stack.name(mem)
-    }
+    early table.take(data, mem, "caller") => 1
+    early stack.at(data, mem, "derive") => contracts(data, mem)
+    1000000 + stack.name(mem)
 }
 
 fn contracts(data: &[u8], mem: &var [u64]) -> usize {
@@ -217,27 +205,37 @@ fn contracts(data: &[u8], mem: &var [u64]) -> usize {
     start
 }
 
-fn decorate(data: &[u8], mem: &var [u64], item: usize, tag: usize) {
-    bucket {
-        tag == 1 && mem[item] == 2 => { mem[item + 12] = 1 }
-        tag >= 1000000 && mem[item] == 4 => { frame.diagnose(mem, tag - 1000000, 70) }
-        tag >= 1000000 && mem[item] == 2 => { mem[item + 12] = tag.as<u64>() }
-        tag > 1 && tag < 1000000 && mem[item] == 4 => derive(data, mem, item, tag)
-        _ => { frame.diagnose(mem, arena.cell(mem, item + 2), 44) }
-    }
+fn setdeco(mem: &var [u64], item: usize, val: u64) -> bool {
+    mem[item + 12] = val
+    true
 }
 
-fn derive(data: &[u8], mem: &var [u64], item: usize, first: usize) {
+fn faildeco(mem: &var [u64], at: usize, code: usize) -> bool {
+    frame.diagnose(mem, at, code)
+    true
+}
+
+fn decorate(data: &[u8], mem: &var [u64], item: usize, tag: usize) {
+    early tag == 1 && mem[item] == 2 && setdeco(mem, item, 1)
+    early tag >= 1000000 && mem[item] == 4 && faildeco(mem, tag - 1000000, 70)
+    early tag >= 1000000 && mem[item] == 2 && setdeco(mem, item, tag.as<u64>())
+    early tag > 1 && tag < 1000000 && mem[item] == 4 && derive(data, mem, item, tag)
+    frame.diagnose(mem, arena.cell(mem, item + 2), 44)
+}
+
+fn derive(data: &[u8], mem: &var [u64], item: usize, first: usize) -> bool {
     let tok = first
     loop {
         let target = table.lookup(data, mem, tok)
-        bucket {
-            target != 0 && mem[target] == 12 => derived(data, mem, item, tok)
-            _ => frame.diagnose(mem, tok, 44)
-        }
-        early !arena.good(mem) || !frame.spells(data, mem, tok + 1, ",") => break
+        deriveone(data, mem, item, tok, target != 0 && mem[target] == 12)
+        early !arena.good(mem) || !frame.spells(data, mem, tok + 1, ",") => break true
         tok += 2
     }
+}
+
+fn deriveone(data: &[u8], mem: &var [u64], item: usize, tok: usize, valid: bool) {
+    early !valid && faildeco(mem, tok, 44)
+    derived(data, mem, item, tok)
 }
 
 fn derived(data: &[u8], mem: &var [u64], item: usize, tok: usize) {
@@ -273,14 +271,15 @@ fn duplicate(data: &[u8], mem: &var [u64], parent: usize, source: usize, form: u
     row
 }
 
+fn tmplclass(class: usize) -> usize {
+    early class == 3 => 32
+    early class == 4 => 33
+    early class == 12 => 34
+    class
+}
+
 fn typeparams(data: &[u8], mem: &var [u64], item: usize, class: usize) {
-    let tmpl: usize = bucket class {
-        3 => 32
-        4 => 33
-        12 => 34
-        _ => class
-    }
-    mem[item] = tmpl.as<u64>()
+    mem[item] = tmplclass(class).as<u64>()
     generic.typetemplate(data, mem, item)
 }
 

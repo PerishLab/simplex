@@ -26,15 +26,16 @@ struct Plan {
 
 Plan : Copy {}
 
+fn failplan(plan: &var Plan, code: i64) -> bool {
+    plan.code = code
+    true
+}
+
 fn recordentry(entries: &var [usize], plan: &var Plan, slot: usize, mark: bool) {
     early !mark
-    bucket {
-        plan.ecount < entries.len() => {
-            entries[plan.ecount] = slot
-            plan.ecount += 1
-        }
-        _ => { plan.code = 8 }
-    }
+    early plan.ecount >= entries.len() && failplan(plan, 8)
+    entries[plan.ecount] = slot
+    plan.ecount += 1
 }
 
 fn adddiritem(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, limit: usize, path: &[u8]) -> usize {
@@ -47,10 +48,8 @@ fn adddiritem(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cur
 
 fn loaditem(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, entries: &var [usize], plan: &var Plan, dir: &[u8], p: &[u8], limit: usize) {
     let slot = adddiritem(data, table, cursor, limit, p)
-    bucket {
-        slot >= cursor.count => { plan.code = 8 }
-        _ => recordentry(entries, plan, slot, modes.isappmain(plan.kind, dir, p))
-    }
+    early slot >= cursor.count && failplan(plan, 8)
+    recordentry(entries, plan, slot, modes.isappmain(plan.kind, dir, p))
 }
 
 fn loaditems(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, entries: &var [usize], plan: &var Plan, dir: &[u8], out: &[u8], spans: &[usize], count: usize) {
@@ -70,36 +69,26 @@ fn loaddir(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor
     let scap: usize = 4096
     let out = List.filled(ocap, spec.blank)
     let spans = List.filled(scap, 0)
-    let ready = out.len() == ocap && spans.len() == scap
-    let count = bucket {
-        ready => query.collect(dir, dir == ".", &var out[..ocap], &var spans[..scap])
-        _ => store.overflow
-    }
-    plan.sub = plan.sub || (ready && spans[scap - 1] != 0)
-    bucket {
-        count == store.overflow => { plan.code = 8 }
-        count == 0 => { plan.code = 2 }
-        _ => loaditems(data, table, cursor, entries, plan, dir, &out[..ocap], &spans[..scap], count)
-    }
+    early (out.len() != ocap || spans.len() != scap) && failplan(plan, 8)
+    let count = query.collect(dir, dir == ".", &var out[..ocap], &var spans[..scap])
+    plan.sub = plan.sub || spans[scap - 1] != 0
+    early count == store.overflow && failplan(plan, 8)
+    early count == 0 && failplan(plan, 2)
+    loaditems(data, table, cursor, entries, plan, dir, &out[..ocap], &spans[..scap], count)
 }
 
 fn marktool(entries: &var [usize], plan: &var Plan, slot: usize, count: usize) {
-    bucket {
-        slot >= count => { plan.code = 8 }
-        _ => recordentry(entries, plan, slot, true)
-    }
+    early slot >= count && failplan(plan, 8)
+    recordentry(entries, plan, slot, true)
 }
 
-fn addtool(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, entries: &var [usize], plan: &var Plan, name: &[u8]) {
+fn addtool(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, entries: &var [usize], plan: &var Plan, name: &[u8]) -> bool {
     let path: [u8; 512] = [spec.blank; 512]
     let plen = select.tool(name, &var path)
-    bucket {
-        plen == 0 => { plan.code = 2 }
-        _ => {
-            let slot = adddiritem(data, table, cursor, cursor.count, &path[..plen])
-            marktool(entries, plan, slot, cursor.count)
-        }
-    }
+    early plen == 0 && failplan(plan, 2) => true
+    let slot = adddiritem(data, table, cursor, cursor.count, &path[..plen])
+    marktool(entries, plan, slot, cursor.count)
+    true
 }
 
 fn requireapp(plan: &var Plan, before: usize) {
@@ -109,15 +98,17 @@ fn requireapp(plan: &var Plan, before: usize) {
 
 fn addunit(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, entries: &var [usize], plan: &var Plan, name: &[u8]) {
     let dir: [u8; 512] = [spec.blank; 512]
-    bucket {
-        plan.kind == 2 => addtool(data, table, cursor, entries, plan, name)
-        _ => {
-            let before = plan.ecount
-            let dlen = modes.dirpath(plan.kind, name, &var dir)
-            loaddir(data, table, cursor, entries, plan, &dir[..dlen])
-            requireapp(plan, before)
-        }
-    }
+    early plan.kind == 2 && addtool(data, table, cursor, entries, plan, name)
+    let before = plan.ecount
+    let dlen = modes.dirpath(plan.kind, name, &var dir)
+    loaddir(data, table, cursor, entries, plan, &dir[..dlen])
+    requireapp(plan, before)
+}
+
+fn stepunit(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, entries: &var [usize], plan: &var Plan, name: &[u8], nlen: usize) {
+    early nlen > name.len() && failplan(plan, 8)
+    plan.any = true
+    addunit(data, table, cursor, entries, plan, &name[..nlen])
 }
 
 fn addgroup(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, entries: &var [usize], plan: &var Plan) {
@@ -127,13 +118,7 @@ fn addgroup(data: &var [u8], table: &var [modules.File], cursor: &var spec.Curso
         early plan.code != 0 => break
         let nlen = buffer.groupkey(plan.kind, index, &var name)
         early nlen == 0 => break
-        bucket {
-            nlen > name.len() => { plan.code = 8 }
-            _ => {
-                plan.any = true
-                addunit(data, table, cursor, entries, plan, &name[..nlen])
-            }
-        }
+        stepunit(data, table, cursor, entries, plan, &name, nlen)
         index += 1
     }
 }
@@ -147,53 +132,48 @@ fn checkonly(data: &[u8], used: usize, table: &[modules.File], words: &var [u64]
 
 fn emitzero(data: &[u8], used: usize, table: &[modules.File], words: &var [u64], packed: &[usize], before: usize, rooted: bool) -> i64 {
     let bytes = List.filled(spec.extent, spec.blank)
-    let size = bucket {
-        bytes.len() == spec.extent => bundle.workspaceemit(&data[..used], table, packed, words, &var bytes[..spec.extent])
-        _ => 0
-    }
-    bucket {
-        size == 0 => stage.failedout(data, table, words, 1)
-        _ => session.deliverone(data, used, table, before, rooted, &bytes[..spec.extent], size)
-    }
+    early bytes.len() != spec.extent => stage.failedout(data, table, words, 1)
+    let size = bundle.workspaceemit(&data[..used], table, packed, words, &var bytes[..spec.extent])
+    early size == 0 => stage.failedout(data, table, words, 1)
+    session.deliverone(data, used, table, before, rooted, &bytes[..spec.extent], size)
+}
+
+fn markpatroot(roots: &var [usize], before: usize, count: usize) {
+    early !(count > before && before < 1024)
+    roots[before] = before
 }
 
 fn verifygraph(data: &var [u8], table: &var [modules.File], words: &var [u64], entries: &[usize], roots: &var [usize], rooted: bool, emitone: bool) -> i64 {
     let before = words[2].as<usize>()
     const count = stage.stagepatterns(data, table, words)
     early count == 0 => 8
-    bucket {
-        count > before && before < 1024 => { roots[before] = before }
-        _ => {}
-    }
+    markpatroot(roots, before, count)
     let used = words[0].as<usize>()
     early coordinate.hasdylib(&data[..used], &table[..count]) => -1
     let pcap: usize = 1300
     let packed = List.filled(pcap, 0)
     early packed.len() != pcap => 8
     let plen = buffer.packplan(entries, &roots[..count], count, &var packed[..pcap])
-    bucket {
-        plen == 0 => 8
-        emitone => emitzero(data, used, &table[..count], words, &packed[..plen], before, rooted)
-        _ => checkonly(data, used, &table[..count], words, &packed[..plen], before, rooted)
-    }
+    early plen == 0 => 8
+    early emitone => emitzero(data, used, &table[..count], words, &packed[..plen], before, rooted)
+    checkonly(data, used, &table[..count], words, &packed[..plen], before, rooted)
+}
+
+fn loadonedir(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, entries: &var [usize], plan: &var Plan, dir: &[u8]) -> bool {
+    plan.kind = 3
+    plan.any = true
+    loaddir(data, table, cursor, entries, plan, dir)
+    true
 }
 
 fn loadscope(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, entries: &var [usize], plan: &var Plan, dir: &[u8]) {
-    bucket {
-        dir.len() > 0 => {
-            plan.kind = 3
-            plan.any = true
-            loaddir(data, table, cursor, entries, plan, dir)
-        }
-        _ => {
-            addgroup(data, table, cursor, entries, plan)
-            plan.apps = plan.ecount
-            plan.kind = 2
-            addgroup(data, table, cursor, entries, plan)
-            plan.kind = 3
-            addgroup(data, table, cursor, entries, plan)
-        }
-    }
+    early dir.len() > 0 && loadonedir(data, table, cursor, entries, plan, dir)
+    addgroup(data, table, cursor, entries, plan)
+    plan.apps = plan.ecount
+    plan.kind = 2
+    addgroup(data, table, cursor, entries, plan)
+    plan.kind = 3
+    addgroup(data, table, cursor, entries, plan)
 }
 
 fn finishplan(vcode: i64, more: bool) -> i64 {
@@ -224,17 +204,13 @@ fn runplan(data: &var [u8], table: &var [modules.File], words: &var [u64], entri
     let wcode = loader.walkwork(data, table, &var cursor, &var roots[..rcap])
     let emitone = dir.len() == 0 && plat == 0 && plan.apps == 1
     let more = dir.len() == 0 && !emitone && plan.apps > 0
-    bucket {
-        wcode != 0 => wcode
-        roots[1026] != 0 || modules.ambiguous(&data[..cursor.used], &table[..cursor.count], &roots[..cursor.count], initial) || report.toolshadow(&data[..cursor.used], &table[..cursor.count], initial) => -1
-        _ => {
-            words[0] = cursor.used.as<u64>()
-            words[2] = cursor.count.as<u64>()
-            words[7] = 1
-            words[10] = modes.sizeflag(rooted).as<u64>()
-            finishplan(verifygraph(data, table, words, &entries[..plan.ecount], &var roots[..rcap], rooted, emitone), more)
-        }
-    }
+    early wcode != 0 => wcode
+    early roots[1026] != 0 || modules.ambiguous(&data[..cursor.used], &table[..cursor.count], &roots[..cursor.count], initial) || report.toolshadow(&data[..cursor.used], &table[..cursor.count], initial) => -1
+    words[0] = cursor.used.as<u64>()
+    words[2] = cursor.count.as<u64>()
+    words[7] = 1
+    words[10] = modes.sizeflag(rooted).as<u64>()
+    finishplan(verifygraph(data, table, words, &entries[..plan.ecount], &var roots[..rcap], rooted, emitone), more)
 }
 
 fn checkplan(dir: &[u8], plat: u64) -> i64 {
@@ -244,10 +220,8 @@ fn checkplan(dir: &[u8], plat: u64) -> i64 {
     let words = List.filled(64, spec.zero)
     let entries = List.filled(256, 0)
     let ready = data.len() == spec.storage && raw.len() == spec.ceiling && table.len() == spec.ceiling && words.len() == 64 && entries.len() == 256
-    let code = bucket {
-        ready => runplan(&var data[..spec.storage], &var table[..spec.ceiling], &var words[..64], &var entries[..256], dir, plat)
-        _ => 8
-    }
+    early !ready => session.fallbackplan(dir)
+    let code = runplan(&var data[..spec.storage], &var table[..spec.ceiling], &var words[..64], &var entries[..256], dir, plat)
     early code == -1 || code == 8 => session.fallbackplan(dir)
     code
 }

@@ -82,30 +82,25 @@ fn trackcopy(data: &[u8], mem: &var [u64], entry: Entry, bases: &var [usize], co
     recordcopy(mem, entry.start, dup, bases, counts)
 }
 
-fn faultrecord(mem: &var [u64], token: usize) {
+fn faultrecord(mem: &var [u64], token: usize) -> bool {
     frame.diagnose(mem, token, 85)
+    true
 }
 
 fn recordcopy(mem: &var [u64], token: usize, dup: bool, bases: &var [usize], counts: &var [usize]) {
-    bucket {
-        dup && policy.recordstrict => faultrecord(mem, token)
-        dup || counts[1] >= bases.len() => { early true }
-        _ => {
-            let at = counts[1]
-            bases[at] = token
-            counts[1] = at + 1
-        }
-    }
+    early dup && policy.recordstrict && faultrecord(mem, token)
+    early dup || counts[1] >= bases.len()
+    let at = counts[1]
+    bases[at] = token
+    counts[1] = at + 1
 }
 
 fn checkfull(data: &[u8], mem: &var [u64], entry: Entry, bases: &var [usize], counts: &var [usize]) {
     let same = entry.end == entry.start + 1 && arena.tag(mem, entry.start) == 3 &&
         frame.equal(data, mem, entry.name, entry.start)
-    bucket {
-        same && policy.recordstrict => faultrecord(mem, entry.name)
-        same => { early true }
-        _ => trackcopy(data, mem, entry, bases, counts)
-    }
+    early same && policy.recordstrict && faultrecord(mem, entry.name)
+    early same
+    trackcopy(data, mem, entry, bases, counts)
 }
 
 fn evalshort(eval: &var driver.Eval, mem: &var [u64], name: usize) -> usize {
@@ -123,6 +118,11 @@ fn evalfull(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, n
     actual
 }
 
+fn evalfield(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, name: usize, colon: bool, bases: &var [usize], counts: &var [usize]) -> usize {
+    early colon => evalfull(eval, data, mem, item, name, bases, counts)
+    evalshort(eval, mem, name)
+}
+
 fn field(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, mask: rules.Mask, bases: &var [usize], counts: &var [usize]) -> rules.Mask {
     let name = stack.name(mem)
     const member = table.variant(data, mem, item + 32, name)
@@ -130,10 +130,7 @@ fn field(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, mask
     let formal = typeof(mem, member)
     let prior = mem[arena.hint]
     mem[arena.hint] = formal.as<u64>()
-    const actual = bucket {
-        colon => evalfull(eval, data, mem, item, name, bases, counts)
-        _ => evalshort(eval, mem, name)
-    }
+    const actual = evalfield(eval, data, mem, item, name, colon, bases, counts)
     mem[arena.hint] = prior
     let offset = offsetof(mem, member)
     let words = stack.width(mem, formal)
@@ -199,6 +196,11 @@ fn allset(mem: &var [u64], item: usize, mask: rules.Mask) -> bool {
     }
 }
 
+fn stepbuild(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, mask: rules.Mask, at: usize, isspread: bool, bases: &var [usize], counts: &var [usize]) -> rules.Mask {
+    early isspread => spread(eval, data, mem, item, mask, at, counts[0])
+    field(eval, data, mem, item, mask, bases, counts)
+}
+
 pub fn build(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
     table.need(data, mem, "{")
     let level = arena.scope(mem)
@@ -211,13 +213,9 @@ pub fn build(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) 
     loop {
         early !(arena.good(mem) && !done && !stack.at(data, mem, "}")) => break
         let at = arena.pos(mem)
-        bucket {
-            table.take(data, mem, "..") => {
-                mask = spread(eval, data, mem, item, mask, at, counts[0])
-                done = true
-            }
-            _ => { mask = field(eval, data, mem, item, mask, &var bases, &var counts) }
-        }
+        let isspread = table.take(data, mem, "..")
+        mask = stepbuild(eval, data, mem, item, mask, at, isspread, &var bases, &var counts)
+        done = isspread
     }
     table.need(data, mem, "}")
     let full = mask.filled == wide && allset(mem, item, mask)

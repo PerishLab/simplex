@@ -46,13 +46,21 @@ accumulate.
 - **`no comment`**: The `.sx` grammar has no line or block comments. Intent that
   cannot be expressed through names, types, exhaustive structure and contracts
   belongs in governed design or Issue records, never inline excuses.
-- **`#141` `early`, enum-only `switch`, `bucket` and first-class functions (`no-if`, `no-while`, `no-return`)**:
-  There is no `if`, `while` or `return` construct. Open conditions and
-  continuous ranges are partitioned into discrete `enum` states through
-  `bucket` (whose final `_ =>` arm is the sole legal meaning of `_` across the
-  entire language — value, parameter, payload and `switch` discards are
-  forbidden; `bucket <subject>` forbids `bool` and `enum` subjects with
-  `model.bucket`, and its result remains a named `enum`), while `switch`
+- **`#141` / `#152` `early`, enum-only `switch`, top-level `bucket` classifiers and first-class functions (`no-if`, `no-while`, `no-return`, `no-inline`)**:
+  There is no `if`, `while`, `return` or `inline` construct (`inline` is retired
+  everywhere and refused with `surface.inline` (`86`)). Open conditions and
+  continuous ranges are partitioned into discrete `enum` states strictly through
+  named top-level `bucket` classifier declarations (`[pub] [dylib] bucket name(params) -> Enum { ... }`
+  for predicate mode, or `[pub] [dylib] bucket name(params) -> Enum on <subject> { ... }`
+  for scalar range `a..b`, alternation `a | b`, or `Regexp` subject mode, whose
+  final `_ =>` arm is the sole legal meaning of `_` across the entire language —
+  value, parameter, payload and `switch` discards are forbidden; `on <subject>`
+  forbids `bool` and `enum` subjects with `model.bucket` (`64`)). Top-level
+  `bucket` enforces pure table guardrails and refuses anonymous `bucket`
+  expressions, `loop bucket`, nested or method/async `bucket` declarations,
+  missing or non-`enum` `-> Enum` return annotations, missing final `_ =>`
+  fallback arms, `&var` mutable parameters or borrows, and `{ ... }`/`break`/`continue`
+  arm outcomes with `surface.bucket` (`87`). Meanwhile, `switch`
   exhaustively dispatches over closed named `enum` values without `_` or
   fallthrough (refusing `bool` and other non-`enum` subjects with
   `model.switch`, and retiring `loop switch` with `control.switch`).
@@ -71,16 +79,16 @@ accumulate.
   `loop { ... }` body must retain at least one reachable back-edge to the loop
   header (not terminated along every path by unconditional `break`,
   `early true`, or diverging arms), otherwise it reports `control.loop`
-  (`75`). A named block function starts with `fn name(...)`. A named short
-  function starts with `inline name(...)` and takes a `switch`, `bucket` or
-  `loop` body. Both forms retain their existing result-type rules. Anonymous
-  function values keep their parameter list and body, including the
+  (`75`). Named functions start with `fn name(...)` (or `async fn name(...)`),
+  while pure top-level state classifiers start with `bucket name(...) -> Enum`.
+  Anonymous function values keep their parameter list and body, including the
   contextual inference used by closures.
 - **Declarations** begin with their kind. Types use `struct Name`, `enum Name`,
   `interface Name` and `type Name = Target`; generic parameters follow the
-  declared name. Interface method signatures use `fn`. Fields keep
-  `name: Type`. Visibility precedes the declaration, as in
-  `pub dylib fn scan(...)`. A `const` binding takes its value once. Inside a function its initializer
+  declared name. Interface and conformance methods use `fn` only (`bucket` and
+  retired `inline` are refused). Fields keep `name: Type`. Visibility precedes
+  the declaration, as in `pub dylib fn scan(...)` or
+  `pub dylib bucket classify(...) -> Rule on value`. A `const` binding takes its value once. Inside a function its initializer
   may depend on runtime inputs. A `let` binding permits reassignment. Both
   accept an optional type annotation. `comptime` selects compile-time
   evaluation, and `&var` denotes a mutable borrow.
@@ -123,7 +131,7 @@ accumulate.
   the call is hard-refused (`model.conformance`) rather than picking first-match.
   Single-method `&Interface` and `&var Interface` targets (including concrete
   generic `Interface<Args>`) admit stack-borrowed SAM closures (`(x) { ... }`,
-  `(x) bucket ...`, `(x) switch ...`, `(x) loop ...`, `async (x) { ... }`) with
+  `(x) switch ...`, `(x) loop ...`, `async (x) { ... }`) with
   contextual parameter/return inference and 4A stack capture borrow rules:
   read-only `&Interface` closures forbid mutating captured outer `let` bindings
   (`borrow.mutable`), `&var Interface` closures hold exclusive mutable borrows
@@ -211,9 +219,10 @@ leftmost match and its longest extent. Replaying the automaton for each requeste
 capture keeps memory bounded and preserves linear time in the subject length.
 
 - `subject ~ pattern` performs an unanchored search and returns `bool`. The
-  operator has comparison precedence. `bucket subject` tries literal patterns
-  in order and requires a final `_` arm. Each arm produces a value of the same
-  named enum type. Both forms accept `Text` and `&[u8]`.
+  operator has comparison precedence. A top-level `bucket name(...) -> Enum on subject`
+  declaration tries literal `Regexp` patterns in order and requires a final `_`
+  arm. Each arm produces a pure expression of the declared named `Enum` type.
+  Both forms accept `Text` and `&[u8]`.
 - `subject.prefix(pattern)` returns the longest match starting at byte zero.
   `bytes.prefixat(at, pattern)` starts at the supplied byte offset and returns
   zero for an out-of-range offset. `subject.find(pattern)` returns the
