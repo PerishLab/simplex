@@ -1,0 +1,274 @@
+import abi
+import front.model.dispatch
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import ir.instruction
+
+pub fn ishandle(mem: &var [u64], kind: usize) -> bool {
+    abi.isfiber(mem, kind) || abi.isbatchall(mem, kind) || abi.isbatchrace(mem, kind)
+}
+
+pub fn hasasync(mem: &var [u64]) -> bool {
+    let row = arena.cell(mem, arena.symbols)
+    loop switch row < arena.cell(mem, arena.ceiling) {
+        false => break false
+        true => switch abi.isasync(mem, row) && (mem[row] == 2 || mem[row] == 16 || mem[row] == 20) {
+            true => break true
+            false => { row += arena.stride }
+        }
+    }
+}
+
+pub fn helperord(mem: &var [u64], kind: usize) -> u64 {
+    let row = abi.helper(mem, kind)
+    switch row > 0 {
+        true => mem[row + 4]
+        false => 0
+    }
+}
+
+pub fn createhelper(mem: &var [u64], kind: usize, parent: usize) -> usize {
+    let row = abi.spawnrow(mem, 25, parent)
+    switch row > 0 {
+        true => {
+            mem[row + 4] = mem[arena.routines]
+            mem[row + 5] = kind.as<u64>()
+            mem[arena.routines] += 1
+        }
+        false => {}
+    }
+    row
+}
+
+pub fn ensurepair(mem: &var [u64], item: usize) {
+    let step = abi.spawnrow(mem, 23, item)
+    let canc = abi.spawnrow(mem, 24, item)
+    switch step > 0 && canc > 0 {
+        true => {
+            mem[step + 4] = mem[arena.routines]
+            mem[arena.routines] += 1
+            mem[canc + 4] = mem[arena.routines]
+            mem[arena.routines] += 1
+            mem[item + 14] = step.as<u64>()
+        }
+        false => {}
+    }
+}
+
+pub fn frameput(mem: &var [u64], index: usize, value: u64) {
+    frame.emit(mem, instruction.argument, 0)
+    frame.emit(mem, instruction.literal, abi.headerwords.as<u64>())
+    frame.emit(mem, instruction.literal, index.as<u64>())
+    frame.emit(mem, instruction.literal, value)
+    frame.emit(mem, instruction.write, 8)
+}
+
+pub fn alloclist(mem: &var [u64], countslot: usize, list: usize, words: usize) -> usize {
+    let slot = stack.local(mem, 0, list)
+    stack.load(mem, countslot, 3)
+    switch list == 4 {
+        true => {
+            frame.emit(mem, instruction.literal, 0)
+            frame.emit(mem, instruction.fill, 1)
+            stack.store(mem, slot, list)
+        }
+        false => abi.allocwords(mem, countslot, list, words, slot)
+    }
+    slot
+}
+
+pub fn copyone(mem: &var [u64], dest: usize, idx: usize, item: usize, list: usize) {
+    stack.load(mem, dest, 3)
+    stack.load(mem, dest + 1, 3)
+    stack.load(mem, idx, 3)
+    stack.load(mem, item, 3)
+    frame.emit(mem, instruction.literal, (abi.headerwords + 1).as<u64>())
+    frame.emit(mem, instruction.literal, abi.headerwords.as<u64>())
+    frame.emit(mem, instruction.read, 8)
+    let grain: u64 = switch list == 4 {
+        true => 1
+        false => 8
+    }
+    frame.emit(mem, instruction.write, grain)
+}
+
+pub fn copymany(mem: &var [u64], dest: usize, idx: usize, item: usize, words: usize) {
+    stack.load(mem, dest, 3)
+    stack.load(mem, dest + 1, 3)
+    stack.load(mem, idx, 3)
+    for lane in 0..words {
+        stack.load(mem, item, 3)
+        frame.emit(mem, instruction.literal, (abi.headerwords + words).as<u64>())
+        frame.emit(mem, instruction.literal, (abi.headerwords + lane).as<u64>())
+        frame.emit(mem, instruction.read, 8)
+    }
+    frame.emit(mem, instruction.row, words.as<u64>())
+}
+
+pub fn lookupdrop(data: &[u8], mem: &var [u64], kind: usize) -> usize {
+    let iface = abi.dropiface(data, mem)
+    let claim = switch iface > 0 {
+        true => dispatch.claim(mem, kind - 32, iface)
+        false => 0
+    }
+    switch claim > 0 {
+        true => abi.finddrop(data, mem, claim)
+        false => 0
+    }
+}
+
+pub fn nextdropbit(mem: &var [u64], item: usize) -> usize {
+    let count: usize = 0
+    let row = arena.cell(mem, arena.symbols)
+    loop switch row < arena.cell(mem, arena.ceiling) {
+        false => break count
+        true => {
+            count += abi.countdrop(mem, row, item)
+            row += arena.stride
+        }
+    }
+}
+
+pub fn clearrow(mem: &var [u64], row: usize, item: usize, slot: usize) {
+    switch mem[row] == 27 && mem[row + 7] == item.as<u64>() && mem[row + 3] == slot.as<u64>() {
+        true => {
+            let bit = mem[row + 5]
+            abi.frameread(mem, 6)
+            frame.emit(mem, instruction.literal, abi.completed ^ (1 << bit))
+            frame.emit(mem, instruction.and, 0)
+            abi.framewrite(mem, 6)
+        }
+        false => {}
+    }
+}
+
+pub fn emitdroprow(mem: &var [u64], row: usize, base: usize) {
+    let slot = arena.cell(mem, row + 3)
+    let ordinal = mem[row + 4]
+    let bit = mem[row + 5]
+    let mask: u64 = 1 << bit
+    abi.frameread(mem, 6)
+    frame.emit(mem, instruction.literal, mask)
+    frame.emit(mem, instruction.and, 0)
+    let skip = frame.emit(mem, instruction.zero, 0)
+    abi.frameread(mem, 6)
+    frame.emit(mem, instruction.literal, abi.completed ^ mask)
+    frame.emit(mem, instruction.and, 0)
+    abi.framewrite(mem, 6)
+    frame.emit(mem, instruction.argument, 0)
+    frame.emit(mem, instruction.load, 0)
+    frame.emit(mem, instruction.literal, (base + slot).as<u64>())
+    frame.emit(mem, instruction.address, 8)
+    frame.emit(mem, instruction.invoke, ordinal)
+    frame.patch(mem, skip, arena.here(mem))
+}
+
+pub fn constructor(mem: &var [u64], item: usize, count: usize) {
+    let step = arena.cell(mem, item + 14)
+    let resw = stack.width(mem, arena.typeof(mem, item))
+    let total = arena.cell(mem, step + 5)
+    let size = switch total > 0 {
+        true => total
+        false => abi.headerwords + resw + count + 16
+    }
+    let base = abi.headerwords + resw
+    frame.emit(mem, instruction.literal, size.as<u64>())
+    frame.emit(mem, instruction.literal, 0)
+    frame.emit(mem, instruction.fill, 8)
+    frame.emit(mem, instruction.drop, 0)
+    frame.emit(mem, instruction.store, 0)
+    frame.emit(mem, instruction.load, 0)
+    frame.emit(mem, instruction.literal, size.as<u64>())
+    frame.emit(mem, instruction.literal, 0)
+    frame.emit(mem, instruction.literal, step.as<u64>())
+    frame.emit(mem, instruction.write, 8)
+    frame.emit(mem, instruction.load, 0)
+    frame.emit(mem, instruction.literal, size.as<u64>())
+    frame.emit(mem, instruction.literal, 2)
+    frame.emit(mem, instruction.literal, size.as<u64>())
+    frame.emit(mem, instruction.write, 8)
+    frame.emit(mem, instruction.load, 0)
+    frame.emit(mem, instruction.literal, size.as<u64>())
+    frame.emit(mem, instruction.literal, 7)
+    frame.emit(mem, instruction.literal, resw.as<u64>())
+    frame.emit(mem, instruction.write, 8)
+    for index in 0..count {
+        frame.emit(mem, instruction.load, 0)
+        frame.emit(mem, instruction.literal, size.as<u64>())
+        frame.emit(mem, instruction.literal, (base + index).as<u64>())
+        frame.emit(mem, instruction.argument, index.as<u64>())
+        frame.emit(mem, instruction.write, 8)
+    }
+    frame.emit(mem, instruction.load, 0)
+}
+
+pub fn clearmarks(mem: &var [u64], item: usize) {
+    let row = arena.cell(mem, arena.symbols)
+    loop switch row < arena.cell(mem, arena.ceiling) {
+        false => break
+        true => {
+            abi.clearone(mem, row, item)
+            row += arena.stride
+        }
+    }
+}
+
+pub fn dispatchcase(mem: &var [u64], row: usize, item: usize) {
+    switch mem[row] == 30 && mem[row + 7] == item.as<u64>() {
+        true => {
+            abi.frameread(mem, 1)
+            frame.emit(mem, instruction.literal, mem[row + 3])
+            frame.emit(mem, instruction.equal, 0)
+            frame.emit(mem, instruction.nonzero, mem[row + 4])
+        }
+        false => {}
+    }
+}
+
+pub fn emitstepdisp(mem: &var [u64]) {
+    abi.frameread(mem, 0)
+    frame.emit(mem, instruction.store, 0)
+    let join: usize = 0
+    let row = arena.cell(mem, arena.symbols)
+    loop switch row < arena.cell(mem, arena.ceiling) {
+        false => break
+        true => {
+            join = abi.steparm(mem, row, join)
+            row += arena.stride
+        }
+    }
+    frame.emit(mem, instruction.literal, 1)
+    abi.mend(mem, join)
+    frame.emit(mem, instruction.exit, 0)
+}
+
+pub fn emitcanceldisp(mem: &var [u64]) {
+    abi.frameread(mem, 0)
+    frame.emit(mem, instruction.store, 0)
+    let join: usize = 0
+    let row = arena.cell(mem, arena.symbols)
+    loop switch row < arena.cell(mem, arena.ceiling) {
+        false => break
+        true => {
+            join = abi.cancelarm(mem, row, join)
+            row += arena.stride
+        }
+    }
+    abi.mend(mem, join)
+    frame.emit(mem, instruction.many, 0)
+}
+
+pub fn emitdrop(mem: &var [u64]) {
+    frame.emit(mem, instruction.argument, 0)
+    frame.emit(mem, instruction.literal, 0)
+    frame.emit(mem, instruction.equal, 0)
+    let done = frame.emit(mem, instruction.nonzero, 0)
+    frame.emit(mem, instruction.argument, 0)
+    abi.frameread(mem, 2)
+    frame.emit(mem, instruction.literal, 8)
+    frame.emit(mem, instruction.multiply, 0)
+    frame.emit(mem, instruction.free, 0)
+    frame.patch(mem, done, arena.here(mem))
+    frame.emit(mem, instruction.many, 0)
+}

@@ -1,0 +1,273 @@
+import atom
+import front.check.infer
+import front.check.ownership
+import front.fiber.abi
+import front.fiber.fiber
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.kinds
+import front.model.frame.stack
+import front.model.frame.table
+import front.model.generic
+import ir.instruction
+import ir.limits
+import rules
+
+pub fn zero(data: &[u8], mem: &var [u64], count: usize) -> usize {
+    let token = frame.next(mem)
+    switch arena.tag(mem, token) == 4 {
+        true => rules.acceptzero(data, mem, token, count)
+        false => frame.fail(mem)
+    }
+}
+
+pub fn layer(data: &[u8], mem: &var [u64], depth: usize) -> usize {
+    let token = frame.next(mem)
+    let next = depth
+    switch rules.opened(data, mem, token) {
+        true => { next = depth + 1 }
+        false => {}
+    }
+    switch rules.closed(data, mem, token) && depth > 0 {
+        true => { next = depth - 1 }
+        false => {}
+    }
+    next
+}
+
+pub fn rows(mem: &var [u64], kind: usize) -> bool {
+    switch kind == 4 || kind == 5 || kind == 8 || kind == 10 {
+        true => true
+        false => rules.recordslice(mem, kind)
+    }
+}
+
+pub fn resolvegeneric(data: &[u8], mem: &var [u64], tmpl: usize) -> usize {
+    switch table.take(data, mem, "<") {
+        true => atom.explicitgeneric(data, mem, tmpl)
+        false => atom.infergeneric(mem, tmpl)
+    }
+}
+
+pub fn steady(mem: &var [u64], real: usize) -> usize {
+    let bits = arena.valueof(mem, real).as<u64>()
+    let kind = arena.typeof(mem, real)
+    switch kind == 4 {
+        true => {
+            frame.emit(mem, instruction.text, bits)
+            4
+        }
+        false => rules.literal(mem, bits, kind)
+    }
+}
+
+pub fn maybe(mem: &var [u64], delayed: bool, argsbase: usize, prior: usize, offset: usize) {
+    switch delayed && offset > prior {
+        true => atom.spillwords(mem, argsbase + prior, offset - prior)
+        false => {}
+    }
+}
+
+pub fn flagged(low: usize, high: usize, index: usize) -> bool {
+    switch index < 64 {
+        true => (low & rules.placebit(index)) != 0
+        false => switch index < 128 {
+            true => (high & rules.placebit(index - 64)) != 0
+            false => true
+        }
+    }
+}
+
+pub fn stain(mask: rules.Mask, index: usize) -> rules.Mask {
+    switch index < 64 {
+        true => rules.Mask { low: mask.low | rules.placebit(index), high: mask.high, filled: mask.filled + 1, base: mask.base }
+        false => rules.Mask { low: mask.low, high: mask.high | rules.placebit(index - 64), filled: mask.filled + 1, base: mask.base }
+    }
+}
+
+pub fn badbinary(mem: &var [u64], left: usize, right: usize, rank: usize) -> usize {
+    switch rank >= 5 && rules.numeric(left) && rules.numeric(right) {
+        true => frame.diagnose(mem, arena.pos(mem) - 1, 63)
+        false => frame.fail(mem)
+    }
+}
+
+pub fn keep(mem: &var [u64], kind: usize, member: usize) -> usize {
+    let offset = arena.valueof(mem, member)
+    let field = arena.typeof(mem, member)
+    rules.spill(mem, kind, offset, field)
+}
+
+pub fn cast(data: &[u8], mem: &var [u64], kind: usize) -> usize {
+    table.need(data, mem, "<")
+    const into = kinds.annotation(data, mem)
+    table.need(data, mem, ">")
+    table.need(data, mem, "(")
+    table.need(data, mem, ")")
+    let source = stack.width(mem, kind)
+    let target = stack.width(mem, into)
+    let from = rules.numeric(kind) || rules.enumerated(mem, kind)
+    switch source == 1 && target == 1 && from && rules.numeric(into) {
+        false => frame.diagnose(mem, arena.pos(mem) - 1, 63)
+        true => {
+            stack.clip(mem, into)
+            into
+        }
+    }
+}
+
+pub fn commit(mem: &var [u64], slot: usize, kind: usize, held: usize) {
+    let saved = stack.local(mem, 0, 3)
+    stack.store(mem, saved, 3)
+    stack.load(mem, slot, kind)
+    stack.load(mem, held, 3)
+    stack.load(mem, saved, 3)
+    frame.emit(mem, instruction.write, rules.unit(kind))
+}
+
+pub fn itemof(mem: &var [u64], kind: usize) -> usize {
+    let out: usize = 0
+    switch kind == 4 {
+        true => { out = 2 }
+        false => {}
+    }
+    switch out == 0 && kind == 8 {
+        true => { out = 7 }
+        false => {}
+    }
+    switch out == 0 && kind == 10 {
+        true => { out = 3 }
+        false => {}
+    }
+    switch out == 0 && rules.recordslice(mem, kind) {
+        true => { out = arena.valueof(mem, kind - 32) + 32 }
+        false => {}
+    }
+    out
+}
+
+pub fn listof(mem: &var [u64], kind: usize) -> usize {
+    let out: usize = 0
+    switch kind == 2 {
+        true => { out = 4 }
+        false => {}
+    }
+    switch out == 0 && kind == 7 {
+        true => { out = 8 }
+        false => {}
+    }
+    switch out == 0 && kind == 3 {
+        true => { out = 10 }
+        false => {}
+    }
+    switch out == 0 && (rules.structure(mem, kind) || rules.enumerated(mem, kind) || abi.isfiber(mem, kind)) {
+        true => { out = table.series(mem, kind) }
+        false => {}
+    }
+    out
+}
+
+pub fn bury(mem: &var [u64], place: rules.Place, saved: usize, elem: usize) -> usize {
+    let slot = place.base
+    let held = place.index
+    let words = stack.width(mem, elem)
+    stack.load(mem, slot, 3)
+    stack.load(mem, slot + 1, 3)
+    stack.load(mem, held, 3)
+    let offset: usize = 0
+    loop switch offset < words && arena.good(mem) {
+        false => break
+        true => {
+            stack.load(mem, saved + offset, 3)
+            offset += 1
+        }
+    }
+    frame.emit(mem, instruction.row, words.as<u64>())
+    0
+}
+
+pub fn mapitem(mem: &var [u64], elem: usize) -> usize {
+    switch rules.structure(mem, elem) && ownership.owned(mem, elem) {
+        true => table.pointer(mem, elem)
+        false => elem
+    }
+}
+
+pub fn bring(mem: &var [u64], src: usize, idx: usize, elem: usize) {
+    stack.load(mem, src, 3)
+    stack.load(mem, src + 1, 3)
+    stack.load(mem, idx, 3)
+    bucket {
+        rules.structure(mem, elem) && ownership.owned(mem, elem) => {
+            let wide = stack.width(mem, elem)
+            stack.load(mem, idx, 3)
+            frame.emit(mem, instruction.literal, 1)
+            frame.emit(mem, instruction.add, 0)
+            frame.emit(mem, instruction.span, wide.as<u64>())
+            frame.emit(mem, instruction.drop, 0)
+        }
+        rules.structure(mem, elem) => {
+            let wide = stack.width(mem, elem)
+            frame.emit(mem, instruction.record, wide.as<u64>())
+        }
+        _ => { frame.emit(mem, instruction.read, rules.grain(elem)) }
+    }
+}
+
+pub fn reserve(mem: &var [u64], src: usize, listkind: usize, words: usize) -> usize {
+    let slot = stack.local(mem, 0, listkind)
+    stack.load(mem, src + 1, 3)
+    switch listkind == 4 {
+        true => { rules.bytebuf(mem, slot) }
+        false => { rules.wordbuf(mem, src, slot | (words << 16), listkind) }
+    }
+    slot
+}
+
+pub fn residing(mem: &var [u64], slot: usize, kind: usize) -> usize {
+    let record = rules.structure(mem, kind)
+    let words = stack.width(mem, kind)
+    switch record && slot < arena.argument && words > 0 && words <= limits.parameters.as<usize>() {
+        true => {
+            stack.localaddr(mem, slot, words)
+            table.pointer(mem, kind)
+        }
+        false => switch kind < 32 && words == 1 && slot < arena.argument {
+            true => {
+                stack.localaddr(mem, slot, 1)
+                3
+            }
+            false => frame.fail(mem)
+        }
+    }
+}
+
+pub fn bounds(mem: &var [u64], base: usize, low: usize, high: usize) {
+    stack.load(mem, low, 3)
+    stack.load(mem, high, 3)
+    frame.emit(mem, instruction.le, 0)
+    stack.load(mem, high, 3)
+    stack.load(mem, base + 1, 3)
+    frame.emit(mem, instruction.le, 0)
+    frame.emit(mem, instruction.and, 0)
+    let empty = frame.emit(mem, instruction.zero, 0)
+    stack.load(mem, base, 3)
+    stack.load(mem, low, 3)
+    frame.emit(mem, instruction.add, 0)
+    stack.load(mem, high, 3)
+    stack.load(mem, low, 3)
+    frame.emit(mem, instruction.subtract, 0)
+    let done = frame.emit(mem, instruction.jump, 0)
+    rules.land(mem, empty)
+    stack.load(mem, base, 3)
+    frame.emit(mem, instruction.literal, 0)
+    rules.land(mem, done)
+}
+
+pub fn arithmetic(mem: &var [u64], left: usize, right: usize, op: u64) -> usize {
+    const kind = stack.settle(mem, left, right)
+    rules.require(mem, rules.numeric(kind))
+    frame.emit(mem, op, 0)
+    stack.clip(mem, kind)
+    kind
+}

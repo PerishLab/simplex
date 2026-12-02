@@ -1,0 +1,269 @@
+import arena
+import frame
+import front.lex.cursor
+import ir.instruction
+
+pub fn at(data: &[u8], mem: &var [u64], spelling: Text) -> bool {
+    let token = arena.pos(mem)
+    frame.spells(data, mem, token, spelling)
+}
+
+pub fn name(mem: &var [u64]) -> usize {
+    const token = frame.next(mem)
+    switch arena.tag(mem, token) == 3 {
+        true => token
+        false => frame.fail(mem)
+    }
+}
+
+pub fn resolve(data: &[u8], mem: &var [u64], domain: arena.Domain, token: usize) -> usize {
+    let item = arena.cell(mem, arena.symbols)
+    loop switch item < arena.cell(mem, arena.ceiling) {
+        false => break 0
+        true => switch arena.cell(mem, item + 1) == domain.module && arena.cell(mem, item + 7) == domain.parent &&
+            frame.matches(data, mem, item + 2, token) {
+            true => break item
+            false => { item += arena.stride }
+        }
+    }
+}
+
+pub fn width(mem: &var [u64], kind: usize) -> usize {
+    switch kind >= 32 {
+        true => frame.stored(mem, kind - 32)
+        false => switch kind == 4 || kind == 5 || kind == 8 || kind == 10 || kind == 14 {
+            true => 2
+            false => switch kind == 0 {
+                true => 0
+                false => 1
+            }
+        }
+    }
+}
+
+pub fn settle(mem: &var [u64], left: usize, right: usize) -> usize {
+    switch arena.compatible(left, right) {
+        false => frame.fail(mem)
+        true => frame.joined(left, right)
+    }
+}
+
+pub fn clip(mem: &var [u64], kind: usize) {
+    let mask: u64 = bucket kind {
+        2 => 255
+        12 => 65535
+        13 => 4294967295
+        _ => 0
+    }
+    switch mask > 0 {
+        true => { frame.emit(mem, instruction.mask, mask) }
+        false => {}
+    }
+}
+
+pub fn ending(mem: &var [u64], row: usize) -> usize {
+    const index = arena.slot(mem, row)
+    let shape = arena.kind(mem, row)
+    switch index < arena.argument {
+        true => index + width(mem, shape)
+        false => 0
+    }
+}
+
+pub fn local(mem: &var [u64], token: usize, kind: usize) -> usize {
+    const free = arena.cell(mem, arena.slots)
+    switch frame.bind(mem, token, kind, free) {
+        true => {
+            let top = free + width(mem, kind)
+            arena.grow(mem, top)
+            free
+        }
+        false => 0
+    }
+}
+
+pub fn find(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    let depth = arena.scope(mem)
+    let row = mem.len() - depth * arena.binding
+    loop switch row < mem.len() {
+        false => break 0
+        true => switch arena.cell(mem, row) > 0 && frame.matches(data, mem, row, token) {
+            true => break row
+            false => { row += arena.binding }
+        }
+    }
+}
+
+pub fn fresh(mem: &var [u64], form: usize, target: usize) -> usize {
+    let item = frame.reserve(mem)
+    switch item > 0 {
+        true => arena.initfresh(mem, item, form, target)
+        false => {}
+    }
+    item
+}
+
+pub fn share(mem: &var [u64], form: usize, target: usize) -> usize {
+    let item = frame.search(mem, form, target)
+    switch item == 0 {
+        true => { item = fresh(mem, form, target) }
+        false => {}
+    }
+    switch item == 0 {
+        true => 0
+        false => item + 32
+    }
+}
+
+pub fn findinst(mem: &var [u64], tmpl: usize, target: usize, args: arena.Args) -> usize {
+    let row = arena.cell(mem, arena.symbols)
+    loop switch row >= arena.cell(mem, arena.ceiling) {
+        true => break 0
+        false => switch arena.cell(mem, row) == target && arena.cell(mem, row + 12) == tmpl &&
+            frame.matchbind(mem, row, args) {
+            true => break row
+            false => { row += arena.stride }
+        }
+    }
+}
+
+pub fn copyrow(mem: &var [u64], src: usize, form: usize, parent: usize) -> usize {
+    let row = frame.reserve(mem)
+    switch row > 0 {
+        false => frame.fail(mem)
+        true => {
+            for lane in 0..arena.stride { mem[row + lane] = mem[src + lane] }
+            mem[row] = form.as<u64>()
+            mem[row + 7] = parent.as<u64>()
+            row
+        }
+    }
+}
+
+pub fn copymemberone(mem: &var [u64], row: usize, tmpl: usize, inst: usize, want: usize) {
+    switch arena.cell(mem, row) == want && arena.cell(mem, row + 7) == tmpl {
+        true => { copyrow(mem, row, want, inst) }
+        false => {}
+    }
+}
+
+pub fn layoutinst(mem: &var [u64], inst: usize) {
+    let choice = arena.cell(mem, inst) == 3
+    let total: usize = switch choice {
+        true => 1
+        false => 0
+    }
+    let count: usize = 0
+    let row = inst + arena.stride
+    loop {
+        switch row >= arena.cell(mem, arena.ceiling) || arena.cell(mem, row + 7) != inst || arena.cell(mem, row) != 5 {
+            true => break
+            false => {}
+        }
+        let kind = arena.typeof(mem, row)
+        let size = width(mem, kind)
+        mem[row + 4] = switch choice {
+            true => count.as<u64>()
+            false => total.as<u64>()
+        }
+        total = arena.nextwidth(choice, total, size)
+        count += 1
+        row += arena.stride
+    }
+    mem[inst + 4] = total.as<u64>()
+}
+
+pub fn layoutparams(mem: &var [u64], method: usize) {
+    let offset: usize = 0
+    let row = method + arena.stride
+    loop switch row >= arena.cell(mem, arena.ceiling) || arena.cell(mem, row + 7) != method || arena.cell(mem, row) != 6 {
+        true => break
+        false => {
+            mem[row + 4] = offset.as<u64>()
+            offset += width(mem, arena.typeof(mem, row))
+            row += arena.stride
+        }
+    }
+}
+
+pub fn decimal(data: &[u8], mem: &var [u64], token: usize) -> u64 {
+    const value = cursor.whole(data, frame.mark(mem, token))
+    switch value.ok {
+        true => value.value
+        false => frame.fail(mem).as<u64>()
+    }
+}
+
+pub fn number(data: &[u8], mem: &var [u64], token: usize) -> u64 {
+    const base = frame.radix(data, mem, token)
+    switch base == 10 {
+        true => decimal(data, mem, token)
+        false => frame.accumulate(data, mem, token, base)
+    }
+}
+
+pub fn byte(data: &[u8], mem: &var [u64], token: usize) -> u64 {
+    cursor.unit(data, frame.mark(mem, token)).as<u64>()
+}
+
+pub fn parameter(mem: &var [u64], token: usize, kind: usize, offset: usize) {
+    frame.bind(mem, token, kind, arena.argument + offset)
+}
+
+pub fn loadword(mem: &var [u64], shift: usize, base: usize, index: usize) {
+    bucket {
+        shift > 0 && base < arena.argument => {
+            frame.emit(mem, instruction.argument, 0)
+            frame.emit(mem, instruction.load, 0)
+            frame.emit(mem, instruction.literal, (shift + base + index).as<u64>())
+            frame.emit(mem, instruction.read, 8)
+        }
+        base < arena.argument => { frame.emit(mem, instruction.load, (base + index).as<u64>()) }
+        _ => { frame.emit(mem, instruction.argument, (base - arena.argument + index).as<u64>()) }
+    }
+}
+
+pub fn load(mem: &var [u64], base: usize, kind: usize) {
+    let shift = arena.cell(mem, arena.asyncbase)
+    for index in 0..width(mem, kind) { loadword(mem, shift, base, index) }
+    switch base >= arena.argument && kind == 1 {
+        true => {
+            frame.emit(mem, instruction.literal, 1)
+            frame.emit(mem, instruction.and, 0)
+        }
+        false => {}
+    }
+}
+
+pub fn store(mem: &var [u64], base: usize, kind: usize) {
+    clip(mem, kind)
+    const size = width(mem, kind)
+    let shift = arena.cell(mem, arena.asyncbase)
+    for index in 0..size {
+        let slot = base + size - index - 1
+        switch shift > 0 {
+            true => {
+                frame.emit(mem, instruction.store, 1)
+                frame.emit(mem, instruction.argument, 0)
+                frame.emit(mem, instruction.load, 0)
+                frame.emit(mem, instruction.literal, (shift + slot).as<u64>())
+                frame.emit(mem, instruction.load, 1)
+                frame.emit(mem, instruction.write, 8)
+            }
+            false => { frame.emit(mem, instruction.store, slot.as<u64>()) }
+        }
+    }
+}
+
+pub fn localaddr(mem: &var [u64], slot: usize, words: usize) {
+    let shift = arena.cell(mem, arena.asyncbase)
+    switch shift > 0 {
+        true => {
+            frame.emit(mem, instruction.argument, 0)
+            frame.emit(mem, instruction.load, 0)
+            frame.emit(mem, instruction.literal, (shift + slot).as<u64>())
+            frame.emit(mem, instruction.address, 8)
+        }
+        false => { frame.emit(mem, instruction.local, (words.as<u64>() << 32) | slot.as<u64>()) }
+    }
+}

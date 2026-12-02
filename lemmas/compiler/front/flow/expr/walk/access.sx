@@ -1,0 +1,203 @@
+import driver
+import front.check.borrow
+import front.check.ownership
+import front.fiber.fiber
+import front.flow.expr.atom
+import front.flow.expr.coerce
+import front.flow.expr.lookup
+import front.flow.expr.rules
+import front.flow.expr.stock
+import front.model.dispatch
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import invoke
+import ir.instruction
+
+pub fn variable(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> usize {
+    let kind = arena.kind(mem, row)
+    let at = arena.pos(mem)
+    let call = kind >= 32 && stack.at(data, mem, ".") && frame.spells(data, mem, at + 2, "(")
+    let item = switch call {
+        true => dispatch.lookup(data, mem, kind, at + 1)
+        false => 0
+    }
+    switch item > 0 {
+        true => receiver(eval, data, mem, row, item)
+        false => local(eval, data, mem, row)
+    }
+}
+
+fn receiver(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize, item: usize) -> usize {
+    let kind = arena.kind(mem, row)
+    let slot = arena.slot(mem, row)
+    let formal = arena.typeof(mem, item + arena.stride)
+    let pointer = formal >= 32 && mem[formal - 32] == 10
+    let name = arena.cell(mem, item + arena.stride + 2)
+    let write = frame.spells(data, mem, name + 3, "var")
+    switch write {
+        true => borrow.require(data, mem, row, arena.pos(mem) - 1)
+        false => {}
+    }
+    borrow.access(data, mem, row, arena.pos(mem) - 1, write)
+    ownership.useat(mem, row, arena.pos(mem) - 1, !pointer)
+    let actual = switch pointer && rules.structure(mem, kind) {
+        true => coerce.residing(mem, slot, kind)
+        false => {
+            stack.load(mem, slot, kind)
+            kind
+        }
+    }
+    rules.require(mem, arena.compatible(actual, formal))
+    frame.next(mem)
+    frame.next(mem)
+    invoke.arguments(eval, data, mem, item, stack.width(mem, formal))
+}
+
+fn local(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> usize {
+    let token = arena.pos(mem) - 1
+    let whole = ownership.transfer(data, mem, token)
+    borrow.access(data, mem, row, token, whole && ownership.owned(mem, arena.kind(mem, row)))
+    ownership.useat(mem, row, token, whole)
+    const kind = arena.kind(mem, row)
+    let slot = arena.slot(mem, row)
+    switch whole && arena.cell(mem, arena.asyncitem) > 0 {
+        true => { fiber.cleardrop(mem, slot) }
+        false => {}
+    }
+    switch table.take(data, mem, "[") {
+        true => index(eval, data, mem, slot, kind)
+        false => read(eval, data, mem, slot, kind)
+    }
+}
+
+fn assign(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    let item = arena.valueof(mem, kind - 32)
+    table.need(data, mem, ".")
+    let token = stack.name(mem)
+    let member = table.variant(data, mem, item + 32, token)
+    table.need(data, mem, "=")
+    let got = eval.value(mem)
+    switch member == 0 {
+        true => frame.fail(mem)
+        false => switch atom.wordlike(mem, member, got) {
+            true => atom.put(mem, slot, item, member)
+            false => frame.fail(mem)
+        }
+    }
+}
+
+fn revise(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    switch rules.reference(mem, kind) {
+        true => assign(eval, data, mem, slot, kind)
+        false => {
+            table.need(data, mem, ".")
+            let token = stack.name(mem)
+            let member = table.variant(data, mem, kind, token)
+            table.need(data, mem, "=")
+            let got = eval.value(mem)
+            switch member > 0 && slot < arena.argument {
+                true => atom.plant(mem, slot, member, got)
+                false => frame.fail(mem)
+            }
+        }
+    }
+}
+
+fn read(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    switch atom.writing(data, mem) {
+        true => revise(eval, data, mem, slot, kind)
+        false => lookup.load(data, mem, slot, kind)
+    }
+}
+
+fn index(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    let at = eval.value(mem)
+    table.need(data, mem, "]")
+    switch arena.compatible(at, 3) {
+        false => frame.fail(mem)
+        true => access(eval, data, mem, slot, kind)
+    }
+}
+
+fn plusat(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    let level = arena.scope(mem)
+    let held = stack.local(mem, 0, 3)
+    stack.store(mem, held, 3)
+    let got = eval.value(mem)
+    let words = stack.width(mem, got)
+    let open = stock.accept(mem, kind, got)
+    switch open {
+        true => {
+            let saved = stack.local(mem, 0, 3)
+            stack.store(mem, saved, 3)
+            stack.load(mem, slot, kind)
+            stack.load(mem, held, 3)
+            frame.emit(mem, instruction.read, rules.unit(kind))
+            stack.load(mem, saved, 3)
+            frame.emit(mem, instruction.add, 0)
+            stack.clip(mem, atom.cellof(kind))
+            stack.store(mem, saved, 3)
+            stack.load(mem, slot, kind)
+            stack.load(mem, held, 3)
+            stack.load(mem, saved, 3)
+            frame.emit(mem, instruction.write, rules.unit(kind))
+        }
+        false => {
+            rules.dropn(mem, words)
+            frame.fail(mem)
+        }
+    }
+    table.restore(mem, level)
+    0
+}
+
+fn access(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    switch table.take(data, mem, "=") {
+        true => deposit(eval, data, mem, slot, kind)
+        false => switch table.take(data, mem, "+=") {
+            true => plusat(eval, data, mem, slot, kind)
+            false => lookup.fetch(mem, slot, kind)
+        }
+    }
+}
+
+fn inscribe(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    let level = arena.scope(mem)
+    let held = stack.local(mem, 0, 3)
+    stack.store(mem, held, 3)
+    let got = eval.value(mem)
+    switch stock.accept(mem, kind, got) {
+        true => { coerce.commit(mem, slot, kind, held) }
+        false => { frame.fail(mem) }
+    }
+    table.restore(mem, level)
+    0
+}
+
+fn engrave(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    let held = stack.local(mem, 0, 3)
+    stack.store(mem, held, 3)
+    let elem = coerce.itemof(mem, kind)
+    let got = eval.value(mem)
+    let fit = rules.sameish(mem, elem, got)
+    switch fit && elem != 0 {
+        true => {
+            let saved = stack.local(mem, 0, elem)
+            stack.store(mem, saved, elem)
+            coerce.bury(mem, rules.Place { base: slot, index: held }, saved, elem)
+        }
+        false => {
+            rules.shed(mem, got)
+            frame.fail(mem)
+        }
+    }
+}
+
+fn deposit(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    switch rules.recordslice(mem, kind) {
+        true => engrave(eval, data, mem, slot, kind)
+        false => inscribe(eval, data, mem, slot, kind)
+    }
+}

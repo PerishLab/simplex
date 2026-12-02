@@ -1,0 +1,230 @@
+import cli.site.digest
+import cli.site.modules
+import cli.site.paths
+import front.lex.directives
+import front.lex.scan
+import host
+import slices
+
+fn hash(text: &[u8], spans: &[u64], hexout: &var [u8]) -> bool {
+    let hbuf = List.filled(512, slices.bytezero)
+    let sum = List.filled(32, slices.bytezero)
+    let at = slices.putlit(&var hbuf[0..512], 0, [0x73, 0x69, 0x6d, 0x70, 0x6c, 0x65, 0x78, 0x2e, 0x64, 0x79, 0x6c, 0x69, 0x62, 0x2f, 0x76, 0x31, 0x00])
+    let p1 = slices.appendspan(&var hbuf[0..512], at, text, spans[0])
+    hbuf[p1] = '/'
+    let p2 = slices.appendspan(&var hbuf[0..512], p1 + 1, text, spans[1])
+    hbuf[p2] = '/'
+    let p3 = slices.appendspan(&var hbuf[0..512], p2 + 1, text, spans[2])
+    hbuf[p3] = '/'
+    let p4 = slices.appendspan(&var hbuf[0..512], p3 + 1, text, spans[3])
+    let ok = digest.digest(&hbuf[0..p4], &var sum[0..32])
+    for i in 0..8 {
+        let b = sum[i]
+        hexout[i * 2] = slices.hexdigit(b >> 4)
+        hexout[i * 2 + 1] = slices.hexdigit(b & 15)
+    }
+    slices.dispose(hbuf)
+    slices.dispose(sum)
+    ok
+}
+
+fn openreadclose(path: &[u8], dest: &var [u8]) -> i64 {
+    let fhandle = host.open(path, 0)
+    switch fhandle < 0 {
+        true => -1
+        false => {
+            let got = host.read(fhandle, dest)
+            host.close(fhandle)
+            got
+        }
+    }
+}
+
+fn readtomlfile(path: &[u8], dest: &var [u8]) -> i64 {
+    let dhandle = host.open(path, 3)
+    switch dhandle >= 0 {
+        true => {
+            host.close(dhandle)
+            -1
+        }
+        false => openreadclose(path, dest)
+    }
+}
+
+fn parse(text: &[u8], hexout: &var [u8]) -> usize {
+    let isws = slices.containslit(text, [0x73, 0x69, 0x6d, 0x70, 0x6c, 0x65, 0x78, 0x2e, 0x77, 0x6f, 0x72, 0x6b, 0x73, 0x70, 0x61, 0x63, 0x65, 0x2f, 0x76, 0x31])
+    let islem = slices.containslit(text, [0x73, 0x69, 0x6d, 0x70, 0x6c, 0x65, 0x78, 0x2e, 0x6c, 0x65, 0x6d, 0x6d, 0x61, 0x2f, 0x76, 0x31])
+    switch isws || !islem {
+        true => 1
+        false => {
+            let spans = List.filled(4, slices.wordzero)
+            spans[0] = slices.findval(text, [0x73, 0x63, 0x6f, 0x70, 0x65])
+            spans[1] = slices.findval(text, [0x6e, 0x61, 0x6d, 0x65])
+            spans[2] = slices.findval(text, [0x76, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e])
+            spans[3] = slices.findval(text, [0x63, 0x68, 0x61, 0x6e, 0x6e, 0x65, 0x6c])
+            let valid = spans[0] != 0 && spans[1] != 0 && spans[2] != 0 && spans[3] != 0
+            let ok = valid && hash(text, &spans[0..4], hexout)
+            slices.disposewords(spans)
+            switch ok {
+                true => 2
+                false => 1
+            }
+        }
+    }
+}
+
+fn validate(dir: &[u8], hexout: &var [u8]) -> usize {
+    let pbuf = List.filled(slices.pathcap, slices.bytezero)
+    let tbuf = List.filled(8192, slices.bytezero)
+    let p1 = slices.copybytes(&var pbuf[0..slices.pathcap], 0, dir)
+    let p2 = slices.putlit(&var pbuf[0..slices.pathcap], p1, [0x73, 0x69, 0x6d, 0x70, 0x6c, 0x65, 0x78, 0x2e, 0x74, 0x6f, 0x6d, 0x6c])
+    let got = switch dir.len() + 12 < slices.pathcap {
+        true => readtomlfile(&pbuf[0..p2], &var tbuf[0..8192])
+        false => -1
+    }
+    let status: usize = switch got <= 0 {
+        true => 0
+        false => parse(&tbuf[0..got.as<usize>()], hexout)
+    }
+    slices.dispose(pbuf)
+    slices.dispose(tbuf)
+    status
+}
+
+pub fn resolve(fspath: &[u8], ns: &var [u8], modout: &var [u8], stem: &var [u8]) -> u64 {
+    let hex = List.filled(16, slices.bytezero)
+    let dlen = paths.directory(fspath)
+    let status: usize = 0
+    let foundat: usize = 0
+    loop {
+        status = validate(&fspath[0..dlen], &var hex[0..16])
+        foundat = dlen
+        switch status != 0 || dlen == 0 || (dlen == 1 && fspath[0] == '/') {
+            true => break
+            false => { dlen = paths.directory(&fspath[0..dlen - 1]) }
+        }
+    }
+    let result: u64 = switch status == 2 {
+        true => {
+            slices.copybytes(ns, 0, &hex[0..16])
+            slices.copybytes(stem, 0, &hex[0..16])
+            let mlen = slices.modfromrel(fspath, foundat, modout)
+            16 | (mlen.as<u64>() << 16) | (16 << 32)
+        }
+        false => {
+            let nlen = slices.putlit(ns, 0, [0x61, 0x70, 0x70])
+            let slen = slices.fileleaf(fspath, stem)
+            let mlen = slices.fileleaf(fspath, modout)
+            nlen.as<u64>() | (mlen.as<u64>() << 16) | (slen.as<u64>() << 32)
+        }
+    }
+    slices.dispose(hex)
+    result
+}
+
+fn appendsuffix(dest: &var [u8], base: usize, target: u64, shared: u64) -> usize {
+    switch shared == 1 {
+        true => switch target == 0 {
+            true => slices.putlit(dest, base, [0x2e, 0x73, 0x6f])
+            false => switch target == 1 {
+                true => slices.putlit(dest, base, [0x2e, 0x64, 0x6c, 0x6c])
+                false => slices.putlit(dest, base, [0x2e, 0x64, 0x79, 0x6c, 0x69, 0x62])
+            }
+        }
+        false => switch target == 1 {
+            true => slices.putlit(dest, base, [0x2e, 0x65, 0x78, 0x65])
+            false => base
+        }
+    }
+}
+
+pub fn defaultout(entry: &[u8], target: u64, shared: u64, dest: &var [u8]) -> usize {
+    let ns = List.filled(64, slices.bytezero)
+    let modbuf = List.filled(256, slices.bytezero)
+    let stem = List.filled(256, slices.bytezero)
+    let packed = resolve(entry, &var ns[0..64], &var modbuf[0..256], &var stem[0..256])
+    let slen = (packed >> 32).as<usize>()
+    let blen = switch shared == 1 {
+        true => slices.copybytes(dest, 0, &stem[0..slen])
+        false => slices.fileleaf(entry, dest)
+    }
+    let out = switch blen == 0 || blen + 8 > dest.len() {
+        true => 0
+        false => appendsuffix(dest, blen, target, shared)
+    }
+    slices.dispose(ns)
+    slices.dispose(modbuf)
+    slices.dispose(stem)
+    out
+}
+
+fn filehasdylib(source: &[u8]) -> bool {
+    let off: usize = 0
+    let hit = false
+    loop {
+        let edge = directives.next(source, off)
+        switch edge.kind == 0 || edge.next <= off || hit {
+            true => break hit
+            false => {
+                hit = edge.kind == 4
+                off = edge.next
+            }
+        }
+    }
+}
+
+pub fn hasdylib(data: &[u8], files: &[modules.File]) -> bool {
+    let idx: usize = 0
+    let hit = false
+    loop switch hit || idx >= files.len() {
+        true => break hit
+        false => {
+            let f = files[idx]
+            hit = f.source <= f.end && f.end <= data.len() && filehasdylib(&data[f.source..f.end])
+            idx += 1
+        }
+    }
+}
+
+pub fn ispubword(w: &[u8]) -> bool {
+    w.len() == 3 && w[0] == 'p' && w[1] == 'u' && w[2] == 'b'
+}
+
+pub fn isdylibword(w: &[u8]) -> bool {
+    w.len() == 5 && w[0] == 'd' && w[1] == 'y' && w[2] == 'l' && w[3] == 'i' && w[4] == 'b'
+}
+
+fn sourcehaspubdylib(source: &[u8]) -> bool {
+    let off: usize = 0
+    let spaced = true
+    let prevpub = false
+    let hit = false
+    loop {
+        let lex = scan.scan(source, off, spaced)
+        let k = lex.kind.into<usize>()
+        spaced = k == 1 || k == 2
+        switch k == 0 || k >= 8 || lex.end <= off || hit {
+            true => break hit
+            false => {}
+        }
+        switch !spaced {
+            false => {}
+            true => {
+                let slice = &source[off..lex.end]
+                hit = prevpub && isdylibword(slice)
+                prevpub = ispubword(slice)
+            }
+        }
+        off = lex.end
+    }
+}
+
+pub fn needsverify(data: &[u8], files: &[modules.File]) -> bool {
+    switch hasdylib(data, files) {
+        true => true
+        false => switch files.len() > 0 && files[0].source <= files[0].end && files[0].end <= data.len() {
+            true => sourcehaspubdylib(&data[files[0].source..files[0].end])
+            false => false
+        }
+    }
+}

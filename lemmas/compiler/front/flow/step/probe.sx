@@ -1,0 +1,219 @@
+import front.flow.expr.expr
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import ir.instruction
+import plan
+
+pub fn star(data: &[u8], mem: &var [u64]) -> bool {
+    let token = arena.pos(mem)
+    stack.at(data, mem, "_") &&
+        frame.spells(data, mem, token + 1, "=>")
+}
+
+pub fn shaped(data: &[u8], mem: &var [u64]) -> bool {
+    let token = arena.pos(mem)
+    switch arena.tag(mem, token) == 3 {
+        false => false
+        true => constructor(data, mem, token)
+    }
+}
+
+fn constructor(data: &[u8], mem: &var [u64], token: usize) -> bool {
+    let item = table.lookup(data, mem, token)
+    let form = switch item > 0 {
+        true => arena.cell(mem, item)
+        false => 0
+    }
+    switch form == 3 || form == 32 {
+        false => false
+        true => frame.spells(data, mem, token + 1, ".") &&
+            arena.tag(mem, token + 2) == 3 &&
+            frame.spells(data, mem, token + 3, "(")
+    }
+}
+
+fn words(mem: &var [u64], sub: plan.Subject, size: usize) {
+    stack.store(mem, sub.temp, sub.kind)
+    let holes: usize = 0
+    let index: usize = 0
+    loop switch index + 1 < size {
+        false => break
+        true => {
+            stack.load(mem, sub.slot + index, 3)
+            stack.load(mem, sub.temp + index, 3)
+            frame.emit(mem, instruction.equal, 0)
+            holes = frame.emit(mem, instruction.zero, holes.as<u64>())
+            index += 1
+        }
+    }
+    stack.load(mem, sub.slot + index, 3)
+    stack.load(mem, sub.temp + index, 3)
+    frame.emit(mem, instruction.equal, 0)
+    plan.finish(mem, holes, 0)
+}
+
+pub fn compare(mem: &var [u64], sub: plan.Subject, kind: usize) {
+    let size = stack.width(mem, kind)
+    let have = stack.width(mem, sub.kind)
+    switch size == have && size > 0 && plan.fit(sub.kind, kind) {
+        true => words(mem, sub, size)
+        false => {
+            plan.forget(mem, kind)
+            frame.fail(mem)
+        }
+    }
+}
+
+fn upper(mem: &var [u64], sub: plan.Subject, end: usize, low: usize) {
+    stack.store(mem, sub.temp, end)
+    stack.load(mem, sub.slot, sub.kind)
+    stack.load(mem, sub.temp, end)
+    frame.emit(mem, instruction.less, 0)
+    let over = frame.emit(mem, instruction.jump, 0)
+    let site = arena.here(mem)
+    frame.patch(mem, low, site)
+    frame.emit(mem, instruction.literal, 0)
+    let land = arena.here(mem)
+    frame.patch(mem, over, land)
+}
+
+fn bounds(data: &[u8], mem: &var [u64], sub: plan.Subject, low: usize) {
+    let end = expr.atom(data, mem)
+    switch stack.width(mem, end) == 1 && end != 1 && arena.compatible(end, sub.kind) {
+        true => upper(mem, sub, end, low)
+        false => {
+            plan.forget(mem, end)
+            frame.fail(mem)
+        }
+    }
+}
+
+pub fn range(data: &[u8], mem: &var [u64], sub: plan.Subject, kind: usize) {
+    let size = stack.width(mem, kind)
+    let have = stack.width(mem, sub.kind)
+    switch sub.open == 0 || size != 1 || have != 1 || kind == 1 || sub.kind == 1 ||
+        !arena.compatible(kind, sub.kind) {
+        true => {
+            plan.forget(mem, kind)
+            frame.fail(mem)
+        }
+        false => {
+            stack.store(mem, sub.temp, kind)
+            stack.load(mem, sub.slot, sub.kind)
+            stack.load(mem, sub.temp, kind)
+            frame.emit(mem, instruction.ge, 0)
+            let low = frame.emit(mem, instruction.zero, 0)
+            bounds(data, mem, sub, low)
+        }
+    }
+}
+
+pub fn trial(mem: &var [u64], sub: plan.Subject, bind: plan.Bind) {
+    stack.load(mem, sub.slot, 3)
+    frame.emit(mem, instruction.literal, bind.tag.as<u64>())
+    frame.emit(mem, instruction.equal, 0)
+}
+
+fn check(mem: &var [u64], sub: plan.Subject, bind: plan.Bind) {
+    trial(mem, sub, bind)
+    let miss = frame.emit(mem, instruction.zero, 0)
+    stack.load(mem, sub.slot + 1, bind.kind)
+    stack.store(mem, bind.slot, bind.kind)
+    frame.emit(mem, instruction.literal, 1)
+    let over = frame.emit(mem, instruction.jump, 0)
+    let site = arena.here(mem)
+    frame.patch(mem, miss, site)
+    frame.emit(mem, instruction.literal, 0)
+    let land = arena.here(mem)
+    frame.patch(mem, over, land)
+}
+
+fn release(mem: &var [u64], sub: plan.Subject, bind: plan.Bind) {
+    trial(mem, sub, bind)
+    stack.load(mem, sub.slot + 1, bind.kind)
+    stack.store(mem, bind.slot, bind.kind)
+}
+
+fn member(data: &[u8], mem: &var [u64], item: usize, variant: usize) -> usize {
+    switch item > 0 {
+        true => table.variant(data, mem, item + 32, variant)
+        false => 0
+    }
+}
+
+pub fn bit(tag: usize) -> usize {
+    switch tag < 64 {
+        true => 1 << tag
+        false => 0
+    }
+}
+
+fn capture(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Bind {
+    let token = stack.name(mem)
+    table.need(data, mem, ".")
+    let variant = stack.name(mem)
+    table.need(data, mem, "(")
+    let bound = stack.name(mem)
+    switch frame.spells(data, mem, bound, "_") {
+        true => { frame.diagnose(mem, bound, 65) }
+        false => {}
+    }
+    table.need(data, mem, ")")
+    let raw = table.lookup(data, mem, token)
+    let item = switch raw > 0 && arena.cell(mem, raw) == 32 && sub.kind >= 32 &&
+        arena.cell(mem, sub.kind - 32 + 12) == raw {
+        true => sub.kind - 32
+        false => raw
+    }
+    let found = member(data, mem, item, variant)
+    let kind = switch found > 0 {
+        true => arena.typeof(mem, found)
+        false => 0
+    }
+    switch found > 0 && kind > 0 && arena.cell(mem, found + 7) + 32 == sub.kind {
+        true => {
+            let slot = stack.local(mem, bound, kind)
+            let tag = arena.valueof(mem, found)
+            plan.Bind { slot: slot, kind: kind, tag: tag }
+        }
+        false => {
+            frame.fail(mem)
+            plan.Bind { slot: 0, kind: 0, tag: 0 }
+        }
+    }
+}
+
+fn place(data: &[u8], mem: &var [u64], sub: plan.Subject, bind: plan.Bind) -> plan.Test {
+    let mask = bit(bind.tag)
+    switch stack.at(data, mem, "|") {
+        true => {
+            check(mem, sub, bind)
+            plan.Test { wild: false, hole: 0, mask: mask }
+        }
+        false => {
+            release(mem, sub, bind)
+            plan.tested(false, 0, mask)
+        }
+    }
+}
+
+pub fn carry(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Test {
+    let bind = capture(data, mem, sub)
+    switch bind.kind == 0 {
+        true => plan.tested(false, 0, 0)
+        false => place(data, mem, sub, bind)
+    }
+}
+
+pub fn payload(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+    let bind = capture(data, mem, sub)
+    switch bind.kind == 0 {
+        true => 0
+        false => {
+            check(mem, sub, bind)
+            bit(bind.tag)
+        }
+    }
+}

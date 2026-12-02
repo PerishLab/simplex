@@ -1,0 +1,131 @@
+import arguments
+import intel.binary
+import ir.effect
+import ir.site
+import ir.validation
+import runtime
+import signature
+import survey
+import system
+import windows
+import wrappers
+
+fn emitimports(meta: &[u64], offsets: &[usize], out: &var [u64], bytes: &var [u8]) -> usize {
+    let end = offsets.len()
+    let lead = out[0].as<usize>()
+    let nexp = meta[2].as<usize>()
+    let nimp = meta[3].as<usize>()
+    let site = List.filled(1, binary.wordzero)
+    let rcount: usize = 0
+    for idx in 0..nimp {
+        let spec = signature.readspec(meta, nexp + idx)
+        let pos = lead + offsets[end / 2 + spec.ordinal]
+        let span = switch meta[0] == 0 {
+            true => system.inbound(bytes, pos, spec, &var site[0..1])
+            false => windows.inbound(bytes, pos, spec, &var site[0..1])
+        }
+        let base = 3 + nexp * 2 + rcount * 2
+        switch span > 0 && base + 1 < out.len() {
+            true => {
+                out[base] = site[0]
+                out[base + 1] = idx.as<u64>()
+                rcount += 1
+            }
+            false => {}
+        }
+    }
+    binary.releasewords(&site[0], 8)
+    rcount
+}
+
+fn exportinfo(meta: &[u64], target: usize, heap: bool) -> u64 {
+    let high: u64 = switch heap {
+        false => 0
+        true => switch meta[0] == 0 {
+            true => 1
+            false => meta[15]
+        }
+    }
+    target.as<u64>() | (high << 32)
+}
+
+fn emitexports(meta: &[u64], offsets: &[usize], out: &var [u64], bytes: &var [u8]) {
+    let end = offsets.len()
+    let lead = out[0].as<usize>()
+    let heap = (out[1] & 1) != 0
+    let nexp = meta[2].as<usize>()
+    let at: usize = 0
+    for idx in 0..nexp {
+        let spec = signature.readspec(meta, idx)
+        let target = lead + offsets[end / 2 + spec.ordinal]
+        let info = exportinfo(meta, target, heap)
+        let stop = switch meta[0] == 0 {
+            true => arguments.outbound(bytes, at, spec, info)
+            false => wrappers.outbound(bytes, at, spec, info)
+        }
+        let next = ((stop + 15) / 16) * 16
+        for pad in stop..next { bytes[pad] = 0x90 }
+        out[3 + idx * 2] = at.as<u64>()
+        out[3 + idx * 2 + 1] = (stop - at).as<u64>()
+        at = next
+    }
+}
+
+fn shiftmeta(meta: &[u64], shifted: &var [u64], lead: usize) {
+    for k in 0..shifted.len() { shifted[k] = meta[k] }
+    for h in 4..15 {
+        switch shifted[h] > 0 {
+            true => { shifted[h] += lead.as<u64>() }
+            false => {}
+        }
+    }
+}
+
+fn render(words: &[u64], meta: &[u64], out: &var [u64], bytes: &var [u8]) -> usize {
+    let end = site.mark(words)
+    let offsets = List.filled(end, binary.sizezero)
+    let surv = survey.surveyir(words, meta, &var offsets[0..end], end)
+    out[1] = surv.flags
+    let heap = (surv.flags & 1) != 0
+    let nexp = meta[2].as<usize>()
+    let lead: usize = 0
+    for idx in 0..nexp { lead += survey.exportwidth(meta, idx, heap) }
+    let pool = binary.poolsize(words, end).as<usize>()
+    let total = lead + surv.room + pool
+    let size = switch total <= bytes.len() && total <= 0x7fffffff {
+        false => 0
+        true => {
+            let mlen = 16 + (nexp + meta[3].as<usize>()) * 8
+            let shifted = List.filled(mlen, binary.wordzero)
+            shiftmeta(meta, &var shifted[0..mlen], lead)
+            runtime.lower(words, &shifted[0..mlen], &offsets[0..end], &var bytes[lead..lead + surv.room])
+            binary.pour(words, &var bytes[lead + surv.room..total], end)
+            out[0] = lead.as<u64>()
+            out[1] = surv.flags
+            let rcount = emitimports(meta, &offsets[0..end], out, &var bytes[0..total])
+            emitexports(meta, &offsets[0..end], out, &var bytes[0..total])
+            binary.releasewords(&shifted[0], mlen * 8)
+            let entry = words[end + 1].as<usize>()
+            out[0] = (lead + offsets[end / 2 + entry]).as<u64>()
+            out[2] = rcount.as<u64>()
+            total
+        }
+    }
+    binary.release(&offsets[0], end * 8)
+    size
+}
+
+pub fn modular(words: &[u64], meta: &[u64], out: &var [u64], bytes: &var [u8]) -> usize {
+    let verdict = validation.check(words)
+    let end = site.mark(words)
+    let check = List.filled(end, binary.sizezero)
+    let ready = verdict.live && effect.callable(words) && meta.len() >= 16 && out.len() >= 3 && end > 0 && check.len() == end
+    switch check.len() == end {
+        true => { binary.release(&check[0], end * 8) }
+        false => {}
+    }
+    switch ready {
+        false => 0
+        true => render(words, meta, out, bytes)
+    }
+}

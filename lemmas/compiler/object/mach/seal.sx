@@ -1,0 +1,201 @@
+import chain
+import commands
+import executable
+import names
+import packing
+import symbols
+import trie
+
+fn measuresig(limit: usize, modname: &[u8]) -> usize {
+    let idlen = switch modname.len() == 0 {
+        true => 7
+        false => modname.len()
+    }
+    let slots = (limit + packing.page - 1) / packing.page
+    20 + 88 + idlen + 1 + slots * 32
+}
+
+pub fn writesignature(out: &var [u8], sinfo: &[u64], modname: &[u8]) -> bool {
+    let limit = sinfo[0].as<usize>()
+    let text = sinfo[1].as<usize>()
+    let shared = sinfo[2] != 0
+    let idlen = switch modname.len() == 0 {
+        true => 7
+        false => modname.len()
+    }
+    let slots = (limit + packing.page - 1) / packing.page
+    let hashes = 88 + idlen + 1
+    let body = hashes + slots * 32
+    let env = 20 + body
+    packing.network(out, limit, 0xfade0cc0)
+    packing.network(out, limit + 4, env)
+    packing.network(out, limit + 8, 1)
+    packing.network(out, limit + 16, 20)
+    packing.network(out, limit + 20, 0xfade0c02)
+    packing.network(out, limit + 24, body)
+    packing.network(out, limit + 28, 0x00020400)
+    packing.network(out, limit + 32, 0x00020002)
+    packing.network(out, limit + 36, hashes)
+    packing.network(out, limit + 40, 88)
+    packing.network(out, limit + 48, slots)
+    packing.network(out, limit + 52, limit)
+    out[limit + 56] = 32
+    out[limit + 57] = 2
+    out[limit + 59] = 14
+    packing.remote(out, limit + 92, text)
+    packing.remote(out, limit + 100, switch shared {
+        true => 0
+        false => 1
+    })
+    let idend = switch modname.len() == 0 {
+        true => commands.putsimplex(out, limit + 108)
+        false => names.copybytes(out, limit + 108, modname)
+    }
+    out[idend] = 0
+    executable.pageshash(out, limit, limit + 20 + hashes, slots)
+}
+
+pub fn maxsize(a: usize, b: usize) -> usize {
+    switch a > b {
+        true => a
+        false => b
+    }
+}
+
+pub fn fillheader(out: &var [u8], shared: bool, ncmds: usize, cmdspan: usize) {
+    let kind: usize = switch shared {
+        true => 6
+        false => 2
+    }
+    let flags: usize = switch shared {
+        true => 0x00100085
+        false => 0x00200085
+    }
+    packing.word(out, 0, 0xfeedfacf)
+    packing.word(out, 4, 0x0100000c)
+    packing.word(out, 12, kind)
+    packing.word(out, 16, ncmds)
+    packing.word(out, 20, cmdspan)
+    packing.word(out, 24, flags)
+}
+
+pub fn setupcode(out: &var [u8], start: usize, blob: &[u8], rawcode: usize) {
+    switch rawcode == 0 {
+        true => packing.word(out, start, 0xd65f03c0)
+        false => {
+            let end = names.copybytes(out, start, &blob[0..rawcode])
+            out[start] = out[start] + (end - end).as<u8>()
+        }
+    }
+}
+
+pub fn setupdata(out: &var [u8], payload: usize, blob: &[u8], spec: &[u64]) {
+    let rawcode = spec[2].as<usize>()
+    let datalen = spec[3].as<usize>()
+    switch datalen > 0 {
+        true => {
+            let end = names.copybytes(out, payload, &blob[rawcode..rawcode + datalen])
+            out[payload] = out[payload] + (end - end).as<u8>()
+        }
+        false => {}
+    }
+}
+
+pub fn applyallrels(out: &var [u8], info: &[u64], relocs: &[u64]) {
+    let start = info[1].as<usize>()
+    let codelen = info[8].as<usize>()
+    let jumps = info[2].as<usize>()
+    let segment = info[3].as<usize>()
+    let sinfo = info[6] | (info[0] << 32)
+    names.emitstubs(out, jumps, segment, sinfo)
+    let rtotal = relocs.len() / 3
+    for r in 0..rtotal {
+        names.applycoderel(&var out[start..start + codelen], info, &relocs[r * 3..r * 3 + 3])
+    }
+}
+
+pub fn buildcctx(info: &[u64], lspans: &[u64], relocs: &[u64], cctx: &var [u64]) -> usize {
+    let shared = info[0] == 0
+    let writable = info[11] > 0
+    let nimp = info[6].as<usize>()
+    let pages = info[11].as<usize>() / packing.page
+    let ncap = (nimp + relocs.len() / 3 + 2) * 2
+    let nodes = List.filled(ncap, packing.wordzero)
+    let ncount = chain.collectnodes(info, relocs, &var nodes[0..ncap])
+    packing.releasewords(&nodes[0], ncap * 8)
+    let segments = (switch shared {
+        true => 2
+        false => 3
+    }) + names.bcount(writable)
+    let targetseg = switch shared {
+        true => 1
+        false => 2
+    }
+    cctx[0] = segments.as<u64>()
+    cctx[1] = targetseg.as<u64>()
+    cctx[2] = info[3]
+    cctx[3] = info[11]
+    cctx[4] = names.bcount(ncount > 0 && writable).as<u64>()
+    for p in 0..pages { cctx[5 + p] = 0xffff }
+    for i in 0..nimp { cctx[5 + pages + i] = lspans[32 + i] }
+    ncount
+}
+
+pub fn populatechains(out: &var [u8], info: &[u64], relocs: &[u64], cctx: &var [u64]) {
+    let segment = info[3].as<usize>()
+    let volume = info[11].as<usize>()
+    let pages = volume / packing.page
+    let nimp = info[6].as<usize>()
+    switch volume > 0 && cctx[4] != 0 {
+        false => {}
+        true => {
+            let ncap = (nimp + relocs.len() / 3 + 2) * 2
+            let nodes = List.filled(ncap, packing.wordzero)
+            let ncount = chain.collectnodes(info, relocs, &var nodes[0..ncap])
+            chain.writechains(&var out[segment..segment + volume], &nodes[0..ncap], ncount, &var cctx[5..5 + pages])
+            packing.releasewords(&nodes[0], ncap * 8)
+        }
+    }
+}
+
+pub fn measurelayout(spec: &[u64], blob: &[u8], info: &var [u64], cctx: &[u64]) -> usize {
+    let shared = spec[0] == 1
+    let nexp = spec[7].as<usize>()
+    let linkedit = info[12].as<usize>()
+    let dummy = List.filled(1, packing.bytezero)
+    let chlen = chain.writechained(spec, blob, cctx, &var dummy[0..0])
+    let sbuf = List.filled(256 + blob.len() * 2, packing.bytezero)
+    let exps = List.filled(nexp * 3 + 2, packing.wordzero)
+    exps[nexp * 3] = info[1]
+    let sbuflen = symbols.buildexptable(spec, blob, &var sbuf[0..sbuf.len()], &var exps[0..exps.len()])
+    let pubcount = switch shared {
+        true => nexp
+        false => 0
+    }
+    let trielen = trie.writetrie(&sbuf[0..sbuflen], &exps[0..exps.len()], pubcount, &var dummy[0..0])
+    packing.dispose(&dummy[0], 1)
+    let second = linkedit + chlen
+    let third = second + trielen
+    let symlen = switch nexp == 0 {
+        true => 16
+        false => nexp * 16
+    }
+    let fourth = third + symlen
+    let strlen = switch nexp == 0 {
+        true => 16
+        false => packing.align(sbuflen, 8)
+    }
+    packing.dispose(&sbuf[0], sbuf.len())
+    packing.releasewords(&exps[0], exps.len() * 8)
+    let fifth = packing.align(fourth + strlen, 16)
+    let ms = spec[4].as<usize>()
+    let me = spec[5].as<usize>()
+    let siglen = measuresig(fifth, &blob[ms..me])
+    let total = fifth + siglen
+    info[9] = third.as<u64>()
+    info[13] = (total - linkedit).as<u64>()
+    info[15] = linkedit.as<u64>() | (chlen.as<u64>() << 32)
+    info[16] = second.as<u64>() | (trielen.as<u64>() << 32)
+    info[18] = fifth.as<u64>() | (siglen.as<u64>() << 32)
+    total
+}

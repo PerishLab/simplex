@@ -1,0 +1,119 @@
+import encode
+import encoding
+import ir.instruction
+import ir.memory
+import operation
+
+pub struct Cursor {
+    pub slots: u64
+    pub arity: u64
+    pub rets: u64
+}
+
+Cursor : Copy {}
+
+pub fn slots(words: &[u64], index: usize) -> u64 {
+    switch index + 5 < words.len() && words[index + 2] == instruction.results {
+        true => words[index + 5]
+        false => 1
+    }
+}
+
+enum Address {
+    frame
+    local
+    argument
+    length
+    count
+    results
+    callee
+    branch
+    raw
+}
+
+inline address(op: u64) bucket op {
+    1 => Address.frame
+    3 => Address.argument
+    12 => Address.callee
+    14 => Address.count
+    16 => Address.local
+    17 => Address.local
+    18 => Address.local
+    19 => Address.length
+    20 => Address.branch
+    21 => Address.branch
+    22 => Address.branch
+    27 => Address.count
+    33 => Address.length
+    35 => Address.callee
+    46 => Address.results
+    47 => Address.callee
+    63 => Address.local
+    _ => Address.raw
+}
+
+pub fn operand(op: u64, arg: u64, cursor: Cursor, offsets: &[usize]) -> u64 {
+    switch address(op) {
+        Address.frame => cursor.slots
+        Address.local => ((arg & 4294967295) - cursor.slots) * 8
+        Address.argument => 16 + (cursor.arity - arg - 1) * 8
+        Address.length => 16 + (cursor.arity - arg - 2) * 8
+        Address.count => cursor.arity
+        Address.results => (cursor.arity << 32) | cursor.rets
+        Address.callee => offsets[offsets.len() / 2 + arg.as<usize>()].into<u64>()
+        Address.branch => offsets[arg.as<usize>() / 2].into<u64>()
+        Address.raw => arg
+    }
+}
+
+pub fn hostcall(bytes: &var [u8], pos: usize, symbol: u64, distance: u64) {
+    const count = memory.hostarity(symbol)
+    bytes[pos] = switch count == 3 {
+        true => 0x5a
+        false => 0x90
+    }
+    bytes[pos + 1] = switch count == 3 {
+        true => 0x5e
+        false => 0x90
+    }
+    bytes[pos + 2] = switch count > 0 {
+        true => 0x5f
+        false => 0x90
+    }
+    bytes[pos + 3] = 0xe8
+    encoding.little(bytes, pos + 4, 4, 0 - distance - (pos + 8).into<u64>())
+    bytes[pos + 8] = 0x50
+}
+
+pub fn wide(words: &[u64], bytes: &var [u8], offsets: &[usize], hosts: &[u64]) {
+    let end = offsets.len()
+    let room: usize = bytes.len()
+    let cursor = Cursor { slots: 0, arity: 0, rets: 0 }
+    for pair in 0..(end / 2) {
+        const op = words[pair * 2]
+        const arg = words[pair * 2 + 1]
+        switch op == instruction.frame {
+            true => {
+                cursor.arity = arg
+                cursor.slots = slots(words, pair * 2)
+            }
+            false => {}
+        }
+        switch op == instruction.results {
+            true => { cursor.rets = arg }
+            false => {}
+        }
+        const pos = offsets[pair]
+        switch op == instruction.text {
+            true => encode.textop(bytes, pos, arg, room)
+            false => switch op == instruction.host {
+                true => hostcall(bytes, pos, arg, hosts[arg.as<usize>() - 1] + 5)
+                false => operation.plant(bytes, pos, op, operand(op, arg, cursor, offsets))
+            }
+        }
+        switch op == instruction.exit {
+            true => { bytes[pos + 1] = 0xc9 }
+            false => {}
+        }
+    }
+}

@@ -1,0 +1,179 @@
+import arm.word
+import calls
+
+fn armimpstore1(code: &var [u8], pos: usize, state: &var [usize]) -> usize {
+    let gp = state[0]
+    let soff = state[1]
+    switch gp < 8 {
+        true => {
+            state[0] = gp + 1
+            word.pushw(code, pos, word.movrr(gp, 9))
+        }
+        false => {
+            state[1] = soff + 8
+            word.pushw(code, pos, word.strsp(9, soff))
+        }
+    }
+}
+
+fn armimp1(code: &var [u8], pos: usize, arity: usize, state: &var [usize]) -> usize {
+    let off = state[2]
+    let disp = 16 + (arity - 1 - off) * 16
+    let at = word.pushw(code, pos, word.ldrfp(9, disp))
+    state[2] = off + 1
+    armimpstore1(code, at, state)
+}
+
+fn armimp2(code: &var [u8], pos: usize, arity: usize, state: &var [usize]) -> usize {
+    let gp = state[0]
+    let soff = state[1]
+    let off = state[2]
+    let d0 = 16 + (arity - 1 - off) * 16
+    let d1 = 16 + (arity - 2 - off) * 16
+    let at = word.pushw(code, pos, word.ldrfp(9, d0))
+    at = word.pushw(code, at, word.ldrfp(10, d1))
+    switch gp + 2 <= 8 {
+        true => {
+            at = word.pushw(code, at, word.movrr(gp, 9))
+            at = word.pushw(code, at, word.movrr(gp + 1, 10))
+            state[0] = gp + 2
+        }
+        false => {
+            state[0] = 8
+            at = word.pushw(code, at, word.strsp(9, soff))
+            at = word.pushw(code, at, word.strsp(10, soff + 8))
+            state[1] = soff + 16
+        }
+    }
+    state[2] = off + 2
+    at
+}
+
+fn armimpn(code: &var [u8], pos: usize, arity: usize, state: &var [usize]) -> usize {
+    let off = state[2]
+    let copytop = state[3]
+    let w = state[4]
+    let at = pos
+    for lane in 0..w {
+        let disp = 16 + (arity - 1 - (off + lane)) * 16
+        let csub = copytop - (off + lane) * 8
+        at = word.pushw(code, at, word.ldrfp(9, disp))
+        at = word.pushw(code, at, word.movz64(16, csub, 0))
+        at = word.pushw(code, at, 0xcb1003b0)
+        at = word.pushw(code, at, 0xf9000209)
+    }
+    let basesub = copytop - off * 8
+    at = word.pushw(code, at, word.movz64(16, basesub, 0))
+    at = word.pushw(code, at, 0xcb1003a9)
+    state[2] = off + w
+    armimpstore1(code, at, state)
+}
+
+fn armimpstep(code: &var [u8], pos: usize, arity: usize, state: &var [usize]) -> usize {
+    let w = state[4]
+    switch w == 1 {
+        true => armimp1(code, pos, arity, state)
+        false => switch w == 2 {
+            true => armimp2(code, pos, arity, state)
+            false => armimpn(code, pos, arity, state)
+        }
+    }
+}
+
+fn armimpargs(code: &var [u8], pos: usize, spec: calls.Spec, copytop: usize) -> usize {
+    let at = pos
+    let state = List.filled(5, word.sizezero)
+    state[3] = copytop
+    for p in 0..8 {
+        let w = ((spec.shapes >> (p * 8).as<u64>()) & 127).as<usize>()
+        switch w > 0 {
+            false => {}
+            true => {
+                state[4] = w
+                at = armimpstep(code, at, spec.arity, &var state[0..5])
+            }
+        }
+    }
+    let seen = state[2]
+    switch seen == 0 && spec.arity > 0 {
+        false => {}
+        true => {
+            for idx in 0..spec.arity { at = armimp1(code, at, spec.arity, &var state[0..5]) }
+        }
+    }
+    word.release(&state[0], 40)
+    at
+}
+
+fn armmanyret(code: &var [u8], pos: usize, spec: calls.Spec, sretbytes: usize) -> usize {
+    let at = word.pushw(code, pos, 0xf94003a9)
+    at = word.pushw(code, at, 0xf94007aa)
+    for k in 0..spec.rets {
+        let ssub = sretbytes - k * 8
+        at = word.pushw(code, at, word.movz64(16, ssub, 0))
+        at = word.pushw(code, at, 0xcb1003b0)
+        at = word.pushw(code, at, 0xf9400200)
+        let rawdst = 16 + spec.arity * 16
+        let rawsink = (k + 1) * 16
+        switch rawdst >= rawsink {
+            true => {
+                at = word.pushw(code, at, word.movz64(16, rawdst - rawsink, 0))
+                at = word.pushw(code, at, 0x8b1003b0)
+            }
+            false => {
+                at = word.pushw(code, at, word.movz64(16, rawsink - rawdst, 0))
+                at = word.pushw(code, at, 0xcb1003b0)
+            }
+        }
+        at = word.pushw(code, at, 0xf9000200)
+    }
+    let topadd = 16 + spec.arity * 16
+    let topsub = spec.rets * 16
+    switch topadd >= topsub {
+        true => {
+            at = word.pushw(code, at, word.movz64(11, topadd - topsub, 0))
+            at = word.pushw(code, at, 0x8b0b03ab)
+        }
+        false => {
+            at = word.pushw(code, at, word.movz64(11, topsub - topadd, 0))
+            at = word.pushw(code, at, 0xcb0b03ab)
+        }
+    }
+    at = word.pushw(code, at, 0x9100017f)
+    at = word.pushw(code, at, 0xaa0903fd)
+    word.pushw(code, at, 0xd61f0140)
+}
+
+pub fn inbound(code: &var [u8], pos: usize, spec: calls.Spec, site: &var [u64]) -> usize {
+    let sretbytes: usize = switch spec.rets > 2 {
+        true => spec.rets * 32
+        false => 0
+    }
+    let copybytes = ((spec.arity + 1) / 2) * 16
+    let stackbytes = ((spec.arity + 1) / 2) * 16
+    let totalsub = sretbytes + copybytes + stackbytes
+    let at = word.pushw(code, pos, 0xa9bf7bfd)
+    at = word.pushw(code, at, 0x910003fd)
+    at = word.pushw(code, at, word.movz64(16, totalsub, 0))
+    at = word.pushw(code, at, 0xcb3063ff)
+    at = armimpargs(code, at, spec, sretbytes + copybytes)
+    switch sretbytes > 0 {
+        false => {}
+        true => {
+            at = word.pushw(code, at, word.movz64(16, sretbytes, 0))
+            at = word.pushw(code, at, 0xcb1003a8)
+        }
+    }
+    site[0] = at.as<u64>()
+    at = word.pushw(code, at, 0x94000000)
+    switch spec.rets > 2 {
+        true => armmanyret(code, at, spec, sretbytes)
+        false => {
+            at = word.pushw(code, at, 0x910003bf)
+            at = word.pushw(code, at, 0xa8c17bfd)
+            at = word.pushw(code, at, word.movz64(16, spec.arity * 16, 0))
+            at = word.pushw(code, at, 0x8b3063ff)
+            word.pushw(code, at, 0xd65f03c0)
+        }
+    }
+}

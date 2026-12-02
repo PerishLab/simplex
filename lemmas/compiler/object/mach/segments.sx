@@ -1,0 +1,255 @@
+import cli.site.digest
+import commands
+import names
+import packing
+
+fn writedylibcmd(out: &var [u8], at: usize, cmd: usize, path: &[u8]) -> usize {
+    let len = names.dylibcmdlen(path.len())
+    packing.word(out, at, cmd)
+    packing.word(out, at + 4, len)
+    packing.word(out, at + 8, 24)
+    packing.word(out, at + 12, 2)
+    packing.word(out, at + 16, 0x00010000)
+    packing.word(out, at + 20, 0x00010000)
+    let end = names.copybytes(out, at + 24, path)
+    out[end] = 0
+    at + len
+}
+
+fn writelinkeditcmd(out: &var [u8], at: usize, cmd: usize, span: u64) -> usize {
+    packing.word(out, at, cmd)
+    packing.word(out, at + 4, 16)
+    packing.word(out, at + 8, (span & 0xffffffff).as<usize>())
+    packing.word(out, at + 12, (span >> 32).as<usize>())
+    at + 16
+}
+
+fn writetextseg(out: &var [u8], at: usize, geom: &[u64]) -> usize {
+    let base = geom[0].as<usize>()
+    let start = geom[1].as<usize>()
+    let jumps = geom[2].as<usize>()
+    let text = geom[5].as<usize>()
+    let nimp = geom[6].as<usize>()
+    let codelen = geom[8].as<usize>()
+    let nsects = 1 + names.bcount(nimp > 0)
+    let cmdlen = 72 + nsects * 80
+    packing.word(out, at, 0x19)
+    packing.word(out, at + 4, cmdlen)
+    let u0 = commands.putsegtext(out, at + 8)
+    packing.wide(out, at + 24, base + u0 - u0)
+    packing.wide(out, at + 32, text)
+    packing.wide(out, at + 40, 0)
+    packing.wide(out, at + 48, text)
+    packing.word(out, at + 56, 5)
+    packing.word(out, at + 60, 5)
+    packing.word(out, at + 64, nsects)
+    let s1 = at + 72
+    let u1 = commands.putsecttext(out, s1)
+    let u2 = commands.putsegtext(out, s1 + 16)
+    packing.wide(out, s1 + 32, base + start + u1 - u1 + u2 - u2)
+    packing.wide(out, s1 + 40, codelen)
+    packing.word(out, s1 + 48, start)
+    packing.word(out, s1 + 52, 2)
+    packing.word(out, s1 + 64, 0x80000400)
+    switch nimp > 0 {
+        false => {}
+        true => {
+            let s2 = s1 + 80
+            let u3 = commands.putsectstubs(out, s2)
+            let u4 = commands.putsegtext(out, s2 + 16)
+            packing.wide(out, s2 + 32, base + jumps + u3 - u3 + u4 - u4)
+            packing.wide(out, s2 + 40, nimp * 12)
+            packing.word(out, s2 + 48, jumps)
+            packing.word(out, s2 + 52, 2)
+            packing.word(out, s2 + 64, 0x80000408)
+            packing.word(out, s2 + 72, 12)
+        }
+    }
+    at + cmdlen
+}
+
+fn writedatasects(out: &var [u8], start: usize, geom: &[u64]) {
+    let base = geom[0].as<usize>()
+    let segment = geom[3].as<usize>()
+    let payload = geom[4].as<usize>()
+    let nimp = geom[6].as<usize>()
+    let datalen = geom[10].as<usize>()
+    let s = start
+    switch nimp > 0 {
+        false => {}
+        true => {
+            let u1 = commands.putsectgot(out, s)
+            let u2 = commands.putsegdata(out, s + 16)
+            packing.wide(out, s + 32, base + segment + u1 - u1 + u2 - u2)
+            packing.wide(out, s + 40, nimp * 8)
+            packing.word(out, s + 48, segment)
+            packing.word(out, s + 52, 3)
+            packing.word(out, s + 64, 6)
+            s += 80
+        }
+    }
+    switch datalen > 0 {
+        false => {}
+        true => {
+            let u3 = commands.putsectdata(out, s)
+            let u4 = commands.putsegdata(out, s + 16)
+            packing.wide(out, s + 32, base + payload + u3 - u3 + u4 - u4)
+            packing.wide(out, s + 40, datalen)
+            packing.word(out, s + 48, payload)
+            packing.word(out, s + 52, 3)
+        }
+    }
+}
+
+fn writedataseg(out: &var [u8], at: usize, geom: &[u64]) -> usize {
+    let base = geom[0].as<usize>()
+    let segment = geom[3].as<usize>()
+    let nimp = geom[6].as<usize>()
+    let datalen = geom[10].as<usize>()
+    let volume = geom[11].as<usize>()
+    let nsects = names.bcount(nimp > 0) + names.bcount(datalen > 0)
+    switch volume == 0 || nsects == 0 {
+        true => at
+        false => {
+            let cmdlen = 72 + nsects * 80
+            packing.word(out, at, 0x19)
+            packing.word(out, at + 4, cmdlen)
+            let u0 = commands.putsegdata(out, at + 8)
+            packing.wide(out, at + 24, base + segment + u0 - u0)
+            packing.wide(out, at + 32, volume)
+            packing.wide(out, at + 40, segment)
+            packing.wide(out, at + 48, volume)
+            packing.word(out, at + 56, 3)
+            packing.word(out, at + 60, 3)
+            packing.word(out, at + 64, nsects)
+            writedatasects(out, at + 72, geom)
+            at + cmdlen
+        }
+    }
+}
+
+fn writeuuid(out: &var [u8], at: usize, payload: &[u8]) -> usize {
+    packing.word(out, at, 0x1b)
+    packing.word(out, at + 4, 24)
+    let scratch = List.filled(32, packing.bytezero)
+    let ok = digest.digest(payload, &var scratch[0..32])
+    switch ok {
+        false => {}
+        true => {
+            for idx in 0..16 { out[at + 8 + idx] = scratch[idx] }
+        }
+    }
+    packing.dispose(&scratch[0], 32)
+    at + 24
+}
+
+pub fn writeallcmds(out: &var [u8], spec: &[u64], blob: &[u8], info: &[u64]) -> usize {
+    let shared = spec[0] == 1
+    let base = info[0].as<usize>()
+    let start = info[1].as<usize>()
+    let at: usize = 32
+    let ncmds: usize = 0
+    switch !shared {
+        false => {}
+        true => {
+            packing.word(out, at, 0x19)
+            packing.word(out, at + 4, 72)
+            let u0 = commands.putpagezero(out, at + 8)
+            packing.wide(out, at + 32, packing.vmbase + u0 - u0)
+            at += 72
+            ncmds += 1
+        }
+    }
+    at = writetextseg(out, at, info)
+    ncmds += 1
+    let afterdata = writedataseg(out, at, info)
+    ncmds += names.bcount(afterdata > at)
+    at = afterdata
+    let linkedit = info[12].as<usize>()
+    let rawle = info[13].as<usize>()
+    let maple = packing.align(rawle, packing.page)
+    packing.word(out, at, 0x19)
+    packing.word(out, at + 4, 72)
+    let ul = commands.putlinkedit(out, at + 8)
+    packing.wide(out, at + 24, base + linkedit + ul - ul)
+    packing.wide(out, at + 32, maple)
+    packing.wide(out, at + 40, linkedit)
+    packing.wide(out, at + 48, rawle)
+    packing.word(out, at + 56, 1)
+    packing.word(out, at + 60, 1)
+    at += 72
+    ncmds += 1
+    switch shared {
+        true => {
+            let tmp = List.filled(256, packing.bytezero)
+            let ms = spec[4].as<usize>()
+            let me = spec[5].as<usize>()
+            let idlen = names.normpath(&var tmp[0..256], 0, &blob[ms..me], true)
+            at = writedylibcmd(out, at, 0x0d, &tmp[0..idlen])
+            packing.dispose(&tmp[0], 256)
+            ncmds += 1
+        }
+        false => {
+            packing.word(out, at, 0x0e)
+            packing.word(out, at + 4, 32)
+            packing.word(out, at + 8, 12)
+            let ud = commands.putdyld(out, at + 12)
+            at += 32 + ud - ud
+            ncmds += 1
+        }
+    }
+    let rawspan = spec[2].as<usize>() + spec[3].as<usize>()
+    at = writeuuid(out, at, &blob[0..rawspan])
+    ncmds += 1
+    packing.word(out, at, 0x32)
+    packing.word(out, at + 4, 24)
+    packing.word(out, at + 8, 1)
+    packing.word(out, at + 12, 0x000e0000)
+    packing.word(out, at + 16, 0x000e0000)
+    at += 24
+    ncmds += 1
+    switch !shared {
+        false => {}
+        true => {
+            packing.word(out, at, 0x80000028)
+            packing.word(out, at + 4, 24)
+            packing.wide(out, at + 8, start + spec[1].as<usize>())
+            at += 24
+            ncmds += 1
+        }
+    }
+    ncmds | (at << 16)
+}
+
+pub fn writetailcmds(out: &var [u8], at: usize, lbuf: &[u8], info: &[u64]) -> usize {
+    let lcount = info[14].as<usize>()
+    let cur = at
+    for k in 0..lcount {
+        let ls = info[32 + k * 2].as<usize>()
+        let le = info[32 + k * 2 + 1].as<usize>()
+        cur = writedylibcmd(out, cur, 0x0c, &lbuf[ls..le])
+    }
+    cur = writelinkeditcmd(out, cur, 0x80000034, info[15])
+    cur = writelinkeditcmd(out, cur, 0x80000033, info[16])
+    packing.word(out, cur, 2)
+    packing.word(out, cur + 4, 24)
+    let locals = (info[17] & 0xffff).as<usize>()
+    let externals = ((info[17] >> 16) & 0xffff).as<usize>()
+    let strlen = (info[17] >> 32).as<usize>()
+    let symoff = info[9].as<usize>()
+    let stroff = symoff + (locals + externals) * 16
+    packing.word(out, cur + 8, symoff)
+    packing.word(out, cur + 12, locals + externals)
+    packing.word(out, cur + 16, stroff)
+    packing.word(out, cur + 20, strlen)
+    cur += 24
+    packing.word(out, cur, 0x0b)
+    packing.word(out, cur + 4, 80)
+    packing.word(out, cur + 12, locals)
+    packing.word(out, cur + 16, locals)
+    packing.word(out, cur + 20, externals)
+    packing.word(out, cur + 24, locals + externals)
+    cur += 80
+    cur = writelinkeditcmd(out, cur, 0x1d, info[18])
+    cur
+}

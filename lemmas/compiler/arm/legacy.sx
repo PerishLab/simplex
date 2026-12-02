@@ -1,0 +1,225 @@
+import ir.effect
+import ir.validation
+import object.mach.executable
+import word
+
+enum Legacyop {
+    frame(u64)
+    literal(u64)
+    argument
+    compare(usize)
+    logic(usize)
+    call(usize)
+    select
+    finish
+    entry
+}
+
+Legacyop : Copy {}
+
+inline decodelegacy(opcode: u64, operand: u64) bucket opcode {
+    1 => Legacyop.frame(operand)
+    2 => Legacyop.literal(operand)
+    3 => Legacyop.argument
+    4 => Legacyop.compare(0)
+    5 => Legacyop.compare(1)
+    6 => Legacyop.compare(3)
+    7 => Legacyop.compare(9)
+    8 => Legacyop.compare(8)
+    9 => Legacyop.compare(2)
+    10 => Legacyop.logic(0x8a010000)
+    11 => Legacyop.logic(0xaa010000)
+    67 => Legacyop.logic(0xca010000)
+    12 => Legacyop.call(operand.as<usize>())
+    13 => Legacyop.select
+    14 => Legacyop.finish
+    _ => Legacyop.entry
+}
+
+fn legwidth(op: Legacyop, funcs: &[usize]) -> usize {
+    switch op {
+        Legacyop.frame(arity) => 8 + arity.as<usize>() * 4
+        Legacyop.literal => 20
+        Legacyop.argument => 8
+        Legacyop.compare => 20
+        Legacyop.logic => 16
+        Legacyop.call(ord) => 8 + funcs[ord * 2 + 1] * 4
+        Legacyop.select => 24
+        Legacyop.finish => 12
+        Legacyop.entry => 0
+    }
+}
+
+fn leglayout(words: &[u64], funcs: &var [usize], cap: usize) -> usize {
+    let offset: usize = 0
+    let ordinal: usize = 0
+    let pair: usize = 0
+    loop {
+        switch pair == words.len() / 2 {
+            true => break offset
+            false => {}
+        }
+        let opcode = words[pair * 2]
+        switch opcode == 1 {
+            true => {
+                funcs[ordinal * 2] = offset
+                ordinal += 1
+            }
+            false => {}
+        }
+        let size = legwidth(decodelegacy(opcode, words[pair * 2 + 1]), funcs)
+        switch size > cap - offset {
+            true => break 0
+            false => { offset += size }
+        }
+        pair += 1
+    }
+}
+
+pub fn leglit(code: &var [u8], at: usize, value: u64) {
+    word.putword(code, at, word.movz64(0, (value & 0xffff).as<usize>(), 0))
+    word.putword(code, at + 4, word.movk64(0, ((value >> 16) & 0xffff).as<usize>(), 1))
+    word.putword(code, at + 8, word.movk64(0, ((value >> 32) & 0xffff).as<usize>(), 2))
+    word.putword(code, at + 12, word.movk64(0, ((value >> 48) & 0xffff).as<usize>(), 3))
+    word.putword(code, at + 16, word.pushx0)
+}
+
+fn legbranch(code: &var [u8], at: usize, offset: usize, arity: usize) -> bool {
+    let site = at + 4 * arity
+    switch arity == 1 {
+        true => word.putword(code, at, word.popx0)
+        false => {}
+    }
+    let oor = (offset >= site && offset - site >= 0x8000000) || (offset < site && site - offset > 0x8000000)
+    switch oor {
+        true => false
+        false => {
+            word.putword(code, site, word.blrel(site, offset))
+            word.putword(code, site + 4, word.pushx0)
+            true
+        }
+    }
+}
+
+pub fn legbin(code: &var [u8], at: usize, op: usize, cmp: bool) {
+    word.putword(code, at, word.popx0 + 1)
+    word.putword(code, at + 4, word.popx0)
+    switch cmp {
+        true => {
+            word.putword(code, at + 8, 0xeb01001f)
+            word.putword(code, at + 12, op)
+            word.putword(code, at + 16, word.pushx0)
+        }
+        false => {
+            word.putword(code, at + 8, op)
+            word.putword(code, at + 12, word.pushx0)
+        }
+    }
+}
+
+fn legframe(code: &var [u8], at: usize, arity: u64) {
+    word.putword(code, at, 0xa9be7bfd)
+    word.putword(code, at + 4, 0x910003fd)
+    switch arity == 1 {
+        true => word.putword(code, at + 8, 0xf9000ba0)
+        false => {}
+    }
+}
+
+pub inline flipbit(cond: usize) -> usize switch cond % 2 == 0 {
+    true => cond + 1
+    false => cond - 1
+}
+
+fn leginst(code: &var [u8], at: usize, op: Legacyop, funcs: &[usize]) -> bool {
+    let ready = true
+    switch op {
+        Legacyop.frame(arity) => legframe(code, at, arity)
+        Legacyop.literal(val) => leglit(code, at, val)
+        Legacyop.argument => {
+            word.putword(code, at, 0xf9400ba0)
+            word.putword(code, at + 4, word.pushx0)
+        }
+        Legacyop.compare(cond) => legbin(code, at, 0x9a9f07e0 | (flipbit(cond) << 12), true)
+        Legacyop.logic(oper) => legbin(code, at, oper, false)
+        Legacyop.call(ord) => { ready = legbranch(code, at, funcs[ord * 2], funcs[ord * 2 + 1]) }
+        Legacyop.select => {
+            word.putword(code, at, word.popx0 + 2)
+            word.putword(code, at + 4, word.popx0 + 1)
+            word.putword(code, at + 8, word.popx0)
+            word.putword(code, at + 12, 0xf100001f)
+            word.putword(code, at + 16, 0x9a821020)
+            word.putword(code, at + 20, word.pushx0)
+        }
+        Legacyop.finish => {
+            word.putword(code, at, word.popx0)
+            word.putword(code, at + 4, 0xa8c27bfd)
+            word.putword(code, at + 8, 0xd65f03c0)
+        }
+        Legacyop.entry => {}
+    }
+    ready
+}
+
+fn legassemble(words: &[u64], funcs: &[usize], code: &var [u8]) -> bool {
+    let at: usize = 0
+    let pair: usize = 0
+    loop {
+        switch pair == words.len() / 2 {
+            true => break true
+            false => {}
+        }
+        let op = decodelegacy(words[pair * 2], words[pair * 2 + 1])
+        switch leginst(code, at, op, funcs) {
+            false => break false
+            true => { at += legwidth(op, funcs) }
+        }
+        pair += 1
+    }
+}
+
+fn leggenerate(words: &[u64], bytes: &var [u8], entry: u64) -> usize {
+    let count: usize = 0
+    for pair in 0..(words.len() / 2) {
+        switch words[pair * 2] == 1 {
+            true => { count += 1 }
+            false => {}
+        }
+    }
+    let fcap = (count + 1) * 2
+    let funcs = List.filled(fcap, word.sizezero)
+    let ord: usize = 0
+    for pair in 0..(words.len() / 2) {
+        switch words[pair * 2] == 1 {
+            true => {
+                funcs[ord * 2 + 1] = words[pair * 2 + 1].as<usize>()
+                ord += 1
+            }
+            false => {}
+        }
+    }
+    let size = leglayout(words, &var funcs[0..fcap], bytes.len())
+    let written = switch size == 0 {
+        true => 0
+        false => {
+            let code = List.filled(size, word.bytezero)
+            let ok = legassemble(words, &funcs[0..fcap], &var code[0..size])
+            let res = switch ok {
+                true => executable.emit(&code[0..size], funcs[entry.as<usize>() * 2], bytes)
+                false => 0
+            }
+            word.dispose(&code[0], size)
+            res
+        }
+    }
+    word.release(&funcs[0], fcap * 8)
+    written
+}
+
+pub dylib fn emit(words: &[u64], bytes: &var [u8]) -> usize {
+    const verdict = validation.check(words)
+    switch verdict.live && !effect.callable(words) {
+        true => leggenerate(words, bytes, verdict.entry)
+        false => 0
+    }
+}

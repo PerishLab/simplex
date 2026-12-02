@@ -1,0 +1,153 @@
+import front.lex.operators
+import front.lex.stream
+import plan
+
+fn breaking(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    switch stream.kind(words, slots[0]) > 2 && !stream.same(data, words, slots[0], "}") && !stream.same(data, words, slots[0], ",") {
+        true => { plan.call(driver, slots, plan.taskexpr, depth, 0) }
+        false => {}
+    }
+}
+
+fn outcome(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    bucket {
+        stream.take(data, words, slots, "break") => breaking(driver, data, words, slots, depth)
+        stream.take(data, words, slots, "continue") => {}
+        stream.same(data, words, slots[0], "{") => { plan.call(driver, slots, plan.taskblk, depth + 1, 0) }
+        _ => { plan.call(driver, slots, plan.taskexpr, depth, 0) }
+    }
+}
+
+fn pattern(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Dispatch) -> bool {
+    let minimum: usize = switch part.predicate {
+        true => 1
+        false => 5
+    }
+    plan.call(driver, slots, plan.taskbin, part.depth, minimum)
+    switch stream.take(data, words, slots, "..") {
+        true => {
+            plan.call(driver, slots, plan.taskbin, part.depth, minimum)
+            true
+        }
+        false => {
+            loop switch slots[1] == 0 && !part.predicate && stream.take(data, words, slots, "|") {
+                false => break
+                true => plan.step(driver, slots, plan.taskbin, part.depth, minimum)
+            }
+            false
+        }
+    }
+}
+
+fn branch(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Dispatch) -> bool {
+    let start = slots[0]
+    let earlier = slots[3]
+    let wild = stream.same(data, words, slots[0], "_") && stream.same(data, words, start + 1, "=>")
+    let range = switch wild {
+        true => {
+            slots[0] += 1
+            false
+        }
+        false => pattern(driver, data, words, slots, part)
+    }
+    switch !part.partition && wild && earlier == 0 {
+        true => stream.prefer(slots, 65, start)
+        false => {}
+    }
+    switch !wild && slots[0] >= start + 4 && stream.same(data, words, slots[0] - 2, "_") &&
+        stream.same(data, words, slots[0] - 1, ")") && earlier == 0 {
+        true => stream.prefer(slots, 65, slots[0] - 2)
+        false => {}
+    }
+    switch !part.partition && range && earlier == 0 {
+        true => stream.prefer(slots, operators.dispatch, start)
+        false => {}
+    }
+    stream.need(data, words, slots, "=>")
+    outcome(driver, data, words, slots, part.depth)
+    switch stream.same(data, words, slots[0], ",") {
+        true => stream.current(slots, operators.arm)
+        false => {}
+    }
+    let breaks = stream.lines(words, slots)
+    switch !stream.same(data, words, slots[0], "}") && breaks == 0 {
+        true => stream.current(slots, operators.arm)
+        false => {}
+    }
+    switch wild && earlier == 0 && !stream.same(data, words, slots[0], "}") {
+        true => stream.prefer(slots, operators.arm, start)
+        false => {}
+    }
+    wild
+}
+
+fn arms(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Dispatch) {
+    let open = slots[0]
+    stream.need(data, words, slots, "{")
+    switch stream.lines(words, slots) == 0 {
+        true => stream.fault(slots, operators.formatting, open)
+        false => {}
+    }
+    let count: usize = 0
+    let wild: bool = false
+    loop switch slots[1] == 0 && stream.kind(words, slots[0]) != 0 && !stream.same(data, words, slots[0], "}") {
+        false => break
+        true => {
+            wild = branch(driver, data, words, slots, part)
+            count += 1
+        }
+    }
+    stream.need(data, words, slots, "}")
+    let rule: usize = switch part.partition {
+        true => operators.partition
+        false => operators.dispatch
+    }
+    switch count == 0 {
+        true => stream.fault(slots, rule, open)
+        false => {}
+    }
+    switch part.partition && !wild {
+        true => stream.defer(slots, operators.partition, part.start)
+        false => {}
+    }
+}
+
+pub fn dispatch(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    let start = slots[0]
+    let partition = stream.same(data, words, slots[0], "bucket")
+    plan.nested(slots, depth + 1, start)
+    slots[0] += 1
+    let predicate = stream.same(data, words, slots[0], "{")
+    bucket {
+        predicate && !partition => stream.fault(slots, operators.dispatch, start)
+        predicate => {}
+        plan.call(driver, slots, plan.taskbin, depth, 1) == plan.record => {
+            let rule: usize = switch partition {
+                true => operators.partition
+                false => operators.dispatch
+            }
+            stream.fault(slots, rule, start)
+        }
+        _ => {}
+    }
+    arms(driver, data, words, slots, plan.Dispatch { depth: depth + 1, start: start, predicate: predicate, partition: partition })
+}
+
+pub fn repeat(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    let start = slots[0]
+    slots[0] += 1
+    bucket {
+        operators.branch(data, words, slots[0]) => dispatch(driver, data, words, slots, depth)
+        stream.same(data, words, slots[0], "{") => { plan.call(driver, slots, plan.taskblk, depth + 1, 0) }
+        _ => stream.fault(slots, operators.syntax, start)
+    }
+}
+
+pub fn routine(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Form) {
+    bucket {
+        part.mode != 1 && stream.same(data, words, slots[0], "{") => { plan.call(driver, slots, plan.taskblk, part.depth + 1, 0) }
+        part.mode != 0 && (operators.branch(data, words, slots[0])) => dispatch(driver, data, words, slots, part.depth)
+        part.mode != 0 && stream.same(data, words, slots[0], "loop") => repeat(driver, data, words, slots, part.depth)
+        _ => stream.current(slots, operators.inlining)
+    }
+}

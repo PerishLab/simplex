@@ -1,0 +1,135 @@
+import cli.query
+import pack.parcel.archive
+import pack.parcel.seal
+import pack.record.rewrite
+import pack.source.coordinate
+import pack.source.model
+import pack.source.reader
+import pack.source.render
+import pack.source.spelling
+
+fn appendread(rel: &[u8], buf: &[u8], tar: &var [u8], used: usize) -> model.Piece {
+    archive.member(tar, used, buf, rel)
+}
+
+fn appendfound(root: &[u8], rel: &[u8], tar: &var [u8], used: usize) -> model.Piece {
+    let buf = List.filled(model.page, model.blank)
+    switch buf.len() == model.page {
+        false => model.Piece { code: 8, used: used }
+        true => {
+            let got = reader.readpath(root, rel, &var buf[0..model.page])
+            switch got.code != 0 {
+                true => model.Piece { code: reader.reportio(got.code), used: used }
+                false => appendread(rel, &buf[0..got.used], tar, used)
+            }
+        }
+    }
+}
+
+fn appendentry(root: &[u8], rel: &[u8], len: usize, tar: &var [u8], used: usize) -> model.Piece {
+    switch len > rel.len() {
+        true => model.Piece { code: 8, used: used }
+        false => appendfound(root, &rel[0..len], tar, used)
+    }
+}
+
+fn appendloop(root: &[u8], tar: &var [u8], rel: &var [u8], start: model.Piece) -> model.Piece {
+    let index: usize = 0
+    let cur = start
+    let done: bool = false
+    loop switch cur.code != 0 || done {
+        true => break cur
+        false => {
+            let rlen = query.relsource(root, index, rel)
+            cur = switch rlen == 0 {
+                true => model.Piece { code: 0, used: cur.used + 1024 }
+                false => appendentry(root, rel, rlen, tar, cur.used)
+            }
+            done = rlen == 0
+            index += 1
+        }
+    }
+}
+
+fn appendall(root: &[u8], tar: &var [u8], start: model.Piece) -> model.Piece {
+    let rel = List.filled(model.slot, model.blank)
+    switch start.code != 0 {
+        true => start
+        false => switch rel.len() != model.slot {
+            true => model.Piece { code: 8, used: start.used }
+            false => appendloop(root, tar, &var rel[0..model.slot], start)
+        }
+    }
+}
+
+fn archivedir(root: &[u8], tar: &var [u8], manifest: &[u8]) -> model.Piece {
+    let toml = List.filled(16, model.blank)
+    switch toml.len() == 16 {
+        false => model.Piece { code: 8, used: 0 }
+        true => {
+            let nlen = spelling.inscribe(&var toml[0..16], 0, "simplex.toml")
+            let first = archive.member(tar, 0, manifest, &toml[0..nlen])
+            appendall(root, tar, first)
+        }
+    }
+}
+
+fn commit(files: &[u8], tar: &var [u8], cursor: model.Cursor, manifest: &[u8], locks: &[u8]) -> i64 {
+    let piece = switch cursor.source == 0 {
+        true => archivedir(&files[model.page - model.slot * 4..model.page - model.slot * 4 + cursor.root], tar, manifest)
+        false => archive.archive(
+            tar,
+            manifest,
+            &files[model.page..model.page + cursor.end],
+            &files[model.page - model.slot..model.page - model.slot + cursor.source],
+        )
+    }
+    switch piece.code == 0 {
+        false => piece.code
+        true => seal.finish(cursor, files, &tar[0..piece.used], locks)
+    }
+}
+
+fn emitlaid(files: &[u8], tar: &var [u8], cursor: model.Cursor, rendered: &var [u8], rlen: usize) -> i64 {
+    let locks = List.filled(2048, model.blank)
+    switch locks.len() == 2048 {
+        false => 8
+        true => {
+            let bound = rewrite.attach(
+                &files[0..cursor.mark],
+                &files[model.page - model.slot * 2..model.page - model.slot * 2 + cursor.home],
+                &files[model.page - model.slot * 4..model.page - model.slot * 4 + cursor.root],
+                rendered,
+                rlen,
+                &var locks[0..2048],
+            )
+            switch bound.code == 0 {
+                false => bound.code
+                true => commit(files, tar, cursor, &rendered[0..bound.at], &locks[0..bound.lock])
+            }
+        }
+    }
+}
+
+fn laid(files: &[u8], tar: &var [u8], cursor: model.Cursor) -> i64 {
+    let item = coordinate.decode(&files[0..cursor.mark])
+    let rendered = List.filled(model.sealroom, model.blank)
+    switch item.code == 0 && rendered.len() == model.sealroom {
+        false => 8
+        true => {
+            let rlen = render.render(&files[0..cursor.mark], item.lemma, &var rendered[0..model.sealroom])
+            switch rlen == 0 {
+                true => 8
+                false => emitlaid(files, tar, cursor, &var rendered[0..model.sealroom], rlen)
+            }
+        }
+    }
+}
+
+pub fn packed(files: &[u8], cursor: model.Cursor) -> i64 {
+    let tar = List.filled(model.volume, model.blank)
+    switch tar.len() == model.volume {
+        false => 8
+        true => laid(files, &var tar[0..model.volume], cursor)
+    }
+}

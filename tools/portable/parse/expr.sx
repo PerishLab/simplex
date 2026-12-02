@@ -1,0 +1,284 @@
+import compiler.front.lex.cursor
+import emit
+import nodes
+import reader
+import skip
+import table
+import types
+
+pub fn exprat(state: types.State, source: &[u8], mem: &var [u64], ask: types.Ask) -> types.Kinded {
+    switch state.bad || state.depth >= 32 {
+        true => emit.rejected(state)
+        false => nested(state, source, mem, ask)
+    }
+}
+
+pub fn nested(state: types.State, source: &[u8], mem: &var [u64], ask: types.Ask) -> types.Kinded {
+    let next = state
+    next.depth = state.depth + 1
+    let climbed = climb(next, source, mem, ask)
+    let restored = climbed.state
+    restored.depth = state.depth
+    table.accept(restored, climbed.kind, ask.wish)
+}
+
+pub fn climb(state: types.State, source: &[u8], mem: &var [u64], ask: types.Ask) -> types.Kinded {
+    let first = atom(state, source, mem, ask.wish)
+    rise(first, source, mem, ask.min)
+}
+
+pub fn rise(kinded: types.Kinded, source: &[u8], mem: &var [u64], min: u8) -> types.Kinded {
+    let step = emit.Step { kinded: kinded, more: true }
+    loop switch table.rising(step) {
+        false => break step.kinded
+        true => { step = onward(step, source, mem, min) }
+    }
+}
+
+pub fn onward(step: emit.Step, source: &[u8], mem: &var [u64], min: u8) -> emit.Step {
+    let gate = reader.tighter(step.kinded, source, min)
+    switch gate.hit {
+        false => emit.Step { kinded: gate.kinded, more: false }
+        true => emit.Step { kinded: binary(gate.kinded, source, mem), more: true }
+    }
+}
+
+pub fn binary(kinded: types.Kinded, source: &[u8], mem: &var [u64]) -> types.Kinded {
+    let seen = reader.grab(kinded.state, source)
+    let held = types.Kinded { state: seen.state, kind: kinded.kind }
+    let rank: u8 = table.power(source, seen.mark)
+    switch rank == 1 || rank == 2 {
+        true => switch seen.state.routine {
+            true => conditional(held, source, mem, rank)
+            false => logic(held, source, mem, rank)
+        }
+        false => compare(held, source, mem, seen.mark)
+    }
+}
+
+pub fn conditional(left: types.Kinded, source: &[u8], mem: &var [u64], rank: u8) -> types.Kinded {
+    let disjoin = rank == 1
+    let test = emit.emit(left.state, mem, switch disjoin {
+        true => 22
+        false => 20
+    }, 0)
+    let right = exprat(test, source, mem, types.Ask { wish: 1, min: rank + 1 })
+    let jump = emit.emit(right.state, mem, 21, 0)
+    let done = emit.emit(jump, mem, 2, types.bit(disjoin))
+    switch done.bad || left.kind != 1 {
+        true => emit.rejected(done)
+        false => {
+            types.putir(mem, left.state.used + 1, jump.used.into<u64>())
+            types.putir(mem, right.state.used + 1, done.used.into<u64>())
+            emit.loaded(done, 1)
+        }
+    }
+}
+
+pub fn logic(kinded: types.Kinded, source: &[u8], mem: &var [u64], rank: u8) -> types.Kinded {
+    let next: u8 = rank + 1
+    let right = exprat(kinded.state, source, mem, types.Ask { wish: 1, min: next })
+    switch kinded.kind == 1 && right.kind == 1 && !right.state.bad {
+        true => table.emitlogic(right.state, mem, rank)
+        false => emit.rejected(right.state)
+    }
+}
+
+pub fn compare(kinded: types.Kinded, source: &[u8], mem: &var [u64], mark: types.Token) -> types.Kinded {
+    let lplain: bool = kinded.state.plain
+    let lvalue: u64 = kinded.state.value
+    let rwish: u8 = nodes.sidewish(kinded.kind)
+    let right = exprat(kinded.state, source, mem, types.Ask { wish: rwish, min: 4 })
+    let held = types.Side { kind: kinded.kind, plain: lplain, value: lvalue }
+    let other = types.Side { kind: right.kind, plain: right.state.plain, value: right.state.value }
+    let pair = nodes.Sides { held: held, other: other }
+    reader.applycmp(right.state, mem, pair, emit.cmpop(source, mark))
+}
+
+pub fn atom(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
+    let seen = reader.peek(state, source)
+    switch cursor.sym(source, nodes.asmark(seen.mark), "(") && !seen.state.bad {
+        true => group(seen.state, source, mem, wish)
+        false => switched(seen, source, mem, wish)
+    }
+}
+
+pub fn switched(seen: nodes.Seen, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
+    switch cursor.text(source, nodes.asmark(seen.mark), "switch") && !seen.state.bad {
+        true => choice(table.advance(seen.state, source, seen.mark), source, mem, wish)
+        false => leaf(seen.state, source, mem, wish)
+    }
+}
+
+pub fn group(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
+    let ate = reader.eat(state, source, "(")
+    let inner = exprat(ate, source, mem, types.Ask { wish: wish, min: 0 })
+    let closed = reader.eat(inner.state, source, ")")
+    types.Kinded { state: closed, kind: inner.kind }
+}
+
+pub fn leaf(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
+    let seen = reader.grab(state, source)
+    switch seen.mark.tag == 4 && !seen.state.bad {
+        true => table.number(seen, source, mem, wish)
+        false => otherlit(seen, source, mem)
+    }
+}
+
+pub fn otherlit(seen: nodes.Seen, source: &[u8], mem: &var [u64]) -> types.Kinded {
+    switch seen.mark.tag == 7 && !seen.state.bad {
+        true => table.bytelit(seen, source, mem)
+        false => ident(seen, source, mem)
+    }
+}
+
+pub fn ident(seen: nodes.Seen, source: &[u8], mem: &var [u64]) -> types.Kinded {
+    switch seen.mark.tag == 3 && !seen.state.bad {
+        true => word(seen, source, mem)
+        false => emit.rejected(seen.state)
+    }
+}
+
+pub fn word(seen: nodes.Seen, source: &[u8], mem: &var [u64]) -> types.Kinded {
+    let truthy: bool = cursor.text(source, nodes.asmark(seen.mark), "true") ||
+        cursor.text(source, nodes.asmark(seen.mark), "false")
+    switch truthy {
+        true => table.truth(seen, source, mem)
+        false => applied(seen, source, mem)
+    }
+}
+
+pub fn applied(seen: nodes.Seen, source: &[u8], mem: &var [u64]) -> types.Kinded {
+    let next = reader.peek(seen.state, source)
+    switch next.state.bad {
+        true => emit.rejected(next.state)
+        false => callor(seen, next, source, mem)
+    }
+}
+
+pub fn callor(seen: nodes.Seen, next: nodes.Seen, source: &[u8], mem: &var [u64]) -> types.Kinded {
+    let call: bool = cursor.sym(source, nodes.asmark(next.mark), "(") && !next.mark.spaced
+    switch call {
+        true => invoke(next.state, source, mem, seen.mark)
+        false => reference(next.state, source, mem, seen.mark)
+    }
+}
+
+pub fn invoke(state: types.State, source: &[u8], mem: &var [u64], mark: types.Token) -> types.Kinded {
+    let found = table.lookup(state, source, mem, mark)
+    let slot = nodes.load(mem, found.ordinal)
+    let ate = reader.eat(found.state, source, "(")
+    let fed = args(ate, source, mem, slot)
+    reader.emitcall(fed, mem, found.ordinal, slot.ret)
+}
+
+pub fn args(state: types.State, source: &[u8], mem: &var [u64], slot: types.Slot) -> types.State {
+    switch slot.arity == 0 {
+        true => reader.eat(state, source, ")")
+        false => supply(state, source, mem, slot)
+    }
+}
+
+pub fn supply(state: types.State, source: &[u8], mem: &var [u64], slot: types.Slot) -> types.State {
+    let first = exprat(state, source, mem, types.Ask { wish: slot.param, min: 0 })
+    let next = switch slot.arity == 2 {
+        true => exprat(reader.eat(first.state, source, ","), source, mem, types.Ask { wish: slot.second, min: 0 }).state
+        false => first.state
+    }
+    reader.eat(next, source, ")")
+}
+
+pub fn slice(state: types.State, source: &[u8], mem: &var [u64]) -> types.Kinded {
+    let seen = reader.peek(state, source)
+    switch cursor.sym(source, nodes.asmark(seen.mark), "[") {
+        true => {
+            let index = exprat(reader.eat(state, source, "["), source, mem, types.Ask { wish: 6, min: 0 })
+            emit.loaded(emit.emit(reader.eat(index.state, source, "]"), mem, 19, 0), 2)
+        }
+        false => skip.member(state, source, mem)
+    }
+}
+
+pub fn reference(state: types.State, source: &[u8], mem: &var [u64], mark: types.Token) -> types.Kinded {
+    let slot = nodes.load(mem, state.current)
+    switch nodes.spans(source, slot.head, slot.tail, mark) {
+        true => switch slot.param == 12 {
+            true => slice(state, source, mem)
+            false => emit.loaded(emit.emit(state, mem, 3, 0), slot.param)
+        }
+        false => switch nodes.spans(source, slot.fromnext, slot.tonext, mark) {
+            true => emit.loaded(emit.emit(state, mem, 3, switch slot.param == 12 {
+                true => 2
+                false => 1
+            }), slot.second)
+            false => switch nodes.spans(source, state.local, state.stop, mark) {
+                true => emit.loaded(emit.emit(state, mem, 17, 0), state.kind)
+                false => emit.rejected(state)
+            }
+        }
+    }
+}
+
+pub fn choice(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
+    let sub = exprat(state, source, mem, types.Ask { wish: 1, min: 0 })
+    switch sub.kind == 1 && !sub.state.bad {
+        false => emit.rejected(sub.state)
+        true => arms(sub.state, source, mem, wish)
+    }
+}
+
+pub fn arms(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
+    let opened = skip.openswitch(state, source)
+    switch opened.bad {
+        true => emit.rejected(opened)
+        false => switch state.routine {
+            true => branches(opened, source, mem, wish)
+            false => pair(opened, source, mem, wish)
+        }
+    }
+}
+
+pub fn pair(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
+    let wanted: u8 = types.armwish(wish)
+    let left = readarm(state, source, mem, wanted)
+    let mid = reader.between(left.state, source)
+    let right = readarm(mid, source, mem, wanted)
+    let closed = reader.eat(right.state, source, "}")
+    reader.finish(closed, mem, left.arm, right.arm)
+}
+
+pub fn branches(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
+    let test = emit.emit(state, mem, 20, 0)
+    let left = readarm(test, source, mem, types.armwish(wish))
+    let jump = emit.emit(left.state, mem, 21, 0)
+    let right = readarm(reader.between(jump, source), source, mem, types.armwish(wish))
+    let end = reader.eat(right.state, source, "}")
+    let kind = table.merged(left.arm, right.arm)
+    switch end.bad || left.arm.flag == right.arm.flag || kind == 0 {
+        true => emit.rejected(end)
+        false => {
+            nodes.patch(mem, state.used, left.arm.flag, jump.used)
+            types.putir(mem, left.state.used + 1, end.used.into<u64>())
+            emit.loaded(end, kind)
+        }
+    }
+}
+
+pub fn readarm(state: types.State, source: &[u8], mem: &var [u64], wish: u8) -> nodes.Armed {
+    let seen = reader.grab(state, source)
+    let flaggedarm = table.classify(seen, source)
+    let ready = reader.eat(flaggedarm.state, source, "=>")
+    let start: usize = ready.used
+    let kinded = exprat(ready, source, mem, types.Ask { wish: wish, min: 0 })
+    nodes.Armed {
+        state: kinded.state,
+        arm: types.Arm {
+            start: start,
+            end: kinded.state.used,
+            kind: kinded.kind,
+            flag: flaggedarm.flag,
+            plain: kinded.state.plain,
+            value: kinded.state.value,
+        },
+    }
+}

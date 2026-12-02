@@ -68,7 +68,15 @@ accumulate.
 - **Bounded topology and canonical form**: Compiler limits cap block nesting
   depth (`block <= 4`), parameter count (`param <= 4`) and member access chains
   (`path <= 3`), refusing anonymous tuples across boundaries, paired with one
-  canonical formatting representation per syntax tree.
+  canonical formatting representation per syntax tree. A `check` or `build`
+  loads at most 300 newline bytes per `.sx` source, including imports, and
+  reports `module.file` at line 301, column 1 when the limit is exceeded.
+  Each source directory in `lemmas`, `apps` and `tools` admits at most
+  10 direct non-hidden entries. Workspace checks walk these trees, and
+  targeted loads check the source directory and its ancestors within the
+  tree. The `tools/corpus` subtree is exempt from directory checks.
+  `module.fanout` points to line 1, column 1 of the offending directory.
+  Both topology diagnostics exit 7.
 
 ### 3. Types, abstraction, memory and control
 
@@ -201,7 +209,12 @@ accumulate.
      fails inside `_open`; Linux and Darwin open it and the following read
      fails.
      Darwin reads `LC_MAIN`'s `x0`/`x1` and calls libSystem. `main` remains
-     `() -> i64`, and `simplex build` grows no switch. The language still
+     `() -> i64`. Without `--target`, the driver probes the running host and
+     emits that platform's format. Output attempts staging in the target
+     directory and falls back to reopening and writing the full path when
+     staging is unavailable. Replacement of an executable recreates its
+     inode before direct writes, which invalidates cached code-signature pages
+     on Darwin. The language still
      cannot form a slice from a raw pointer, so `sx$rt$load` still fills a
      caller buffer and appends a NUL. `import host` is the consumer surface:
      `count`, `span`, `argument(index, dest)`, `open(path, kind)`,
@@ -255,7 +268,7 @@ accumulate.
    mechanically auditing `x.y.z` transitions against the channel baseline before
    upload.
 4. **Create-Only S3 object store and `<16hex>` `dylib` isolation**:
-   Pure-Rust `AWS SigV4` (`AWS4-HMAC-SHA256`) publishes exclusively to
+   `AWS SigV4` (`AWS4-HMAC-SHA256`) publishes exclusively to
    `<scope>/<name>/<x.y.z>/<channel>/{source.tar, seal.toml}` with
    `If-None-Match: "*"` (`source.tar` first, `seal.toml` commit point; zero
    prebuilt binaries and zero compiler-held credentials, accepting public
@@ -268,15 +281,42 @@ accumulate.
    shared libraries (zero `lib` prefix) with compile-time hash and output-path
    collision refusal so multiple versions or channels coexist without collision.
 
+## Native workspace
+
+A root `simplex.toml` identifies the workspace. The same layout applies to
+Simplex and to a repository using Simplex.
+
+| Source | Unit | How it is used |
+| --- | --- | --- |
+| `lemmas/<name>/` | A reusable library with its own Lemma manifest | Apps, tools and other Lemmas import modules under the existing dependency and visibility rules. |
+| `apps/<name>/main.sx` | One executable with its own process entry | Build one named application or build all applications as separately runnable artifacts. |
+| `tools/` | Repository-local programs written in Simplex | Run a tool by name in the workspace. Application builds and package archives exclude these programs. |
+
+The compiler CLI lives in `apps/simplex/` and consumes compiler modules from
+`lemmas/compiler/`. A repository can add an API server or a worker by adding
+another application. Each has its own entry and output and may share the same
+Lemma. Changing a worker must allow building and running that worker alone.
+
+In daily development, run format, check and build on the selected member or
+the workspace. Check resolves the selected source and its dependencies.
+Repository tools exercise the public commands and resulting binaries. The
+original nine-domain corpus supplies the migration baseline for acceptance,
+refusal, diagnostic positions and formatting. Transfer those checks to native
+verification as the top-level `cases/` convention is retired.
+
 ## Cold-start method
 
-Simplex's syntax and core semantics are locked in through nine orthogonal
-`pass / reject` golden specimen suites (`cases/<domain>`) paired with a thin
-Rust prototype frontend (`crates/`):
+Start from a known native Simplex executable for the host. Record its version,
+platform, retrieval location and digest. From a clean checkout, use it to
+build the compiler application, then invoke that application to rebuild itself.
+Compare two successive native generations byte for byte. Change an observable
+compiler behavior in an isolated copy and exercise it with the rebuilt compiler.
+Run this generation check at integration time.
 
-1. Every `.sx` specimen in `pass/` and `reject/` stays pure comment-free `.sx`
-   source; expected refusal codes live in `cases/<domain>/suite.toml`.
-2. Candidate specimens are verified against unambiguous parsing and canonical
-   formatting round-trips alongside human `pass / reject` aesthetic review.
-3. Idioms rejected during review as language anti-patterns are promoted into
-   `reject/*.sx` as permanent compiler guardrails.
+Rust retirement includes the developer workflow and the delivered compiler.
+Run workspace verification with the native tool, compile and execute consumers
+of the supported language and Fiber features, and load the resulting dynamic
+libraries. Exercise Lemma sealing, API and ABI version checks, publication and
+dependency retrieval in an isolated store. Rebuild and run the successor on
+Linux x86_64, Windows x86_64 and Apple Silicon. Once these paths have native
+owners, the Rust compiler, Cargo manifests and Rust-based gates can be removed.

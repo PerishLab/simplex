@@ -1,0 +1,269 @@
+import compiler.front.lex.cursor
+import emit
+import nodes
+import types
+
+pub fn power(source: &[u8], mark: types.Token) -> u8 {
+    switch cursor.sym(source, nodes.asmark(mark), "||") {
+        true => 1
+        false => powerand(source, mark)
+    }
+}
+
+pub fn powerand(source: &[u8], mark: types.Token) -> u8 {
+    switch cursor.sym(source, nodes.asmark(mark), "&&") {
+        true => 2
+        false => emit.powercmp(source, mark)
+    }
+}
+
+pub fn fold(rounds: usize, source: &[u8], mark: types.Token) -> usize {
+    switch cursor.sym(source, nodes.asmark(mark), "(") || cursor.sym(source, nodes.asmark(mark), "[") {
+        true => rounds + 1
+        false => emit.shut(rounds, source, mark)
+    }
+}
+
+pub fn advance(state: types.State, source: &[u8], mark: types.Token) -> types.State {
+    let next = state
+    next.at = mark.end
+    next.gap = false
+    let close: bool = cursor.sym(source, nodes.asmark(mark), ")") || cursor.sym(source, nodes.asmark(mark), "]")
+    switch close && state.rounds == 0 {
+        true => { next.bad = true }
+        false => { next.rounds = fold(state.rounds, source, mark) }
+    }
+    next
+}
+
+pub fn seek(walk: types.Walk, source: &[u8], mem: &var [u64], mark: types.Token) -> types.Walk {
+    let step = walk
+    loop switch step.index < step.count && !step.hit {
+        false => break step
+        true => { step = emit.consider(step, source, mem, mark) }
+    }
+}
+
+pub fn duplicated(state: types.State, source: &[u8], mem: &var [u64], mark: types.Token) -> bool {
+    let walk = types.Walk { index: 0, found: 0, hit: false, count: state.count }
+    let done = seek(walk, source, mem, mark)
+    done.hit
+}
+
+pub fn lookup(state: types.State, source: &[u8], mem: &var [u64], mark: types.Token) -> nodes.Found {
+    let walk = types.Walk { index: 0, found: 0, hit: false, count: state.count }
+    let done = seek(walk, source, mem, mark)
+    switch done.hit {
+        true => nodes.Found { state: state, ordinal: done.found }
+        false => nodes.Found { state: nodes.fail(state), ordinal: 0 }
+    }
+}
+
+pub fn acceptname(seen: nodes.Seen, source: &[u8]) -> types.State {
+    let mark = seen.mark
+    switch mark.tag == 3 && !emit.reserved(source, mark) && !seen.state.bad {
+        true => seen.state
+        false => nodes.fail(seen.state)
+    }
+}
+
+pub fn storefn(state: types.State, mem: &var [u64], item: emit.Named) -> types.State {
+    let head = item.head
+    let shape = head.shape
+    let mark = item.mark
+    let slot = types.Slot {
+        from: mark.start,
+        to: mark.end,
+        head: shape.head,
+        tail: shape.tail,
+        body: head.at,
+        origin: 0,
+        calls: 0,
+        arity: shape.arity,
+        param: shape.param,
+        second: shape.second,
+        fromnext: shape.fromnext,
+        tonext: shape.tonext,
+        ret: head.ret,
+        space: head.gap,
+        short: head.short,
+    }
+    nodes.save(mem, state.count, slot)
+    let next = state
+    next.count = state.count + 1
+    next
+}
+
+pub fn recount(state: types.State, source: &[u8], mark: types.Token, depth: usize) -> nodes.Level {
+    switch cursor.sym(source, nodes.asmark(mark), "{") {
+        true => nodes.Level { state: state, depth: depth + 1 }
+        false => closecurly(state, source, mark, depth)
+    }
+}
+
+pub fn closecurly(state: types.State, source: &[u8], mark: types.Token, depth: usize) -> nodes.Level {
+    switch cursor.sym(source, nodes.asmark(mark), "}") && depth > 0 {
+        true => nodes.Level { state: state, depth: depth - 1 }
+        false => emit.barecurly(state, source, mark, depth)
+    }
+}
+
+pub fn emitnum(state: types.State, mem: &var [u64], value: u64, wish: u8) -> types.Kinded {
+    let wrote = emit.emit(state, mem, 2, value)
+    switch wish >= 2 && wish <= 10 && nodes.fits(value, wish) {
+        true => emit.pinvalue(wrote, value, wish)
+        false => emit.loose(wrote, value)
+    }
+}
+
+pub fn accept(state: types.State, kind: u8, wish: u8) -> types.Kinded {
+    switch state.bad || wish == 0 || kind == wish {
+        true => types.Kinded { state: state, kind: kind }
+        false => adopt(state, kind, wish)
+    }
+}
+
+pub fn adopt(state: types.State, kind: u8, wish: u8) -> types.Kinded {
+    switch kind == 11 && state.plain && wish >= 2 && wish <= 10 && nodes.fits(state.value, wish) {
+        true => emit.pinvalue(state, state.value, wish)
+        false => emit.rejected(state)
+    }
+}
+
+pub fn rising(step: emit.Step) -> bool {
+    let kinded = step.kinded
+    let state = kinded.state
+    step.more && !state.bad
+}
+
+pub fn emitlogic(state: types.State, mem: &var [u64], rank: u8) -> types.Kinded {
+    let op: u64 = switch rank == 1 {
+        true => 11
+        false => 10
+    }
+    let wrote = emit.emit(state, mem, op, 0)
+    let next = wrote
+    next.plain = false
+    next.value = 0
+    types.Kinded { state: next, kind: 1 }
+}
+
+pub fn cmpemit(state: types.State, mem: &var [u64], op: u64) -> types.Kinded {
+    let wrote = emit.emit(state, mem, op, 0)
+    let next = wrote
+    next.plain = false
+    next.value = 0
+    types.Kinded { state: next, kind: 1 }
+}
+
+pub fn number(seen: nodes.Seen, source: &[u8], mem: &var [u64], wish: u8) -> types.Kinded {
+    let whole = cursor.whole(source, nodes.asmark(seen.mark))
+    switch whole.ok && !seen.state.bad {
+        true => emitnum(seen.state, mem, whole.value, wish)
+        false => emit.rejected(seen.state)
+    }
+}
+
+pub fn bytelit(seen: nodes.Seen, source: &[u8], mem: &var [u64]) -> types.Kinded {
+    let unit: u64 = cursor.unit(source, nodes.asmark(seen.mark)).as<u64>()
+    let wrote = emit.emit(seen.state, mem, 2, unit)
+    let next = wrote
+    next.plain = false
+    next.value = unit
+    types.Kinded { state: next, kind: 2 }
+}
+
+pub fn truth(seen: nodes.Seen, source: &[u8], mem: &var [u64]) -> types.Kinded {
+    let bit: u64 = switch cursor.text(source, nodes.asmark(seen.mark), "true") {
+        true => 1
+        false => 0
+    }
+    let wrote = emit.emit(seen.state, mem, 2, bit)
+    let next = wrote
+    next.plain = false
+    next.value = bit
+    types.Kinded { state: next, kind: 1 }
+}
+
+pub fn called(state: types.State, mem: &var [u64], ordinal: usize, kind: u8) -> types.Kinded {
+    let wrote = emit.emit(state, mem, 12, ordinal.as<u64>())
+    let linkedstate = record(wrote, mem, ordinal)
+    let next = linkedstate
+    next.plain = false
+    next.value = 0
+    types.Kinded { state: next, kind: kind }
+}
+
+pub fn record(state: types.State, mem: &var [u64], callee: usize) -> types.State {
+    let slot = nodes.load(mem, state.current)
+    switch state.links >= 32 || state.bad {
+        true => nodes.fail(state)
+        false => emit.linked(state, mem, slot, callee)
+    }
+}
+
+pub fn classify(seen: nodes.Seen, source: &[u8]) -> nodes.Marked {
+    switch cursor.text(source, nodes.asmark(seen.mark), "true") {
+        true => nodes.Marked { state: seen.state, flag: 1 }
+        false => emit.falsearm(seen, source)
+    }
+}
+
+pub fn merged(left: types.Arm, right: types.Arm) -> u8 {
+    switch left.kind == right.kind && left.kind != 0 {
+        true => left.kind
+        false => adoptarm(left, right)
+    }
+}
+
+pub fn adoptarm(left: types.Arm, right: types.Arm) -> u8 {
+    switch left.kind == 11 && types.concrete(right.kind) && left.plain && nodes.fits(left.value, right.kind) {
+        true => right.kind
+        false => emit.adoptone(left, right)
+    }
+}
+
+pub fn moved(state: types.State, mem: &var [u64], low: types.Arm, high: types.Arm) -> types.State {
+    relocate(low, high, mem)
+    state
+}
+
+pub fn relocate(low: types.Arm, high: types.Arm, mem: &var [u64]) {
+    let hlen: usize = types.width(high.start, high.end)
+    let llen: usize = types.width(low.start, low.end)
+    let scratch: usize = high.end
+    nodes.copyinto(mem, high.start, scratch, hlen)
+    let mid: usize = scratch + hlen
+    nodes.copyinto(mem, low.start, mid, llen)
+    let total: usize = hlen + llen
+    nodes.copyinto(mem, scratch, low.start, total)
+}
+
+pub fn selected(state: types.State, mem: &var [u64], kind: u8) -> types.Kinded {
+    let wrote = emit.emit(state, mem, 13, 0)
+    let next = wrote
+    next.plain = false
+    next.value = 0
+    types.Kinded { state: next, kind: kind }
+}
+
+pub fn white(state: types.State, mem: &var [u64], callee: usize, tone: u64) -> types.State {
+    switch tone == 0 {
+        true => pushnew(state, mem, callee)
+        false => state
+    }
+}
+
+pub fn pushnew(state: types.State, mem: &var [u64], callee: usize) -> types.State {
+    switch state.top >= 16 {
+        true => nodes.fail(state)
+        false => emit.pushok(state, mem, callee)
+    }
+}
+
+pub fn commit(state: types.State, mem: &var [u64], words: &var [u64]) -> usize {
+    switch !state.bad && state.used > 0 && state.used <= words.len() {
+        true => nodes.spill(mem, words, state.used)
+        false => 0
+    }
+}

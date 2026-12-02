@@ -1,0 +1,117 @@
+import compiler.cli.command.verify
+import fixture
+import runner
+import scratch
+
+fn versions(root: &[u8]) -> bool {
+    fixture.lesson(root, "mark/first", "box", "mark", "0.1.0", "", "mark.sx",
+        "fn hidden() -> i64 { 1 }\n\npub fn value() -> i64 { 7 }\n") &&
+    fixture.lesson(root, "mark/patch", "box", "mark", "0.1.1", "", "mark.sx",
+        "fn hidden() -> i64 { 2 }\n\npub fn value() -> i64 { 7 }\n") &&
+    fixture.lesson(root, "mark/addition", "box", "mark", "0.1.2", "", "mark.sx",
+        "pub fn value() -> i64 { 7 }\n\npub fn extra() -> i64 { 1 }\n") &&
+    breaking(root)
+}
+
+fn breaking(root: &[u8]) -> bool {
+    let source = "pub fn value(n: i64) -> i64 { n }\n\npub fn extra() -> i64 { 1 }\n"
+    fixture.lesson(root, "mark/refused", "box", "mark", "0.1.3", "", "mark.sx", source) &&
+    fixture.lesson(root, "mark/minor", "box", "mark", "0.2.0", "", "mark.sx", source) &&
+    fixture.lesson(root, "mark/epoch", "box", "mark", "1.0.0", "", "mark.sx", source)
+}
+
+fn audits(root: &[u8]) -> bool {
+    fixture.release(root, "mark/first", "", 0, 0) &&
+    fixture.release(root, "mark/patch", "box/mark/0.1.0/stable", 0, 0) &&
+    fixture.release(root, "mark/addition", "box/mark/0.1.1/stable", 0, 0) &&
+    fixture.release(root, "mark/refused", "box/mark/0.1.2/stable", 0, 17) &&
+    fixture.release(root, "mark/minor", "box/mark/0.1.2/stable", 0, 0) &&
+    fixture.release(root, "mark/epoch", "box/mark/0.2.0/stable", 0, 18) &&
+    fixture.release(root, "mark/epoch", "box/mark/0.2.0/stable", 1, 0) &&
+    fixture.release(root, "mark/first", "box/mark/0.1.0/stable", 0, 19) &&
+    fixture.release(root, "mark/first", "", 0, 13)
+}
+
+fn layout(root: &[u8]) -> bool {
+    let before = "pub struct Shape {\n    pub left: i64\n    pub right: i64\n}\n"
+    let after = "pub struct Shape {\n    pub left: i64\n    pub right: i64\n    pub down: i64\n}\n"
+    fixture.lesson(root, "shape/first", "box", "shape", "0.1.0", "", "shape.sx", before) &&
+    fixture.lesson(root, "shape/patch", "box", "shape", "0.1.1", "", "shape.sx", after) &&
+    fixture.lesson(root, "shape/minor", "box", "shape", "0.2.0", "", "shape.sx", after) &&
+    fixture.release(root, "shape/first", "", 0, 0) &&
+    fixture.release(root, "shape/patch", "box/shape/0.1.0/stable", 0, 17) &&
+    fixture.release(root, "shape/minor", "box/shape/0.1.0/stable", 0, 0)
+}
+
+fn locked(root: &[u8]) -> bool {
+    let bytes = List.filled(8192, runner.blank)
+    let seal = scratch.read(root, "store/demo/leaf/0.1.0/stable/seal.toml", &var bytes[0..8192])
+    let ok = seal > 0 && runner.hasbytes(&bytes[0..seal.as<usize>()], "[[dependencies]]") &&
+        runner.hasbytes(&bytes[0..seal.as<usize>()], "alias = \"base\"") &&
+        runner.hasbytes(&bytes[0..seal.as<usize>()], "source = \"")
+    let archive = scratch.read(root, "store/demo/leaf/0.1.0/stable/source.tar", &var bytes[0..8192])
+    ok && archive > 0 && runner.hasbytes(&bytes[0..archive.as<usize>()],
+        "base = { scope = \"demo\", name = \"base\", version = \"0.1.0\", channel = \"stable\" }") &&
+        !runner.hasbytes(&bytes[0..archive.as<usize>()], "workspace = ")
+}
+
+fn workspace(root: &[u8]) -> bool {
+    let text = "schema = \"simplex.workspace/v1\"\nmembers = [\"lemmas/base\", \"lemmas/leaf\", \"lemmas/side\"]\n"
+    fixture.lesson(root, "workspace/lemmas/base", "demo", "base", "0.1.0", "", "base.sx", "pub fn pin() -> i64 { 1 }\n") &&
+    scratch.write(root, "workspace/simplex.toml", text) &&
+    fixture.lesson(root, "workspace/lemmas/leaf", "demo", "leaf", "0.1.0",
+        "\n[dependencies]\nbase = { workspace = \"*\" }\n", "leaf.sx", "pub fn pin() -> i64 { 2 }\n") &&
+    fixture.lesson(root, "workspace/lemmas/side", "demo", "side", "0.1.0",
+        "\n[dependencies]\nbase = { workspace = \"base\" }\n", "side.sx", "pub fn pin() -> i64 { 3 }\n") &&
+    fixture.seal(root, "workspace/lemmas/leaf", 7) &&
+    fixture.release(root, "workspace/lemmas/base", "", 0, 0) &&
+    fixture.seal(root, "workspace/lemmas/leaf", 0) &&
+    fixture.release(root, "workspace/lemmas/leaf", "", 0, 0) &&
+    fixture.release(root, "workspace/lemmas/side", "", 0, 0) &&
+    locked(root)
+}
+
+fn compile(root: &[u8], expected: i64) -> bool {
+    let entry = List.filled(512, runner.blank)
+    let dest = List.filled(512, runner.blank)
+    let from = scratch.text(root, "consumer/main.sx", &var entry[0..512])
+    let into = scratch.text(root, "binary", &var dest[0..512])
+    verify.drivehome(&entry[0..from], &dest[0..into], 0, root) == expected
+}
+
+fn consumer(root: &[u8]) -> bool {
+    let deps = "\n[dependencies]\nbox = { scope = \"box\", name = \"mark\", version = \"0.1.0\", channel = \"stable\" }\n"
+    fixture.lesson(root, "consumer", "box", "consumer", "0.1.0", deps, "main.sx",
+        "import box.mark\n\npub fn main() -> i64 {\n    mark.value()\n}\n") &&
+    compile(root, 0) && scratch.run(root, "binary") == 7 &&
+    scratch.write(root, "cache/box/mark/0.1.0/stable/source.tar", "tampered archive") &&
+    compile(root, 14)
+}
+
+fn exercise(root: &[u8]) -> i64 {
+    bucket {
+        !versions(root) => 21
+        !audits(root) => 22
+        !layout(root) => 23
+        !workspace(root) => 24
+        !consumer(root) => 25
+        _ => 0
+    }
+}
+
+pub fn check() -> i64 {
+    let root = List.filled(512, runner.blank)
+    let size = scratch.make(&var root[0..512])
+    switch size == 0 {
+        true => 26
+        false => {
+            let code = exercise(&root[0..size])
+            let cleaned = scratch.clean(&var root[0..512])
+            bucket {
+                code != 0 => code
+                !cleaned => 27
+                _ => 0
+            }
+        }
+    }
+}

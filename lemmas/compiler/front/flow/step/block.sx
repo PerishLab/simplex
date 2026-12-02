@@ -1,0 +1,221 @@
+import assign
+import front.fiber.cancel
+import front.fiber.layout
+import front.flow.expr.expr
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import ir.instruction
+import mutate
+import plan
+
+fn chosen(mem: &var [u64], low: usize, high: usize) -> usize {
+    let kind = stack.settle(mem, low, high)
+    switch plan.integral(kind) && stack.width(mem, kind) == 1 {
+        true => kind
+        false => {
+            frame.fail(mem)
+            0
+        }
+    }
+}
+
+fn unwind(mem: &var [u64], low: usize, high: usize) {
+    plan.forget(mem, high)
+    plan.forget(mem, low)
+}
+
+fn bump(mem: &var [u64], cursor: usize, kind: usize) {
+    stack.load(mem, cursor, kind)
+    frame.emit(mem, instruction.literal, 1)
+    frame.emit(mem, instruction.add, 0)
+    stack.clip(mem, kind)
+    stack.store(mem, cursor, kind)
+}
+
+fn course(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, spec: plan.Range) -> plan.Yield {
+    let outer = arena.scope(mem)
+    let end = stack.local(mem, 0, spec.kind)
+    let cursor = stack.local(mem, 0, spec.kind)
+    stack.store(mem, end, spec.kind)
+    stack.store(mem, cursor, spec.kind)
+    let slot = stack.local(mem, spec.token, spec.kind)
+    let head = arena.here(mem)
+    stack.load(mem, cursor, spec.kind)
+    stack.load(mem, end, spec.kind)
+    frame.emit(mem, instruction.ge, 0)
+    let leave = frame.emit(mem, instruction.nonzero, 0)
+    stack.load(mem, cursor, spec.kind)
+    stack.store(mem, slot, spec.kind)
+    let got = block(driver, data, mem, form)
+    switch got.stop {
+        false => { plan.forget(mem, got.kind) }
+        true => {}
+    }
+    bump(mem, cursor, spec.kind)
+    frame.emit(mem, instruction.jump, head.as<u64>())
+    let land = arena.here(mem)
+    frame.patch(mem, leave, land)
+    table.restore(mem, outer)
+    switch got.stop || !arena.good(mem) {
+        true => plan.halt(form)
+        false => plan.pass(form, 0, false)
+    }
+}
+
+fn bounded(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, spec: plan.Range) -> plan.Yield {
+    let high = expr.value(data, mem)
+    let kind = chosen(mem, spec.low, high)
+    switch kind == 0 || !arena.good(mem) {
+        true => {
+            unwind(mem, spec.low, high)
+            plan.halt(form)
+        }
+        false => course(driver, data, mem, form, plan.Range { token: spec.token, low: spec.low, kind: kind })
+    }
+}
+
+fn counting(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    let token = stack.name(mem)
+    table.need(data, mem, "in")
+    let low = expr.value(data, mem)
+    switch table.take(data, mem, "..") {
+        true => bounded(driver, data, mem, form, plan.Range { token: token, low: low, kind: 0 })
+        false => {
+            plan.forget(mem, low)
+            frame.fail(mem)
+            plan.halt(form)
+        }
+    }
+}
+
+fn statement(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    let step = plan.halt(form)
+    let done = false
+    switch table.take(data, mem, "let") {
+        true => {
+            step = assign.binding(driver, data, mem, form)
+            done = true
+        }
+        false => {}
+    }
+    switch !done && table.take(data, mem, "for") {
+        true => {
+            step = counting(driver, data, mem, form)
+            done = true
+        }
+        false => {}
+    }
+    switch !done && table.take(data, mem, "const") {
+        true => {
+            step = assign.binding(driver, data, mem, form)
+            done = true
+        }
+        false => {}
+    }
+    switch !done && mutate.aimed(data, mem) {
+        true => {
+            step = assign.update(driver, data, mem, form)
+            done = true
+        }
+        false => {}
+    }
+    switch !done && mutate.dotted(data, mem) {
+        true => {
+            step = mutate.fieldup(driver, data, mem, form)
+            done = true
+        }
+        false => {}
+    }
+    switch done {
+        true => step
+        false => plan.evalvalue(driver, mem, form)
+    }
+}
+
+fn discard(mem: &var [u64], kind: usize, seen: bool) {
+    switch seen && layout.ishandle(mem, kind) {
+        true => { frame.diagnose(mem, arena.pos(mem) - 1, 58) }
+        false => {}
+    }
+    switch seen {
+        true => plan.forget(mem, kind)
+        false => {}
+    }
+}
+
+fn checkdetached(mem: &var [u64], level: usize) {
+    let depth = arena.scope(mem)
+    let count = depth - level
+    for step in 0..count {
+        let row = mem.len() - (level + step + 1) * arena.binding
+        let kind = arena.kind(mem, row)
+        switch arena.cell(mem, row) > 0 && layout.ishandle(mem, kind) && (mem[row + 4] & 2) == 0 {
+            true => { frame.diagnose(mem, arena.cell(mem, row), 58) }
+            false => {}
+        }
+    }
+}
+
+fn dropblock(mem: &var [u64], item: usize, minslot: usize, prior: plan.Yield) {
+    let base = arena.cell(mem, arena.asyncbase)
+    let words = stack.width(mem, prior.kind)
+    switch words > 0 {
+        true => {
+            let saved = stack.local(mem, 0, prior.kind)
+            stack.store(mem, saved, prior.kind)
+            cancel.emitdrops(mem, item, base, minslot)
+            stack.load(mem, saved, prior.kind)
+        }
+        false => cancel.emitdrops(mem, item, base, minslot)
+    }
+}
+
+fn releaseblock(mem: &var [u64], minslot: usize, prior: plan.Yield) {
+    let item = arena.cell(mem, arena.asyncitem)
+    switch item > 0 && !prior.stop {
+        true => dropblock(mem, item, minslot, prior)
+        false => {}
+    }
+}
+
+pub fn block(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    table.need(data, mem, "{")
+    let level = arena.scope(mem)
+    let minslot = arena.cell(mem, arena.slots)
+    let prior = plan.pass(form, 0, false)
+    let seen = false
+    loop switch !stack.at(data, mem, "}") && arena.good(mem) &&
+        !prior.stop {
+        false => break
+        true => {
+            discard(mem, prior.kind, seen)
+            prior = statement(driver, data, mem, prior.place)
+            seen = true
+        }
+    }
+    table.need(data, mem, "}")
+    checkdetached(mem, level)
+    releaseblock(mem, minslot, prior)
+    table.restore(mem, level)
+    switch seen {
+        true => prior
+        false => plan.pass(form, 0, false)
+    }
+}
+
+pub fn entry(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    switch stack.at(data, mem, "{") {
+        true => block(driver, data, mem, form)
+        false => switch stack.at(data, mem, "switch") ||
+            stack.at(data, mem, "bucket") ||
+            stack.at(data, mem, "loop") {
+            true => plan.evalvalue(driver, mem, form)
+            false => {
+                frame.fail(mem)
+                plan.halt(form)
+            }
+        }
+    }
+}

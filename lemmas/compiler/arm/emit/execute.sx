@@ -1,0 +1,178 @@
+import access
+import arm.legacy
+import arm.word
+import scalar
+
+enum Armop {
+    frame
+    lit
+    arg
+    cmp
+    bin(usize)
+    call
+    sel
+    ret
+    loc
+    ix(bool)
+    jz(usize)
+    jmp
+    pair
+    pick
+    notop
+    call2
+    drop
+    text
+    many
+    calln
+    mask
+    read(bool)
+    write
+    slice(bool)
+    heap
+    div(bool)
+    record
+    host
+    row
+    none
+}
+
+Armop : Copy {}
+
+inline classify(op: u64) bucket op {
+    1 => Armop.frame
+    2 => Armop.lit
+    3 => Armop.arg
+    4 => Armop.cmp
+    5 => Armop.cmp
+    6 => Armop.cmp
+    7 => Armop.cmp
+    8 => Armop.cmp
+    9 => Armop.cmp
+    10 => Armop.bin(0x8a010000)
+    11 => Armop.bin(0xaa010000)
+    12 => Armop.call
+    13 => Armop.sel
+    14 => Armop.ret
+    16 => Armop.loc
+    17 => Armop.loc
+    18 => Armop.loc
+    19 => Armop.ix(false)
+    20 => Armop.jz(0xb5000040)
+    21 => Armop.jmp
+    22 => Armop.jz(0xb4000040)
+    27 => Armop.pair
+    28 => Armop.pick
+    30 => Armop.bin(0xcb010000)
+    31 => Armop.bin(0x8b010000)
+    32 => Armop.notop
+    33 => Armop.ix(true)
+    35 => Armop.call2
+    36 => Armop.drop
+    37 => Armop.text
+    46 => Armop.many
+    47 => Armop.calln
+    48 => Armop.bin(0x9b017c00)
+    49 => Armop.mask
+    50 => Armop.read(false)
+    51 => Armop.write
+    52 => Armop.slice(false)
+    53 => Armop.heap
+    54 => Armop.bin(0x9ac12400)
+    55 => Armop.bin(0x9ac12000)
+    56 => Armop.div(false)
+    57 => Armop.div(true)
+    58 => Armop.heap
+    59 => Armop.heap
+    60 => Armop.read(true)
+    62 => Armop.record
+    63 => Armop.loc
+    64 => Armop.host
+    65 => Armop.slice(true)
+    66 => Armop.row
+    67 => Armop.bin(0xca010000)
+    _ => Armop.none
+}
+
+pub fn instruction(code: &var [u8], pos: usize, step: &[u64], meta: &[u64]) {
+    let op = step[0]
+    let arg = step[1]
+    let slotsval = step[2].as<usize>()
+    let arityval = step[3].as<usize>()
+    let retsval = step[4].as<usize>()
+    let target = step[5].as<usize>()
+    switch classify(op) {
+        Armop.frame => {
+            let fbytes = ((slotsval * 8 + 15) / 16) * 16
+            word.putword(code, pos, 0xa9bf7bfd)
+            word.putword(code, pos + 4, 0x910003fd)
+            word.putword(code, pos + 8, word.movz64(16, fbytes, 0))
+            word.putword(code, pos + 12, 0xcb3063ff)
+        }
+        Armop.lit => scalar.emitlit(code, pos, arg)
+        Armop.arg => {
+            let disp = 16 + (arityval - 1 - arg.as<usize>()) * 16
+            word.putword(code, pos, word.ldrfp(0, disp))
+            word.putword(code, pos + 4, word.pushx0)
+        }
+        Armop.cmp => scalar.emitcmp(code, pos, op)
+        Armop.bin(insn) => legacy.legbin(code, pos, insn, false)
+        Armop.call => {
+            word.putword(code, pos, word.blrel(pos, target))
+            word.putword(code, pos + 4, word.pushx0)
+        }
+        Armop.sel => {
+            word.putword(code, pos, word.popx0 + 2)
+            word.putword(code, pos + 4, word.popx0 + 1)
+            word.putword(code, pos + 8, word.popx0)
+            word.putword(code, pos + 12, 0xf100001f)
+            word.putword(code, pos + 16, 0x9a821020)
+            word.putword(code, pos + 20, word.pushx0)
+        }
+        Armop.ret => scalar.emitret(code, pos, arityval, false)
+        Armop.loc => {
+            let sidx = (arg & 0xffffffff).as<usize>()
+            scalar.emitlocalop(code, pos, op, (slotsval - sidx) * 8)
+        }
+        Armop.ix(safe) => {
+            let lenoff = 16 + (arityval - arg.as<usize>() - 2) * 16
+            scalar.emitindexed(code, pos, lenoff, safe)
+        }
+        Armop.jz(skipop) => {
+            word.putword(code, pos, word.popx0)
+            word.putword(code, pos + 4, skipop)
+            word.putword(code, pos + 8, word.brel(pos + 8, target))
+        }
+        Armop.jmp => word.putword(code, pos, word.brel(pos, target))
+        Armop.pair => scalar.emitret(code, pos, arityval, true)
+        Armop.pick => {
+            word.putword(code, pos, word.movz64(16, arg.as<usize>() * 16, 0))
+            word.putword(code, pos + 4, 0xf8706be0)
+            word.putword(code, pos + 8, word.pushx0)
+        }
+        Armop.notop => {
+            word.putword(code, pos, word.popx0)
+            word.putword(code, pos + 4, 0xf100001f)
+            word.putword(code, pos + 8, 0x9a9f17e0)
+            word.putword(code, pos + 12, word.pushx0)
+        }
+        Armop.call2 => {
+            word.putword(code, pos, word.blrel(pos, target))
+            word.putword(code, pos + 4, word.pushx0)
+            word.putword(code, pos + 8, word.pushx0 + 1)
+        }
+        Armop.drop => word.putword(code, pos, 0x910043ff)
+        Armop.text => access.emittextop(code, pos, arg, meta)
+        Armop.many => scalar.emitmany(code, pos, arityval, retsval)
+        Armop.calln => word.putword(code, pos, word.blrel(pos, target))
+        Armop.mask => access.emitmask(code, pos, arg)
+        Armop.read(addr) => access.emitreadaddr(code, pos, arg, addr)
+        Armop.write => access.emitwrite(code, pos, arg)
+        Armop.slice(scaled) => access.emitslice(code, pos, arg, scaled)
+        Armop.heap => access.emitheapop(code, pos, op | (arg << 8), meta)
+        Armop.div(rem) => access.emitdivrem(code, pos, rem)
+        Armop.record => access.emitrecord(code, pos, arg.as<usize>())
+        Armop.host => access.emithostop(code, pos, arg, meta[3 + arg.as<usize>()])
+        Armop.row => access.emitrow(code, pos, arg.as<usize>())
+        Armop.none => {}
+    }
+}

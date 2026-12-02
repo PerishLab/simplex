@@ -1,0 +1,190 @@
+import cli.site.modules
+import front.lex.directives
+import project
+import slices
+import surface
+import tokens
+
+fn applyrole(roles: &var [usize], target: usize, want: usize, curstate: usize) -> usize {
+    switch target >= roles.len() || (roles[target] != 0 && roles[target] != want) {
+        true => 2
+        false => {
+            let next = switch roles[target] == 0 && want == 1 {
+                true => 1
+                false => curstate
+            }
+            roles[target] = want
+            next
+        }
+    }
+}
+
+fn steproles(data: &[u8], files: &[modules.File], owner: usize, roles: &var [usize]) -> usize {
+    let f = files[owner]
+    let src = &data[f.source..f.end]
+    let off: usize = 0
+    let state: usize = 0
+    loop {
+        let edge = directives.next(src, off)
+        switch edge.kind == 0 || state == 2 {
+            true => break state
+            false => {}
+        }
+        let want: usize = switch edge.kind == 1 {
+            true => 1
+            false => switch edge.kind == 4 {
+                true => 2
+                false => 0
+            }
+        }
+        switch want == 0 {
+            true => { state = 2 }
+            false => {
+                let target = modules.locate(data, files, modules.Route { owner: owner, entry: 0 }, &src[edge.start..edge.end])
+                state = applyrole(roles, target, want, state)
+            }
+        }
+        off = edge.next
+    }
+}
+
+fn maxusize(a: usize, b: usize) -> usize {
+    switch a >= b {
+        true => a
+        false => b
+    }
+}
+
+fn passroles(data: &[u8], files: &[modules.File], roles: &var [usize]) -> usize {
+    let flag: usize = 0
+    for i in 0..files.len() {
+        switch flag != 2 && roles[i] == 1 {
+            true => { flag = maxusize(flag, steproles(data, files, i, roles)) }
+            false => {}
+        }
+    }
+    flag
+}
+
+fn runroleloop(data: &[u8], files: &[modules.File], roles: &var [usize]) -> bool {
+    roles[0] = 1
+    loop {
+        let flag = passroles(data, files, roles)
+        switch flag == 0 {
+            true => break true
+            false => {}
+        }
+        switch flag == 2 {
+            true => break false
+            false => {}
+        }
+    }
+}
+
+fn computeroles(data: &[u8], files: &[modules.File], roles: &var [usize]) -> bool {
+    switch files.len() == 0 {
+        true => false
+        false => runroleloop(data, files, roles)
+    }
+}
+
+fn rewritemodule(src: &[u8], toks: &[u64], items: &[u64]) -> List<u8> {
+    let cap = src.len() * 2 + 256
+    let tmp = List.filled(cap, slices.bytezero)
+    let len = project.copyrewritten(src, toks, items, &var tmp[0..cap])
+    let res = List.filled(len + 1, slices.bytezero)
+    slices.copybytes(&var res[0..len + 1], 0, &tmp[0..len])
+    res[len] = 1
+    slices.dispose(tmp)
+    res
+}
+
+fn writeonefile(src: &[u8], role: usize, pubtypes: &var [u64], expnames: &var [u64]) -> List<u8> {
+    let tcap = (src.len() + 4) * 3
+    let toks = List.filled(tcap, slices.wordzero)
+    let items = List.filled(769, slices.wordzero)
+    let ntoks = tokens.lexnonws(src, &var toks[0..tcap])
+    let ok = surface.scanfileitems(src, &toks[0..tcap], ntoks, &var items[0..769])
+    switch ok && pubtypes[pubtypes.len() - 1] == 0 && role == 1 {
+        true => surface.recordexports(src, &toks[0..tcap], &items[0..769], expnames)
+        false => {}
+    }
+    switch ok {
+        true => surface.registerpubtypes(src, &toks[0..tcap], &items[0..769], pubtypes)
+        false => {}
+    }
+    let out = switch !ok {
+        true => List.filled(0, slices.bytezero)
+        false => switch role == 1 {
+            true => rewritemodule(src, &toks[0..tcap], &items[0..769])
+            false => project.projectmodule(src, &toks[0..tcap], &items[0..769], pubtypes)
+        }
+    }
+    slices.disposewords(toks)
+    slices.disposewords(items)
+    out
+}
+
+pub fn makefiles(raw: &[usize]) -> List<modules.File> {
+    raw.map((w) {
+        w
+        modules.File { path: 0, start: 0, source: 0, end: 0 }
+    })
+}
+
+fn stagefile(piece: &[u8], ps: usize, pe: usize, sdata: &var [u8]) -> modules.File {
+    let plen = piece.len() - 1
+    let se = slices.copybytes(sdata, pe, &piece[0..plen])
+    modules.File { path: ps, start: pe, source: pe, end: se }
+}
+
+fn applypiece(piece: &[u8], ps: usize, pe: usize, sdata: &var [u8]) -> modules.File {
+    switch piece.len() == 0 {
+        true => modules.File { path: 0, start: 0, source: 1, end: 0 }
+        false => stagefile(piece, ps, pe, sdata)
+    }
+}
+
+pub fn stageall(data: &[u8], files: &[modules.File], sdata: &var [u8], sfiles: &var [modules.File]) -> List<u64> {
+    let n = files.len()
+    let roles = List.filled(n + 1, slices.sizezero)
+    let meta = List.filled(1024, slices.wordzero)
+    let pubtypes = List.filled(386, slices.wordzero)
+    let expnames = List.filled(258, slices.wordzero)
+    let ok = computeroles(data, &files[0..n], &var roles[0..n])
+    let spos: usize = 0
+    for i in 0..n {
+        let f = files[i]
+        let ps = spos
+        let pe = switch ok {
+            true => slices.copybytes(sdata, ps, &data[f.path..f.start])
+            false => ps
+        }
+        spos = pe
+        sfiles[i] = modules.File { path: ps, start: pe, source: pe, end: pe }
+        switch ok && roles[i] != 0 {
+            false => {}
+            true => {
+                pubtypes[385] = i.as<u64>()
+                let piece = writeonefile(&data[f.source..f.end], roles[i], &var pubtypes[0..386], &var expnames[0..258])
+                let sf = applypiece(&piece[0..piece.len()], ps, pe, sdata)
+                ok = sf.source <= sf.end
+                sfiles[i] = sf
+                spos = sf.end
+                slices.dispose(piece)
+            }
+        }
+    }
+    meta[0] = switch ok {
+        true => 1
+        false => 0
+    }
+    meta[1] = spos.as<u64>()
+    for i in 0..n { meta[2 + i] = roles[i].as<u64>() }
+    for k in 0..258 { meta[132 + k] = expnames[k] }
+    for k in 0..385 { meta[400 + k] = pubtypes[k] }
+    slices.disposesizes(roles)
+    slices.disposewords(expnames)
+    slices.disposewords(pubtypes)
+    meta
+}

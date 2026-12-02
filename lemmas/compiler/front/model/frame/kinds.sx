@@ -1,0 +1,253 @@
+import arena
+import frame
+import stack
+import table
+
+pub fn annotation(data: &[u8], mem: &var [u64]) -> usize {
+    switch table.take(data, mem, "&") {
+        true => reference(data, mem)
+        false => simple(data, mem)
+    }
+}
+
+pub fn reference(data: &[u8], mem: &var [u64]) -> usize {
+    table.take(data, mem, "var")
+    switch table.take(data, mem, "[") {
+        true => bracket(data, mem)
+        false => address(data, mem)
+    }
+}
+
+pub fn bracket(data: &[u8], mem: &var [u64]) -> usize {
+    let kind = element(data, mem)
+    table.need(data, mem, "]")
+    kind
+}
+
+pub fn pointed(data: &[u8], mem: &var [u64]) -> usize {
+    let kind = named(data, mem)
+    table.anchor(mem, kind, 10)
+}
+
+pub fn address(data: &[u8], mem: &var [u64]) -> usize {
+    bucket {
+        table.take(data, mem, "usize") || table.take(data, mem, "u8") || table.take(data, mem, "u64") ||
+            table.take(data, mem, "u16") || table.take(data, mem, "u32") || table.take(data, mem, "i64") ||
+            table.take(data, mem, "i32") || table.take(data, mem, "isize") || table.take(data, mem, "i8") ||
+            table.take(data, mem, "i16") => 3
+        _ => pointed(data, mem)
+    }
+}
+
+pub fn element(data: &[u8], mem: &var [u64]) -> usize {
+    let kind: usize = 0
+    switch table.take(data, mem, "u8") {
+        true => { kind = 4 }
+        false => {}
+    }
+    switch kind == 0 && table.take(data, mem, "u64") {
+        true => { kind = 8 }
+        false => {}
+    }
+    switch kind == 0 && table.take(data, mem, "usize") {
+        true => { kind = 10 }
+        false => {}
+    }
+    switch kind == 0 {
+        true => {
+            let found = named(data, mem)
+            table.anchor(mem, found, 11)
+        }
+        false => kind
+    }
+}
+
+pub fn simple(data: &[u8], mem: &var [u64]) -> usize {
+    bucket {
+        table.take(data, mem, "u16") => 12
+        table.take(data, mem, "u32") => 13
+        table.take(data, mem, "i32") => 15
+        table.take(data, mem, "isize") => 16
+        table.take(data, mem, "i8") => 17
+        table.take(data, mem, "i16") => 18
+        table.take(data, mem, "bool") => 1
+        table.take(data, mem, "u8") => 2
+        table.take(data, mem, "usize") => 3
+        table.take(data, mem, "u64") => 7
+        table.take(data, mem, "i64") => 11
+        table.take(data, mem, "Text") || table.take(data, mem, "str") => 5
+        _ => named(data, mem)
+    }
+}
+
+pub fn listed(data: &[u8], mem: &var [u64]) -> usize {
+    let found = named(data, mem)
+    table.anchor(mem, found, 11)
+}
+
+pub fn elements(data: &[u8], mem: &var [u64]) -> usize {
+    let kind: usize = 0
+    switch table.take(data, mem, "u64") {
+        true => { kind = 8 }
+        false => {}
+    }
+    switch kind == 0 && table.take(data, mem, "u8") {
+        true => { kind = 4 }
+        false => {}
+    }
+    switch kind == 0 && table.take(data, mem, "usize") {
+        true => { kind = 10 }
+        false => {}
+    }
+    switch kind == 0 {
+        true => { kind = listed(data, mem) }
+        false => {}
+    }
+    table.need(data, mem, ">")
+    kind
+}
+
+pub fn parseargs(data: &[u8], mem: &var [u64]) -> arena.Args {
+    let args = arena.Args { a: 0, b: 0, c: 0, d: 0, count: 0 }
+    let idx: usize = 0
+    let more = true
+    loop switch more && arena.good(mem) && !stack.at(data, mem, ">") {
+        false => break
+        true => {
+            let kind = annotation(data, mem)
+            args = arena.setarg(args, idx, kind)
+            idx += 1
+            more = table.take(data, mem, ",")
+        }
+    }
+    table.need(data, mem, ">")
+    args
+}
+
+pub fn plain(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    let mapped = frame.tmaplookup(data, mem, token)
+    bucket {
+        mapped > 0 => mapped
+        mem[arena.generic] > 0 && frame.equal(data, mem, arena.cell(mem, arena.generic), token) => arena.cell(mem, arena.actual)
+        arena.cell(mem, arena.context) > 0 && frame.spells(data, mem, token, "Self") => arena.cell(mem, arena.context) + 32
+        _ => symbol(data, mem, token)
+    }
+}
+
+pub fn resolveone(data: &[u8], mem: &var [u64], row: usize) {
+    let form = arena.cell(mem, row)
+    let at = arena.cell(mem, row + 10)
+    switch (form == 5 || form == 6 || form == 13) && at > 0 {
+        true => {
+            arena.seek(mem, at)
+            let kind = annotation(data, mem)
+            mem[row + 3] = kind.as<u64>()
+        }
+        false => {}
+    }
+}
+
+pub fn resolveinst(data: &[u8], mem: &var [u64], start: usize, stop: usize) {
+    let row = start
+    loop switch row >= stop || !arena.good(mem) {
+        true => break
+        false => {
+            resolveone(data, mem, row)
+            row += arena.stride
+        }
+    }
+}
+
+pub fn createinst(data: &[u8], mem: &var [u64], tmpl: usize, target: usize, args: arena.Args) -> usize {
+    let stop = arena.cell(mem, arena.ceiling)
+    let inst = stack.copyrow(mem, tmpl, target, 0)
+    mem[inst + 4] = 0
+    mem[inst + 12] = tmpl.as<u64>()
+    switch target == 12 {
+        true => table.copyiface(mem, tmpl, inst, stop)
+        false => table.copymembers(mem, tmpl, inst, 5, stop)
+    }
+    let bodyend = arena.cell(mem, arena.ceiling)
+    table.bindargs(mem, tmpl, inst, args, stop)
+    let savedpos = arena.pos(mem)
+    let savedown = mem[arena.owner]
+    let savedtmap = mem[arena.tmap]
+    let savedctx = mem[arena.context]
+    mem[arena.owner] = mem[tmpl + 1]
+    mem[arena.tmap] = inst.as<u64>()
+    mem[arena.context] = switch target == 12 {
+        true => inst.as<u64>()
+        false => 0
+    }
+    resolveinst(data, mem, inst + arena.stride, bodyend)
+    switch target == 12 {
+        true => table.layoutiface(mem, inst, bodyend)
+        false => stack.layoutinst(mem, inst)
+    }
+    mem[arena.owner] = savedown
+    mem[arena.tmap] = savedtmap
+    mem[arena.context] = savedctx
+    arena.seek(mem, savedpos)
+    inst
+}
+
+pub fn openinst(data: &[u8], mem: &var [u64], tmpl: usize, target: usize, args: arena.Args) -> usize {
+    switch target > 0 {
+        true => createinst(data, mem, tmpl, target, args)
+        false => frame.fail(mem)
+    }
+}
+
+pub fn instantiate(data: &[u8], mem: &var [u64], tmpl: usize, args: arena.Args) -> usize {
+    let form = arena.cell(mem, tmpl)
+    let target: usize = bucket form {
+        32 => 3
+        33 => 4
+        34 => 12
+        _ => 0
+    }
+    let found = switch target > 0 {
+        true => stack.findinst(mem, tmpl, target, args)
+        false => 0
+    }
+    let inst = switch found > 0 {
+        true => found
+        false => openinst(data, mem, tmpl, target, args)
+    }
+    switch inst > 0 {
+        true => inst + 32
+        false => 0
+    }
+}
+
+pub fn lookupkind(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    let item = table.lookup(data, mem, token)
+    let form = switch item > 0 {
+        true => arena.cell(mem, item)
+        false => 0
+    }
+    switch (form == 32 || form == 33 || form == 34) && table.take(data, mem, "<") {
+        true => instantiate(data, mem, item, parseargs(data, mem))
+        false => frame.reveal(mem, item)
+    }
+}
+
+pub fn symbol(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    bucket {
+        frame.spells(data, mem, token, "List") && table.take(data, mem, "<") => elements(data, mem)
+        frame.spells(data, mem, token, "Fiber") && table.take(data, mem, "<") => {
+            let inner = annotation(data, mem)
+            table.need(data, mem, ">")
+            table.fiberof(mem, inner)
+        }
+        _ => lookupkind(data, mem, token)
+    }
+}
+
+pub fn named(data: &[u8], mem: &var [u64]) -> usize {
+    let token = stack.name(mem)
+    switch table.take(data, mem, ".") {
+        true => table.foreign(data, mem, token)
+        false => plain(data, mem, token)
+    }
+}

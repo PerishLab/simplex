@@ -1,0 +1,240 @@
+import access
+import driver
+import front.check.infer
+import front.fiber.abi
+import front.flow.evaluate
+import front.flow.expr.atom
+import front.flow.expr.coerce
+import front.flow.expr.lookup
+import front.flow.expr.rules
+import front.flow.expr.stock
+import front.flow.lambda
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import invoke
+import ir.instruction
+
+fn tail(eval: &var driver.Eval, data: &[u8], mem: &var [u64], sense: usize) -> usize {
+    switch rules.sense(data, mem) + sense == 3 {
+        false => frame.fail(mem)
+        true => {
+            table.need(data, mem, "=>")
+            eval.value(mem)
+        }
+    }
+}
+
+fn arms(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    table.need(data, mem, "{")
+    let sense = rules.sense(data, mem)
+    table.need(data, mem, "=>")
+    let test = frame.emit(mem, rules.jumpof(sense), 0)
+    let left = eval.value(mem)
+    let hop = frame.emit(mem, instruction.jump, 0)
+    let site = arena.here(mem)
+    frame.patch(mem, test, site)
+    let right = tail(eval, data, mem, sense)
+    let end = arena.here(mem)
+    frame.patch(mem, hop, end)
+    table.need(data, mem, "}")
+    rules.agree(mem, left, right)
+}
+
+fn decision(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    let cond = eval.value(mem)
+    switch cond == 1 {
+        true => arms(eval, data, mem)
+        false => frame.fail(mem)
+    }
+}
+
+pub fn operand(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    const token = frame.next(mem)
+    const tag = arena.tag(mem, token)
+    bucket {
+        tag == 3 && frame.spells(data, mem, token, "switch") => decision(eval, data, mem)
+        tag == 3 => word(eval, data, mem, token)
+        tag == 4 || tag == 7 => atom.scalar(data, mem, token, tag)
+        tag == 6 => atom.string(data, mem, token)
+        frame.spells(data, mem, token, "[") => filled(eval, data, mem)
+        frame.spells(data, mem, token, "(") => grouped(eval, data, mem)
+        _ => frame.fail(mem)
+    }
+}
+
+fn listcall(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    table.need(data, mem, ".")
+    table.need(data, mem, "filled")
+    table.need(data, mem, "(")
+    let count = eval.value(mem)
+    table.need(data, mem, ",")
+    let init = eval.value(mem)
+    table.need(data, mem, ")")
+    switch arena.compatible(count, 3) && stack.width(mem, count) == 1 &&
+        rules.numeric(init) && stack.width(mem, init) == 1 {
+        true => stock.stock(mem, init)
+        false => frame.fail(mem)
+    }
+}
+
+fn probelist(eval: &var driver.Eval, data: &[u8], mem: &var [u64], start: usize) -> usize {
+    let hinted = arena.cell(mem, arena.hint)
+    switch hinted == 4 || hinted == 8 || hinted == 10 || rules.recordslice(mem, hinted) {
+        true => hinted
+        false => {
+            let site = arena.here(mem)
+            let depth = arena.scope(mem)
+            let top = arena.cell(mem, arena.slots)
+            arena.seek(mem, start)
+            let first = eval.value(mem)
+            arena.set(mem, arena.used, site)
+            arena.set(mem, arena.names, depth)
+            arena.set(mem, arena.slots, top)
+            arena.seek(mem, start)
+            bucket {
+                first == 2 || first == 6 => 4
+                first == 7 || first == 9 => 8
+                first == 3 => 10
+                abi.isfiber(mem, first) || rules.structure(mem, first) || rules.enumerated(mem, first) => table.series(mem, first)
+                _ => 4
+            }
+        }
+    }
+}
+
+fn paintany(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, index: usize, list: usize) -> bool {
+    let elemstart = arena.pos(mem)
+    let got = eval.value(mem)
+    let elem = coerce.itemof(mem, list)
+    let dirty = switch abi.isfiber(mem, got) {
+        true => infer.pin(data, mem, elemstart, arena.pos(mem))
+        false => false
+    }
+    let words = stack.width(mem, elem)
+    let fit = rules.sameish(mem, elem, got)
+    switch fit {
+        false => {
+            rules.shed(mem, got)
+            frame.fail(mem)
+        }
+        true => switch words > 1 {
+            true => {
+                let inner = arena.scope(mem)
+                let saved = stack.local(mem, 0, elem)
+                let held = stack.local(mem, 0, 3)
+                stack.store(mem, saved, elem)
+                frame.emit(mem, instruction.literal, index.as<u64>())
+                stack.store(mem, held, 3)
+                coerce.bury(mem, rules.Place { base: slot, index: held }, saved, elem)
+                table.restore(mem, inner)
+            }
+            false => {
+                let inner = arena.scope(mem)
+                let saved = stack.local(mem, 0, 3)
+                stack.store(mem, saved, 3)
+                stack.load(mem, slot, list)
+                frame.emit(mem, instruction.literal, index.as<u64>())
+                stack.load(mem, saved, 3)
+                frame.emit(mem, instruction.write, rules.grain(elem))
+                table.restore(mem, inner)
+            }
+        }
+    }
+    dirty
+}
+
+fn supply(eval: &var driver.Eval, data: &[u8], mem: &var [u64], start: usize, count: usize) -> usize {
+    let list = probelist(eval, data, mem, start)
+    arena.seek(mem, start)
+    let level = arena.scope(mem)
+    let slot = stock.allocsupply(mem, count, list)
+    let index: usize = 0
+    let dirty = false
+    loop switch index < count && arena.good(mem) {
+        false => break
+        true => {
+            dirty = paintany(eval, data, mem, slot, index, list) || dirty
+            index += 1
+            table.take(data, mem, ",")
+        }
+    }
+    table.need(data, mem, "]")
+    let after = arena.pos(mem)
+    switch dirty && abi.isfiber(mem, coerce.itemof(mem, list)) &&
+        frame.spells(data, mem, after, ".") && frame.spells(data, mem, after + 1, "race") {
+        true => { frame.diagnose(mem, after + 1, 61) }
+        false => {}
+    }
+    stack.load(mem, slot, list)
+    table.restore(mem, level)
+    list
+}
+
+fn filled(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    let start = arena.pos(mem)
+    let found = lookup.census(data, mem)
+    switch found.plain {
+        true => {
+            arena.seek(mem, start)
+            stock.zeroes(data, mem)
+        }
+        false => supply(eval, data, mem, start, found.count)
+    }
+}
+
+fn grouped(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    switch lambda.parameters(data, mem, arena.pos(mem)) {
+        true => { frame.diagnose(mem, arena.pos(mem) - 1, 52) }
+        false => {}
+    }
+    let kind = eval.value(mem)
+    table.need(data, mem, ")")
+    kind
+}
+
+fn word(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
+    switch frame.spells(data, mem, token, "comptime") {
+        true => {
+            let result = evaluate.block(data, mem)
+            atom.folded(mem, result)
+        }
+        false => ordinary(eval, data, mem, token)
+    }
+}
+
+fn ordinary(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
+    loop {
+        switch frame.spells(data, mem, token, "yield") && stack.at(data, mem, "(") {
+            true => break atom.yielded(data, mem, token)
+            false => {}
+        }
+        switch frame.spells(data, mem, token, "caller") && stack.at(data, mem, "(") {
+            true => break atom.location(data, mem, token)
+            false => {}
+        }
+        switch frame.spells(data, mem, token, "true") {
+            true => break rules.literal(mem, 1, 1)
+            false => {}
+        }
+        switch frame.spells(data, mem, token, "false") {
+            true => break rules.literal(mem, 0, 1)
+            false => {}
+        }
+        switch frame.spells(data, mem, token, "List") &&
+            stack.at(data, mem, ".") {
+            true => break listcall(eval, data, mem)
+            false => {}
+        }
+        switch stack.at(data, mem, "(") {
+            true => break invoke.global(eval, data, mem, token)
+            false => {}
+        }
+        const row = stack.find(data, mem, token)
+        switch row > 0 && !stack.at(data, mem, "(") {
+            true => break access.variable(eval, data, mem, row)
+            false => break invoke.global(eval, data, mem, token)
+        }
+    }
+}

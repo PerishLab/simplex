@@ -1,0 +1,276 @@
+import compiler.cli.command.verify
+import compiler.cli.manifest
+import compiler.cli.site.modules
+import compiler.cli.site.output
+import compiler.front.lower.bundle
+import compiler.host
+extern "c" "sx$rt$finish" fn rawfinish(handle: i64, names: &var u8, action: i64) -> i64
+extern "c" "sx$rt$free" fn release(base: &u8, size: usize)
+
+pub const blank: u8 = comptime { 0 }
+
+pub const zero: u64 = comptime { 0 }
+
+pub const imgcap: usize = comptime { 262144 }
+
+pub fn dispose(buf: List<u8>) {
+    switch buf.len() > 0 {
+        true => { release(&buf[0], buf.len()) }
+        false => {}
+    }
+}
+
+pub fn filltext(dest: &var [u8], text: Text) -> usize {
+    let idx: usize = 0
+    loop switch idx < text.len() && idx + 1 < dest.len() {
+        false => break
+        true => {
+            dest[idx] = text[idx]
+            idx += 1
+        }
+    }
+    dest[idx] = 0
+    idx
+}
+
+pub fn putline(dest: &var [u8], at: usize, text: Text) -> usize {
+    let idx: usize = 0
+    loop switch idx < text.len() && at + idx + 1 < dest.len() {
+        false => break
+        true => {
+            dest[at + idx] = text[idx]
+            idx += 1
+        }
+    }
+    dest[at + idx] = '\n'
+    at + idx + 1
+}
+
+pub fn stagebytes(path: Text, src: &[u8]) -> bool {
+    let pbuf = List.filled(256, blank)
+    let plen = filltext(&var pbuf[0..256], path)
+    let ok = output.store(&pbuf[0..plen], src) == 0
+    dispose(pbuf)
+    ok
+}
+
+pub fn buildpath(entry: Text, dest: Text, cfg: u64) -> i64 {
+    let ebuf = List.filled(256, blank)
+    let dbuf = List.filled(256, blank)
+    let elen = filltext(&var ebuf[0..256], entry)
+    let dlen = filltext(&var dbuf[0..256], dest)
+    let rc = verify.buildcfg(&ebuf[0..elen], &dbuf[0..dlen], cfg)
+    dispose(ebuf)
+    dispose(dbuf)
+    rc
+}
+
+pub fn readloop(fd: i64, dest: &var [u8]) -> usize {
+    let used: usize = 0
+    loop {
+        let got = switch used < dest.len() {
+            true => host.read(fd, &var dest[used..dest.len()])
+            false => 0
+        }
+        switch got <= 0 {
+            true => break used
+            false => { used += got.as<usize>() }
+        }
+    }
+}
+
+pub fn readfile(path: Text, dest: &var [u8]) -> usize {
+    let pbuf = List.filled(256, blank)
+    let plen = filltext(&var pbuf[0..256], path)
+    let fd = host.open(&pbuf[0..plen], 0)
+    dispose(pbuf)
+    switch fd < 0 {
+        true => 0
+        false => {
+            let used = readloop(fd, dest)
+            host.close(fd)
+            used
+        }
+    }
+}
+
+pub fn spawnpath(path: Text) -> i64 {
+    let pbuf = List.filled(256, blank)
+    filltext(&var pbuf[0..256], path)
+    let rc = rawfinish(0, &var pbuf[0], 6)
+    dispose(pbuf)
+    rc
+}
+
+pub fn unlinkleaf(folder: i64, leaf: Text) {
+    let lbuf = List.filled(128, blank)
+    filltext(&var lbuf[0..128], leaf)
+    rawfinish(folder, &var lbuf[0], 0)
+    dispose(lbuf)
+}
+
+pub fn le16(img: &[u8], off: usize) -> u64 {
+    switch off + 2 <= img.len() {
+        false => 0
+        true => img[off].as<u64>() | (img[off + 1].as<u64>() << 8)
+    }
+}
+
+pub fn le32(img: &[u8], off: usize) -> u64 {
+    switch off + 4 <= img.len() {
+        false => 0
+        true => le16(img, off) | (le16(img, off + 2) << 16)
+    }
+}
+
+pub fn be32(img: &[u8], off: usize) -> u64 {
+    switch off + 4 <= img.len() {
+        false => 0
+        true => (img[off].as<u64>() << 24) | (img[off + 1].as<u64>() << 16) |
+            (img[off + 2].as<u64>() << 8) | img[off + 3].as<u64>()
+    }
+}
+
+pub fn matchat(hay: &[u8], at: usize, needle: Text) -> bool {
+    let idx: usize = 0
+    let ok = at + needle.len() <= hay.len()
+    loop switch !ok || idx >= needle.len() {
+        true => break ok
+        false => {
+            ok = hay[at + idx] == needle[idx]
+            idx += 1
+        }
+    }
+}
+
+pub fn hasbytes(hay: &[u8], needle: Text) -> bool {
+    let idx: usize = 0
+    let hit = false
+    loop switch hit || idx >= hay.len() {
+        true => break hit
+        false => {
+            hit = matchat(hay, idx, needle)
+            idx += 1
+        }
+    }
+}
+
+pub fn same32(left: &[u8], right: &[u8]) -> bool {
+    let idx: usize = 0
+    let ok = left.len() >= 32 && right.len() >= 32
+    loop switch !ok || idx >= 32 {
+        true => break ok
+        false => {
+            ok = left[idx] == right[idx]
+            idx += 1
+        }
+    }
+}
+
+pub fn findbe32(img: &[u8], magic: u64) -> usize {
+    let idx: usize = 0
+    let found = img.len()
+    loop switch found < img.len() || idx + 4 > img.len() {
+        true => break found
+        false => {
+            found = switch be32(img, idx) == magic {
+                true => idx
+                false => img.len()
+            }
+            idx += 1
+        }
+    }
+}
+
+pub fn stagehost() -> bool {
+    let sbuf = List.filled(512, blank)
+    let n = putline(&var sbuf[0..512], 0, "extern \"c\" \"sx$rt$count\" fn rawcount() -> i64")
+    n = putline(&var sbuf[0..512], n, "")
+    n = putline(&var sbuf[0..512], n, "pub fn main() -> i64 {")
+    n = putline(&var sbuf[0..512], n, "    rawcount()")
+    n = putline(&var sbuf[0..512], n, "}")
+    let ok = stagebytes("/tmp/sxgdhost.sx", &sbuf[0..n])
+    dispose(sbuf)
+    ok
+}
+
+pub fn stagecodec(v2: bool) -> bool {
+    let sbuf = List.filled(1024, blank)
+    let n = putline(&var sbuf[0..1024], 0, "pub dylib struct Packet {")
+    n = putline(&var sbuf[0..1024], n, "    pub left: i64")
+    n = putline(&var sbuf[0..1024], n, "    pub mid: i64")
+    n = putline(&var sbuf[0..1024], n, "    pub right: i64")
+    n = putline(&var sbuf[0..1024], n, "}")
+    n = putline(&var sbuf[0..1024], n, "")
+    n = putline(&var sbuf[0..1024], n, "pub dylib fn compute(pkt: &Packet, data: &[u8], scratch: &var [u8]) -> i64 {")
+    n = switch v2 {
+        false => {
+            let p = putline(&var sbuf[0..1024], n, "    scratch[0] = data[0] + 2")
+            putline(&var sbuf[0..1024], p, "    pkt.left + pkt.mid * 2 + pkt.right + scratch[0].as<i64>()")
+        }
+        true => {
+            let p = putline(&var sbuf[0..1024], n, "    scratch[0] = data[1] + 50")
+            putline(&var sbuf[0..1024], p, "    pkt.left * 3 + pkt.mid + pkt.right * 2 + scratch[0].as<i64>()")
+        }
+    }
+    n = putline(&var sbuf[0..1024], n, "}")
+    let ok = stagebytes("/tmp/sxgdcodec.sx", &sbuf[0..n])
+    dispose(sbuf)
+    ok
+}
+
+pub fn stagemain() -> bool {
+    let sbuf = List.filled(1024, blank)
+    let n = putline(&var sbuf[0..1024], 0, "dylib sxgdcodec")
+    n = putline(&var sbuf[0..1024], n, "")
+    n = putline(&var sbuf[0..1024], n, "extern \"c\" \"sx$rt$free\" fn release(base: &u8, size: usize)")
+    n = putline(&var sbuf[0..1024], n, "")
+    n = putline(&var sbuf[0..1024], n, "const zero: u8 = comptime { 0 }")
+    n = putline(&var sbuf[0..1024], n, "")
+    n = putline(&var sbuf[0..1024], n, "pub fn main() -> i64 {")
+    n = putline(&var sbuf[0..1024], n, "    let pkt = sxgdcodec.Packet { left: 10, mid: 5, right: 7 }")
+    n = putline(&var sbuf[0..1024], n, "    let src: List<u8> = [13, 1]")
+    n = putline(&var sbuf[0..1024], n, "    let dst = List.filled(4, zero)")
+    n = putline(&var sbuf[0..1024], n, "    let ans = sxgdcodec.compute(&pkt, &src[0..2], &var dst[0..4])")
+    n = putline(&var sbuf[0..1024], n, "    release(&src[0], 2)")
+    n = putline(&var sbuf[0..1024], n, "    release(&dst[0], 4)")
+    n = putline(&var sbuf[0..1024], n, "    ans")
+    n = putline(&var sbuf[0..1024], n, "}")
+    let ok = stagebytes("/tmp/sxgdmain.sx", &sbuf[0..n])
+    dispose(sbuf)
+    ok
+}
+
+pub fn argument(dest: &var [u8]) -> i64 {
+    switch host.count() < 2 {
+        true => 0
+        false => host.argument(1, dest)
+    }
+}
+
+pub fn execute(data: &[u8], start: usize, expected: i64) -> bool {
+    let raw = List.filled(1, zero)
+    let files = raw.map((word) {
+        word
+        modules.File { path: 0, start: start, source: start, end: data.len() }
+    })
+    let words = List.filled(32768, zero)
+    let bytes = List.filled(262144, blank)
+    let size = bundle.process(data, &files[0..1], &var words[0..words.len()], &var bytes[0..bytes.len()])
+    size > 0 && output.execute(&bytes[0..size], 0) == expected
+}
+
+pub fn specimen(path: &[u8], expected: i64) -> bool {
+    let data = List.filled(65536, blank)
+    data[0] = '/'
+    for index in 0..path.len() { data[index + 1] = path[index] }
+    let start = 1 + path.len()
+    let size = manifest.load(path, &var data[start..data.len()])
+    switch size > 0 {
+        true => {
+            let end = start + size.as<usize>()
+            execute(&data[0..end], start, expected)
+        }
+        false => false
+    }
+}

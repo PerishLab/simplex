@@ -10,8 +10,8 @@ this file keeps repository-specific charter and constraints without copying it.
 `simplex` is a **candidate bailiwick** with completed 9-domain cold-start
 specification, `Cycle 2` (`Substrate`) target-neutral zero-stack `Fiber<T>` +
 tri-OS native backends, `Cycle 3` (`Package`) Create-Only S3 & 3-tier seal,
-and `Cycle 4` (`Lemma`, `Project #13 · Simplex · Native`): the 7-crate compiler
-and Lemma system (`Coordinate` two-level `scope/package[.subpackage]` identity,
+and `Cycle 4` (`Lemma`, `Project #13 · Simplex · Native`): the native `.sx`
+compiler and Lemma system (`Coordinate` two-level `scope/package[.subpackage]` identity,
 lockfile-free `simplex.lemma/v1` `[lemma]` & `simplex.workspace/v1` `lemmas/*`
 manifests, `{ workspace = "pkg.sub" }`, directory-wide `surface::extract`,
 mechanical `simplex.seal/v1` 3-tier `x.y.z` API/ABI gate, Create-Only S3 SigV4
@@ -19,7 +19,9 @@ distribution, cross-Lemma `import alias.mod` & `<16hex>.{so,dll,dylib}` zero-`li
 compilation with hash/output collision guards, and
 `simplex {check, format, build, seal, publish}`) are live and hardware-verified
 across Linux, Windows 11, and Apple Silicon (`M4`); a released Depot `SKILL.md`
-promise remains `unknown` until formal release.
+promise remains `unknown` until formal release. The Rust crates workspace is
+retired. Daily compilation, format, guard, seal and publish run through the
+native `.sx` driver.
 
 ## Explored question
 
@@ -34,138 +36,82 @@ discipline against host-language escape hatches.
 
 ## Responsibility
 
-Simplex owns the `.sx` general-purpose language specification, golden `pass / reject` specimen suites (`cases/*`), grammar, type and borrow checker, `comptime`/`meta` evaluator, 4-tuple library manifest/seal/audit and Create-Only S3 SigV4 store (`simplex-package`), standalone and cross-package `HIR -> LIR` and zero-stack `Fiber<T>` lowering (`simplex-hir`, `simplex-ir`), non-LLVM `x86_64`/`aarch64` native code generator (`simplex-target`), and zero-linker `ELF64`/`PE32+`/`Mach-O 64` binary emitter (`simplex-object`).
+Simplex owns the `.sx` general-purpose language specification, the native workspace under `simplex.toml`, grammar, type and borrow checker, `comptime`/`meta` evaluator, 4-tuple library manifest/seal/audit and Create-Only S3 SigV4 store (`simplex-package`), standalone and cross-package `HIR -> LIR` and zero-stack `Fiber<T>` lowering (`simplex-hir`, `simplex-ir`), non-LLVM `x86_64`/`aarch64` native code generator (`simplex-target`), and zero-linker `ELF64`/`PE32+`/`Mach-O 64` binary emitter (`simplex-object`).
 
 ## Workspace topology
 
-The lexical frontend for the seed CLI commands `build` and `check` lives in `compiler/scan.sx`.
-From a clean checkout, `cargo build --locked -p simplex-cli` uses the Rust seed
-frontend to compile that source into a relocatable object and links it into the
-CLI. To install it from the repository, run `cargo install --locked --path crates/cli`.
-The single executable is `simplex` (`simplex.exe` on Windows).
-The scanner follows the platform of that executable. The user's `build --target`
-selects the generated program's platform independently.
+Root `simplex.toml` (`schema = "simplex.workspace/v1"`) names the workspace.
+`lemmas/<name>/` is a reusable package with its own `simplex.toml`.
+`apps/<name>/main.sx` is one program that can be checked, built, run, and
+delivered on its own. `tools/<name>.sx` is a repository-private tool, run by
+name, and it may import Lemmas. A workspace build does not emit tools.
+An ordinary repository uses the same discovery. A bare name opens
+`apps/<name>/main.sx` when that file exists, otherwise `tools/<name>.sx`.
+A path that contains `/` or ends in `.sx` is a file. `build` with no entry
+writes one executable per app at the workspace root. The workspace schema
+alone enables directory discovery. An explicit list for a category selects
+its members. Root checks include each Lemma source, app source and private tool.
+Root format writes formatted sources in place. File format prints to stdout.
 
-Every ordinary build uses the linked scanner for standalone and Lemma sources,
-recursive imports and the formatted text used for parse verification. The seed CLI uses the same scanner when checking the specimen suites,
-including their recursive imports and formatted text. The native call borrows the UTF-8 bytes for one call and receives
-the lexeme kind and exclusive byte end. The host retains the source, advances
-from the returned boundary, and reports the first lexical error at the starting
-line and byte column. The Linux corpus trial also builds the scanner through
-the ordinary CLI and compares its output with the seed.
+The production members are the compiler Lemma, the Simplex app and the guard
+tool. The isolated workspace under `tools/workspace` contains two programs
+sharing `witness.mark`, an argument-counting tool and a private sealing fixture.
+The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
-The scalar compiler in `compiler/compile.sx` accepts source bytes and writes a
-Linux x86_64 ELF into caller-provided storage. It uses the native scanner and
-parser, supports up to 16 functions and 128 intermediate words, and returns
-the output length on success or zero on rejection. Run
-`cargo test --locked -p simplex-cli --test blackbox spine::native` on Linux
-x86_64 to build this compiler and execute programs using the scanner's real
-`ascii.escape` implementation.
+From a clean checkout the matching fixed-digest native seed builds the first
+driver. Linux x86_64 seed SHA-256 is
+`d118e59ae9d35a236b2b2f9ddb428cdb51ed59992fedf7e6106e23c8bfaed93b`.
+Windows x86_64 seed SHA-256 is
+`aaf80cbde302d7d2d102c52c0768a3abd7d35dc3e6eb0af339fa074eead1505c`.
+macOS ARM64 seed SHA-256 is
+`f97d263843394f0af837b43e2a42ee3aeae700f14732d68011be5021d61f7557`.
 
-`compile.image(data, files, words, bytes)` takes four slices. The file table
-indexes paths and source ranges in `data`, with the entry file at `files[0]`.
-On success it writes the IR to `words` and Linux x86_64 position-independent
-code to `bytes`. The return value is the image length in bytes, and execution
-starts at byte zero. A rejected input or a short output buffer returns zero
-and preserves both output buffers.
+```sh
+<seed> build lemmas/compiler/cli/process.sx -o ./sxc
+./sxc build simplex -o ./simplex
+./simplex build simplex -o ./simplex2
+```
 
-On Linux x86_64, `frontend::parser` builds a callable parser from the repository's
-`parse.sx`, `cursor.sx`, `scan.sx` and `ascii.sx` with this entry point. The
-generated parser accepts source bytes and a writable `u64` slice. It returns the
-number of IR words written, or zero on rejection or short capacity. The blackbox
-test feeds those words to the scalar emitter and executes the resulting ELF.
-The `frontend::pipeline::runtime` blackbox also compiles `emit.sx` and its
-dependencies into a callable emitter. A fresh process loads both generated
-images, parses runtime source and executes the emitted ELF. A separate seed
-run supplies the reference IR and ELF bytes.
+Successive builds from the same sources are byte-identical. Changing one
+observable source changes the result. The driver defaults to its host target
+and accepts explicit `--target` values `linux-x86_64`, `windows-x86_64` and
+`darwin-aarch64`. All three backends emit their binaries directly without a
+system linker. Daily commands include `check`, `format`, `build`, `prove`,
+`seal` and `publish`.
 
-On Linux x86_64, `frontend::generations::generations` uses the seed to build
-a four-slice entry point for `front.bundle.image`. That compiler reads its own
-entry point and transitive Simplex sources to generate the first native image.
-In fresh processes the first image builds the second, and the second builds the
-third from the same sources. The test compares all three images byte for byte.
-Each generation also builds and runs the scanner, parser and ELF emitter.
+```
+./simplex check <target>
+./simplex format <target>
+./simplex build <target> -o <path>
+./simplex build
+./simplex prove
+./simplex guard
+./simplex guard tools/corpus/fault
+./simplex seal tools/workspace/lemmas/sealbox
+./simplex publish tools/workspace/lemmas/sealbox --home <existing-dir>
+```
 
-On Linux x86_64, the seed CLI builds the standalone compiler with
-`simplex build compiler/process.sx -o ./sxc`. Run
-`./sxc build compiler/process.sx -o ./next` from the repository root to
-rebuild it from disk. The compiler resolves transitive imports and publishes
-a complete executable after a successful write and close. Lexical, surface,
-parser and control errors exit with status 7 and report the file path, rule,
-and one-based line and byte column on stderr. An existing output file is preserved. The
-`frontend::process::generations` blackbox runs two successive rebuilds,
-compares their ELF bytes, and uses the second compiler to build a program
-whose result changes when an imported source changes.
+`prove` and `./simplex guard` with no argument read `tools/corpus/list`.
+Guard also runs the executable, target, topology and package specimens.
+`./simplex guard tools/corpus/fault` exits 7. The native package path
+accepts a `simplex.lemma/v1` manifest. It audits an optional `--base` and
+`--epoch` and writes `source.tar` and `seal.toml` under
+`<home>/store/<scope>/<name>/<version>/<channel>/` with Create-Only semantics.
+The seal includes API, ABI and archive hashes. Workspace dependencies are
+resolved to published coordinates and recorded in the seal. `publish` writes
+into an existing local `--home` and opens no S3 client from this driver.
 
-That same Linux executable also accepts `check`, `format`, `seal`, and `publish`.
-`check FILE` and `format FILE` reuse the build loader. Each loaded file is
-screened with `input.diagnose` before lowering, and the first lexical, surface,
-parser, or control error is reported through `rules.spell`. A successful
-`check` prints `checked PATH` and writes no artifact. `format` prints the
-loaded entry in the seed formatter's layout when `input.diagnose` is clean:
-four-space indentation, spaced operators other than `..`, sorted leading
-`import` and `dylib` groups, the original bytes of string and byte literals,
-and one trailing newline on a nonempty result. Formatting that text again
-yields the same bytes. Comments and ternary forms exit 7 with empty stdout
-and a spelled diagnostic. An `@` attribute exits 7 with empty stdout. An
-entry the loader cannot resolve exits 9. A type or borrow failure that
-records no shown diagnostic is still formatted and exits 0; `check` of that
-same file exits 7 with empty stderr. `build`, `seal`, and `publish` are
-unchanged. `seal DIR
---source REL [--output FILE]` and `publish DIR --home DIR --source REL` pack
-one dependency-free private module into a `simplex.seal/v1` document and a
-ustar `source.tar` whose digest matches the seed packer. `api` and `abi` are
-the empty-surface digests, so a module that spells `pub` is refused.
-`publish` writes `source.tar` then `seal.toml` into an existing `--home`
-directory, refuses an existing object with `object already exists`, uses mode
-`0755`, and opens no S3 client. Directory creation, corpus walks, workspace
-rewrites, dependency locks, version audit, and targets other than
-`linux-x86_64` stay on the seed CLI. `compiler/digest.sx` keeps
-`pub dylib fn digest(&[u8], &var [u8]) -> bool` and computes SHA-256 with `u64`
-values masked to 32 bits; this frontend has no `u32` and does not lower `^`.
-A shared borrow of a by-value struct parameter is not used on this path
-([#134](https://github.com/PerishLab/simplex/issues/134)).
-`frontend::daily::workflow` runs the five
-commands on the seed-built tool and again on the rebuilt successor.
-
-The seed constructs a contiguous scalar list with `List.filled(count, value)`.
-The count has type `usize`. A zero count, an unrepresentable allocation size,
-or an allocation failure produces an empty list. The image compiler and its
-module survey each release their private list after its final use.
-
-The Rust workspace forms a strict zero-cycle DAG across seven crates (`ir`, `object`, and `target` have zero dependency on `.sx` syntax):
-
-- `crates/lib` (`simplex`): Zero-backtracking lexer, parser, canonical
-  formatter (including prologue-only sorted `import`/`dylib` directives), local
-  semantic/borrow/`comptime`/`dylib`/`meta` checker (including multi-interface
-  method ambiguity refusal and 4A stack SAM closures) and 9-domain golden
-  verifier (`42 pass, 157 reject`).
-- `crates/package` (`simplex-package`, depends on `simplex`): Two-level
-  `Coordinate` / `Version` (`model`), `simplex.lemma/v1` &
-  `simplex.workspace/v1` (`manifest`), deterministic UStar `source.tar`
-  (`archive`), directory-wide canonical `pub` API/ABI `Contract` (`surface`),
-  `simplex.seal/v1` (`seal`), 3-tier `x.y.z` auditor (`audit`), pure-Rust
-  `AWS SigV4` (`signing`), and Create-Only `If-None-Match: "*"` S3 + SHA-256
-  local cache (`store`).
-- `crates/ir` (`simplex-ir`, zero dependencies): Target-neutral Block-Arg SSA
-  `Module`, $O(N)$ `verify`, `simplify`, and zero-stack `Fiber<T>` continuation
-  frame lowerer (`prepare`).
-- `crates/hir` (`simplex-hir`, depends on `simplex`, `simplex-ir`,
-  `simplex-package`): Standalone and cross-Lemma (`Linked`, `Graph`, `Plan`,
-  `build`) monomorphized Typed HIR lowerer, `<16hex>` namespace/symbol
-  isolation, `<16hex>` `Fault::Collision` guard, `<16hex>` dynamic library
-  planner, and target-neutral `LIR` bridge (`translate`, `bridge`).
-- `crates/object` (`simplex-object`, zero dependencies): Pure-Rust unified
-  `ELF64` / `PE32+` / SHA-256 signed `Mach-O 64` `Artifact` emitter (`emit`).
-- `crates/target` (`simplex-target`, depends on `simplex-ir`, `simplex-object`):
-  Loop-aware linear-scan register allocator (`machine`, `allocate`), `x86_64`/SSE2
-  (`intel`, `linux` SysV AMD64, `windows` Microsoft x64) and `aarch64` (`arm`,
-  `apple` AAPCS64) native machine-code backends.
-- `crates/cli` (`simplex-cli`): `simplex {check, format, build, seal, publish}`
-  supporting standalone and Lemma/workspace builds, output path collision guard,
-  zero-prefix `<stem>.{so,dll,dylib}` emission, S3 Create-Only publishing,
-  `unlink`-before-write atomic output replacement, and end-to-end S3 + tri-OS
-  `SIMPLEX_REMOTE` real-hardware black-box trials (`crates/cli/tests/`).
+Import search tries the importing file's directory, the entry directory, and
+a sibling `pass/` directory. It then tries that file's Lemma root
+(`lemmas/<name>/`) and `lemmas/` plus the dotted path (`import witness.mark`
+opens `lemmas/witness/mark.sx`). The driver resolves a manifest's
+exact external dependencies from `--home` or `SIMPLEX_HOME` and verifies the
+archive digest before unpacking under `<home>/cache`. A shown diagnostic exits 7 with
+`path:line:col: rule` on stderr. A type or borrow failure that records no
+shown diagnostic still makes `format` exit 0, and `check` or `build` of that
+file exit 7 with empty stderr. An unresolved import exits 9. Usage exits 2.
+`List.filled` of a byte buffer needs a `u8` fill value. A bare integer `0`
+is not a `[u8]` slice.
 
 ## Core objects
 
@@ -173,8 +119,8 @@ The Rust workspace forms a strict zero-cycle DAG across seven crates (`ir`, `obj
   backtracking or comment channels.
 - **Code**: A deterministic law identifier naming the exact syntactic or
   semantic rule that refuses an invalid `.sx` specimen.
-- **Suite**: One orthogonal domain directory (`cases/<domain>`) pairing pure
-  `pass/*.sx` and `reject/*.sx` specimens with a `suite.toml` refusal manifest.
+- **Suite**: The native corpus in `tools/corpus`, listed by `tools/corpus/list`
+  and executed by `simplex prove` or `./simplex guard`.
 - **Coordinate**: One mandatory 4-tuple Lemma identity `(scope, name, x.y.z, channel)`
   with 1- or 2-level `name` (`package` or `package.subpackage`) addressing
   immutable `<scope>/<name>/<x.y.z>/<channel>/{source.tar, seal.toml}` objects,
@@ -194,10 +140,10 @@ or reads a data binding across a dylib, reports `module.storage`.
 
 - **Truth over intention**: Keep implemented truth in `AGENTS.md` and target
   architecture in [DESIGN.md](DESIGN.md) and native Issues.
-- **Pure `.sx` specimens**: `.sx` files in `cases/*` never carry inline
-  expectation comments; every `reject/*.sx` file on disk must be explicitly
-  listed with its exact `Code` in that domain's `suite.toml`, and unlisted or
-  missing files fail closed.
+- **Pure `.sx` specimens**: native acceptance lives in `tools/corpus` and
+  runs through `simplex prove` or `./simplex guard`. Expectation lines live in
+  `tools/corpus/list`, not in the specimen sources. `tools/corpus/fault`
+  must fail.
 - **Lockfile-free Create-Only S3 & mechanical `x.y.z` law**: `simplex.toml`
   (`simplex.lemma/v1`, `[lemma]`, zero `entry` field) admits only complete
   4-tuple coordinates, `{ workspace = "*" }`, or `{ workspace = "pkg.sub" }`
@@ -206,14 +152,26 @@ or reads a data binding across a dylib, reports `module.storage`.
   transitions via `simplex.seal/v1`, writes S3 objects strictly with
   `If-None-Match: "*"`, and fetches dependencies with SHA-256 verification and
   zero fallback.
-- **Frozen tri-OS binary & zero-stack `Fiber<T>` contract**: `simplex build` emits zero-SDK `linux-x86_64` (`ELF64` `<stem>.so`), `windows-x86_64` (`PE32+` `<stem>.exe`/`<stem>.dll`), and `darwin-aarch64` (`16 KiB`-aligned signed `Mach-O 64` `<stem>.dylib` with `LC_UUID` and `LC_DYLD_CHAINED_FIXUPS`), passing byte-identical `N1–N4`, cross-Lemma S3, and `dylib` hot-swap black-box trials across Linux, Windows 11, and Apple Silicon.
+- **Compiler topology (`#139`)**: `check` and `build` count newline bytes in every loaded
+  `.sx` source, including imported modules. More than 300 reports `module.file`
+  at line 301, column 1 (`file <= 300`). Source directories in `lemmas`, `apps` and `tools`
+  admit up to 10 direct non-hidden entries (`fanout <= 10`). A workspace check walks those trees
+  and a targeted load checks its source directory and ancestors in the tree.
+  The `tools/corpus` subtree is exempt from directory checks. Excess entries
+  report `module.fanout` at line 1, column 1 of the directory. Both rules exit 7.
+- **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
+  x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
+- **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable
+  zero-stack `Fiber<T>` handles. First-class `dylib` compilation emits
+  `<16hex>.{so,dll,dylib}` without a `lib` prefix and refuses hash or output collisions.
 - **Parameterless process entry**: `main` stays `() -> i64`; executables that reference `sx$rt$count`, `sx$rt$span`, `sx$rt$load`, `sx$rt$file`, `sx$rt$open`, `sx$rt$read`, `sx$rt$write`, or `sx$rt$close` link a local host runtime for the real command line and file bytes, and every other program keeps the existing startup.
 - **Orthogonal systems-language scope**: Simplex benchmarks directly against
   C++, Rust and Zig as a systems-grade general-purpose programming language; it
   does not solve markup, layout, styling or other specialized domain-specific
   language (DSL) problems and refuses kitchen-sink scope expansion.
-- **Zero silent weakening**: All Rust source obeys domain `singleword`,
-  comment-ban and structural limits without exemptions.
+- **Zero silent weakening**: All `.sx` source obeys domain `singleword`,
+  comment-ban, `file <= 300`, `fanout <= 10` and the remaining structural
+  limits without exemptions.
 
 ## Non-goals
 
@@ -241,11 +199,11 @@ or reads a data binding across a dylib, reports `module.storage`.
 
 ## Verification
 
-Every repository change must pass `plumb doctor .`, `ectropy .`,
-`cargo fmt --all --check`,
-`cargo clippy --locked --workspace --all-targets -- -D warnings`,
-`cargo test --locked --workspace`, `cargo run --locked -p simplex-cli -- check`
-and `plumb guard`.
+Daily Linux verification is `./simplex check`, `./simplex format`,
+`./simplex build`, `./simplex prove` or `./simplex guard`, plus `seal` and local
+`publish` on `tools/workspace/lemmas/sealbox`. `./simplex guard tools/corpus/fault` must fail.
+`plumb doctor .` and `ectropy .` check the native workspace seats. The daily
+path is the native `.sx` driver.
 
 ## Exit condition
 

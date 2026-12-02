@@ -1,0 +1,191 @@
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import ir.instruction
+
+extern "c" "sx$rt$free" fn release(data: &u64, size: usize)
+
+const zero: u64 = comptime { 0 }
+const read: u64 = comptime { 200 }
+const move: u64 = comptime { 201 }
+const reset: u64 = comptime { 202 }
+
+pub fn owned(mem: &var [u64], kind: usize) -> bool {
+    switch kind >= 32 {
+        false => false
+        true => {
+            let item = kind - 32
+            mem[item] == 21 || ((mem[item] == 3 || mem[item] == 4) && mem[item + 9] == 0)
+        }
+    }
+}
+
+fn compare(data: &[u8], mem: &var [u64], token: usize) -> bool {
+    frame.spells(data, mem, token, "==") || frame.spells(data, mem, token, "!=")
+}
+
+pub fn transfer(data: &[u8], mem: &var [u64], token: usize) -> bool {
+    let awaited = stack.at(data, mem, ".") && frame.spells(data, mem, arena.pos(mem) + 1, "await")
+    awaited || (!stack.at(data, mem, ".") && !stack.at(data, mem, "[") && !compare(data, mem, token + 1) &&
+        !compare(data, mem, token - 1) && !frame.spells(data, mem, token - 1, "switch") &&
+        !frame.spells(data, mem, token - 1, "bucket"))
+}
+
+pub fn useat(mem: &var [u64], row: usize, token: usize, whole: bool) {
+    switch whole {
+        true => { mem[row + 4] = mem[row + 4] | 2 }
+        false => {}
+    }
+    switch owned(mem, arena.kind(mem, row)) {
+        true => {
+            let op = switch whole {
+                true => move
+                false => read
+            }
+            frame.emit(mem, op, (mem[row] << 32) | token.as<u64>())
+        }
+        false => {}
+    }
+}
+
+pub fn initialize(mem: &var [u64], name: usize, kind: usize) {
+    switch name > 0 && owned(mem, kind) {
+        true => { frame.emit(mem, reset, name.as<u64>() << 32) }
+        false => {}
+    }
+}
+
+fn branch(op: u64) -> bool {
+    op == instruction.jump || op == instruction.zero || op == instruction.nonzero
+}
+
+fn terminal(op: u64) -> bool {
+    op == instruction.exit || op == instruction.pair || op == instruction.many
+}
+
+fn enqueue(work: &var [u64], index: usize, count: usize, visit: u64) -> usize {
+    let half = work.len() / 2
+    switch index < half && work[index] != visit {
+        true => {
+            work[index] = visit
+            work[half + count] = index.as<u64>()
+            count + 1
+        }
+        false => count
+    }
+}
+
+fn successors(code: &[u64], work: &var [u64], begin: usize, index: usize, count: usize) -> usize {
+    let op = code[index * 2]
+    let visit = work[index]
+    let next = count
+    switch branch(op) {
+        true => {
+            let dest = code[index * 2 + 1].as<usize>()
+            next = enqueue(work, (dest - begin) / 2, next, visit)
+        }
+        false => {}
+    }
+    switch op != instruction.jump && !terminal(op) {
+        true => enqueue(work, index + 1, next, visit)
+        false => next
+    }
+}
+
+fn reachable(code: &[u64], work: &var [u64], begin: usize, site: usize) -> usize {
+    let binder = code[site * 2 + 1] >> 32
+    let count = enqueue(work, site + 1, 0, (site + 1).as<u64>())
+    let head: usize = 0
+    loop {
+        switch head >= count {
+            true => break 0
+            false => {}
+        }
+        let index = work[work.len() / 2 + head].as<usize>()
+        let op = code[index * 2]
+        let arg = code[index * 2 + 1]
+        let same = binder == (arg >> 32)
+        switch same && (op == read || op == move) {
+            true => break (arg & 4294967295).as<usize>()
+            false => {}
+        }
+        switch !same || op != reset {
+            true => { count = successors(code, work, begin, index, count) }
+            false => {}
+        }
+        head += 1
+    }
+}
+
+fn inspect(code: &[u64], work: &var [u64], begin: usize) -> usize {
+    let token: usize = 0
+    let index: usize = 0
+    loop switch token == 0 && index < code.len() / 2 {
+        false => break token
+        true => {
+            token = switch code[index * 2] == move {
+                true => reachable(code, work, begin, index)
+                false => 0
+            }
+            index += 1
+        }
+    }
+}
+
+fn mapping(code: &[u64], work: &var [u64], begin: usize) {
+    let next = begin
+    for index in 0..code.len() / 2 {
+        work[index] = next.as<u64>()
+        next += switch code[index * 2] < read {
+            true => 2
+            false => 0
+        }
+    }
+    work[code.len() / 2] = next.as<u64>()
+}
+
+fn operand(work: &[u64], begin: usize, op: u64, arg: u64) -> u64 {
+    switch branch(op) {
+        true => work[(arg.as<usize>() - begin) / 2]
+        false => arg
+    }
+}
+
+fn compact(code: &var [u64], work: &[u64], begin: usize) {
+    for index in 0..code.len() / 2 {
+        let op = code[index * 2]
+        let arg = code[index * 2 + 1]
+        let dest = work[index].as<usize>() - begin
+        switch op < read {
+            true => {
+                code[dest] = op
+                code[dest + 1] = operand(work, begin, op, arg)
+            }
+            false => {}
+        }
+    }
+}
+
+pub fn finish(mem: &var [u64], begin: usize) {
+    let size = arena.here(mem) - begin
+    let base = mem[arena.origin].as<usize>() + begin
+    let work = List.filled(size + 2, zero)
+    switch work.len() == size + 2 {
+        true => {
+            let token = inspect(&mem[base..base + size], &var work[0..size], begin)
+            mapping(&mem[base..base + size], &var work[0..work.len()], begin)
+            compact(&var mem[base..base + size], &work[0..work.len()], begin)
+            mem[arena.used] = work[size / 2]
+            report(mem, token)
+            release(&work[0], work.len() * 8)
+        }
+        false => { frame.fail(mem) }
+    }
+}
+
+fn report(mem: &var [u64], token: usize) {
+    switch token > 0 {
+        true => { frame.diagnose(mem, token, 53) }
+        false => {}
+    }
+}

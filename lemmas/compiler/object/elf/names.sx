@@ -1,0 +1,176 @@
+import header
+
+pub fn putinterp(out: &var [u8], at: usize) -> usize {
+    let seq: List<u8> = [0x2f, 0x6c, 0x69, 0x62, 0x36, 0x34, 0x2f, 0x6c, 0x64, 0x2d, 0x6c, 0x69, 0x6e, 0x75, 0x78, 0x2d, 0x78, 0x38, 0x36, 0x2d, 0x36, 0x34, 0x2e, 0x73, 0x6f, 0x2e, 0x32]
+    let len = seq.len()
+    for idx in 0..len { out[at + idx] = seq[idx] }
+    header.dispose(&seq[0], len)
+    at + len
+}
+
+fn putorigin(out: &var [u8], at: usize) -> usize {
+    let seq: List<u8> = [0x24, 0x4f, 0x52, 0x49, 0x47, 0x49, 0x4e]
+    let len = seq.len()
+    for idx in 0..len { out[at + idx] = seq[idx] }
+    header.dispose(&seq[0], len)
+    at + len
+}
+
+fn putsoext(out: &var [u8], at: usize) -> usize {
+    let seq: List<u8> = [0x2e, 0x73, 0x6f]
+    let len = seq.len()
+    for idx in 0..len { out[at + idx] = seq[idx] }
+    header.dispose(&seq[0], len)
+    at + len
+}
+
+pub fn align(size: usize, step: usize) -> usize {
+    (size + step - 1) / step * step
+}
+
+pub fn maxsize(a: usize, b: usize) -> usize {
+    switch a > b {
+        true => a
+        false => b
+    }
+}
+
+fn samebytes(left: &[u8], right: &[u8]) -> bool {
+    let ok = left.len() == right.len()
+    let n = switch left.len() < right.len() {
+        true => left.len()
+        false => right.len()
+    }
+    for idx in 0..n {
+        ok = ok && left[idx] == right[idx]
+    }
+    ok
+}
+
+pub fn copybytes(dest: &var [u8], at: usize, src: &[u8]) -> usize {
+    for idx in 0..src.len() { dest[at + idx] = src[idx] }
+    at + src.len()
+}
+
+fn endsso(name: &[u8]) -> bool {
+    let n = name.len()
+    n >= 3 && name[n - 3] == '.' && name[n - 2] == 's' && name[n - 1] == 'o'
+}
+
+fn normso(dest: &var [u8], at: usize, raw: &[u8]) -> usize {
+    let p = copybytes(dest, at, raw)
+    switch endsso(raw) {
+        true => p
+        false => putsoext(dest, p)
+    }
+}
+
+pub fn scramble(name: &[u8]) -> usize {
+    let state: u64 = 0
+    for idx in 0..name.len() {
+        state = ((state << 4) + name[idx].as<u64>()) & 0xffffffff
+        let top = state & 0xf0000000
+        let sh = top >> 24
+        state = switch top != 0 {
+            true => (state | sh) - (state & sh)
+            false => state
+        }
+        state = state & (0xffffffff - top)
+    }
+    state.as<usize>()
+}
+
+fn intern(pool: &var [u8], used: usize, text: &[u8]) -> u64 {
+    switch text.len() == 0 {
+        true => used.as<u64>() << 32
+        false => {
+            let off = used
+            let end = copybytes(pool, off, text)
+            pool[end] = 0
+            off.as<u64>() | ((end + 1).as<u64>() << 32)
+        }
+    }
+}
+
+fn findlib(pool: &[u8], needed: &[u64], ncount: usize, cand: &[u8]) -> bool {
+    let found = false
+    for idx in 0..ncount {
+        let s = (needed[idx] & 0xffffffff).as<usize>()
+        let e = (needed[idx] >> 32).as<usize>()
+        found = found || samebytes(&pool[s..e], cand)
+    }
+    found
+}
+
+fn addlibentry(pool: &var [u8], meta: &var [u64], state: &var [u64], raw: &[u8]) {
+    let used = state[0].as<usize>()
+    let ncount = state[1].as<usize>()
+    let tmp = List.filled(256, header.bytezero)
+    let slen = normso(&var tmp[0..256], 0, raw)
+    let exists = findlib(&pool[0..used], &meta[8..8 + ncount], ncount, &tmp[0..slen])
+    switch exists {
+        true => {}
+        false => {
+            let res = intern(pool, used, &tmp[0..slen])
+            let off = (res & 0xffffffff).as<usize>()
+            state[0] = res >> 32
+            meta[8 + ncount] = off.as<u64>() | ((off + slen).as<u64>() << 32)
+            state[1] = (ncount + 1).as<u64>()
+        }
+    }
+    header.dispose(&tmp[0], 256)
+}
+
+pub fn buildpool(spec: &[u64], blob: &[u8], pool: &var [u8], meta: &var [u64]) -> usize {
+    let shared = spec[0] == 1
+    let nimp = spec[6].as<usize>()
+    let pubcount: usize = switch shared {
+        true => spec[7].as<usize>()
+        false => 0
+    }
+    pool[0] = 0
+    let state = List.filled(2, header.wordzero)
+    state[0] = 1
+    for i in 0..nimp {
+        let ls = spec[8 + i * 4].as<usize>()
+        let le = spec[8 + i * 4 + 1].as<usize>()
+        switch le > ls {
+            true => addlibentry(pool, meta, &var state[0..2], &blob[ls..le])
+            false => {}
+        }
+    }
+    let used = state[0].as<usize>()
+    let ncount = state[1].as<usize>()
+    header.releasewords(&state[0], 16)
+    let originoff: usize = switch ncount > 0 {
+        false => 0
+        true => {
+            let ostart = used
+            let oend = putorigin(pool, ostart)
+            pool[oend] = 0
+            used = oend + 1
+            ostart
+        }
+    }
+    let expbase = 8 + nimp * 4
+    let symtabbase = 8 + ncount
+    for j in 0..pubcount {
+        let ss = spec[expbase + j * 3].as<usize>()
+        let se = spec[expbase + j * 3 + 1].as<usize>()
+        let res = intern(pool, used, &blob[ss..se])
+        meta[symtabbase + j] = res & 0xffffffff
+        used = (res >> 32).as<usize>()
+    }
+    for i in 0..nimp {
+        let ss = spec[8 + i * 4 + 2].as<usize>()
+        let se = spec[8 + i * 4 + 3].as<usize>()
+        let res = intern(pool, used, &blob[ss..se])
+        meta[symtabbase + pubcount + i] = res & 0xffffffff
+        used = (res >> 32).as<usize>()
+    }
+    meta[0] = ncount.as<u64>()
+    meta[1] = originoff.as<u64>()
+    meta[2] = pubcount.as<u64>()
+    meta[3] = used.as<u64>()
+    used
+}

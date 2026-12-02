@@ -1,0 +1,244 @@
+import front.check.borrow
+import front.model.dispatch
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.kinds
+import front.model.frame.stack
+import front.model.frame.table
+
+fn checkaspect(data: &[u8], mem: &var [u64], row: usize) {
+    mem[arena.owner] = mem[row + 1]
+    let tok = arena.cell(mem, row + 12) - 1000000
+    let aspect = table.lookup(data, mem, tok)
+    switch aspect > 0 && mem[aspect] == 2 && mem[aspect + 3] == mem[row + 3] {
+        true => { mem[row + 12] = 0 }
+        false => { frame.diagnose(mem, tok, 71) }
+    }
+}
+
+fn checkpost(data: &[u8], mem: &var [u64], row: usize) {
+    bucket {
+        (mem[row] == 3 || mem[row] == 4) && mem[row + 9] > 0 => {
+            mem[arena.owner] = mem[row + 1]
+            borrow.replica(data, mem, row)
+        }
+        mem[row] == 2 && mem[row + 12] >= 1000000 => checkaspect(data, mem, row)
+        _ => {}
+    }
+}
+
+pub fn resolve(data: &[u8], mem: &var [u64]) {
+    let limit = mem[arena.ceiling].as<usize>()
+    let item = mem[arena.symbols].as<usize>()
+    loop switch arena.good(mem) && item < limit {
+        false => break
+        true => {
+            resolved(data, mem, item)
+            item += arena.stride
+        }
+    }
+    let row = arena.cell(mem, arena.symbols)
+    loop switch !arena.good(mem) || row >= arena.cell(mem, arena.ceiling) {
+        true => break
+        false => {
+            checkpost(data, mem, row)
+            row += arena.stride
+        }
+    }
+    mem[arena.context] = 0
+    dispatch.verify(data, mem)
+}
+
+fn istemplate(mem: &var [u64], row: usize) -> bool {
+    let form = arena.cell(mem, row)
+    form == 19 || form == 31 || form == 32 || form == 33 || form == 34 || form == 35
+}
+
+fn intemplate(mem: &var [u64], item: usize) -> bool {
+    let parent = arena.cell(mem, item + 7)
+    let grand = switch parent > 0 {
+        true => arena.cell(mem, parent + 7)
+        false => 0
+    }
+    istemplate(mem, item) || (parent > 0 && istemplate(mem, parent)) || (grand > 0 && istemplate(mem, grand))
+}
+
+fn resolved(data: &[u8], mem: &var [u64], item: usize) {
+    switch !intemplate(mem, item) {
+        true => bind(data, mem, item)
+        false => {}
+    }
+}
+
+fn assign(mem: &var [u64], item: usize) {
+    mem[item + 4] = mem[arena.routines]
+    mem[arena.routines] += 1
+}
+
+fn contract(mem: &var [u64], row: usize) -> usize {
+    let parent = arena.cell(mem, row + 7)
+    switch parent > 0 && mem[parent] == 13 {
+        true => arena.cell(mem, parent + 7)
+        false => switch parent > 0 && mem[parent] == 12 {
+            true => parent
+            false => 0
+        }
+    }
+}
+
+fn context(data: &[u8], mem: &var [u64], item: usize) -> usize {
+    let method = switch mem[item] == 6 {
+        true => arena.cell(mem, item + 7)
+        false => item
+    }
+    switch mem[method + 12] == 2 && mem[method] == 2 {
+        true => {
+            let claim = arena.cell(mem, method + 7)
+            table.lookup(data, mem, arena.cell(mem, claim + 2))
+        }
+        false => contract(mem, item)
+    }
+}
+
+fn bind(data: &[u8], mem: &var [u64], item: usize) {
+    mem[arena.context] = context(data, mem, item).as<u64>()
+    const at = mem[item + 3].as<usize>()
+    switch at > 0 {
+        true => {
+            mem[arena.owner] = mem[item + 1]
+            arena.seek(mem, at)
+            let kind = kinds.annotation(data, mem)
+            mem[item + 3] = kind.as<u64>()
+        }
+        false => switch mem[item] == 8 {
+            true => { mem[item + 3] = mem[item + 5] }
+            false => { ordinal(mem, item) }
+        }
+    }
+}
+
+fn ordinal(mem: &var [u64], item: usize) {
+    switch mem[item] == 2 || mem[item] == 13 {
+        true => { assign(mem, item) }
+        false => {}
+    }
+}
+
+fn layout(mem: &var [u64], parent: usize) -> usize {
+    const choice = mem[parent] == 3
+    let width: usize = switch choice {
+        true => 1
+        false => 0
+    }
+    let ready: bool = true
+    let count: usize = 0
+    let item = parent + arena.stride
+    loop switch item < mem[arena.ceiling].as<usize>() && mem[item + 7].as<usize>() == parent {
+        false => break switch ready {
+            true => width
+            false => 0
+        }
+        true => {
+            const kind = mem[item + 3].as<usize>()
+            const size = stack.width(mem, kind)
+            ready = ready && (kind == 0 || size > 0)
+            mem[item + 4] = switch choice {
+                true => count.as<u64>()
+                false => width.as<u64>()
+            }
+            width = extend(mem, choice, width, size)
+            count += 1
+            item += arena.stride
+        }
+    }
+}
+
+fn extend(mem: &var [u64], choice: bool, width: usize, size: usize) -> usize {
+    const next = switch choice {
+        true => switch size >= width {
+            true => size + 1
+            false => width
+        }
+        false => width + size
+    }
+    switch next < width || next < size {
+        true => frame.fail(mem)
+        false => next
+    }
+}
+
+enum Measure {
+    skip
+    pending
+    ready
+}
+
+fn widths(mem: &var [u64]) -> bool {
+    loop {
+        let progress: bool = false
+        let pending: bool = false
+        let item = mem[arena.symbols].as<usize>()
+        loop switch item < mem[arena.ceiling].as<usize>() && arena.good(mem) {
+            false => break
+            true => {
+                const result = measure(mem, item)
+                pending = pending || result == Measure.pending
+                progress = progress || result == Measure.ready
+                item += arena.stride
+            }
+        }
+        switch pending && progress && arena.good(mem) {
+            false => break !pending && arena.good(mem)
+            true => {}
+        }
+    }
+}
+
+fn measure(mem: &var [u64], item: usize) -> Measure {
+    switch (mem[item] == 3 || mem[item] == 4) && mem[item + 4] == 0 {
+        false => Measure.skip
+        true => {
+            const size = layout(mem, item)
+            mem[item + 4] = size.as<u64>()
+            switch size == 0 {
+                true => Measure.pending
+                false => Measure.ready
+            }
+        }
+    }
+}
+
+fn number(mem: &var [u64]) {
+    let item = mem[arena.symbols].as<usize>()
+    loop switch item < mem[arena.ceiling].as<usize>() && arena.good(mem) {
+        false => break
+        true => {
+            finish(mem, item)
+            item += arena.stride
+        }
+    }
+}
+
+fn finish(mem: &var [u64], item: usize) {
+    loop {
+        switch !intemplate(mem, item) && (mem[item] == 2 || mem[item] == 9 || mem[item] == 13) {
+            true => { layout(mem, item) }
+            false => break
+        }
+        switch (mem[item] == 2 || mem[item] == 13) && mem[item + 3] > 0 && mem[item + 12] != 7 {
+            true => break assign(mem, item)
+            false => break
+        }
+    }
+}
+
+pub fn complete(mem: &var [u64]) -> bool {
+    switch arena.good(mem) && widths(mem) {
+        false => false
+        true => {
+            number(mem)
+            mem[arena.origin] = mem[arena.ceiling] + arena.stride.as<u64>() * (mem[arena.tokens] + 4)
+            arena.good(mem)
+        }
+    }
+}
