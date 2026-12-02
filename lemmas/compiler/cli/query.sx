@@ -2,9 +2,6 @@ import manifest
 import select
 import store
 
-extern "c" "sx$rt$free" fn release(data: &u8, size: usize)
-extern "c" "sx$rt$free" fn releasewords(data: &usize, size: usize)
-
 pub fn pickunit(query: store.Query, data: &[u8], spans: &[usize], dest: &var [u8]) -> usize {
     let want = query.index
     let key = query.key
@@ -19,16 +16,6 @@ pub fn pickunit(query: store.Query, data: &[u8], spans: &[usize], dest: &var [u8
     }
 }
 
-fn freebytes(buf: &[u8], cap: usize) {
-    early buf.len() != cap
-    release(&buf[0], cap)
-}
-
-fn freewords(buf: &[usize], cap: usize) {
-    early buf.len() != cap
-    releasewords(&buf[0], cap * 8)
-}
-
 fn scanready(query: store.Query, dir: &var [u8], data: &var [u8], spans: &var [usize], dest: &var [u8]) -> usize {
     let dlen = store.puttext(dir, 0, query.key)
     let count = select.listdir(&dir[0..dlen], data, spans)
@@ -41,13 +28,10 @@ pub fn scandir(key: Text, index: usize, dest: &var [u8]) -> usize {
     let data = List.filled(store.poolbytes, store.blank)
     let spans = List.filled(store.poolslots, 0)
     let ready = data.len() == store.poolbytes && spans.len() == store.poolslots
-    let size = bucket {
+    bucket {
         ready => scanready(store.Query { key: key, index: index }, &var dir, &var data[0..store.poolbytes], &var spans[0..store.poolslots], dest)
         _ => 0
     }
-    freebytes(&data[0..data.len()], store.poolbytes)
-    freewords(&spans[0..spans.len()], store.poolslots)
-    size
 }
 
 pub fn resolveitem(key: Text, index: usize, text: &[u8], dest: &var [u8]) -> usize {
@@ -65,9 +49,7 @@ pub fn workspaceitem(key: Text, index: usize, dest: &var [u8]) -> usize {
     let text = List.filled(store.room, store.blank)
     early text.len() != store.room => 0
     let got = manifest.loadmanifest(&var text[0..store.room])
-    let size = loadeditem(key, index, &text[0..store.room], got, dest)
-    release(&text[0], store.room)
-    size
+    loadeditem(key, index, &text[0..store.room], got, dest)
 }
 
 pub fn each(key: Text, index: usize, dest: &var [u8]) -> usize {
@@ -99,7 +81,6 @@ pub fn child(path: &[u8], name: &[u8], state: &var store.Walk, dest: &var [u8]) 
         len > 0 => visit(&buf[0..len], state, dest)
         _ => { state.size = store.overflow }
     }
-    release(&buf[0], 512)
 }
 
 fn markfull(count: usize, state: &var store.Walk) {
@@ -120,8 +101,6 @@ pub fn descend(path: &[u8], state: &var store.Walk, dest: &var [u8]) {
         child(path, &data[start..start + len], state, dest)
         cursor += 1
     }
-    release(&data[0], store.poolbytes)
-    releasewords(&spans[0], store.poolslots * 8)
 }
 
 fn skipprefix(dir: &[u8], relative: bool) -> usize {
@@ -181,17 +160,39 @@ fn collectfolder(path: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]
 
 fn collectvisit(path: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
     bucket {
+        path.len() + 14 >= 4096 || !store.readable(path) => { bag.bad = true }
         store.folder(path) => collectfolder(path, bag, out, spans)
         _ => keeppath(path, bag, out, spans)
     }
 }
 
-fn collectchild(path: &[u8], name: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
+fn collectsmall(path: &[u8], name: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
     let buf: [u8; 512] = [store.blank; 512]
     let len = manifest.joinpath(path, name, &var buf)
     bucket {
         len > 0 => collectvisit(&buf[0..len], bag, out, spans)
         _ => { bag.bad = true }
+    }
+}
+
+fn collectbig(path: &[u8], name: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
+    let cap = path.len() + name.len() + 2
+    let fits = cap + 14 < 4096
+    let buf = List.filled(cap, store.blank)
+    let len = bucket {
+        fits && buf.len() == cap => manifest.joinpath(path, name, &var buf[0..cap])
+        _ => 0
+    }
+    bucket {
+        len > 0 => collectvisit(&buf[0..len], bag, out, spans)
+        _ => { bag.bad = true }
+    }
+}
+
+fn collectchild(path: &[u8], name: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
+    bucket {
+        path.len() + name.len() + 2 <= 512 => collectsmall(path, name, bag, out, spans)
+        _ => collectbig(path, name, bag, out, spans)
     }
 }
 
@@ -217,7 +218,7 @@ fn walklist(path: &[u8], data: &[u8], items: &[usize], count: usize, bag: &var B
 fn collectdir(path: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
     let data: [u8; 1024] = [store.blank; 1024]
     let items: [usize; 64] = [0; 64]
-    let count = select.listdir(path, &var data, &var items)
+    let count = select.liststrict(path, &var data, &var items)
     bucket {
         smallfit(&items, count) => walklist(path, &data, &items, count, bag, out, spans)
         _ => collectlarge(path, bag, out, spans)
@@ -227,7 +228,7 @@ fn collectdir(path: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
 fn collectlarge(path: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize]) {
     let data = List.filled(store.poolbytes, store.blank)
     let items = List.filled(store.poolslots, 0)
-    let count = select.listdir(path, &var data[0..store.poolbytes], &var items[0..store.poolslots])
+    let count = select.liststrict(path, &var data[0..store.poolbytes], &var items[0..store.poolslots])
     let cursor: usize = 0
     bag.bad = bag.bad || count > store.poolslots / 2
     loop {
@@ -237,11 +238,10 @@ fn collectlarge(path: &[u8], bag: &var Bag, out: &var [u8], spans: &var [usize])
         collectchild(path, &data[start..start + len], bag, out, spans)
         cursor += 1
     }
-    release(&data[0], store.poolbytes)
-    releasewords(&items[0], store.poolslots * 8)
 }
 
 pub fn collect(dir: &[u8], relative: bool, out: &var [u8], spans: &var [usize]) -> usize {
+    early dir.len() + 14 >= 4096 || !store.readable(dir) => store.overflow
     let bag = Bag { used: 0, count: 0, skip: skipprefix(dir, relative), bad: false, sub: false }
     collectdir(dir, &var bag, out, spans)
     bucket {

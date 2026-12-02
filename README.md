@@ -13,7 +13,7 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`71ca0c9ea8ac01f22cd830e52ab3b969eb7b0f6531bcec798b0ef3e9e57d2486`.
+`80bcdc43de5b92aa1b181421c953001e20b2df61ae3bf651573c9491ae390262`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -62,4 +62,8 @@ Issue #156 introduces O(1) front-end indexing, single-pass lowering and
 code generation, shared-graph workspace `build`, and non-silent diagnostics
 (`model.coercion`, `model.type`, `module.capacity`) for every `build`
 rejection. Issue #158 registers `surface.format` (`81`) for read-only
-`seal`/`publish` canonical format refusal.
+`seal`/`publish` canonical format refusal. Issue #148 wires deterministic
+auto-drop for `List<T>` and owning aggregates across all exit edges, replaces
+source-level `sx$rt$*` externs with compiler-recognized `Host.*` operations,
+and refuses `sx$*` (`foreign.reserved`) and per-Lemma duplicate `extern "c"`
+symbols (`foreign.duplicate`).

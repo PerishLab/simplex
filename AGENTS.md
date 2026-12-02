@@ -65,7 +65,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`71ca0c9ea8ac01f22cd830e52ab3b969eb7b0f6531bcec798b0ef3e9e57d2486`.
+`80bcdc43de5b92aa1b181421c953001e20b2df61ae3bf651573c9491ae390262`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -191,7 +191,20 @@ or reads a data binding across a dylib, reports `module.storage`.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable
   zero-stack `Fiber<T>` handles. First-class `dylib` compilation emits
   `<16hex>.{so,dll,dylib}` without a `lib` prefix and refuses hash or output collisions.
-- **Parameterless process entry**: `main` stays `() -> i64`; executables that reference `sx$rt$count`, `sx$rt$span`, `sx$rt$load`, `sx$rt$file`, `sx$rt$open`, `sx$rt$read`, `sx$rt$write`, or `sx$rt$close` link a local host runtime for the real command line and file bytes, and every other program keeps the existing startup.
+- **List auto-drop & FFI boundary (`#148`)**: `List<T>` and owning
+  `struct`/`enum`/`[T; N]`/nested `List<List<U>>` values are deterministically
+  auto-dropped across all exit edges (block fallthrough, return, `early`,
+  `break`/`continue`, loop back-edge, `?`, reassignment, discarded temporaries)
+  with runtime drop-flags for conditional moves and zero freeing of borrowed
+  slices (`&[T]`/`&var [T]`) or moved-out values. Source-level `extern "c"`
+  symbols starting with `sx$` are refused with `foreign.reserved` (exit 7), and
+  duplicate `extern "c"` symbols within one Lemma (same file or across files of
+  the Lemma) are refused with `foreign.duplicate` (exit 7).
+- **Parameterless process entry**: `main` stays `() -> i64`; executables that use
+  compiler-recognized `Host.*` operations (exposed via `import host`: `count`,
+  `span`, `argument`, `open`, `read`, `write`, `close`, `finish`) link a local
+  host runtime for the real command line and file bytes, and every other program
+  keeps the existing startup.
 - **Orthogonal systems-language scope**: Simplex benchmarks directly against
   C++, Rust and Zig as a systems-grade general-purpose programming language; it
   does not solve markup, layout, styling or other specialized domain-specific

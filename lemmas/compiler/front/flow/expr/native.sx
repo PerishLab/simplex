@@ -1,0 +1,109 @@
+import front.check.borrow
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import ir.instruction
+import walk.driver
+
+fn mutable(data: &[u8], mem: &var [u64]) -> bool {
+    const token = arena.pos(mem)
+    early frame.spells(data, mem, token, "&") => frame.spells(data, mem, token + 1, "var")
+    const row = stack.find(data, mem, token)
+    early row == 0 => false
+    const name = arena.cell(mem, row)
+    frame.spells(data, mem, name + 2, "&") && frame.spells(data, mem, name + 3, "var") ||
+        (mem[row + 3] > 0 && borrow.writable(data, mem, row))
+}
+
+fn integer(eval: &var driver.Eval, mem: &var [u64]) -> bool {
+    const got = eval.value(mem)
+    arena.compatible(got, 11) && stack.width(mem, got) == 1
+}
+
+fn bytes(eval: &var driver.Eval, mem: &var [u64]) -> bool {
+    eval.value(mem) == 4
+}
+
+fn notmut(mem: &var [u64]) -> bool {
+    frame.diagnose(mem, arena.pos(mem), 46)
+    false
+}
+
+fn mutbytes(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> bool {
+    early !mutable(data, mem) => notmut(mem)
+    eval.value(mem) == 4
+}
+
+fn emit(mem: &var [u64], ok: bool, sym: u64) -> usize {
+    early !ok || !arena.good(mem) => frame.fail(mem)
+    frame.emit(mem, instruction.host, sym)
+    11
+}
+
+fn count(data: &[u8], mem: &var [u64]) -> usize {
+    table.need(data, mem, ")")
+    emit(mem, true, 1)
+}
+
+fn single(eval: &var driver.Eval, data: &[u8], mem: &var [u64], sym: u64) -> usize {
+    const ok = integer(eval, mem)
+    table.need(data, mem, ")")
+    emit(mem, ok, sym)
+}
+
+fn loadread(eval: &var driver.Eval, data: &[u8], mem: &var [u64], sym: u64) -> usize {
+    const first = integer(eval, mem)
+    table.need(data, mem, ",")
+    const second = mutbytes(eval, data, mem)
+    table.need(data, mem, ")")
+    emit(mem, first && second, sym)
+}
+
+fn open(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    const first = bytes(eval, mem)
+    table.need(data, mem, ",")
+    const second = integer(eval, mem)
+    table.need(data, mem, ")")
+    emit(mem, first && second, 4)
+}
+
+fn write(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    const first = integer(eval, mem)
+    table.need(data, mem, ",")
+    const second = bytes(eval, mem)
+    table.need(data, mem, ")")
+    emit(mem, first && second, 6)
+}
+
+fn finish(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    const first = integer(eval, mem)
+    table.need(data, mem, ",")
+    const second = mutbytes(eval, data, mem)
+    frame.emit(mem, instruction.drop, 0)
+    table.need(data, mem, ",")
+    const third = integer(eval, mem)
+    table.need(data, mem, ")")
+    emit(mem, first && second && third, 8)
+}
+
+fn dispatch(eval: &var driver.Eval, data: &[u8], mem: &var [u64], name: usize) -> usize {
+    bucket {
+        frame.spells(data, mem, name, "count") => count(data, mem)
+        frame.spells(data, mem, name, "span") => single(eval, data, mem, 2)
+        frame.spells(data, mem, name, "load") => loadread(eval, data, mem, 3)
+        frame.spells(data, mem, name, "open") => open(eval, data, mem)
+        frame.spells(data, mem, name, "read") => loadread(eval, data, mem, 5)
+        frame.spells(data, mem, name, "write") => write(eval, data, mem)
+        frame.spells(data, mem, name, "close") => single(eval, data, mem, 7)
+        frame.spells(data, mem, name, "finish") => finish(eval, data, mem)
+        _ => frame.fail(mem)
+    }
+}
+
+pub fn call(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    table.need(data, mem, ".")
+    const name = stack.name(mem)
+    table.need(data, mem, "(")
+    dispatch(eval, data, mem, name)
+}

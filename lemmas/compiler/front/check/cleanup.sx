@@ -1,0 +1,295 @@
+import front.model.frame.arena
+import front.model.frame.array
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import ir.instruction
+
+fn anyfield(mem: &var [u64], item: usize, depth: usize) -> bool {
+    early depth == 0 => false
+    const ceil = arena.cell(mem, arena.ceiling)
+    let row = item + arena.stride
+    loop {
+        early row >= ceil || arena.cell(mem, row + 7) != item => break false
+        const form = arena.cell(mem, row)
+        const kind = arena.typeof(mem, row)
+        early form == 5 && kind > 0 && needsat(mem, kind, depth - 1) => break true
+        row += arena.stride
+    }
+}
+
+fn needsat(mem: &var [u64], kind: usize, depth: usize) -> bool {
+    early kind < 32 || depth == 0 => false
+    const item = kind - 32
+    const form = arena.cell(mem, item)
+    early form == array.listform => true
+    early form == array.arrayform => array.lenof(mem, kind) > 0 && needsat(mem, array.elemof(mem, kind), depth - 1)
+    early form == 4 || form == 3 => anyfield(mem, item, depth)
+    false
+}
+
+pub fn needsdrop(mem: &var [u64], kind: usize) -> bool {
+    needsat(mem, kind, 16)
+}
+
+pub fn hasflag(mem: &var [u64], row: usize) -> bool {
+    (mem[row + 4] >> 16) > 0
+}
+
+fn bindflag(mem: &var [u64], row: usize, init: u64) {
+    early !needsdrop(mem, arena.kind(mem, row))
+    const flag = stack.local(mem, 0, 1)
+    frame.emit(mem, instruction.literal, init)
+    stack.store(mem, flag, 1)
+    mem[row + 4] = (mem[row + 4] & 65535) | ((flag + 1).as<u64>() << 16)
+}
+
+pub fn attach(mem: &var [u64], row: usize) {
+    bindflag(mem, row, 1)
+}
+
+pub fn attachzero(mem: &var [u64], row: usize) {
+    bindflag(mem, row, 0)
+}
+
+pub fn setflag(mem: &var [u64], row: usize, bit: u64) {
+    const raw = (mem[row + 4] >> 16).as<usize>()
+    early raw == 0
+    frame.emit(mem, instruction.literal, bit)
+    stack.store(mem, raw - 1, 1)
+}
+
+pub fn disarm(mem: &var [u64], row: usize) {
+    setflag(mem, row, 0)
+}
+
+fn scalebytes(mem: &var [u64], elem: usize) {
+    early elem == 2
+    const bytes = stack.width(mem, elem) * 8
+    frame.emit(mem, instruction.literal, bytes.as<u64>())
+    frame.emit(mem, instruction.multiply, 0)
+}
+
+fn dropelems(mem: &var [u64], slot: usize, elem: usize) {
+    early !needsdrop(mem, elem)
+    const level = arena.scope(mem)
+    const idx = stack.local(mem, 0, 3)
+    const held = stack.local(mem, 0, elem)
+    frame.emit(mem, instruction.literal, 0)
+    stack.store(mem, idx, 3)
+    const head = arena.here(mem)
+    stack.load(mem, idx, 3)
+    stack.load(mem, slot + 1, 3)
+    frame.emit(mem, instruction.ge, 0)
+    const done = frame.emit(mem, instruction.nonzero, 0)
+    stack.load(mem, slot, 3)
+    stack.load(mem, slot + 1, 3)
+    stack.load(mem, idx, 3)
+    frame.emit(mem, instruction.record, stack.width(mem, elem).as<u64>())
+    stack.store(mem, held, elem)
+    emitvalue(mem, held, elem)
+    bumpidx(mem, idx, head)
+    frame.patch(mem, done, arena.here(mem))
+    table.restore(mem, level)
+}
+
+fn bumpidx(mem: &var [u64], idx: usize, head: usize) {
+    stack.load(mem, idx, 3)
+    frame.emit(mem, instruction.literal, 1)
+    frame.emit(mem, instruction.add, 0)
+    stack.store(mem, idx, 3)
+    frame.emit(mem, instruction.jump, head.as<u64>())
+}
+
+fn droplist(mem: &var [u64], slot: usize, kind: usize) {
+    stack.load(mem, slot, 3)
+    frame.emit(mem, instruction.literal, 0)
+    frame.emit(mem, instruction.equal, 0)
+    const skip = frame.emit(mem, instruction.nonzero, 0)
+    const elem = array.elemof(mem, kind)
+    dropelems(mem, slot, elem)
+    stack.load(mem, slot, 3)
+    stack.load(mem, slot + 1, 3)
+    scalebytes(mem, elem)
+    frame.emit(mem, instruction.free, 0)
+    frame.patch(mem, skip, arena.here(mem))
+}
+
+fn dropstruct(mem: &var [u64], slot: usize, item: usize) {
+    const ceil = arena.cell(mem, arena.ceiling)
+    let rows: [usize; 6] = [0; 6]
+    let count: usize = 0
+    let row = item + arena.stride
+    loop {
+        early row >= ceil || arena.cell(mem, row + 7) != item || count >= 6 => break
+        const ok = arena.cell(mem, row) == 5 && needsdrop(mem, arena.typeof(mem, row))
+        rows[count] = pickrow(ok, row, rows[count])
+        count += bump(ok)
+        row += arena.stride
+    }
+    let idx = count
+    loop {
+        early idx == 0 => break
+        idx -= 1
+        const f = rows[idx]
+        emitvalue(mem, slot + arena.valueof(mem, f), arena.typeof(mem, f))
+    }
+}
+
+fn bump(ok: bool) -> usize {
+    early ok => 1
+    0
+}
+
+fn pickrow(ok: bool, row: usize, cur: usize) -> usize {
+    early ok => row
+    cur
+}
+
+fn dropenum(mem: &var [u64], slot: usize, item: usize) {
+    const ceil = arena.cell(mem, arena.ceiling)
+    let row = item + arena.stride
+    loop {
+        early row >= ceil || arena.cell(mem, row + 7) != item => break
+        dropvariant(mem, slot, row)
+        row += arena.stride
+    }
+}
+
+fn dropvariant(mem: &var [u64], slot: usize, row: usize) {
+    const payload = arena.typeof(mem, row)
+    early !(arena.cell(mem, row) == 5 && needsdrop(mem, payload))
+    stack.load(mem, slot, 3)
+    frame.emit(mem, instruction.literal, arena.valueof(mem, row).as<u64>())
+    frame.emit(mem, instruction.equal, 0)
+    const miss = frame.emit(mem, instruction.zero, 0)
+    emitvalue(mem, slot + 1, payload)
+    frame.patch(mem, miss, arena.here(mem))
+}
+
+fn droparray(mem: &var [u64], slot: usize, kind: usize) {
+    const elem = array.elemof(mem, kind)
+    const count = array.lenof(mem, kind)
+    early count == 0 || !needsdrop(mem, elem)
+    const level = arena.scope(mem)
+    const idx = stack.local(mem, 0, 3)
+    const held = stack.local(mem, 0, elem)
+    frame.emit(mem, instruction.literal, 0)
+    stack.store(mem, idx, 3)
+    const head = arena.here(mem)
+    stack.load(mem, idx, 3)
+    frame.emit(mem, instruction.literal, count.as<u64>())
+    frame.emit(mem, instruction.ge, 0)
+    const done = frame.emit(mem, instruction.nonzero, 0)
+    stack.localaddr(mem, slot, stack.width(mem, kind))
+    frame.emit(mem, instruction.literal, count.as<u64>())
+    stack.load(mem, idx, 3)
+    frame.emit(mem, instruction.record, stack.width(mem, elem).as<u64>())
+    stack.store(mem, held, elem)
+    emitvalue(mem, held, elem)
+    bumpidx(mem, idx, head)
+    frame.patch(mem, done, arena.here(mem))
+    table.restore(mem, level)
+}
+
+pub fn emitvalue(mem: &var [u64], slot: usize, kind: usize) {
+    early !needsdrop(mem, kind)
+    const item = kind - 32
+    const form = arena.cell(mem, item)
+    bucket form {
+        39 => droplist(mem, slot, kind)
+        4 => dropstruct(mem, slot, item)
+        3 => dropenum(mem, slot, item)
+        37 => droparray(mem, slot, kind)
+        _ => {}
+    }
+}
+
+fn dropguarded(mem: &var [u64], row: usize, flag: usize) {
+    stack.load(mem, flag, 1)
+    const skip = frame.emit(mem, instruction.zero, 0)
+    frame.emit(mem, instruction.literal, 0)
+    stack.store(mem, flag, 1)
+    emitvalue(mem, arena.slot(mem, row), arena.kind(mem, row))
+    frame.patch(mem, skip, arena.here(mem))
+}
+
+pub fn droprow(mem: &var [u64], row: usize) {
+    const raw = (mem[row + 4] >> 16).as<usize>()
+    bucket {
+        raw == 0 => emitvalue(mem, arena.slot(mem, row), arena.kind(mem, row))
+        _ => dropguarded(mem, row, raw - 1)
+    }
+}
+
+pub fn hasdrops(mem: &var [u64], floor: usize) -> bool {
+    let depth = arena.scope(mem)
+    loop {
+        early depth <= floor => break false
+        const row = mem.len() - depth * arena.binding
+        early hasflag(mem, row) => break true
+        depth -= 1
+    }
+}
+
+pub fn dropscope(mem: &var [u64], floor: usize, top: usize) {
+    let depth = top
+    loop {
+        early depth <= floor => break
+        const row = mem.len() - depth * arena.binding
+        dropflagged(mem, row)
+        depth -= 1
+    }
+}
+
+fn dropflagged(mem: &var [u64], row: usize) {
+    early !hasflag(mem, row)
+    droprow(mem, row)
+}
+
+fn unwindkept(mem: &var [u64], floor: usize, top: usize, kind: usize) {
+    const saved = stack.local(mem, 0, kind)
+    stack.store(mem, saved, kind)
+    dropscope(mem, floor, top)
+    stack.load(mem, saved, kind)
+    table.restore(mem, top)
+}
+
+pub fn unwind(mem: &var [u64], floor: usize, kind: usize) {
+    early !hasdrops(mem, floor)
+    const top = arena.scope(mem)
+    const words = stack.width(mem, kind)
+    bucket {
+        words == 0 => dropscope(mem, floor, top)
+        _ => unwindkept(mem, floor, top, kind)
+    }
+}
+
+fn dropplain(mem: &var [u64], kind: usize) {
+    const count = stack.width(mem, kind)
+    for index in 0..count { frame.emit(mem, instruction.drop, 0) }
+}
+
+fn dropowned(mem: &var [u64], kind: usize) {
+    const level = arena.scope(mem)
+    const saved = stack.local(mem, 0, kind)
+    stack.store(mem, saved, kind)
+    emitvalue(mem, saved, kind)
+    table.restore(mem, level)
+}
+
+pub fn discard(mem: &var [u64], kind: usize) {
+    bucket {
+        needsdrop(mem, kind) => dropowned(mem, kind)
+        _ => dropplain(mem, kind)
+    }
+}
+
+pub fn zerofield(mem: &var [u64], slot: usize, kind: usize) {
+    early !(slot < arena.argument && needsdrop(mem, kind))
+    const words = stack.width(mem, kind)
+    for lane in 0..words {
+        frame.emit(mem, instruction.literal, 0)
+        stack.store(mem, slot + lane, 3)
+    }
+}
