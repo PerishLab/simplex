@@ -15,11 +15,11 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`2f5a95447bebfc1d4e5e03eb6e43d36b64929c59902ef038511b64b2473456ee`.
+`f781f2de76e2106fe715788b3a4a40fcfd9b5d54283adf54a5fe1e4dddcccb37`.
 Windows x86_64 seed SHA-256 is
-`129b91f038ea9318c62c35c9a7ec746b171cf34f5dbf2721b768ff212c853f3d`.
+`69bab696b165e30835ccc00ca1b4fa7a696e695db2c220aca65501d1b332a27e`.
 macOS ARM64 seed SHA-256 is
-`6d05ebeb64560768b91b7bb38b9aca9a1570386560f712d673409a2be100d7b1`.
+`3545b8f7c0c443d1d57643b6b3edb0794997c8a60a5c866dd0071ddbfdc00f32`.
 
 The workspace manifest selects the compiler Lemma, Simplex app and guard
 tool. With a schema-only manifest, the driver discovers Lemmas under
@@ -48,4 +48,8 @@ Issue #139 makes `file <= 300` and `fanout <= 10` hard gates on loaded
 sources and on `lemmas`, `apps` and `tools` directories. Issue #140 adds
 first-class fixed-size value arrays `[T; N]` (`[e1, e2, ...]` and `[v; N]`
 unconditionally produce `[T; N]`, never `List<T>`) and enforces `field <= 6`
-(`model.field`) on every `struct` declaration.
+(`model.field`) on every `struct` declaration. Issue #142 adds compile-time
+`.rodata` linear-time `Regexp` literals, `~` / `bucket` regex arms and
+`.prefix`/`.prefixat`/`.find`/`.strip`/`.capture<K>`/`.spans<K>`/`Text.write`
+while refusing single-quoted character literals (`lexical.character`) and raw
+`Text` byte-indexing, slicing, `.len()` or `""` equality (`model.text`).

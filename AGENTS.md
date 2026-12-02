@@ -60,11 +60,11 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`2f5a95447bebfc1d4e5e03eb6e43d36b64929c59902ef038511b64b2473456ee`.
+`f781f2de76e2106fe715788b3a4a40fcfd9b5d54283adf54a5fe1e4dddcccb37`.
 Windows x86_64 seed SHA-256 is
-`129b91f038ea9318c62c35c9a7ec746b171cf34f5dbf2721b768ff212c853f3d`.
+`69bab696b165e30835ccc00ca1b4fa7a696e695db2c220aca65501d1b332a27e`.
 macOS ARM64 seed SHA-256 is
-`6d05ebeb64560768b91b7bb38b9aca9a1570386560f712d673409a2be100d7b1`.
+`3545b8f7c0c443d1d57643b6b3edb0794997c8a60a5c866dd0071ddbfdc00f32`.
 
 ```sh
 <seed> build lemmas/compiler/cli/process.sx -o ./sxc
@@ -170,6 +170,15 @@ or reads a data binding across a dylib, reports `module.storage`.
   (never `List<T>`), and `[v; N]` with `N > 1` requires `T : Copy`
   (`borrow.copy`). Every `struct` declaration admits at most 6 fields
   (`field <= 6`); excess fields are refused with `model.field` (exit 7).
+- **Regexp and byte spans (`#142`)**: Backtick literals compile to `.rodata`
+  linear-time Thompson NFA `Regexp` values (state budget 96, repeat cap 64;
+  malformed syntax, backreferences or over-budget patterns report
+  `lexical.regexp`). `subject ~ pattern`, `bucket` regex arms, `.prefix`,
+  `.prefixat`, `.find`, `.strip`, `.capture<K>`, `.spans<K>`, `Text.write`,
+  and `&[u8] == Text` replace byte-by-byte string loops. Single-quoted
+  character literals are refused with `lexical.character`; `Text` indexing,
+  slicing, `.len()`, and equality/inequality with `""` are refused with
+  `model.text` (exit 7).
 - **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
   x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable

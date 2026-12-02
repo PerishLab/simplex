@@ -155,6 +155,53 @@ accumulate.
   cancellation-safe `.race().await`, with compile-time linear settlement
   (forbidding detached fibers) and NLL borrow tracking across suspension points.
 
+
+#### Regexp and byte spans (#142)
+
+A backtick literal is a compile-time `Regexp`. Its spelling occupies one line.
+A backslash quotes the next byte for lexing, including a backtick, and the
+formatter preserves the literal byte for byte. In a regular expression, ordinary
+bytes and UTF-8 sequences match literally. Escapes cover control characters,
+metacharacters, hex bytes (`\xHH`), and the ASCII classes `\d`, `\w` and
+`\s` and their complements. Classes support ranges and negation. Groups use
+`(...)` and `(?:...)`. Flags `(?i)`, `(?m)` and `(?s)` at a pattern or group
+start enable ASCII case folding, line anchors and newline-matching dot,
+respectively. Alternatives, concatenation, anchors and bounded or unbounded
+repeats compile to a Thompson automaton.
+
+The compiler gives malformed syntax, backreferences, and patterns above the
+automaton budget `lexical.regexp` (77). The budget is 96 states, including the
+accepting state. Explicit repeat bounds are at most 64. Lowering places the
+automaton in the native read-only data pool using four bytes per instruction
+and separate bitmaps for character classes. The matcher visits each state at
+most once per subject position, using fixed stack storage. Search chooses the
+leftmost match and its longest extent. Replaying the automaton for each requested
+capture keeps memory bounded and preserves linear time in the subject length.
+
+- `subject ~ pattern` performs an unanchored search and returns `bool`. The
+  operator has comparison precedence. `bucket subject` tries literal patterns
+  in order and requires a final `_` arm. Each arm produces a value of the same
+  named enum type. Both forms accept `Text` and `&[u8]`.
+- `subject.prefix(pattern)` returns the longest match starting at byte zero.
+  `bytes.prefixat(at, pattern)` starts at the supplied byte offset and returns
+  zero for an out-of-range offset. `subject.find(pattern)` returns the
+  half-open byte span as `[usize; 2]`. A miss gives `[1, 0]`.
+- `text.strip(pattern)` removes a match touching either edge. It prefers the
+  prefix when the match touches both edges. `text.capture<K>(literal)` and
+  `bytes.spans<K>(literal)` select the first `K` groups in opening-parenthesis
+  order. The literal must have at least `K` groups and `K` must be 1 through 8.
+  Missing groups give empty Text or `[1, 0]` respectively. Both operations
+  return fixed-size arrays.
+- Text equality compares exact bytes, including comparisons with `&[u8]`.
+  `text.write(dest, at)` copies the bytes that fit into `&var [u8]`, returning
+  the next offset. An offset at or beyond the destination length returns
+  unchanged.
+
+The lexer refuses single-quoted character literals with `lexical.character` (8).
+The model refuses `Text` indexing, slicing, `.len()`, and equality or inequality
+involving an empty string literal with `model.text` (78). An empty `Text` can be
+tested with `^$`. Byte slices (`&[u8]`) retain indexing, slicing and `.len()`.
+
 ### 4. Metaprogramming, compilation, linking and verification
 
 - **Isomorphic `comptime` and typed `@` decorators (no token macros)**:

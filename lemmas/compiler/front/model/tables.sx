@@ -3,6 +3,13 @@ import front.model.frame.array
 import front.model.frame.frame
 import front.model.frame.stack
 import front.model.frame.table
+import front.regex.automaton
+
+extern "c" "sx$rt$free" fn release(base: &u64, size: usize)
+
+pub const pattern: u64 = comptime { 0x4000000000000000 }
+
+const blank: u64 = comptime { 0 }
 
 pub struct Ref {
     pub site: usize
@@ -190,4 +197,63 @@ pub fn pack(data: &[u8], mem: &var [u64], target: Ref) -> usize {
 fn cached(mem: &var [u64], target: Ref) -> usize {
     mem[target.site + 1] = mem[target.item + 9]
     target.offset
+}
+
+fn quad(mem: &var [u64], at: usize, word: u64) -> usize {
+    let next = at
+    for lane in 0..4 {
+        next = append(mem, next, (word >> (lane * 8).as<u64>()).as<u8>())
+    }
+    next
+}
+
+fn maskcount(op: u64) -> u64 {
+    early op & 15 == automaton.byte => 1
+    0
+}
+
+fn header(mem: &var [u64], code: &[u64], start: usize) -> usize {
+    const count = code[automaton.count].as<usize>()
+    let at = quad(mem, start, code[automaton.entry] | (code[automaton.count] << 8))
+    let masks: u64 = 0
+    for pc in 0..count {
+        const op = code[automaton.header + pc * 5]
+        const byte = maskcount(op)
+        at = quad(mem, at, op | (masks << 12) * byte)
+        masks += byte
+    }
+    at
+}
+
+fn bitmap(mem: &var [u64], code: &[u64], at: usize, pc: usize) -> usize {
+    const word = automaton.header + pc * 5
+    early code[word] & 15 != automaton.byte => at
+    let next = at
+    for lane in 1..5 { next = appendword(mem, next, code[word + lane]) }
+    next
+}
+
+fn packregex(mem: &var [u64], target: Ref, code: &[u64]) -> usize {
+    const start = aligned(mem, target.offset)
+    let next = header(mem, code, start)
+    for pc in 0..code[automaton.count].as<usize>() {
+        next = bitmap(mem, code, next, pc)
+    }
+    mem[target.site + 1] = start.as<u64>() | ((next - start).as<u64>() << 32)
+    next
+}
+
+fn assemble(data: &[u8], mem: &var [u64], target: Ref, code: &var [u64]) -> usize {
+    const start = arena.start(mem, target.item) + 1
+    const end = arena.end(mem, target.item) - 1
+    early !automaton.compile(&data[start..end], code) => frame.diagnose(mem, target.item, 77)
+    packregex(mem, target, code)
+}
+
+pub fn regexp(data: &[u8], mem: &var [u64], target: Ref) -> usize {
+    let code = List.filled(automaton.words, blank)
+    early code.len() != automaton.words => frame.fail(mem)
+    const end = assemble(data, mem, target, &var code[0..automaton.words])
+    release(&code[0], automaton.words * 8)
+    end
 }

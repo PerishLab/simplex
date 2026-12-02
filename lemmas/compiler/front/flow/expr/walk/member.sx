@@ -1,0 +1,231 @@
+import driver
+import front.check.borrow
+import front.flow.expr.rules
+import front.model.frame.arena
+import front.model.frame.array
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import front.regex.automaton
+import front.regex.lower
+import front.regex.span
+import ir.instruction
+
+enum Method {
+    prefix
+    offset
+    find
+    strip
+    capture
+    spans
+    write
+}
+
+Method : Copy {}
+
+struct Call {
+    method: Method
+    source: usize
+    count: usize
+}
+
+Call : Copy {}
+
+pub fn known(data: &[u8], mem: &var [u64], kind: usize) -> bool {
+    early !lower.subject(kind) => false
+    const at = arena.pos(mem)
+    const next = at + 1
+    const call = frame.spells(data, mem, next, "(")
+    const generic = frame.spells(data, mem, next, "<")
+    (call && (frame.spells(data, mem, at, "prefix") || frame.spells(data, mem, at, "find") ||
+        (kind == 4 && frame.spells(data, mem, at, "prefixat")) ||
+        (kind == 5 && (frame.spells(data, mem, at, "strip") || frame.spells(data, mem, at, "write"))))) ||
+        (generic && ((kind == 5 && frame.spells(data, mem, at, "capture")) ||
+            (kind == 4 && frame.spells(data, mem, at, "spans"))))
+}
+
+fn method(data: &[u8], mem: &var [u64]) -> Method {
+    bucket {
+        table.take(data, mem, "prefix") => Method.prefix
+        table.take(data, mem, "prefixat") => Method.offset
+        table.take(data, mem, "find") => Method.find
+        table.take(data, mem, "strip") => Method.strip
+        table.take(data, mem, "capture") => Method.capture
+        table.take(data, mem, "spans") => Method.spans
+        _ => written(mem)
+    }
+}
+
+fn written(mem: &var [u64]) -> Method {
+    frame.next(mem)
+    Method.write
+}
+
+fn count(data: &[u8], mem: &var [u64], method: Method) -> usize {
+    early method != Method.capture && method != Method.spans => 0
+    table.need(data, mem, "<")
+    const token = arena.pos(mem)
+    early arena.tag(mem, token) != 4 || arena.end(mem, token) - arena.start(mem, token) > 20 => frame.diagnose(mem, token, 77)
+    frame.next(mem)
+    const size = stack.number(data, mem, token)
+    table.need(data, mem, ">")
+    early size == 0 || size > 8 => frame.diagnose(mem, token, 77)
+    size.as<usize>()
+}
+
+fn number(eval: &var driver.Eval, mem: &var [u64]) -> usize {
+    const slot = stack.local(mem, 0, 3)
+    const got = eval.value(mem)
+    rules.require(mem, arena.compatible(got, 3))
+    span.set(mem, slot)
+    slot
+}
+
+fn mutable(data: &[u8], mem: &var [u64]) -> bool {
+    const token = arena.pos(mem)
+    early frame.spells(data, mem, token, "&") => frame.spells(data, mem, token + 1, "var")
+    const row = stack.find(data, mem, token)
+    early row == 0 => false
+    const name = arena.cell(mem, row)
+    frame.spells(data, mem, name + 2, "&") && frame.spells(data, mem, name + 3, "var") ||
+        (mem[row + 3] > 0 && borrow.writable(data, mem, row))
+}
+
+fn write(eval: &var driver.Eval, data: &[u8], mem: &var [u64], source: usize) -> usize {
+    early !mutable(data, mem) => frame.diagnose(mem, arena.pos(mem), 46)
+    const dest = eval.value(mem)
+    early dest != 4 => frame.fail(mem)
+    const slot = span.keep(mem)
+    table.need(data, mem, ",")
+    const at = number(eval, mem)
+    span.write(mem, source, slot, at)
+}
+
+fn subject(mem: &var [u64], call: Call) {
+    early call.method == Method.offset
+    stack.load(mem, call.source, 4)
+}
+
+fn offset(eval: &var driver.Eval, data: &[u8], mem: &var [u64], call: Call) {
+    early call.method != Method.offset
+    const at = number(eval, mem)
+    table.need(data, mem, ",")
+    span.suffix(mem, call.source, at)
+}
+
+fn checked(data: &[u8], mem: &var [u64], count: usize) -> bool {
+    early count == 0 => true
+    const token = arena.pos(mem)
+    early arena.tag(mem, token) != lower.token => false
+    const start = arena.start(mem, token) + 1
+    const end = arena.end(mem, token) - 1
+    automaton.captures(&data[start..end]) >= count
+}
+
+fn execute(eval: &var driver.Eval, data: &[u8], mem: &var [u64], call: Call) -> usize {
+    early call.method == Method.write => write(eval, data, mem, call.source)
+    subject(mem, call)
+    offset(eval, data, mem, call)
+    early !checked(data, mem, call.count) => frame.diagnose(mem, arena.pos(mem), 77)
+    const got = eval.value(mem)
+    early got != lower.kind => frame.fail(mem)
+    finish(data, mem, call)
+}
+
+fn finish(data: &[u8], mem: &var [u64], call: Call) -> usize {
+    const pattern = span.keep(mem)
+    stack.load(mem, pattern, 4)
+    const anchored = call.method == Method.prefix || call.method == Method.offset || call.method == Method.strip
+    const result = lower.search(data, mem, anchored)
+    switch call.method {
+        Method.prefix | Method.offset => prefix(mem)
+        Method.find => result
+        Method.strip => strip(data, mem, call.source, pattern)
+        Method.capture | Method.spans => groups(data, mem, call, pattern)
+        Method.write => frame.fail(mem)
+    }
+}
+
+fn prefix(mem: &var [u64]) -> usize {
+    const end = stack.local(mem, 0, 3)
+    span.set(mem, end)
+    span.jump(mem, instruction.drop)
+    span.get(mem, end)
+    3
+}
+
+fn strip(data: &[u8], mem: &var [u64], source: usize, pattern: usize) -> usize {
+    const range = span.keep(mem)
+    span.get(mem, range)
+    const later = span.jump(mem, instruction.nonzero)
+    span.slice(mem, source, span.Pair { left: range + 1, right: source + 1 })
+    const prefix = span.jump(mem, instruction.jump)
+    span.land(mem, later)
+    stack.load(mem, source, 4)
+    stack.load(mem, pattern, 4)
+    lower.suffix(data, mem)
+    const tail = trim(mem, source, span.keep(mem))
+    span.land(mem, prefix)
+    span.land(mem, tail)
+    5
+}
+
+fn trim(mem: &var [u64], source: usize, range: usize) -> usize {
+    span.get(mem, range)
+    span.get(mem, range + 1)
+    frame.emit(mem, instruction.greater, 0)
+    const miss = span.jump(mem, instruction.nonzero)
+    stack.load(mem, source, 4)
+    span.value(mem, 0)
+    span.get(mem, range)
+    frame.emit(mem, instruction.slice, 1)
+    const done = span.jump(mem, instruction.jump)
+    span.land(mem, miss)
+    stack.load(mem, source, 4)
+    done
+}
+
+struct Group {
+    source: usize
+    pattern: usize
+    range: usize
+    index: usize
+    text: bool
+}
+
+Group : Copy {}
+
+fn capture(data: &[u8], mem: &var [u64], group: Group) {
+    stack.load(mem, group.source, 4)
+    stack.load(mem, group.pattern, 4)
+    stack.load(mem, group.range, 4)
+    lower.extract(data, mem, group.index + 1)
+    early !group.text
+    const slot = span.keep(mem)
+    span.empty(mem, group.source, span.Pair { left: slot, right: slot + 1 })
+}
+
+fn groups(data: &[u8], mem: &var [u64], call: Call, pattern: usize) -> usize {
+    const range = span.keep(mem)
+    const istext = call.method == Method.capture
+    const elem = bucket {
+        istext => 5
+        _ => array.make(mem, 3, 2)
+    }
+    for index in 0..call.count {
+        capture(data, mem, Group { source: call.source, pattern: pattern, range: range, index: index, text: istext })
+    }
+    array.make(mem, elem, call.count)
+}
+
+pub fn invoke(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    const level = arena.scope(mem)
+    const source = span.keep(mem)
+    const method = method(data, mem)
+    const count = count(data, mem, method)
+    table.need(data, mem, "(")
+    const out = execute(eval, data, mem, Call { method: method, source: source, count: count })
+    table.need(data, mem, ")")
+    table.restore(mem, level)
+    out
+}

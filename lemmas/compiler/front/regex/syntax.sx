@@ -1,0 +1,184 @@
+import alphabet
+import tree
+
+const infinity: usize = comptime { 65 }
+
+fn flag(byte: usize) -> u64 {
+    bucket byte {
+        0x69 => tree.fold
+        0x6d => tree.lines
+        0x73 => tree.dot
+        _ => 0
+    }
+}
+
+fn flags(data: &[u8], cursor: &var tree.Cursor) {
+    loop {
+        const at = cursor.at
+        early at + 2 >= data.len() || data[at] != 0x28 || data[at + 1] != 0x3f => break
+        const next = collect(data, cursor, at + 2)
+        early next == 0 => break
+        cursor.at = next
+    }
+}
+
+fn collect(data: &[u8], cursor: &var tree.Cursor, start: usize) -> usize {
+    let at = start
+    let bits: u64 = 0
+    loop {
+        early at >= data.len() => break 0
+        early data[at] == 0x29 && at > start => break setflags(cursor, bits, at + 1)
+        const next = flag(data[at].as<usize>())
+        early next == 0 => break 0
+        bits = bits | next
+        at += 1
+    }
+}
+
+fn setflags(cursor: &var tree.Cursor, bits: u64, end: usize) -> usize {
+    cursor.flags = cursor.flags | bits
+    end
+}
+
+fn group(data: &[u8], cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    early cursor.depth >= 32 => tree.fail(store)
+    const old = cursor.flags
+    const named = !tree.take(data, cursor, 0x3f)
+    early !named && !tree.take(data, cursor, 0x3a) => tree.fail(store)
+    const id = claim(store, named)
+    cursor.depth += 1
+    flags(data, cursor)
+    const body = choice(data, cursor, store)
+    cursor.depth = cursor.depth - 1
+    cursor.flags = old
+    early !tree.take(data, cursor, 0x29) => tree.fail(store)
+    early id == 0 || id > 8 => body
+    tree.push(store, tree.node(tree.Form.group, body, id, 0))
+}
+
+fn claim(store: &var [u64], named: bool) -> usize {
+    early !named => 0
+    tree.capture(store)
+}
+
+fn anchor(store: &var [u64], form: tree.Form, cursor: &tree.Cursor) -> usize {
+    tree.push(store, tree.node(form, 0, 0, (cursor.flags & tree.lines).as<usize>()))
+}
+
+fn atom(data: &[u8], cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    bucket tree.peek(data, cursor) {
+        0x28 => grouped(data, cursor, store)
+        0x5b => bracket(data, cursor, store)
+        0x2e => any(cursor, store)
+        0x5e => start(cursor, store)
+        0x24 => end(cursor, store)
+        0x2a | 0x2b | 0x3f | 0x7b | 0x7d | 0x5d => tree.fail(store)
+        _ => literal(data, cursor, store)
+    }
+}
+
+fn grouped(data: &[u8], cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    cursor.at += 1
+    group(data, cursor, store)
+}
+
+fn bracket(data: &[u8], cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    cursor.at += 1
+    alphabet.class(data, cursor, store)
+}
+
+fn any(cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    cursor.at += 1
+    alphabet.any(store, cursor.flags)
+}
+
+fn start(cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    cursor.at += 1
+    anchor(store, tree.Form.start, cursor)
+}
+
+fn end(cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    cursor.at += 1
+    anchor(store, tree.Form.end, cursor)
+}
+
+fn literal(data: &[u8], cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    const byte = alphabet.unit(data, cursor)
+    alphabet.literal(store, byte, cursor.flags)
+}
+
+fn number(data: &[u8], cursor: &var tree.Cursor) -> usize {
+    const start = cursor.at
+    let count: usize = 0
+    loop {
+        const byte = tree.peek(data, cursor)
+        early byte < 0x30 || byte > 0x39 => break
+        count = count * 10 + byte - 0x30
+        early count >= infinity => break
+        cursor.at += 1
+    }
+    early start == cursor.at || count >= infinity => infinity
+    count
+}
+
+fn repetition(store: &var [u64], item: usize, low: usize, high: usize) -> usize {
+    early low >= infinity || low > high => tree.fail(store)
+    tree.push(store, tree.node(tree.Form.repeat, item, low, high))
+}
+
+fn maximum(data: &[u8], cursor: &var tree.Cursor) -> usize {
+    early tree.peek(data, cursor) == 0x7d => infinity
+    const high = number(data, cursor)
+    early high >= infinity => 0
+    high
+}
+
+fn bounded(data: &[u8], cursor: &var tree.Cursor, store: &var [u64], item: usize) -> usize {
+    const low = number(data, cursor)
+    early tree.take(data, cursor, 0x7d) => repetition(store, item, low, low)
+    early !tree.take(data, cursor, 0x2c) => tree.fail(store)
+    const high = maximum(data, cursor)
+    early !tree.take(data, cursor, 0x7d) => tree.fail(store)
+    repetition(store, item, low, high)
+}
+
+fn quantify(data: &[u8], cursor: &var tree.Cursor, store: &var [u64], item: usize) -> usize {
+    early tree.take(data, cursor, 0x2a) => repetition(store, item, 0, infinity)
+    early tree.take(data, cursor, 0x2b) => repetition(store, item, 1, infinity)
+    early tree.take(data, cursor, 0x3f) => repetition(store, item, 0, 1)
+    early tree.take(data, cursor, 0x7b) => bounded(data, cursor, store, item)
+    item
+}
+
+fn join(store: &var [u64], left: usize, right: usize) -> usize {
+    early left == 0 => right
+    tree.push(store, tree.node(tree.Form.join, left, right, 0))
+}
+
+fn sequence(data: &[u8], cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    let left: usize = 0
+    loop {
+        const byte = tree.peek(data, cursor)
+        early !tree.good(store) || byte == tree.stop || byte == 0x29 || byte == 0x7c => break left
+        const item = atom(data, cursor, store)
+        const quantified = quantify(data, cursor, store, item)
+        left = join(store, left, quantified)
+    }
+}
+
+fn choice(data: &[u8], cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    let left = sequence(data, cursor, store)
+    loop {
+        early !tree.good(store) || !tree.take(data, cursor, 0x7c) => break left
+        const right = sequence(data, cursor, store)
+        left = tree.push(store, tree.node(tree.Form.fork, left, right, 0))
+    }
+}
+
+pub fn parse(data: &[u8], store: &var [u64]) -> usize {
+    let cursor = tree.Cursor { at: 0, depth: 0, flags: 0 }
+    flags(data, &var cursor)
+    const root = choice(data, &var cursor, store)
+    early cursor.at != data.len() => tree.fail(store)
+    root
+}

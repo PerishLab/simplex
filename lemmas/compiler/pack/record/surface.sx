@@ -1,17 +1,23 @@
 import pack.record.identity
 import pack.record.syntax
 import pack.record.values
+import pack.source.spelling
 
 pub fn word(t: &[u8], k: Text) -> bool {
-    let h = false
-    for i in 0..t.len() { h = h || (syntax.beg(t, i, k) && syntax.halt(t, i + k.len())) }
-    h
+    const size = spelling.width(k)
+    let i: usize = 0
+    loop {
+        early i >= t.len() || size > t.len() - i => break false
+        const end = i + size
+        early (size == 0 || &t[i..end] == k) && syntax.halt(t, end) => break true
+        i += 1
+    }
 }
 
 fn addline(d: &var [u8], at: usize, line: &[u8]) -> usize {
     early line.len() == 0 || at + line.len() + 1 > d.len() => d.len() + 1
     let n = syntax.copy(&var d[at..d.len()], line)
-    d[at + n] = '\n'
+    d[at + n] = 0x0a
     at + n + 1
 }
 
@@ -37,25 +43,13 @@ pub fn absent(old: &[u8], now: &[u8]) -> bool {
     }
 }
 
-fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
-
 fn ident(t: &[u8], at: usize) -> usize {
-    let i = at
-    let ok = at < t.len() && letter(t[at])
-    loop {
-        early !ok || i >= t.len() || !(letter(t[i]) || (i > at && identity.digit(t, i))) => break values.pick(ok, i - at, 0)
-        i += 1
-    }
+    t.prefixat(at, `[a-zA-Z_][a-zA-Z_0-9]*`)
 }
 
 fn trimend(line: &[u8], start: usize) -> usize {
-    let end = line.len()
-    loop {
-        early end <= start => break end
-        let b = line[end - 1]
-        early b != ' ' && b != '\t' && b != '\r' => break end
-        end -= 1
-    }
+    const span = (&line[start..line.len()]).find(`[ \t\r]*$`)
+    start + span[0]
 }
 
 fn fname(line: &[u8], d: &var [u8]) -> usize {
@@ -63,12 +57,12 @@ fn fname(line: &[u8], d: &var [u8]) -> usize {
     let b = values.pick(syntax.beg(line, a, "pub "), syntax.skip(line, a + 4), a)
     let n = ident(line, b)
     let c = syntax.skip(line, b + n)
-    early n == 0 || c >= line.len() || line[c] != ':' => 0
+    early n == 0 || c >= line.len() || line[c] != 0x3a => 0
     let ts = syntax.skip(line, c + 1)
     let te = trimend(line, ts)
     let k = syntax.copy(d, &line[b..b + n])
     early k + 1 >= d.len() => k
-    d[k] = ':'
+    d[k] = 0x3a
     k + 1 + syntax.copy(&var d[k + 1..d.len()], &line[ts..te])
 }
 
@@ -80,7 +74,7 @@ fn structat(line: &[u8]) -> usize {
 
 pub fn oct(b: &[u8]) -> usize {
     let v: usize = 0
-    for i in 124..136 { v = values.pick(i < b.len() && b[i] >= '0' && b[i] <= '7', v * 8 + (b[i] - '0').as<usize>(), v) }
+    for i in 124..136 { v = values.pick(i < b.len() && b[i] >= 0x30 && b[i] <= 0x37, v * 8 + (b[i] - 0x30).as<usize>(), v) }
     v
 }
 
@@ -98,12 +92,12 @@ pub fn step(at: usize, size: usize) -> usize {
     at + 512 + size + values.pick(r == 0, 0, 512 - r)
 }
 
-pub fn issx(n: &[u8]) -> bool { n.len() > 3 && n[n.len() - 3] == '.' && n[n.len() - 2] == 's' && n[n.len() - 1] == 'x' }
+pub fn issx(n: &[u8]) -> bool {
+    n ~ `(?s).\.sx$`
+}
 
 pub fn danger(n: &[u8]) -> bool {
-    let bad = n.len() == 0 || n[0] == '/'
-    for i in 0..n.len() { bad = bad || (i + 1 < n.len() && n[i] == '.' && n[i + 1] == '.' && (i == 0 || n[i - 1] == '/') && (i + 2 >= n.len() || n[i + 2] == '/')) }
-    bad
+    !(n ~ `^[^/]`) || n ~ `(?:^|/)\.\.(?:/|$)`
 }
 
 fn publine(line: &[u8]) -> bool {
@@ -113,22 +107,22 @@ fn publine(line: &[u8]) -> bool {
 
 fn stamp(acc: &var [u8], stem: &[u8], name: &[u8]) -> usize {
     let n = syntax.copy(acc, stem)
-    acc[n] = '/'
+    acc[n] = 0x2f
     let b = syntax.wr(acc, n + 1, "struct:")
     let c = syntax.copy(&var acc[b..acc.len()], name)
-    acc[b + c] = '='
+    acc[b + c] = 0x3d
     b + c + 1
 }
 
 fn pushf(a: &var [u8], n: usize, name: &[u8]) -> usize {
-    early n == 0 || a[n - 1] == '=' => n + syntax.copy(&var a[n..a.len()], name)
-    a[n] = ','
+    early n == 0 || a[n - 1] == 0x3d => n + syntax.copy(&var a[n..a.len()], name)
+    a[n] = 0x2c
     n + 1 + syntax.copy(&var a[n + 1..a.len()], name)
 }
 
 fn apply(line: &[u8], stem: &[u8], api: &var [u8], abi: &var [u8], acc: &var [u8], st: values.Trip) -> values.Trip {
     let a = syntax.skip(line, 0)
-    early st.ok && a < line.len() && line[a] == '}' => values.tr(st.x, addline(abi, st.y, &acc[0..st.z]), 0, false)
+    early st.ok && a < line.len() && line[a] == 0x7d => values.tr(st.x, addline(abi, st.y, &acc[0..st.z]), 0, false)
     early publine(line) => admit(&line[a..line.len()], stem, api, abi, acc, st)
     early st.ok => field(&line[a..line.len()], acc, st)
     st
@@ -138,7 +132,7 @@ fn admit(body: &[u8], stem: &[u8], api: &var [u8], abi: &var [u8], acc: &var [u8
     let bn = values.pick(st.ok, addline(abi, st.y, &acc[0..st.z]), st.y)
     let built = List.filled(256, values.blank)
     let n = syntax.copy(&var built[0..256], stem)
-    built[n] = ' '
+    built[n] = 0x20
     let m = n + 1 + syntax.copy(&var built[n + 1..256], body)
     let an = addline(api, st.x, &built[0..m])
     let bn2 = values.pick(word(body, " dylib") && word(body, " fn"), addline(abi, bn, &built[0..m]), bn)

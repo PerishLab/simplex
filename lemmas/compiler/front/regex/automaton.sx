@@ -1,0 +1,143 @@
+import syntax
+import tree
+
+extern "c" "sx$rt$free" fn release(base: &u64, size: usize)
+
+pub const accept: u64 = comptime { 0 }
+pub const byte: u64 = comptime { 1 }
+pub const split: u64 = comptime { 2 }
+pub const first: u64 = comptime { 3 }
+pub const last: u64 = comptime { 4 }
+pub const save: u64 = comptime { 5 }
+pub const unit: u64 = comptime { 6 }
+
+pub const states: usize = comptime { 96 }
+pub const words: usize = comptime { 484 }
+
+pub const entry: usize = comptime { 0 }
+pub const count: usize = comptime { 1 }
+pub const groups: usize = comptime { 2 }
+pub const fuel: usize = comptime { 3 }
+pub const header: usize = comptime { 4 }
+
+pub fn invalid(program: &var [u64]) -> usize {
+    program[fuel] = 0
+    0
+}
+
+fn emit(program: &var [u64], op: u64, next: usize, aux: usize) -> usize {
+    early program[fuel] == 0 || program[count].as<usize>() >= states => invalid(program)
+    const index = program[count].as<usize>()
+    program[header + index * 5] = op | (next.as<u64>() << 4) | (aux.as<u64>() << 12)
+    program[count] += 1
+    index
+}
+
+fn consume(program: &var [u64], mask: [u64; 4], next: usize) -> usize {
+    const index = emit(program, byte, next, 0)
+    early program[fuel] == 0 => 0
+    for lane in 0..4 {
+        program[header + 1 + index * 5 + lane] = mask[lane]
+    }
+    index
+}
+
+fn branch(store: &[u64], program: &var [u64], node: tree.Edge, next: usize) -> usize {
+    const right = lower(store, program, node.right, next)
+    const left = lower(store, program, node.left, next)
+    emit(program, split, left, right)
+}
+
+fn join(store: &[u64], program: &var [u64], node: tree.Edge, next: usize) -> usize {
+    const right = lower(store, program, node.right, next)
+    lower(store, program, node.left, right)
+}
+
+fn group(store: &[u64], program: &var [u64], node: tree.Edge, next: usize) -> usize {
+    const end = emit(program, save, next, node.right * 2 - 1)
+    const body = lower(store, program, node.left, end)
+    emit(program, save, body, node.right * 2 - 2)
+}
+
+fn cycle(store: &[u64], program: &var [u64], item: usize, next: usize) -> usize {
+    const head = emit(program, split, 0, next)
+    const body = lower(store, program, item, head)
+    early program[fuel] == 0 => 0
+    program[header + head * 5] = program[header + head * 5] | (body.as<u64>() << 4)
+    head
+}
+
+fn choose(store: &[u64], program: &var [u64], node: tree.Edge, next: usize) -> usize {
+    early node.extra == 65 => cycle(store, program, node.left, next)
+    let head = next
+    for index in node.right..node.extra {
+        const body = lower(store, program, node.left, head)
+        head = emit(program, split, body, head)
+    }
+    head
+}
+
+fn repeat(store: &[u64], program: &var [u64], node: tree.Edge, next: usize) -> usize {
+    let head = choose(store, program, node, next)
+    for index in 0..node.right {
+        head = lower(store, program, node.left, head)
+    }
+    head
+}
+
+fn lower(store: &[u64], program: &var [u64], item: usize, next: usize) -> usize {
+    early program[fuel] <= 1 => invalid(program)
+    early item == 0 => next
+    program[fuel] = program[fuel] - 1
+    const node = tree.edge(store, item)
+    bucket node.form {
+        0 => next
+        1 => consume(program, node.mask, next)
+        2 => emit(program, first, next, node.extra)
+        3 => emit(program, last, next, node.extra)
+        4 => join(store, program, node, next)
+        5 => branch(store, program, node, next)
+        6 => group(store, program, node, next)
+        7 => repeat(store, program, node, next)
+        8 => emit(program, unit, next, node.extra)
+        _ => invalid(program)
+    }
+}
+
+fn parse(data: &[u8], program: &var [u64], store: &var [u64]) -> bool {
+    tree.start(store)
+    const root = syntax.parse(data, store)
+    early !tree.good(store) => false
+    program[count] = 1
+    program[fuel] = 4096
+    const start = lower(store, program, root, 0)
+    program[entry] = start.as<u64>()
+    program[groups] = tree.groups(store).as<u64>()
+    program[fuel] != 0
+}
+
+pub fn compile(data: &[u8], program: &var [u64]) -> bool {
+    let store = List.filled(tree.space, tree.blank)
+    early store.len() != tree.space => false
+    const ok = parse(data, program, &var store[0..tree.space])
+    release(&store[0], tree.space * 8)
+    ok
+}
+
+pub fn ready(data: &[u8]) -> bool {
+    let program = List.filled(words, tree.blank)
+    early program.len() != words => false
+    const ok = compile(data, &var program[0..words])
+    release(&program[0], words * 8)
+    ok
+}
+
+pub fn captures(data: &[u8]) -> usize {
+    let store = List.filled(tree.space, tree.blank)
+    early store.len() != tree.space => 0
+    tree.start(&var store[0..tree.space])
+    syntax.parse(data, &var store[0..tree.space])
+    const count = tree.groups(&store[0..tree.space])
+    release(&store[0], tree.space * 8)
+    count
+}

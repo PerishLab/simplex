@@ -3,13 +3,17 @@ import front.flow.expr.coerce
 import front.flow.expr.lookup
 import front.flow.expr.rules
 import front.flow.expr.stock
+import front.flow.policy
 import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.stack
 import front.model.frame.table
 import front.model.infix
+import front.regex.lower
+import front.regex.span
 import index
 import ir.instruction
+import member
 import primary
 import slice
 
@@ -28,7 +32,18 @@ fn branch(eval: &var driver.Eval, data: &[u8], mem: &var [u64], left: usize, op:
     frame.fail(mem)
 }
 
-fn combine(eval: &var driver.Eval, data: &[u8], mem: &var [u64], left: usize, op: infix.Operator) -> usize {
+struct Binary {
+    left: usize
+    start: usize
+    op: infix.Operator
+}
+
+Binary : Copy {}
+
+fn combine(eval: &var driver.Eval, data: &[u8], mem: &var [u64], form: Binary) -> usize {
+    const left = form.left
+    const op = form.op
+    const start = arena.pos(mem)
     let delayed = arena.cell(mem, arena.asyncbase) > 0 && stack.width(mem, left) == 1
     let level = arena.scope(mem)
     let saved = save(mem, delayed)
@@ -37,6 +52,9 @@ fn combine(eval: &var driver.Eval, data: &[u8], mem: &var [u64], left: usize, op
     let rightw = stack.width(mem, right)
     local(delayed, rightw, mem, saved)
     spill(delayed, mem, level)
+    early op.code == infix.match => matcher(data, mem, left, right)
+    early (left == 5 || right == 5) && lower.subject(left) && lower.subject(right) &&
+        (op.code == instruction.equal || op.code == instruction.unequal) => equality(data, mem, form, start)
     let same = arena.compatible(left, right)
     let words = rules.numeric(left) && rules.numeric(right) && leftw == 1 && rightw == 1
     early !((same && leftw == 1 && (op.rank == 3 || rules.numeric(left))) || (op.rank <= 4 && words)) => coerce.badbinary(mem, left, right, op.rank)
@@ -45,18 +63,19 @@ fn combine(eval: &var driver.Eval, data: &[u8], mem: &var [u64], left: usize, op
 }
 
 fn binary(eval: &var driver.Eval, data: &[u8], mem: &var [u64], min: usize) -> usize {
+    const start = arena.pos(mem)
     let left = atom(eval, data, mem)
     loop {
         const op = infix.operator(data, mem)
         early !arena.good(mem) || op.rank < min => break left
-        left = operation(eval, data, mem, left, op)
+        left = operation(eval, data, mem, Binary { left: left, start: start, op: op })
     }
 }
 
-fn operation(eval: &var driver.Eval, data: &[u8], mem: &var [u64], left: usize, op: infix.Operator) -> usize {
+fn operation(eval: &var driver.Eval, data: &[u8], mem: &var [u64], form: Binary) -> usize {
     frame.next(mem)
-    early op.rank <= 2 => branch(eval, data, mem, left, op)
-    combine(eval, data, mem, left, op)
+    early form.op.rank <= 2 => branch(eval, data, mem, form.left, form.op)
+    combine(eval, data, mem, form)
 }
 
 pub fn value(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
@@ -107,11 +126,13 @@ fn postfix(eval: &var driver.Eval, data: &[u8], mem: &var [u64], initial: usize)
 }
 
 fn method(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
+    early member.known(data, mem, kind) => member.invoke(eval, data, mem)
     bucket {
         table.take(data, mem, "await") => rules.awaited(mem, kind, arena.pos(mem) - 1)
         table.take(data, mem, "all") => stock.batchop(data, mem, kind, 28)
         table.take(data, mem, "race") => stock.batchop(data, mem, kind, 29)
         table.take(data, mem, "len") => {
+            early policy.regexpstrict && kind == 5 => frame.diagnose(mem, arena.pos(mem) - 1, 78)
             table.need(data, mem, "(")
             table.need(data, mem, ")")
             stock.length(mem, kind)
@@ -155,4 +176,28 @@ fn save(mem: &var [u64], delayed: bool) -> usize {
     let saved = stack.local(mem, 0, 3)
     stack.store(mem, saved, 3)
     saved
+}
+
+fn matcher(data: &[u8], mem: &var [u64], left: usize, right: usize) -> usize {
+    early !lower.subject(left) || right != lower.kind => frame.fail(mem)
+    lower.matched(data, mem)
+}
+
+fn empty(data: &[u8], mem: &var [u64], tokens: span.Pair) -> bool {
+    let start = tokens.left
+    let end = tokens.right
+    loop {
+        early end <= start + 2 || !frame.spells(data, mem, start, "(") ||
+            !frame.spells(data, mem, end - 1, ")") => break
+        start += 1
+        end = end - 1
+    }
+    end == start + 1 && arena.tag(mem, start) == 6 &&
+        arena.end(mem, start) == arena.start(mem, start) + 2
+}
+
+fn equality(data: &[u8], mem: &var [u64], form: Binary, right: usize) -> usize {
+    early policy.regexpstrict && (empty(data, mem, span.Pair { left: form.start, right: right - 1 }) ||
+        empty(data, mem, span.Pair { left: right, right: arena.pos(mem) })) => frame.diagnose(mem, right - 1, 78)
+    span.equal(mem, form.op.code)
 }
