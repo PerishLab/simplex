@@ -234,6 +234,23 @@ The model refuses `Text` indexing, slicing, `.len()`, and equality or inequality
 involving an empty string literal with `model.text` (78). An empty `Text` can be
 tested with `^$`. Byte slices (`&[u8]`) retain indexing, slicing and `.len()`.
 
+#### Struct field shorthand, functional update and borrowed deref (#146)
+
+A struct literal uses field shorthand when the value is the same identifier as
+the field: `Type { field }`. Writing `field: field` reports `surface.record`
+(`85`). Distinct names keep `name: expr`, so mixed literals
+`Type { field, other: expr }` remain legal.
+
+A functional update copies the remaining fields from one base:
+`Type { changed: expr, ..base }`. An empty update `Type { ..base }` reports
+`surface.record`. Two or more manual `f: base.f` copies from the same base
+inside one literal also report `surface.record`.
+
+Borrowed whole-value deref reads and writes a complete `T` through a borrow.
+`*ref` copies from `&T` or `&var T` when `T : Copy`. `*slot = value` writes
+through `&var T` and keeps the existing move and borrow-conflict checks.
+`*ref` does not move a non-`Copy` value out of a borrow.
+
 ### 4. Metaprogramming, compilation, linking and verification
 
 - **Isomorphic `comptime` and typed `@` decorators (no token macros)**:

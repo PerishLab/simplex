@@ -1,0 +1,239 @@
+import front.check.borrow
+import front.flow.expr.coerce
+import front.flow.expr.rules
+import front.flow.expr.walk.driver
+import front.flow.policy
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import ir.instruction
+
+struct Field {
+    offset: usize
+    formal: usize
+    words: usize
+    same: usize
+    fit: bool
+    idx: usize
+}
+
+Field : Copy {}
+
+struct Entry {
+    item: usize
+    name: usize
+    start: usize
+    end: usize
+}
+
+Entry : Copy {}
+
+fn fieldidx(item: usize, member: usize) -> usize {
+    early member > item => (member - item) / arena.stride - 1
+    128
+}
+
+fn offsetof(mem: &var [u64], member: usize) -> usize {
+    early member == 0 => 0
+    arena.valueof(mem, member)
+}
+
+fn typeof(mem: &var [u64], member: usize) -> usize {
+    early member == 0 => 0
+    arena.typeof(mem, member)
+}
+
+fn reject(mem: &var [u64], mask: rules.Mask, same: usize) -> rules.Mask {
+    rules.dropn(mem, same)
+    frame.fail(mem)
+    mask
+}
+
+fn store(mem: &var [u64], mask: rules.Mask, field: Field) -> rules.Mask {
+    early !field.fit => reject(mem, mask, field.same)
+    stack.store(mem, mask.base + field.offset, field.formal)
+    let next = coerce.stain(mask, field.idx)
+    rules.Mask { filled: mask.filled + field.words, ..next }
+}
+
+fn samebase(mem: &var [u64], item: usize, kind: usize) -> bool {
+    early kind == item + 32 => true
+    rules.reference(mem, kind) && arena.valueof(mem, kind - 32) == item && borrow.duplicable(mem, item + 32)
+}
+
+fn seenbase(data: &[u8], mem: &var [u64], bases: &[usize], count: usize, token: usize) -> bool {
+    let at: usize = 0
+    loop {
+        early at >= count => break false
+        early frame.equal(data, mem, bases[at], token) => break true
+        at += 1
+    }
+}
+
+fn trackcopy(data: &[u8], mem: &var [u64], entry: Entry, bases: &var [usize], counts: &var [usize]) {
+    early entry.end != entry.start + 3
+    early !(arena.tag(mem, entry.start) == 3 && frame.spells(data, mem, entry.start + 1, ".") &&
+        arena.tag(mem, entry.start + 2) == 3 && frame.equal(data, mem, entry.name, entry.start + 2))
+    let row = stack.find(data, mem, entry.start)
+    early !(row > 0 && samebase(mem, entry.item, arena.kind(mem, row)))
+    let count = counts[1]
+    let dup = seenbase(data, mem, bases, count, entry.start)
+    recordcopy(mem, entry.start, dup, bases, counts)
+}
+
+fn faultrecord(mem: &var [u64], token: usize) {
+    frame.diagnose(mem, token, 85)
+}
+
+fn recordcopy(mem: &var [u64], token: usize, dup: bool, bases: &var [usize], counts: &var [usize]) {
+    bucket {
+        dup && policy.recordstrict => faultrecord(mem, token)
+        dup || counts[1] >= bases.len() => { early true }
+        _ => {
+            let at = counts[1]
+            bases[at] = token
+            counts[1] = at + 1
+        }
+    }
+}
+
+fn checkfull(data: &[u8], mem: &var [u64], entry: Entry, bases: &var [usize], counts: &var [usize]) {
+    let same = entry.end == entry.start + 1 && arena.tag(mem, entry.start) == 3 &&
+        frame.equal(data, mem, entry.name, entry.start)
+    bucket {
+        same && policy.recordstrict => faultrecord(mem, entry.name)
+        same => { early true }
+        _ => trackcopy(data, mem, entry, bases, counts)
+    }
+}
+
+fn evalshort(eval: &var driver.Eval, mem: &var [u64], name: usize) -> usize {
+    arena.seek(mem, name)
+    let actual = eval.value(mem)
+    rules.require(mem, arena.pos(mem) == name + 1)
+    actual
+}
+
+fn evalfull(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, name: usize, bases: &var [usize], counts: &var [usize]) -> usize {
+    let start = arena.pos(mem)
+    let actual = eval.value(mem)
+    let stop = arena.pos(mem)
+    checkfull(data, mem, Entry { item, name, start, end: stop }, bases, counts)
+    actual
+}
+
+fn field(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, mask: rules.Mask, bases: &var [usize], counts: &var [usize]) -> rules.Mask {
+    let name = stack.name(mem)
+    const member = table.variant(data, mem, item + 32, name)
+    let colon = table.take(data, mem, ":")
+    let formal = typeof(mem, member)
+    let prior = mem[arena.hint]
+    mem[arena.hint] = formal.as<u64>()
+    const actual = bucket {
+        colon => evalfull(eval, data, mem, item, name, bases, counts)
+        _ => evalshort(eval, mem, name)
+    }
+    mem[arena.hint] = prior
+    let offset = offsetof(mem, member)
+    let words = stack.width(mem, formal)
+    let same = stack.width(mem, actual)
+    let idx = fieldidx(item, member)
+    let hit = coerce.flagged(mask.low, mask.high, idx)
+    let fit = member > 0 && arena.compatible(formal, actual) && !hit && same == words
+    let next = store(mem, mask, Field { offset, formal, words, same, fit, idx })
+    counts[0] += 1
+    paint(data, mem)
+    next
+}
+
+fn copyfield(mem: &var [u64], src: usize, row: usize, idx: usize, mask: rules.Mask) -> rules.Mask {
+    early coerce.flagged(mask.low, mask.high, idx) => mask
+    let foff = arena.valueof(mem, row)
+    let fkind = arena.typeof(mem, row)
+    let fwords = stack.width(mem, fkind)
+    stack.load(mem, src + foff, fkind)
+    stack.store(mem, mask.base + foff, fkind)
+    let next = coerce.stain(mask, idx)
+    rules.Mask { filled: mask.filled + fwords, ..next }
+}
+
+fn fillrest(mem: &var [u64], item: usize, src: usize, mask: rules.Mask) -> rules.Mask {
+    let cur = mask
+    let row = item + arena.stride
+    let ceil = arena.cell(mem, arena.ceiling)
+    loop {
+        early !(row < ceil && arena.cell(mem, row + 7) == item && arena.cell(mem, row) == 5 && arena.good(mem)) => break cur
+        let idx = fieldidx(item, row)
+        cur = copyfield(mem, src, row, idx, cur)
+        row += arena.stride
+    }
+}
+
+fn badempty(mem: &var [u64], mask: rules.Mask, dotdot: usize) -> rules.Mask {
+    frame.diagnose(mem, dotdot, 85)
+    mask
+}
+
+fn spread(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, mask: rules.Mask, dotdot: usize, explicit: usize) -> rules.Mask {
+    early explicit == 0 && policy.recordstrict => badempty(mem, mask, dotdot)
+    let prior = mem[arena.hint]
+    mem[arena.hint] = (item + 32).as<u64>()
+    let got = eval.value(mem)
+    mem[arena.hint] = prior
+    early got != item + 32 => reject(mem, mask, stack.width(mem, got))
+    let src = stack.local(mem, 0, item + 32)
+    stack.store(mem, src, item + 32)
+    let next = fillrest(mem, item, src, mask)
+    table.take(data, mem, ",")
+    next
+}
+
+fn allset(mem: &var [u64], item: usize, mask: rules.Mask) -> bool {
+    let row = item + arena.stride
+    let ceil = arena.cell(mem, arena.ceiling)
+    loop {
+        early !(row < ceil && arena.cell(mem, row + 7) == item && arena.cell(mem, row) == 5) => break true
+        early !coerce.flagged(mask.low, mask.high, fieldidx(item, row)) => break false
+        row += arena.stride
+    }
+}
+
+pub fn build(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
+    table.need(data, mem, "{")
+    let level = arena.scope(mem)
+    let base = stack.local(mem, 0, item + 32)
+    let wide = arena.valueof(mem, item)
+    let mask = rules.Mask { low: 0, high: 0, filled: 0, base }
+    let bases: [usize; 6] = [0; 6]
+    let counts: [usize; 2] = [0; 2]
+    let done = false
+    loop {
+        early !(arena.good(mem) && !done && !stack.at(data, mem, "}")) => break
+        let at = arena.pos(mem)
+        bucket {
+            table.take(data, mem, "..") => {
+                mask = spread(eval, data, mem, item, mask, at, counts[0])
+                done = true
+            }
+            _ => { mask = field(eval, data, mem, item, mask, &var bases, &var counts) }
+        }
+    }
+    table.need(data, mem, "}")
+    let full = mask.filled == wide && allset(mem, item, mask)
+    load(mem, base, item + 32, full)
+    table.restore(mem, level)
+    early full => item + 32
+    0
+}
+
+fn paint(data: &[u8], mem: &var [u64]) {
+    early !(!stack.at(data, mem, "}"))
+    table.need(data, mem, ",")
+}
+
+fn load(mem: &var [u64], base: usize, kind: usize, full: bool) {
+    rules.require(mem, full)
+    early !arena.good(mem)
+    stack.load(mem, base, kind)
+}

@@ -6,6 +6,7 @@ import front.flow.expr.atom
 import front.flow.expr.coerce
 import front.flow.expr.lookup
 import front.flow.expr.rules
+import front.flow.expr.shape.record
 import front.flow.lambda
 import front.model.dispatch
 import front.model.frame.arena
@@ -38,7 +39,7 @@ fn genericenum(eval: &var driver.Eval, data: &[u8], mem: &var [u64], tmpl: usize
 
 fn genericstruct(eval: &var driver.Eval, data: &[u8], mem: &var [u64], tmpl: usize) -> usize {
     let concrete = coerce.resolvegeneric(data, mem, tmpl)
-    early concrete > 0 => record(eval, data, mem, concrete)
+    early concrete > 0 => record.build(eval, data, mem, concrete)
     frame.fail(mem)
 }
 
@@ -52,7 +53,7 @@ fn construct(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) 
         form == 33 => genericstruct(eval, data, mem, real)
         form == 2 => call(eval, data, mem, real)
         form == 3 => enumeration(eval, data, mem, real)
-        form == 4 => record(eval, data, mem, real)
+        form == 4 => record.build(eval, data, mem, real)
         form == 8 && mem[real + 6] == 1 => view.staticref(eval, data, mem, real)
         form == 8 && mem[real + 6] == 2 => lower.literal(mem, arena.valueof(mem, real))
         form == 8 => coerce.steady(mem, real)
@@ -114,7 +115,7 @@ pub fn arguments(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usi
     let more: bool = true
     loop {
         early !(more && arena.good(mem) && !stack.at(data, mem, ")")) => break
-        infer.argument(data, mem, borrow.Argument { begin: begin, actual: arena.pos(mem), param: frame.member(mem, item, offset), first: first })
+        infer.argument(data, mem, borrow.Argument { begin, actual: arena.pos(mem), param: frame.member(mem, item, offset), first })
         let prior = offset
         offset = argument(eval, data, mem, item, offset)
         coerce.maybe(mem, delayed, argsbase, prior, offset)
@@ -139,57 +140,10 @@ fn enumeration(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize
 }
 
 fn populate(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, payload: usize, tag: u64) -> usize {
-    tagged(eval, data, mem, Variant { payload: payload, tag: tag })
+    tagged(eval, data, mem, Variant { payload, tag })
     let used = 1 + stack.width(mem, payload)
     for index in used..arena.valueof(mem, item) { frame.emit(mem, instruction.literal, 0) }
     item + 32
-}
-
-fn fieldidx(item: usize, member: usize) -> usize {
-    early member > item => (member - item) / arena.stride - 1
-    128
-}
-
-fn field(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, mask: rules.Mask) -> rules.Mask {
-    let name = stack.name(mem)
-    const member = table.variant(data, mem, item + 32, name)
-    table.need(data, mem, ":")
-    let formal = type(mem, member)
-    let prior = mem[arena.hint]
-    mem[arena.hint] = formal.as<u64>()
-    const actual = eval.value(mem)
-    mem[arena.hint] = prior
-    let offset = offset(mem, member)
-    let words = stack.width(mem, formal)
-    let same = stack.width(mem, actual)
-    let idx = fieldidx(item, member)
-    let hit = coerce.flagged(mask.low, mask.high, idx)
-    let fit = member > 0 && arena.compatible(formal, actual) && !hit && same == words
-    let next = store(mem, mask, Field { offset: offset, formal: formal, words: words, same: same, fit: fit, idx: idx })
-    paint(data, mem)
-    next
-}
-
-fn record(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
-    table.need(data, mem, "{")
-    let level = arena.scope(mem)
-    let base = stack.local(mem, 0, item + 32)
-    let wide = arena.valueof(mem, item)
-    let mask = rules.Mask { low: 0, high: 0, filled: 0, base: base }
-    loop {
-        early !(arena.good(mem) && !stack.at(data, mem, "}")) => break
-        mask = field(eval, data, mem, item, mask)
-    }
-    table.need(data, mem, "}")
-    load(mem, base, item + 32, mask.filled == wide)
-    table.restore(mem, level)
-    early mask.filled == wide => item + 32
-    0
-}
-
-fn paint(data: &[u8], mem: &var [u64]) {
-    early !(!stack.at(data, mem, "}"))
-    table.need(data, mem, ",")
 }
 
 fn marshal(mem: &var [u64], item: usize, data: &[u8], begin: usize) {
@@ -206,17 +160,6 @@ fn parameters(data: &[u8], mem: &var [u64]) -> arena.Args {
     early table.take(data, mem, "<") => kinds.parseargs(data, mem)
     arena.Args { a: 0, b: 0, c: 0, d: 0, count: 0 }
 }
-
-struct Field {
-    offset: usize
-    formal: usize
-    words: usize
-    same: usize
-    fit: bool
-    idx: usize
-}
-
-Field : Copy {}
 
 fn actual(eval: &var driver.Eval, data: &[u8], mem: &var [u64], param: usize) -> usize {
     let formal = arena.typeof(mem, param)
@@ -256,35 +199,6 @@ fn tagged(eval: &var driver.Eval, data: &[u8], mem: &var [u64], variant: Variant
 fn literal(mem: &var [u64], tag: u64, plain: bool) {
     early !plain
     frame.emit(mem, instruction.literal, tag)
-}
-
-fn offset(mem: &var [u64], member: usize) -> usize {
-    early member == 0 => 0
-    arena.valueof(mem, member)
-}
-
-fn type(mem: &var [u64], member: usize) -> usize {
-    early member == 0 => 0
-    arena.typeof(mem, member)
-}
-
-fn store(mem: &var [u64], mask: rules.Mask, field: Field) -> rules.Mask {
-    early !field.fit => reject(mem, mask, field.same)
-    stack.store(mem, mask.base + field.offset, field.formal)
-    let next = coerce.stain(mask, field.idx)
-    rules.Mask { low: next.low, high: next.high, filled: mask.filled + field.words, base: mask.base }
-}
-
-fn reject(mem: &var [u64], mask: rules.Mask, same: usize) -> rules.Mask {
-    rules.dropn(mem, same)
-    frame.fail(mem)
-    mask
-}
-
-fn load(mem: &var [u64], base: usize, kind: usize, full: bool) {
-    rules.require(mem, full)
-    early !arena.good(mem)
-    stack.load(mem, base, kind)
 }
 
 struct Variant {

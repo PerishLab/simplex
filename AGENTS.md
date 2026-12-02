@@ -65,7 +65,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`e81a618aeee5cea0135d1ccd02dfd932cc889aca6dd448f349da96ceb559a3b0`.
+`f478513cf435efdaebbc0e1fd727259b85c2c780920ef8750f2723e43acea86d`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -196,6 +196,15 @@ or reads a data binding across a dylib, reports `module.storage`.
   `&var [T]` / `&var T` by name reborrows cleanly across local, static-import,
   and `dylib` module boundaries with overlap, provenance, and escape checks
   preserved.
+- **Struct shorthand, `..base` update & borrowed deref (`#146`)**: Struct
+  literals accept same-name shorthand `Type { field }` and trailing functional
+  update `Type { changed: expr, ..base }` (evaluating `base` once with exact
+  nominal type match). Writing `field: field`, empty `Type { ..base }`, or two
+  or more manual `f: base.f` copies from the same same-type base reports
+  `surface.record` (`85`, exit 7). `*ref` copies a complete `T` through `&T` or
+  `&var T` when `T : Copy` (refusing non-`Copy` with `borrow.copy`), and
+  `*slot = value` writes a complete `T` through `&var T` under existing
+  mutability, borrow-conflict and move checks.
 - **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
   x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable
