@@ -1,0 +1,205 @@
+import front.lex.operators
+import front.lex.stream
+import front.parse.shape
+import plan
+
+fn list(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Group) {
+    slots[0] += 1
+    stream.lines(words, slots)
+    let more: bool = true
+    loop switch slots[1] == 0 && more && stream.kind(words, slots[0]) != 0 && !stream.same(data, words, slots[0], part.stop) {
+        false => break
+        true => {
+            element(driver, data, words, slots, part)
+            more = stream.take(data, words, slots, ",")
+            stream.lines(words, slots)
+        }
+    }
+    stream.need(data, words, slots, part.stop)
+}
+
+fn element(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Group) {
+    switch part.fields {
+        true => {
+            stream.name(words, slots)
+            stream.need(data, words, slots, ":")
+        }
+        false => {}
+    }
+    expression(driver, data, words, slots, part.depth)
+}
+
+fn closure(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    switch stream.same(data, words, slots[0], "<") {
+        true => shape.clauses(data, words, slots)
+        false => {}
+    }
+    shape.signature(data, words, slots)
+    plan.call(driver, slots, plan.taskrout, depth, 2)
+}
+
+fn grouped(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    slots[0] += 1
+    expression(driver, data, words, slots, depth)
+    stream.need(data, words, slots, ")")
+}
+
+fn atom(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> usize {
+    let start = slots[0]
+    let tag = stream.kind(words, start)
+    switch tag >= 3 && tag <= 7 && tag != 5 {
+        false => {
+            stream.fault(slots, operators.syntax, start)
+            plan.plain
+        }
+        true => {
+            slots[0] += 1
+            nominal(driver, data, words, slots, depth)
+        }
+    }
+}
+
+fn nominal(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> usize {
+    let start = slots[0] - 1
+    switch stream.upper(data, words, start) && operators.record(data, words, slots[0]) {
+        true => {
+            list(driver, data, words, slots, plan.Group { depth: depth, stop: "}", fields: true })
+            plan.record
+        }
+        false => switch stream.kind(words, start) == 3 {
+            true => plan.word
+            false => plan.plain
+        }
+    }
+}
+
+fn primary(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> usize {
+    let start = slots[0]
+    let form = plan.plain
+    bucket {
+        stream.same(data, words, slots[0], "@") => stream.fault(slots, operators.placement, start)
+        stream.same(data, words, slots[0], "inline") => stream.fault(slots, operators.inlining, start)
+        stream.same(data, words, slots[0], "fn") => stream.fault(slots, operators.signature, start)
+        operators.branch(data, words, slots[0]) => { plan.call(driver, slots, plan.taskdisp, depth, 0) }
+        stream.same(data, words, slots[0], "loop") => { plan.call(driver, slots, plan.taskrep, depth, 0) }
+        stream.take(data, words, slots, "comptime") => { plan.call(driver, slots, plan.taskblk, depth + 1, 0) }
+        stream.take(data, words, slots, "async") || stream.same(data, words, slots[0], "<") => closure(driver, data, words, slots, depth)
+        stream.same(data, words, slots[0], "[") => list(driver, data, words, slots, plan.Group { depth: depth, stop: "]", fields: false })
+        stream.same(data, words, slots[0], "(") && operators.callable(data, words, start) => closure(driver, data, words, slots, depth)
+        stream.same(data, words, slots[0], "(") => grouped(driver, data, words, slots, depth)
+        operators.unary(data, words, slots[0]) => unary(driver, data, words, slots, depth)
+        _ => { form = atom(driver, data, words, slots, depth) }
+    }
+    form
+}
+
+fn unary(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    let borrow = stream.same(data, words, slots[0], "&")
+    slots[0] += 1
+    switch borrow && !stream.gap(words, slots[0]) && stream.same(data, words, slots[0], "var") {
+        true => { slots[0] += 1 }
+        false => {}
+    }
+    operand(driver, data, words, slots, depth)
+}
+
+fn index(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    slots[0] += 1
+    expression(driver, data, words, slots, depth)
+    switch stream.take(data, words, slots, "..") {
+        true => expression(driver, data, words, slots, depth)
+        false => {}
+    }
+    stream.need(data, words, slots, "]")
+}
+
+fn member(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Member) -> usize {
+    slots[0] += 1
+    let wrapped = stream.lines(words, slots)
+    let field = slots[0]
+    stream.name(words, slots)
+    let generic = operators.tight(data, words, slots[0], "<")
+    switch generic {
+        true => shape.arguments(data, words, slots)
+        false => {}
+    }
+    switch part.qualified && wrapped == 0 && !generic && stream.upper(data, words, field) && operators.record(data, words, slots[0]) {
+        true => {
+            list(driver, data, words, slots, plan.Group { depth: part.depth, stop: "}", fields: true })
+            plan.record
+        }
+        false => plan.plain
+    }
+}
+
+fn operand(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> usize {
+    let start = slots[0]
+    let form = primary(driver, data, words, slots, depth)
+    let more: bool = true
+    loop switch slots[1] == 0 && more {
+        false => break form
+        true => bucket {
+            stream.same(data, words, slots[0], ".") => {
+                let qualified = form == plan.word && !stream.upper(data, words, start)
+                form = member(driver, data, words, slots, plan.Member { depth: depth, qualified: qualified })
+            }
+            operators.tight(data, words, slots[0], "[") => {
+                index(driver, data, words, slots, depth)
+                form = plan.plain
+            }
+            operators.tight(data, words, slots[0], "<") => {
+                shape.arguments(data, words, slots)
+                call(driver, data, words, slots, depth)
+                form = plan.plain
+            }
+            operators.tight(data, words, slots[0], "(") => {
+                list(driver, data, words, slots, plan.Group { depth: depth, stop: ")", fields: false })
+                form = plan.plain
+            }
+            operators.tight(data, words, slots[0], "?") => {
+                question(data, words, slots)
+                form = plan.plain
+            }
+            _ => { more = false }
+        }
+    }
+}
+
+fn call(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    switch stream.same(data, words, slots[0], "(") {
+        true => list(driver, data, words, slots, plan.Group { depth: depth, stop: ")", fields: false })
+        false => stream.current(slots, operators.syntax)
+    }
+}
+
+fn question(data: &[u8], words: &[u64], slots: &var [usize]) {
+    switch operators.ternary(data, words, slots[0]) {
+        true => stream.current(slots, operators.question)
+        false => { slots[0] += 1 }
+    }
+}
+
+pub fn binary(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Binary) -> usize {
+    let form = operand(driver, data, words, slots, part.depth)
+    loop {
+        let rank = operators.power(data, words, slots[0])
+        switch slots[1] == 0 && rank >= part.minimum {
+            false => break
+            true => {
+                slots[0] += 1
+                stream.lines(words, slots)
+                binary(driver, data, words, slots, plan.Binary { depth: part.depth, minimum: rank + 1 })
+                form = plan.plain
+            }
+        }
+    }
+    switch stream.same(data, words, slots[0], "?") {
+        true => stream.current(slots, operators.question)
+        false => {}
+    }
+    form
+}
+
+pub fn expression(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    binary(driver, data, words, slots, plan.Binary { depth: depth, minimum: 1 })
+}

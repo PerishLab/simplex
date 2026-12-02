@@ -1,0 +1,256 @@
+import flow
+import instruction
+import limits
+import operands
+
+fn poolbytes(words: &[u64], end: usize) -> u64 {
+    switch end + 3 < words.len() && words[end + 2] == instruction.pool {
+        true => words[end + 3]
+        false => 0
+    }
+}
+
+fn fits(offset: u64, length: u64, nbytes: u64) -> bool {
+    switch length <= nbytes {
+        false => false
+        true => offset <= nbytes - length
+    }
+}
+
+fn literal(words: &[u64], arg: u64, level: usize, end: usize) -> usize {
+    let depth = level % limits.depth
+    let length = arg >> 32
+    let offset = arg & 4294967295
+    switch depth + 2 < limits.depth && fits(offset, length, poolbytes(words, end)) {
+        true => (level / limits.depth) * limits.depth + depth + 2
+        false => 0
+    }
+}
+
+fn within(level: usize, room: u64) -> usize {
+    switch room > 1 && level % limits.depth >= 2 {
+        true => level
+        false => 0
+    }
+}
+
+fn at(level: usize, arg: u64, arity: u64) -> usize {
+    switch arg < arity {
+        true => within(level, arity - arg)
+        false => 0
+    }
+}
+
+pub fn retwidth(words: &[u64], index: usize, end: usize) -> u64 {
+    switch index + 5 < end && words[index + 2] == instruction.results {
+        true => words[index + 3]
+        false => 1
+    }
+}
+
+fn returns(op: u64, count: u64) -> bool {
+    switch op == instruction.call {
+        true => count == 1
+        false => switch op == instruction.dual {
+            true => count == 2
+            false => count == 0 || count > 2
+        }
+    }
+}
+
+pub fn invoke(words: &[u64], block: flow.Block, index: usize, levels: &var [usize]) -> flow.Outcome {
+    let ordinal = words[index + 1]
+    let base = block.limit / 2
+    switch ordinal < base.into<u64>() && levels[base + ordinal.as<usize>()] != 0 {
+        false => flow.outcome(false, false)
+        true => {
+            let start = levels[base + ordinal.as<usize>()] - 1
+            let count = retwidth(words, start, block.limit)
+            let level = levels[index / 2]
+            let next: usize = switch count <= limits.parameters && returns(words[index], count) {
+                true => operands.stack(level, words[start + 1].as<usize>(), count.as<usize>())
+                false => 0
+            }
+            flow.land(levels, index, next)
+        }
+    }
+}
+
+fn record(level: usize, width: u64) -> usize {
+    switch width > 0 && width <= limits.parameters {
+        true => operands.stack(level, 3, width.as<usize>())
+        false => 0
+    }
+}
+
+fn carve(level: usize, width: u64) -> usize {
+    switch width > 0 && width <= limits.parameters {
+        true => operands.stack(level, 4, 2)
+        false => 0
+    }
+}
+
+fn putrow(level: usize, width: u64) -> usize {
+    switch width > 0 && width <= limits.parameters {
+        true => operands.stack(level, 3 + width.as<usize>(), 0)
+        false => 0
+    }
+}
+
+fn memory(op: u64, arg: u64, level: usize) -> usize {
+    switch arg == 1 || arg == 8 {
+        false => 0
+        true => switch op == instruction.read || op == instruction.address {
+            true => operands.stack(level, 3, 1)
+            false => switch op == instruction.write {
+                true => operands.stack(level, 4, 0)
+                false => operands.stack(level, 4, 2)
+            }
+        }
+    }
+}
+
+fn other(words: &[u64], index: usize, block: flow.Block, level: usize) -> usize {
+    let op = words[index]
+    switch op >= instruction.literal && op <= instruction.select {
+        true => operands.scalar(words, index, block.arity, level)
+        false => 0
+    }
+}
+
+enum Kind {
+    store
+    load
+    local
+    iadd
+    index
+    jump
+    pick
+    drop
+    binary
+    unary
+    text
+    at
+    call
+    memory
+    record
+    carve
+    row
+    alloc
+    mask
+    arithmetic
+    fill
+    free
+    host
+    other
+}
+
+inline kind(op: u64) bucket op {
+    16 => Kind.store
+    17 => Kind.load
+    18 => Kind.iadd
+    19 => Kind.index
+    20 => Kind.jump
+    21 => Kind.jump
+    22 => Kind.jump
+    28 => Kind.pick
+    30 => Kind.binary
+    31 => Kind.binary
+    32 => Kind.unary
+    33 => Kind.at
+    35 => Kind.call
+    36 => Kind.drop
+    37 => Kind.text
+    47 => Kind.call
+    67 => Kind.arithmetic
+    48 => Kind.arithmetic
+    49 => Kind.mask
+    50 => Kind.memory
+    51 => Kind.memory
+    52 => Kind.memory
+    53 => Kind.alloc
+    54 => Kind.arithmetic
+    55 => Kind.arithmetic
+    56 => Kind.arithmetic
+    57 => Kind.arithmetic
+    58 => Kind.fill
+    59 => Kind.free
+    60 => Kind.memory
+    62 => Kind.record
+    64 => Kind.host
+    65 => Kind.carve
+    66 => Kind.row
+    63 => Kind.local
+    12 => Kind.call
+    _ => Kind.other
+}
+
+pub fn shaped(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) -> flow.Outcome {
+    let op = words[index]
+    let arg = words[index + 1]
+    let level = levels[index / 2]
+    switch kind(op) {
+        Kind.host => flow.land(levels, index, host(level, arg))
+        Kind.store => flow.land(levels, index, operands.store(level, arg, block))
+        Kind.load => flow.land(levels, index, operands.load(level, arg, block))
+        Kind.local => flow.land(levels, index, operands.local(level, arg, block))
+        Kind.iadd => flow.land(levels, index, operands.iadd(level, arg, block))
+        Kind.index => flow.land(levels, index, operands.indexof(level, arg, block.arity))
+        Kind.jump => flow.jump(words, index, block, levels)
+        Kind.pick => flow.land(levels, index, operands.picked(level, arg))
+        Kind.drop => flow.land(levels, index, operands.discard(level))
+        Kind.binary => flow.land(levels, index, operands.binary(level))
+        Kind.unary => flow.land(levels, index, operands.unary(level))
+        Kind.text => flow.land(levels, index, literal(words, arg, level, block.limit))
+        Kind.at => flow.land(levels, index, at(level, arg, block.arity))
+        Kind.call => invoke(words, block, index, levels)
+        Kind.record => flow.land(levels, index, record(level, arg))
+        Kind.carve => flow.land(levels, index, carve(level, arg))
+        Kind.row => flow.land(levels, index, putrow(level, arg))
+        Kind.memory => flow.land(levels, index, memory(op, arg, level))
+        Kind.alloc => flow.land(levels, index, allocate(level, arg))
+        Kind.mask => flow.land(levels, index, operands.unary(level))
+        Kind.arithmetic => flow.land(levels, index, operands.arithmetic(level, arg))
+        Kind.fill => flow.land(levels, index, fill(level, arg))
+        Kind.free => flow.land(levels, index, free(level, arg))
+        Kind.other => flow.land(levels, index, other(words, index, block, level))
+    }
+}
+
+fn allocate(level: usize, count: u64) -> usize {
+    switch count <= limits.words.into<u64>() {
+        true => operands.stack(level, 0, 2)
+        false => 0
+    }
+}
+
+fn fill(level: usize, stride: u64) -> usize {
+    switch stride == 1 || stride == 8 {
+        true => operands.stack(level, 2, 2)
+        false => 0
+    }
+}
+
+pub fn hostarity(symbol: u64) -> usize {
+    switch symbol == 1 {
+        true => 0
+        false => switch symbol == 2 || symbol == 7 {
+            true => 1
+            false => 3
+        }
+    }
+}
+
+fn host(level: usize, symbol: u64) -> usize {
+    switch symbol >= 1 && symbol <= 8 {
+        true => operands.stack(level, hostarity(symbol), 1)
+        false => 0
+    }
+}
+
+fn free(level: usize, arg: u64) -> usize {
+    switch arg == 0 {
+        true => operands.stack(level, 2, 0)
+        false => 0
+    }
+}

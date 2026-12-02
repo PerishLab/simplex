@@ -1,0 +1,194 @@
+import pack.parcel.collect
+import pack.source.arguments
+import pack.source.coordinate
+import pack.source.manifest
+import pack.source.model
+import pack.source.options
+import pack.source.reader
+import pack.source.spelling
+import pack.store.environment
+
+fn park(files: &var [u8], arena: &[u8], cursor: model.Cursor) -> bool {
+    switch cursor.mark > model.page - (model.slot * 5) || cursor.root >= model.slot || cursor.source >= model.slot || cursor.home >= model.slot || cursor.out >= model.slot || cursor.base >= model.slot {
+        true => false
+        false => {
+            spelling.copy(&var files[model.page - model.slot..model.page - model.slot + cursor.source], &arena[model.slot * 2..model.slot * 2 + cursor.source])
+            spelling.copy(&var files[model.page - (model.slot * 2)..model.page - (model.slot * 2) + cursor.home], &arena[model.slot..model.slot + cursor.home])
+            spelling.copy(&var files[model.page - (model.slot * 3)..model.page - (model.slot * 3) + cursor.out], &arena[model.slot * 3..model.slot * 3 + cursor.out])
+            spelling.copy(&var files[model.page - (model.slot * 4)..model.page - (model.slot * 4 + 0) + cursor.root], &arena[0..cursor.root])
+            spelling.copy(&var files[model.page - (model.slot * 5)..model.page - (model.slot * 5) + cursor.base], &arena[model.slot * 4..model.slot * 4 + cursor.base])
+            true
+        }
+    }
+}
+
+fn singlefile(arena: &[u8], cursor: model.Cursor, files: &var [u8], mark: usize) -> i64 {
+    let got = reader.readpath(
+        &arena[0..cursor.root],
+        &arena[model.slot * 2..model.slot * 2 + cursor.source],
+        &var files[model.page..model.paired],
+    )
+    switch got.code == 0 {
+        false => reader.reportio(got.code)
+        true => switch park(files, arena, arguments.sized(cursor, mark, got.used)) {
+            false => 8
+            true => collect.packed(&files[0..model.paired], arguments.sized(cursor, mark, got.used))
+        }
+    }
+}
+
+fn sourceread(arena: &[u8], cursor: model.Cursor, files: &var [u8], mark: usize) -> i64 {
+    switch cursor.source == 0 {
+        true => switch park(files, arena, arguments.sized(cursor, mark, 0)) {
+            false => 8
+            true => collect.packed(&files[0..model.paired], arguments.sized(cursor, mark, 0))
+        }
+        false => singlefile(arena, cursor, files, mark)
+    }
+}
+
+fn accepted(arena: &[u8], cursor: model.Cursor, files: &var [u8], mark: usize) -> i64 {
+    switch reader.locked(&arena[0..cursor.root]) {
+        true => spelling.noted("lockfile forbidden: simplex.lock")
+        false => sourceread(arena, cursor, files, mark)
+    }
+}
+
+fn checked(arena: &[u8], cursor: model.Cursor, files: &var [u8], mark: usize) -> i64 {
+    let item = coordinate.decode(&files[0..mark])
+    switch item.code == 0 {
+        false => spelling.noted("invalid manifest")
+        true => accepted(arena, cursor, files, mark)
+    }
+}
+
+fn shaped(arena: &[u8], cursor: model.Cursor, files: &var [u8], mark: usize) -> i64 {
+    switch manifest.schema(&files[0..mark]) {
+        false => spelling.noted("invalid manifest")
+        true => checked(arena, cursor, files, mark)
+    }
+}
+
+fn workspace(arena: &[u8], cursor: model.Cursor, files: &var [u8], mark: usize) -> i64 {
+    switch manifest.contains(&files[0..mark], "simplex.workspace/v1") {
+        true => spelling.noted("has workspace")
+        false => shaped(arena, cursor, files, mark)
+    }
+}
+
+fn parsed(arena: &[u8], cursor: model.Cursor, files: &var [u8], mark: usize) -> i64 {
+    workspace(arena, cursor, files, mark)
+}
+
+fn readboth(arena: &[u8], cursor: model.Cursor, files: &var [u8]) -> i64 {
+    let name = List.filled(16, model.blank)
+    switch name.len() == 16 {
+        false => 8
+        true => {
+            let nlen = spelling.inscribe(&var name[0..16], 0, "simplex.toml")
+            let got = reader.readpath(&arena[0..cursor.root], &name[0..nlen], &var files[0..model.page])
+            switch got.code == 0 {
+                false => reader.reportio(got.code)
+                true => parsed(arena, cursor, files, got.used)
+            }
+        }
+    }
+}
+
+fn loadall(arena: &[u8], cursor: model.Cursor) -> i64 {
+    let files = List.filled(model.paired, model.blank)
+    switch files.len() == model.paired {
+        false => 8
+        true => readboth(arena, cursor, &var files[0..model.paired])
+    }
+}
+
+fn validarg(arena: &[u8], cursor: model.Cursor) -> bool {
+    switch cursor.source == 0 {
+        true => true
+        false => coordinate.relative(&arena[model.slot * 2..model.slot * 2 + cursor.source])
+    }
+}
+
+fn supply(arena: &var [u8], cursor: model.Cursor) -> model.Cursor {
+    switch cursor.home != 0 {
+        true => cursor
+        false => {
+            let n = environment.pull(&var arena[model.slot..model.slot * 2])
+            switch n <= 0 {
+                true => cursor
+                false => options.moved(cursor, options.Marks { index: cursor.index, root: cursor.root, home: n.as<usize>(), source: cursor.source, out: cursor.out })
+            }
+        }
+    }
+}
+
+fn assemble(arena: &var [u8], cursor: model.Cursor) -> i64 {
+    let ready = supply(arena, cursor)
+    let code = arguments.presentargs(ready)
+    switch code == 0 {
+        false => code
+        true => switch validarg(arena, ready) {
+            false => 2
+            true => loadall(arena, ready)
+        }
+    }
+}
+
+fn run(mode: i64) -> i64 {
+    let arena = List.filled(model.wide, model.blank)
+    switch arena.len() == model.wide {
+        false => 8
+        true => {
+            let raw = arguments.walk(&var arena[0..model.wide])
+            let cursor = arguments.withroot(&var arena[0..model.wide], arguments.adopt(raw, mode))
+            switch cursor.code == 0 {
+                false => cursor.code
+                true => assemble(&var arena[0..model.wide], cursor)
+            }
+        }
+    }
+}
+
+fn planted(root: &[u8], home: &[u8], base: &[u8], epoch: i64, mode: i64) -> i64 {
+    let arena = List.filled(model.wide, model.blank)
+    switch arena.len() != model.wide || root.len() == 0 || root.len() >= model.slot || home.len() >= model.slot || base.len() >= model.slot {
+        true => 2
+        false => {
+            spelling.copy(&var arena[0..model.slot], root)
+            spelling.copy(&var arena[model.slot..model.slot * 2], home)
+            spelling.copy(&var arena[model.slot * 4..model.slot * 5], base)
+            let cursor = model.Cursor {
+                code: 0,
+                index: 0,
+                root: root.len(),
+                home: home.len(),
+                source: 0,
+                out: 0,
+                mode: mode,
+                mark: 0,
+                end: 0,
+                base: base.len(),
+                epoch: epoch,
+                lock: 0,
+            }
+            assemble(&var arena[0..model.wide], cursor)
+        }
+    }
+}
+
+pub fn sealat(root: &[u8], home: &[u8], base: &[u8], epoch: i64) -> i64 {
+    planted(root, home, base, epoch, 0)
+}
+
+pub fn releaseat(root: &[u8], home: &[u8], base: &[u8], epoch: i64) -> i64 {
+    planted(root, home, base, epoch, 1)
+}
+
+pub fn seal() -> i64 {
+    run(0)
+}
+
+pub fn release() -> i64 {
+    run(1)
+}

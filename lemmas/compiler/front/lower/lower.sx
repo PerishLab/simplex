@@ -1,0 +1,191 @@
+import front.check.infer
+import front.check.ownership
+import front.fiber.abi
+import front.fiber.cancel
+import front.fiber.drive
+import front.fiber.fiber
+import front.fiber.layout
+import front.flow.closure
+import front.flow.control
+import front.model.derive
+import front.model.dispatch
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.pool
+import ir.instruction
+import prologue
+
+pub fn stepfn(data: &[u8], mem: &var [u64], item: usize) {
+    let target = arena.cell(mem, item + 7)
+    mem[arena.owner] = mem[target + 1]
+    mem[arena.position] = mem[target + 5]
+    mem[arena.returns] = mem[target + 3]
+    mem[arena.source] = mem[target + 11]
+    mem[arena.stop] = mem[target + 6]
+    switch mem[target] == 20 {
+        true => {
+            mem[arena.generic] = mem[target + 12]
+            mem[arena.actual] = mem[target + 9]
+            mem[arena.tmap] = target.as<u64>()
+        }
+        false => {}
+    }
+    prologue.localparams(mem, target)
+    let resw = stack.width(mem, arena.typeof(mem, target))
+    mem[arena.asyncbase] = (abi.headerwords + resw).as<u64>()
+    mem[arena.asyncitem] = target.as<u64>()
+    let site = arena.here(mem)
+    prologue.begin(mem, 1)
+    frame.patch(mem, site + 2, 1)
+    frame.patch(mem, site + 4, 2)
+    let djmp = fiber.stepenter(mem, target)
+    let state0 = arena.here(mem)
+    infer.result(data, mem, target)
+    closure.captures(mem, target, false)
+    let kind = control.body(data, mem)
+    closure.captures(mem, target, true)
+    let output = prologue.result(data, mem, target, kind)
+    switch arena.pos(mem) == arena.cell(mem, target + 6) {
+        false => { frame.fail(mem) }
+        true => {
+            cancel.stepexit(mem, item, target, djmp, state0, output)
+            ownership.finish(mem, site)
+        }
+    }
+    mem[arena.asyncbase] = 0
+    mem[arena.asyncitem] = 0
+}
+
+pub fn function(data: &[u8], mem: &var [u64], item: usize) {
+    mem[arena.names] = 0
+    mem[arena.slots] = 0
+    mem[arena.peak] = 0
+    mem[arena.generic] = 0
+    mem[arena.tmap] = 0
+    mem[arena.tryexit] = 0
+    mem[arena.asyncbase] = 0
+    mem[arena.asyncitem] = 0
+    mem[arena.hint] = 0
+    mem[arena.pending] = 0
+    let form = arena.cell(mem, item)
+    bucket form {
+        25 => prologue.helperfn(mem, item)
+        24 => prologue.cancelfn(mem, item)
+        23 => stepfn(data, mem, item)
+        _ => ordinaryfn(data, mem, item)
+    }
+}
+
+pub fn ordinaryfn(data: &[u8], mem: &var [u64], item: usize) {
+    mem[arena.owner] = mem[item + 1]
+    mem[arena.position] = mem[item + 5]
+    mem[arena.returns] = mem[item + 3]
+    switch mem[item] == 20 {
+        true => {
+            mem[arena.generic] = mem[item + 12]
+            mem[arena.actual] = mem[item + 9]
+            mem[arena.tmap] = item.as<u64>()
+        }
+        false => {}
+    }
+    let count = prologue.parameters(mem, item)
+    let site = arena.here(mem)
+    mem[arena.source] = mem[item + 11]
+    mem[arena.caller] = 0
+    let width = count
+    switch mem[item + 12] == 1 {
+        true => {
+            mem[arena.caller] = (arena.argument + count).as<u64>()
+            width += 2
+        }
+        false => {}
+    }
+    prologue.begin(mem, width)
+    switch count > 6 && item == mem[arena.exported].as<usize>() {
+        true => {
+            let mask = prologue.registers(data, mem, item, count)
+            frame.emit(mem, instruction.abi, mask)
+        }
+        false => {}
+    }
+    dispatchbody(data, mem, item, site, count)
+}
+
+pub fn dispatchbody(data: &[u8], mem: &var [u64], item: usize, site: usize, count: usize) {
+    bucket {
+        mem[item] == 13 => {
+            dispatch.wrapper(mem, item, count)
+            let out = switch abi.isasync(mem, item) {
+                true => 3
+                false => arena.typeof(mem, item)
+            }
+            prologue.finish(mem, site, out)
+        }
+        abi.isasync(mem, item) => {
+            layout.constructor(mem, item, count)
+            frame.patch(mem, site + 2, 1)
+            frame.patch(mem, site + 4, 1)
+            frame.emit(mem, instruction.exit, 0)
+        }
+        mem[item + 12] == 2 => {
+            derive.body(mem, item, count)
+            prologue.finish(mem, site, arena.typeof(mem, item))
+        }
+        _ => defined(data, mem, item, site, count)
+    }
+}
+
+pub fn defined(data: &[u8], mem: &var [u64], item: usize, site: usize, count: usize) {
+    mem[arena.stop] = mem[item + 6]
+    infer.result(data, mem, item)
+    prologue.materialize(data, mem, item, count)
+    closure.captures(mem, item, false)
+    let kind = control.body(data, mem)
+    closure.captures(mem, item, true)
+    let output = prologue.result(data, mem, item, kind)
+    switch count > 6 && item == mem[arena.exported].as<usize>() && !prologue.external(mem, output) {
+        true => { frame.fail(mem) }
+        false => {}
+    }
+    switch arena.pos(mem) == arena.cell(mem, item + 6) {
+        false => { frame.fail(mem) }
+        true => { prologue.finish(mem, site, output) }
+    }
+}
+
+pub fn routines(data: &[u8], mem: &var [u64]) -> bool {
+    cancel.prepare(mem)
+    let count = arena.cell(mem, arena.routines)
+    let ready = compile(data, mem)
+    switch ready && (arena.cell(mem, arena.routines) > count || layout.hasasync(mem)) {
+        true => {
+            mem[arena.used] = 0
+            compile(data, mem)
+        }
+        false => ready
+    }
+}
+
+pub fn compile(data: &[u8], mem: &var [u64]) -> bool {
+    let ordinal: usize = 0
+    loop switch ordinal < arena.cell(mem, arena.routines) && arena.good(mem) {
+        true => {
+            let item = prologue.routine(mem, ordinal)
+            function(data, mem, item)
+            ordinal += 1
+        }
+        false => break arena.good(mem)
+    }
+}
+
+pub fn entry(data: &[u8], mem: &var [u64]) -> bool {
+    mem[arena.names] = 0
+    let ordinal = drive.entryordinal(mem)
+    frame.emit(mem, instruction.end, ordinal)
+    arena.good(mem) && pool.finish(data, mem)
+}
+
+pub fn program(data: &[u8], mem: &var [u64]) -> bool {
+    routines(data, mem) && entry(data, mem)
+}

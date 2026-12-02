@@ -1,0 +1,293 @@
+import buffer
+import cli.manifest
+import cli.query
+import cli.select
+import cli.site.output
+import cli.store
+import host
+import loader
+import modes
+import pack.store.environment
+import spec
+import stage
+import verify
+
+extern "c" "sx$rt$free" fn release(data: &u8, size: usize)
+
+pub fn invoke(token: &var [u8], entry: &var [u8], output: &var [u8]) -> i64 {
+    let parsed = loader.parse(token, entry, output)
+    switch parsed.code != 0 {
+        true => parsed.code
+        false => resume(entry, output, parsed)
+    }
+}
+
+pub fn resume(entry: &var [u8], output: &var [u8], parsed: spec.Lens) -> i64 {
+    switch parsed.entry == 0 {
+        true => switch parsed.shared != 0 || parsed.output != 0 {
+            true => 2
+            false => every(spec.targetid(parsed.target))
+        }
+        false => verify.launchone(entry, output, parsed)
+    }
+}
+
+pub fn walkdir(dir: &[u8], mode: u64) -> spec.Built {
+    let path = List.filled(spec.limit, spec.blank)
+    switch path.len() == spec.limit {
+        false => modes.built(8, false)
+        true => {
+            let res = verify.walkloop(dir, mode, &var path[0..spec.limit])
+            release(&path[0], spec.limit)
+            res
+        }
+    }
+}
+
+pub fn groupfolder(kind: usize, name: &[u8], path: &var [u8], mode: u64) -> spec.Built {
+    let dlen = switch kind == 1 {
+        true => modes.appdir(name, path)
+        false => modes.lemmadir(name, path)
+    }
+    let audit = switch mode != 1 {
+        true => mode
+        false => switch kind == 1 {
+            true => 4
+            false => 3
+        }
+    }
+    let sub = walkdir(&path[0..dlen], audit)
+    switch sub.more {
+        true => modes.built(sub.code, true)
+        false => modes.built(2, true)
+    }
+}
+
+pub fn groupunit(kind: usize, name: &[u8], path: &var [u8], mode: u64) -> spec.Built {
+    switch kind == 2 {
+        true => {
+            let plen = select.tool(name, path)
+            switch plen == 0 {
+                true => modes.built(2, true)
+                false => modes.built(verify.applyfile(&path[0..plen], mode), true)
+            }
+        }
+        false => groupfolder(kind, name, path, mode)
+    }
+}
+
+pub fn stepgroup(kind: usize, index: usize, mode: u64) -> spec.Built {
+    let name = List.filled(128, spec.blank)
+    let path = List.filled(spec.limit, spec.blank)
+    let ready = name.len() == 128 && path.len() == spec.limit
+    let nlen = switch ready {
+        false => 0
+        true => buffer.groupkey(kind, index, &var name[0..128])
+    }
+    let result = switch !ready || nlen > name.len() {
+        true => modes.built(8, false)
+        false => switch nlen == 0 {
+            true => modes.built(0, false)
+            false => groupunit(kind, &name[0..nlen], &var path[0..spec.limit], mode)
+        }
+    }
+    switch name.len() == 128 {
+        true => { release(&name[0], 128) }
+        false => {}
+    }
+    switch path.len() == spec.limit {
+        true => { release(&path[0], spec.limit) }
+        false => {}
+    }
+    result
+}
+
+pub fn walkgroup(kind: usize, mode: u64) -> spec.Built {
+    let index: usize = 0
+    let code: i64 = 0
+    let more: bool = true
+    loop switch code != 0 || !more {
+        true => break
+        false => {
+            let step = stepgroup(kind, index, mode)
+            code = step.code
+            more = step.more
+            index += 1
+        }
+    }
+    modes.built(code, index > 1 || code != 0)
+}
+
+pub fn visitgroups(mode: u64) -> i64 {
+    let first = walkgroup(1, mode)
+    let second = switch first.code == 0 {
+        true => walkgroup(2, mode)
+        false => modes.built(first.code, true)
+    }
+    let third = switch second.code == 0 {
+        true => walkgroup(3, mode)
+        false => modes.built(second.code, true)
+    }
+    switch third.code != 0 {
+        true => third.code
+        false => switch first.more || second.more || third.more {
+            true => 0
+            false => 2
+        }
+    }
+}
+
+pub fn visitlemma(name: &[u8], dir: &var [u8], fallback: i64, mode: u64) -> i64 {
+    let dlen = modes.lemmadir(name, dir)
+    switch dlen > 0 && store.folder(&dir[0..dlen]) {
+        false => fallback
+        true => {
+            let audit = switch mode == 1 {
+                true => 3
+                false => mode
+            }
+            let sub = walkdir(&dir[0..dlen], audit)
+            switch sub.more {
+                true => sub.code
+                false => 2
+            }
+        }
+    }
+}
+
+pub fn visitnamed(entry: &var [u8], len: usize, mode: u64) -> i64 {
+    let dir = List.filled(spec.limit, spec.blank)
+    let ready = stage.expand(entry, buffer.kept(0, len, 0, 1))
+    let code = switch ready.code == 0 {
+        true => verify.drive(&entry[0..ready.entry], &entry[0..0], mode)
+        false => switch dir.len() != spec.limit {
+            true => 8
+            false => visitlemma(&entry[0..len], &var dir[0..spec.limit], ready.code, mode)
+        }
+    }
+    switch dir.len() == spec.limit {
+        true => { release(&dir[0], spec.limit) }
+        false => {}
+    }
+    code
+}
+
+pub fn openvisit(entry: &var [u8], len: usize, mode: u64) -> i64 {
+    switch store.folder(&entry[0..len]) {
+        true => {
+            let sub = walkdir(&entry[0..len], mode)
+            switch sub.more {
+                true => sub.code
+                false => 2
+            }
+        }
+        false => switch modes.direct(&entry[0..len]) {
+            true => verify.drive(&entry[0..len], &entry[0..0], mode)
+            false => visitnamed(entry, len, mode)
+        }
+    }
+}
+
+pub fn visitone(entry: &var [u8], mode: u64) -> i64 {
+    let index = bucket {
+        host.count() == 3 => 2
+        host.count() == 5 && mode == 1 => environment.checked()
+        _ => -1
+    }
+    let count = switch index < 0 {
+        true => -1
+        false => spec.take(index, entry)
+    }
+    switch count <= 0 {
+        true => 2
+        false => switch spec.dashed(&entry[0..count.as<usize>()]) {
+            true => 2
+            false => openvisit(entry, count.as<usize>(), mode)
+        }
+    }
+}
+
+pub fn walk(text: &[u8], path: &var [u8]) -> i64 {
+    let from: usize = 0
+    let code: i64 = 0
+    let room = path.len()
+    loop switch code != 0 || from >= text.len() {
+        true => break code
+        false => {
+            let row = query.item(text, from, &var path[0..room])
+            let length = row.length
+            from = row.next
+            code = verify.decide(row, &path[0..length])
+        }
+    }
+}
+
+pub fn listed(list: &[u8]) -> i64 {
+    let text = List.filled(spec.limit, spec.blank)
+    let path = List.filled(spec.limit, spec.blank)
+    switch text.len() == spec.limit && path.len() == spec.limit {
+        false => 8
+        true => {
+            let got = manifest.load(list, &var text[0..spec.limit])
+            switch got < 0 {
+                true => 3
+                false => walk(&text[0..got.as<usize>()], &var path[0..spec.limit])
+            }
+        }
+    }
+}
+
+pub fn deflist(list: &[u8], buf: &var [u8]) -> i64 {
+    switch list.len() == 0 {
+        true => {
+            let len = modes.fixedlist(buf)
+            listed(&buf[0..len])
+        }
+        false => listed(list)
+    }
+}
+
+pub fn proveat(list: &[u8]) -> i64 {
+    let buf = List.filled(spec.limit, spec.blank)
+    switch buf.len() == spec.limit {
+        false => 8
+        true => deflist(list, &var buf[0..spec.limit])
+    }
+}
+
+pub fn chosen(buf: &[u8], got: i64) -> i64 {
+    switch got == 0 {
+        true => proveat(&buf[0..0])
+        false => proveat(&buf[0..got.as<usize>()])
+    }
+}
+
+pub fn runexplicit(entry: &var [u8]) -> i64 {
+    let count = spec.take(2, entry)
+    switch host.count() < 3 || count <= 0 {
+        true => 2
+        false => switch spec.dashed(&entry[0..count.as<usize>()]) {
+            true => 2
+            false => verify.runresolved(entry, count.as<usize>(), 2)
+        }
+    }
+}
+
+pub fn every(plat: u64) -> i64 {
+    let index: usize = 0
+    let code: i64 = 0
+    let more: bool = true
+    loop switch code != 0 || !more {
+        true => break code
+        false => {
+            let step = verify.oneapp(index, plat)
+            code = step.code
+            more = step.more
+            index += 1
+        }
+    }
+    switch code == 0 && index == 1 && !more {
+        true => 2
+        false => code
+    }
+}

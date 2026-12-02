@@ -1,0 +1,199 @@
+import assign
+import front.check.borrow
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import front.model.projection
+import ir.instruction
+import ir.limits
+import plan
+
+pub fn dotted(data: &[u8], mem: &var [u64]) -> bool {
+    let token = arena.pos(mem)
+    let index = token + 1
+    loop switch frame.spells(data, mem, index, ".") && arena.tag(mem, index + 1) == 3 {
+        true => { index += 2 }
+        false => break
+    }
+    let row = stack.find(data, mem, token)
+    let indirect = row > 0 && referred(mem, plan.rowkind(mem, row))
+    arena.tag(mem, token) == 3 && index > token + 1 && (frame.spells(data, mem, index, "+=") ||
+        frame.spells(data, mem, index, "-=") || (indirect && index > token + 3 && frame.spells(data, mem, index, "=")))
+}
+
+fn accrue(mem: &var [u64], got: plan.Yield, row: usize, member: usize) -> plan.Yield {
+    let slot = plan.rowslot(mem, row)
+    let field = arena.typeof(mem, member)
+    switch row > 0 && member > 0 {
+        true => {
+            let at = slot + arena.valueof(mem, member)
+            assign.revise(mem, got, at, field)
+        }
+        false => {
+            plan.forget(mem, got.kind)
+            frame.fail(mem)
+            plan.halt(got.place)
+        }
+    }
+}
+
+fn referred(mem: &var [u64], kind: usize) -> bool {
+    switch kind >= 32 {
+        true => arena.cell(mem, kind - 32) == 10
+        false => false
+    }
+}
+
+fn opened(mem: &var [u64], kind: usize) -> usize {
+    switch referred(mem, kind) {
+        true => arena.valueof(mem, kind - 32) + 32
+        false => kind
+    }
+}
+
+fn permit(data: &[u8], mem: &var [u64], row: usize) -> bool {
+    let token = arena.cell(mem, row)
+    frame.spells(data, mem, token + 2, "&") &&
+        frame.spells(data, mem, token + 3, "var")
+}
+
+fn refuse(mem: &var [u64], got: plan.Yield) -> plan.Yield {
+    plan.forget(mem, got.kind)
+    frame.fail(mem)
+    plan.halt(got.place)
+}
+
+fn usable(data: &[u8], mem: &var [u64], aim: plan.Aim) -> bool {
+    let kind = plan.rowkind(mem, aim.row)
+    let field = arena.typeof(mem, aim.member)
+    switch referred(mem, kind) && aim.row > 0 && aim.member > 0 && permit(data, mem, aim.row) &&
+        plan.integral(field) && stack.width(mem, field) == 1 {
+        true => {
+            let offset = aim.offset
+            let item = arena.valueof(mem, kind - 32)
+            let size = stack.width(mem, item + 32)
+            offset < size && size <= limits.parameters.as<usize>()
+        }
+        false => false
+    }
+}
+
+fn sketch(mem: &var [u64], aim: plan.Aim, op: u64) -> plan.Edit {
+    let field = arena.typeof(mem, aim.member)
+    let offset = aim.offset
+    let kind = plan.rowkind(mem, aim.row)
+    let item = arena.valueof(mem, kind - 32)
+    let size = stack.width(mem, item + 32)
+    plan.Edit { slot: plan.rowslot(mem, aim.row), field: field, offset: offset, size: size, op: op }
+}
+
+fn recall(mem: &var [u64], edit: plan.Edit) {
+    stack.load(mem, edit.slot, 3)
+    frame.emit(mem, instruction.literal, edit.size.as<u64>())
+    frame.emit(mem, instruction.literal, edit.offset.as<u64>())
+    frame.emit(mem, instruction.read, 8)
+}
+
+fn commit(mem: &var [u64], place: plan.Form, edit: plan.Edit) -> plan.Yield {
+    let level = arena.scope(mem)
+    let held = stack.local(mem, 0, 3)
+    stack.store(mem, held, edit.field)
+    switch edit.op > 0 {
+        true => {
+            recall(mem, edit)
+            stack.load(mem, held, edit.field)
+            frame.emit(mem, edit.op, 0)
+            stack.store(mem, held, edit.field)
+        }
+        false => {}
+    }
+    stack.load(mem, edit.slot, 3)
+    frame.emit(mem, instruction.literal, edit.size.as<u64>())
+    frame.emit(mem, instruction.literal, edit.offset.as<u64>())
+    stack.load(mem, held, edit.field)
+    frame.emit(mem, instruction.write, 8)
+    table.restore(mem, level)
+    plan.pass(place, 0, false)
+}
+
+fn borrowadd(driver: &var plan.Driver, mem: &var [u64], form: plan.Form, edit: plan.Edit) -> plan.Yield {
+    let got = plan.evalvalue(driver, mem, form)
+    switch got.stop {
+        true => plan.halt(got.place)
+        false => switch plan.integral(got.kind) && stack.width(mem, got.kind) == 1 &&
+            arena.compatible(edit.field, got.kind) {
+            true => commit(mem, got.place, edit)
+            false => {
+                plan.forget(mem, got.kind)
+                frame.fail(mem)
+                plan.halt(got.place)
+            }
+        }
+    }
+}
+
+fn usual(driver: &var plan.Driver, mem: &var [u64], form: plan.Form, aim: plan.Aim) -> plan.Yield {
+    let got = plan.evalvalue(driver, mem, form)
+    switch got.stop {
+        true => plan.halt(got.place)
+        false => {
+            let kind = plan.rowkind(mem, aim.row)
+            switch referred(mem, kind) {
+                true => refuse(mem, got)
+                false => accrue(mem, got, aim.row, aim.member)
+            }
+        }
+    }
+}
+
+fn mutation(data: &[u8], mem: &var [u64]) -> u64 {
+    bucket {
+        table.take(data, mem, "+=") => instruction.add
+        table.take(data, mem, "-=") => instruction.subtract
+        table.take(data, mem, "=") => 0
+        _ => frame.fail(mem).as<u64>()
+    }
+}
+
+pub fn fieldup(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    let token = stack.name(mem)
+    let row = stack.find(data, mem, token)
+    let kind = plan.rowkind(mem, row)
+    let base = opened(mem, kind)
+    let field = projection.path(data, mem, base)
+    let op = mutation(data, mem)
+    switch row > 0 {
+        true => { borrow.access(data, mem, row, token, true) }
+        false => {}
+    }
+    switch row > 0 && referred(mem, kind) && !permit(data, mem, row) {
+        true => { frame.diagnose(mem, token, 46) }
+        false => {}
+    }
+    let aim = plan.Aim { row: row, member: field.member, offset: field.offset }
+    switch usable(data, mem, aim) {
+        true => {
+            let edit = sketch(mem, aim, op)
+            borrowadd(driver, mem, form, edit)
+        }
+        false => switch op == instruction.add {
+            true => usual(driver, mem, form, aim)
+            false => {
+                frame.fail(mem)
+                plan.halt(form)
+            }
+        }
+    }
+}
+
+fn marked(data: &[u8], mem: &var [u64], token: usize) -> bool {
+    frame.spells(data, mem, token, "+=") ||
+        frame.spells(data, mem, token, "-=") ||
+        frame.spells(data, mem, token, "=")
+}
+
+pub fn aimed(data: &[u8], mem: &var [u64]) -> bool {
+    let token = arena.pos(mem)
+    arena.tag(mem, token) == 3 && marked(data, mem, token + 1)
+}

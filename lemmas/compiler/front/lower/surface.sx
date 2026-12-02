@@ -1,0 +1,243 @@
+import clause
+import front.model.frame.arena
+import marks
+
+extern "c" "sx$rt$free" fn release(base: &u64, size: usize)
+
+pub struct Band {
+    pub source: usize
+    pub end: usize
+    pub from: usize
+    pub to: usize
+    pub index: usize
+}
+
+pub struct Spec {
+    pub source: usize
+    pub end: usize
+    pub from: usize
+    pub to: usize
+    pub index: usize
+}
+
+pub struct Fault {
+    pub code: usize
+    pub at: usize
+    pub hit: bool
+}
+
+pub struct Cursor {
+    pub at: usize
+    pub stop: usize
+    pub spaced: bool
+    pub count: usize
+    pub ok: bool
+    pub slot: usize
+    pub last: usize
+    pub file: usize
+    pub source: usize
+}
+
+pub struct Piece {
+    pub start: usize
+    pub end: usize
+    pub kind: usize
+}
+
+pub fn push(words: &var [u64], cursor: &Cursor, piece: Piece) -> usize {
+    let at = 3 * cursor.count
+    switch at + 2 < words.len() && piece.end >= piece.start {
+        false => cursor.count
+        true => {
+            words[at] = piece.start.as<u64>()
+            words[at + 1] = piece.end.as<u64>()
+            words[at + 2] = piece.kind.as<u64>() | marks.flag(cursor.spaced) << 8
+            cursor.count + 1
+        }
+    }
+}
+
+pub fn newline(words: &var [u64], cursor: &var Cursor) {
+    let piece = Piece { start: cursor.at, end: cursor.at + 1, kind: 2 }
+    let next = push(words, cursor, piece)
+    cursor.ok = next > cursor.count
+    cursor.count = next
+    cursor.at += 1
+    cursor.spaced = true
+}
+
+pub fn space(cursor: &var Cursor, value: u8) {
+    switch value == ' ' || value == '\t' {
+        true => {
+            cursor.spaced = true
+            cursor.at += 1
+        }
+        false => { cursor.ok = false }
+    }
+}
+
+pub fn split(data: &[u8], words: &var [u64], cursor: &var Cursor) {
+    let value = data[cursor.at]
+    switch value == '\n' {
+        true => { newline(words, cursor) }
+        false => { space(cursor, value) }
+    }
+}
+
+pub fn consume(data: &[u8], words: &var [u64], cursor: &var Cursor) {
+    switch cursor.at < data.len() {
+        true => { split(data, words, cursor) }
+        false => { cursor.ok = false }
+    }
+}
+
+pub fn gap(data: &[u8], words: &var [u64], cursor: &var Cursor, stop: usize) {
+    loop switch cursor.ok && cursor.at < stop {
+        false => break
+        true => { consume(data, words, cursor) }
+    }
+}
+
+pub fn place(words: &var [u64], cursor: &var Cursor, piece: Piece) {
+    let stop = piece.end
+    let next = push(words, cursor, piece)
+    cursor.ok = next > cursor.count
+    cursor.count = next
+    cursor.at = stop
+    cursor.spaced = false
+}
+
+pub fn owned(cursor: &Cursor, piece: &Piece) -> bool {
+    piece.start >= cursor.at && piece.start >= cursor.source && piece.end > piece.start &&
+        piece.end <= cursor.stop
+}
+
+pub fn deny(cursor: &var Cursor) {
+    cursor.ok = false
+}
+
+pub fn take(data: &[u8], mem: &var [u64], words: &var [u64], cursor: &var Cursor) {
+    let piece = Piece {
+        start: arena.start(mem, cursor.slot),
+        end: arena.end(mem, cursor.slot),
+        kind: arena.tag(mem, cursor.slot),
+    }
+    switch piece.kind == 0 {
+        true => {}
+        false => {
+            let start = piece.start
+            gap(data, words, cursor, start)
+            switch cursor.ok && owned(cursor, &piece) {
+                true => place(words, cursor, piece)
+                false => deny(cursor)
+            }
+        }
+    }
+}
+
+pub fn walk(data: &[u8], mem: &var [u64], words: &var [u64], cursor: &var Cursor) {
+    loop switch cursor.ok && cursor.slot < cursor.last {
+        false => break
+        true => {
+            take(data, mem, words, cursor)
+            cursor.slot += 1
+        }
+    }
+    let stop = cursor.stop
+    switch cursor.ok {
+        true => { gap(data, words, cursor, stop) }
+        false => {}
+    }
+}
+
+fn carry(found: marks.Fault) -> Fault {
+    Fault { code: found.code, at: found.at, hit: found.hit }
+}
+
+fn judged(data: &[u8], words: &[u64]) -> Fault {
+    carry(clause.examine(data, words))
+}
+
+pub fn note(mem: &var [u64], cursor: Cursor, fault: Fault) -> bool {
+    switch fault.hit && mem[arena.notice] == 0 {
+        true => {
+            mem[arena.notice] = (cursor.file * 256 + fault.code).as<u64>()
+            mem[arena.locus] = marks.shift(cursor.source, fault.at).as<u64>()
+            false
+        }
+        false => !fault.hit
+    }
+}
+
+pub fn decide(data: &[u8], mem: &var [u64], words: &[u64], cursor: Cursor) -> bool {
+    note(mem, cursor, judged(data, words))
+}
+
+pub fn finish(data: &[u8], mem: &var [u64], words: &var [u64], cursor: Cursor) -> bool {
+    switch cursor.count == 0 {
+        true => true
+        false => decide(data, mem, &words[0..3 * cursor.count], cursor)
+    }
+}
+
+pub fn settle(data: &[u8], mem: &var [u64], words: &var [u64], spec: Spec) -> bool {
+    let cursor = Cursor {
+        at: spec.source,
+        stop: spec.end,
+        spaced: true,
+        count: 0,
+        ok: true,
+        slot: spec.from,
+        last: spec.to,
+        file: spec.index,
+        source: spec.source,
+    }
+    walk(data, mem, words, &var cursor)
+    switch cursor.ok {
+        false => false
+        true => finish(data, mem, words, cursor)
+    }
+}
+
+pub fn hold(data: &[u8], mem: &var [u64], spec: Spec, size: usize) -> bool {
+    let words = List.filled(size, marks.zero)
+    let result = switch words.len() == size {
+        true => settle(data, mem, &var words[0..size], spec)
+        false => false
+    }
+    marks.recycle(words)
+    result
+}
+
+pub fn material(data: &[u8], mem: &var [u64], spec: Spec) -> bool {
+    let size = marks.budget(spec.source, spec.end)
+    switch size == 0 {
+        true => false
+        false => hold(data, mem, spec, size)
+    }
+}
+
+pub fn audit(data: &[u8], mem: &var [u64], band: Band) -> bool {
+    let spec = Spec {
+        source: band.source,
+        end: band.end,
+        from: band.from,
+        to: band.to,
+        index: band.index,
+    }
+    switch spec.source <= spec.end && spec.from <= spec.to &&
+        spec.to <= arena.cell(mem, arena.tokens) && mem[arena.notice] == 0 {
+        true => material(data, mem, spec)
+        false => false
+    }
+}
+
+Band : Copy {}
+
+Cursor : Copy {}
+
+Piece : Copy {}
+
+Spec : Copy {}
+
+Fault : Copy {}

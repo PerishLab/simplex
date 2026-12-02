@@ -1,0 +1,181 @@
+import cli.site.modules
+import front.lower.input
+import front.lower.lower
+import front.model.frame.arena
+import front.model.frame.frame
+import ir.limits
+import roles
+import slices
+
+pub fn memroom(data: &[u8], files: &[modules.File], output: usize) -> usize {
+    let capped = switch output < limits.words {
+        true => output
+        false => limits.words
+    }
+    let terms = capped + arena.header + 64 + arena.binding * (limits.parameters + limits.locals).as<usize>()
+    let stride = 3 + arena.stride
+    for i in 0..files.len() {
+        let f = files[i]
+        let span = f.end - f.source + 1
+        terms = switch terms > 0 && span < (slices.maximum - terms) / stride {
+            true => terms + stride * span
+            false => 0
+        }
+    }
+    terms
+}
+
+fn unwrapped(mem: &var [u64], kind: usize) -> usize {
+    switch kind < 32 {
+        true => 0
+        false => {
+            let sym = kind - 32
+            let form = mem[sym]
+            let inner = switch form == 10 || form == 11 {
+                true => mem[sym + 4].as<usize>()
+                false => sym
+            }
+            frame.follow(mem, inner)
+        }
+    }
+}
+
+fn matchpubtype(data: &[u8], fsrc: usize, targetname: &[u8], info: &[u64]) -> bool {
+    let owner = info[0].as<usize>()
+    let cnt = info[400].as<usize>()
+    let hit = false
+    for k in 0..cnt {
+        let b = 401 + k * 3
+        let ps = fsrc + info[b + 1].as<usize>()
+        let pe = fsrc + info[b + 2].as<usize>()
+        hit = hit || (info[b].as<usize>() == owner && slices.samebytes(targetname, &data[ps..pe]))
+    }
+    hit
+}
+
+fn typeallowed(data: &[u8], files: &[modules.File], sdata: &[u8], mem: &var [u64]) -> bool {
+    let infooff = mem[mem.len() - 1].as<usize>()
+    let kind = mem[mem.len() - 2].as<usize>()
+    let sym = unwrapped(mem, kind)
+    let nominal = sym != 0 && (mem[sym] == 3 || mem[sym] == 4)
+    let owner: usize = switch nominal {
+        true => mem[sym + 1].as<usize>()
+        false => 0
+    }
+    switch !nominal || mem[infooff + 2 + owner] == 2 {
+        true => true
+        false => {
+            let ntok = mem[sym + 2].as<usize>()
+            let ns = arena.start(mem, ntok)
+            let ne = arena.end(mem, ntok)
+            mem[infooff] = owner.as<u64>()
+            matchpubtype(data, files[owner].source, &sdata[ns..ne], &mem[infooff..infooff + 1024])
+        }
+    }
+}
+
+fn itemtypesok(data: &[u8], files: &[modules.File], sdata: &[u8], mem: &var [u64]) -> bool {
+    let item = mem[mem.len() - 3].as<usize>()
+    mem[mem.len() - 2] = mem[item + 3]
+    let ok = typeallowed(data, files, sdata, mem)
+    let m = item + arena.stride
+    let ceil = mem[arena.ceiling].as<usize>()
+    loop {
+        switch !ok || m >= ceil || mem[m + 7].as<usize>() != item {
+            true => break ok
+            false => {}
+        }
+        mem[mem.len() - 2] = mem[m + 3]
+        ok = typeallowed(data, files, sdata, mem)
+        m += arena.stride
+    }
+}
+
+fn fnamematches(sdata: &[u8], mem: &var [u64], item: usize, name: &[u8]) -> bool {
+    let ntok = mem[item + 2].as<usize>()
+    let ns = arena.start(mem, ntok)
+    let ne = arena.end(mem, ntok)
+    slices.samebytes(&sdata[ns..ne], name)
+}
+
+pub fn findfnitem(sdata: &[u8], mem: &var [u64], owner: usize, name: &[u8]) -> usize {
+    let item = mem[arena.symbols].as<usize>()
+    let ceil = mem[arena.ceiling].as<usize>()
+    let hit: usize = 0
+    loop {
+        switch hit != 0 || item >= ceil {
+            true => break hit
+            false => {}
+        }
+        switch mem[item] == 2 && mem[item + 1].as<usize>() == owner && fnamematches(sdata, mem, item, name) {
+            true => { hit = item }
+            false => {}
+        }
+        item += arena.stride
+    }
+}
+
+pub fn checkexports(data: &[u8], files: &[modules.File], sdata: &[u8], mem: &var [u64]) -> bool {
+    let infooff = mem[mem.len() - 1].as<usize>()
+    let ecnt = mem[infooff + 132].as<usize>()
+    let f0src = files[0].source
+    let ok = true
+    for i in 0..ecnt {
+        let s = f0src + mem[infooff + 133 + i * 2].as<usize>()
+        let e = f0src + mem[infooff + 133 + i * 2 + 1].as<usize>()
+        let item = findfnitem(sdata, mem, 0, &data[s..e])
+        mem[mem.len() - 3] = item.as<u64>()
+        ok = ok && item != 0 && itemtypesok(data, files, sdata, mem)
+    }
+    ok
+}
+
+pub fn nohostruntime(mem: &[u64], info: &[u64]) -> bool {
+    let item = mem[arena.symbols].as<usize>()
+    let ceil = mem[arena.ceiling].as<usize>()
+    let ok = true
+    loop switch !ok || item >= ceil {
+        true => break ok
+        false => {
+            let owner = mem[item + 1].as<usize>()
+            ok = !(mem[item] == 9 && mem[item + 4] >= 1 && info[2 + owner] == 1)
+            item += arena.stride
+        }
+    }
+}
+
+pub fn verify(data: &[u8], files: &[modules.File], words: &var [u64]) -> usize {
+    let scap = data.len() * 2 + files.len() * 1024 + 4096
+    let sdata = List.filled(scap, slices.bytezero)
+    let raw = List.filled(files.len(), slices.sizezero)
+    let sfiles = roles.makefiles(&raw[0..raw.len()])
+    let info = roles.stageall(data, files, &var sdata[0..scap], &var sfiles[0..files.len()])
+    let sused = info[1].as<usize>()
+    let core = switch info[0] == 1 {
+        true => memroom(&sdata[0..sused], &sfiles[0..files.len()], words.len())
+        false => 0
+    }
+    let mcap = switch core > 0 {
+        true => core + 1040
+        false => 0
+    }
+    let mem = List.filled(mcap, slices.wordzero)
+    let ok = switch info[0] == 1 && core >= arena.header && mcap == core + 1040 &&
+        input.library(&sdata[0..sused], &sfiles[0..files.len()], &var mem[0..core]) {
+        false => false
+        true => {
+            for k in 0..1024 { mem[core + k] = info[k] }
+            mem[mcap - 1] = core.as<u64>()
+            checkexports(data, files, &sdata[0..sused], &var mem[0..mcap]) &&
+                lower.routines(&sdata[0..sused], &var mem[0..core])
+        }
+    }
+    slices.disposewords(mem)
+    slices.disposewords(info)
+    slices.disposesizes(raw)
+    slices.dispose(sdata)
+    switch ok {
+        true => 1
+        false => 0
+    }
+}

@@ -1,0 +1,116 @@
+import chain
+import executable
+import names
+import packing
+import seal
+import segments
+import symbols
+import trie
+
+fn writelinkeditdata(spec: &[u64], blob: &[u8], info: &var [u64], out: &var [u8]) {
+    let shared = spec[0] == 1
+    let nexp = spec[7].as<usize>()
+    let second = (info[16] & 0xffffffff).as<usize>()
+    let trielen = (info[16] >> 32).as<usize>()
+    let sbuf = List.filled(256 + blob.len() * 2, packing.bytezero)
+    let exps = List.filled(nexp * 3 + 2, packing.wordzero)
+    exps[nexp * 3] = info[1]
+    let sbuflen = symbols.buildexptable(spec, blob, &var sbuf[0..sbuf.len()], &var exps[0..exps.len()])
+    let pubcount = switch shared {
+        true => nexp
+        false => 0
+    }
+    let ignored = trie.writetrie(&sbuf[0..sbuflen], &exps[0..exps.len()], pubcount, &var out[second..second + trielen])
+    info[17] = symbols.writesymtab(&sbuf[0..sbuflen], &exps[0..exps.len()], info, out) + (ignored - ignored).as<u64>()
+    packing.dispose(&sbuf[0], sbuf.len())
+    packing.releasewords(&exps[0], exps.len() * 8)
+}
+
+fn commit(spec: &[u64], blob: &[u8], relocs: &[u64], out: &var [u8]) -> usize {
+    let shared = spec[0] == 1
+    let rawcode = spec[2].as<usize>()
+    let codelen = seal.maxsize(rawcode, 4)
+    let datalen = spec[3].as<usize>()
+    let nimp = spec[6].as<usize>()
+    let nexp = spec[7].as<usize>()
+    let lbuf = List.filled(4096 + nimp * 128, packing.bytezero)
+    let lcap = 64 + nimp * 2
+    let lspans = List.filled(lcap, packing.wordzero)
+    let lcount = names.buildlibs(spec, blob, &var lbuf[0..lbuf.len()], &var lspans[0..lcap])
+    let cmdspan = names.measurecmds(spec, blob, &lspans[0..lcap], lcount)
+    let start = packing.align(seal.maxsize(32 + cmdspan, 4096), 4096)
+    let jumps = packing.align(start + codelen, 4)
+    let text = packing.align(jumps + nimp * 12, packing.page)
+    let segment = text
+    let payload = packing.align(segment + nimp * 8, 8)
+    let writable = nimp > 0 || datalen > 0
+    let volume = switch writable {
+        true => packing.align(seal.maxsize((payload + datalen) - segment, 8), packing.page)
+        false => 0
+    }
+    let linkedit = segment + volume
+    let info = List.filled(64 + lcount * 2, packing.wordzero)
+    info[0] = (switch shared {
+        true => 0
+        false => packing.vmbase
+    }).as<u64>()
+    info[1] = start.as<u64>()
+    info[2] = jumps.as<u64>()
+    info[3] = segment.as<u64>()
+    info[4] = payload.as<u64>()
+    info[5] = text.as<u64>()
+    info[6] = nimp.as<u64>()
+    info[7] = nexp.as<u64>()
+    info[8] = codelen.as<u64>()
+    info[10] = datalen.as<u64>()
+    info[11] = volume.as<u64>()
+    info[12] = linkedit.as<u64>()
+    info[14] = lcount.as<u64>()
+    for k in 0..(lcount * 2) { info[32 + k] = lspans[k] }
+    let ccap = 8 + (volume / packing.page) + nimp
+    let cctx = List.filled(ccap, packing.wordzero)
+    let ignoredn = seal.buildcctx(&info[0..info.len()], &lspans[0..lcap], relocs, &var cctx[0..ccap])
+    let total = seal.measurelayout(spec, blob, &var info[0..info.len()], &cctx[0..ccap]) + ignoredn - ignoredn
+    let written = switch total <= out.len() {
+        false => 0
+        true => {
+            executable.clear(out, total)
+            seal.setupcode(out, start, blob, rawcode)
+            seal.setupdata(out, payload, blob, spec)
+            seal.applyallrels(out, &info[0..info.len()], relocs)
+            seal.populatechains(out, &info[0..info.len()], relocs, &var cctx[0..ccap])
+            let chlen = (info[15] >> 32).as<usize>()
+            let chwrote = chain.writechained(spec, blob, &cctx[0..ccap], &var out[linkedit..linkedit + chlen])
+            writelinkeditdata(spec, blob, &var info[0..info.len()], out)
+            let headcmds = segments.writeallcmds(out, spec, blob, &info[0..info.len()])
+            let ncmds = (headcmds & 0xffff) + lcount + 5
+            let nextat = headcmds >> 16
+            let endat = segments.writetailcmds(out, nextat, &lbuf[0..lbuf.len()], &info[0..info.len()])
+            seal.fillheader(out, shared, ncmds, (endat - 32) + chwrote - chwrote)
+            let sinfo = List.filled(3, packing.wordzero)
+            sinfo[0] = info[18] & 0xffffffff
+            sinfo[1] = text.as<u64>()
+            sinfo[2] = spec[0]
+            let ms = spec[4].as<usize>()
+            let me = spec[5].as<usize>()
+            let ok = seal.writesignature(out, &sinfo[0..3], &blob[ms..me])
+            packing.releasewords(&sinfo[0], 24)
+            switch ok {
+                true => total
+                false => 0
+            }
+        }
+    }
+    packing.dispose(&lbuf[0], lbuf.len())
+    packing.releasewords(&lspans[0], lcap * 8)
+    packing.releasewords(&info[0], info.len() * 8)
+    packing.releasewords(&cctx[0], ccap * 8)
+    written
+}
+
+pub fn link(spec: &[u64], blob: &[u8], relocs: &[u64], output: &var [u8]) -> usize {
+    switch spec.len() >= 8 && relocs.len() % 3 == 0 {
+        true => commit(spec, blob, relocs, output)
+        false => 0
+    }
+}

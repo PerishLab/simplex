@@ -1,0 +1,260 @@
+import driver
+import front.check.borrow
+import front.check.infer
+import front.flow.closure
+import front.flow.expr.atom
+import front.flow.expr.coerce
+import front.flow.expr.lookup
+import front.flow.expr.rules
+import front.flow.lambda
+import front.model.dispatch
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.kinds
+import front.model.frame.stack
+import front.model.frame.table
+import front.model.generic
+import front.model.mold
+import ir.instruction
+
+pub fn global(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
+    const item = table.lookup(data, mem, token)
+    switch item > 0 && arena.cell(mem, item) == 1 {
+        true => {
+            table.need(data, mem, ".")
+            let domain = arena.Domain { module: arena.valueof(mem, item), parent: 0 }
+            let target = stack.name(mem)
+            const symbol = stack.resolve(data, mem, domain, target)
+            switch symbol > 0 && arena.cell(mem, symbol + 8) > 0 {
+                true => construct(eval, data, mem, symbol)
+                false => frame.fail(mem)
+            }
+        }
+        false => construct(eval, data, mem, item)
+    }
+}
+
+fn genericenum(eval: &var driver.Eval, data: &[u8], mem: &var [u64], tmpl: usize) -> usize {
+    let concrete = coerce.resolvegeneric(data, mem, tmpl)
+    switch concrete > 0 {
+        true => enumeration(eval, data, mem, concrete)
+        false => frame.fail(mem)
+    }
+}
+
+fn genericstruct(eval: &var driver.Eval, data: &[u8], mem: &var [u64], tmpl: usize) -> usize {
+    let concrete = coerce.resolvegeneric(data, mem, tmpl)
+    switch concrete > 0 {
+        true => record(eval, data, mem, concrete)
+        false => frame.fail(mem)
+    }
+}
+
+fn construct(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
+    let real = frame.follow(mem, item)
+    const form = arena.cell(mem, real)
+    bucket {
+        real == 0 => frame.fail(mem)
+        form == 19 => specialize(eval, data, mem, real)
+        form == 32 => genericenum(eval, data, mem, real)
+        form == 33 => genericstruct(eval, data, mem, real)
+        form == 2 => call(eval, data, mem, real)
+        form == 3 => enumeration(eval, data, mem, real)
+        form == 4 => record(eval, data, mem, real)
+        form == 8 => coerce.steady(mem, real)
+        form == 9 => call(eval, data, mem, real)
+        _ => frame.fail(mem)
+    }
+}
+
+fn specialize(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
+    let args = switch table.take(data, mem, "<") {
+        true => kinds.parseargs(data, mem)
+        false => arena.Args { a: 0, b: 0, c: 0, d: 0, count: 0 }
+    }
+    let start = arena.pos(mem)
+    let checkpoint = arena.here(mem)
+    let depth = arena.scope(mem)
+    table.need(data, mem, "(")
+    let row = mold.firstparam(mem, item)
+    loop {
+        switch !arena.good(mem) || stack.at(data, mem, ")") || mem[row] != 6 || mem[row + 7] != item.as<u64>() {
+            true => break
+            false => {}
+        }
+        let code = mold.argslot(data, mem, item, row)
+        let got = eval.value(mem)
+        args = mold.inferargs(mem, code, got, args)
+        row += arena.stride
+        switch !table.take(data, mem, ",") {
+            true => break
+            false => {}
+        }
+    }
+    table.need(data, mem, ")")
+    let concrete = generic.instargs(data, mem, item, args)
+    table.restore(mem, depth)
+    mem[arena.used] = checkpoint.as<u64>()
+    arena.seek(mem, start)
+    switch arena.good(mem) {
+        true => call(eval, data, mem, concrete)
+        false => 0
+    }
+}
+
+fn argument(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, offset: usize) -> usize {
+    const param = frame.member(mem, item, offset)
+    let formal = arena.typeof(mem, param)
+    const kind = switch lambda.begins(data, mem, formal) {
+        true => closure.literal(data, mem, param)
+        false => eval.value(mem)
+    }
+    let actual = dispatch.coerce(mem, kind, formal)
+    switch param > 0 && arena.compatible(formal, actual) {
+        true => atom.placed(mem, param, offset, actual)
+        false => frame.fail(mem)
+    }
+}
+
+fn call(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
+    arguments(eval, data, mem, item, 0)
+}
+
+pub fn arguments(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, start: usize) -> usize {
+    table.need(data, mem, "(")
+    let offset = start
+    let begin = arena.pos(mem)
+    let first = frame.member(mem, item, start)
+    let level = arena.scope(mem)
+    let delayed = arena.cell(mem, arena.asyncbase) > 0
+    let total = atom.demand(mem, item)
+    let argsbase = arena.cell(mem, arena.slots)
+    switch delayed && total > 0 {
+        true => {
+            for lane in 0..total { stack.local(mem, 0, 3) }
+            atom.spillwords(mem, argsbase, start)
+        }
+        false => {}
+    }
+    let more: bool = true
+    loop switch more && arena.good(mem) && !stack.at(data, mem, ")") {
+        true => {
+            infer.argument(data, mem, borrow.Argument { begin: begin, actual: arena.pos(mem), param: frame.member(mem, item, offset), first: first })
+            let prior = offset
+            offset = argument(eval, data, mem, item, offset)
+            coerce.maybe(mem, delayed, argsbase, prior, offset)
+            more = table.take(data, mem, ",")
+        }
+        false => break
+    }
+    table.need(data, mem, ")")
+    switch delayed && offset > 0 {
+        true => { atom.loadwords(mem, argsbase, offset) }
+        false => {}
+    }
+    table.restore(mem, level)
+    switch mem[item + 12] == 1 {
+        true => atom.coordinates(data, mem, begin - 2)
+        false => {}
+    }
+    switch frame.member(mem, item, offset) == 0 {
+        true => lookup.invoke(mem, item)
+        false => frame.fail(mem)
+    }
+}
+
+fn enumeration(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
+    table.need(data, mem, ".")
+    let token = stack.name(mem)
+    const member = table.variant(data, mem, item + 32, token)
+    switch member > 0 {
+        false => frame.fail(mem)
+        true => {
+            let tag = arena.valueof(mem, member).as<u64>()
+            let payload = arena.typeof(mem, member)
+            populate(eval, data, mem, item, payload, tag)
+        }
+    }
+}
+
+fn populate(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, payload: usize, tag: u64) -> usize {
+    switch payload > 0 {
+        true => {
+            table.need(data, mem, "(")
+            let kind = eval.value(mem)
+            rules.require(mem, arena.compatible(kind, payload))
+            stack.clip(mem, payload)
+            table.need(data, mem, ")")
+            let level = arena.scope(mem)
+            let saved = stack.local(mem, 0, payload)
+            stack.store(mem, saved, payload)
+            frame.emit(mem, instruction.literal, tag)
+            stack.load(mem, saved, payload)
+            table.restore(mem, level)
+        }
+        false => { frame.emit(mem, instruction.literal, tag) }
+    }
+    let used = 1 + stack.width(mem, payload)
+    for index in used..arena.valueof(mem, item) { frame.emit(mem, instruction.literal, 0) }
+    item + 32
+}
+
+fn field(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, mask: rules.Mask) -> rules.Mask {
+    let name = stack.name(mem)
+    const member = table.variant(data, mem, item + 32, name)
+    table.need(data, mem, ":")
+    const actual = eval.value(mem)
+    let offset: usize = 0
+    let formal: usize = 0
+    switch member > 0 {
+        true => {
+            offset = arena.valueof(mem, member)
+            formal = arena.typeof(mem, member)
+        }
+        false => {}
+    }
+    let words = stack.width(mem, formal)
+    let same = stack.width(mem, actual)
+    let hit = lookup.clash(mask, offset, words)
+    let fit = member > 0 && arena.compatible(formal, actual) && !hit && offset + words <= 128 && same == words
+    let next = switch fit {
+        true => {
+            stack.store(mem, mask.base + offset, formal)
+            lookup.paintspan(mask, offset, words)
+        }
+        false => {
+            rules.dropn(mem, same)
+            frame.fail(mem)
+            mask
+        }
+    }
+    switch !stack.at(data, mem, "}") {
+        true => { table.need(data, mem, ",") }
+        false => {}
+    }
+    next
+}
+
+fn record(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
+    table.need(data, mem, "{")
+    let level = arena.scope(mem)
+    let base = stack.local(mem, 0, item + 32)
+    let wide = arena.valueof(mem, item)
+    let mask = rules.Mask { low: 0, high: 0, filled: 0, base: base }
+    loop switch arena.good(mem) && !stack.at(data, mem, "}") {
+        false => break
+        true => {
+            mask = field(eval, data, mem, item, mask)
+        }
+    }
+    table.need(data, mem, "}")
+    switch arena.good(mem) && mask.filled == wide {
+        true => { stack.load(mem, base, item + 32) }
+        false => { frame.fail(mem) }
+    }
+    table.restore(mem, level)
+    switch mask.filled == wide {
+        true => item + 32
+        false => 0
+    }
+}

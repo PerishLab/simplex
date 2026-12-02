@@ -1,0 +1,158 @@
+import flow
+import instruction
+import limits
+import memory
+import operands
+import site
+
+enum Action {
+    bind
+    read
+    add
+    index
+    jump
+    scalar
+    invalid
+}
+
+inline action(op: u64, arg: u64, level: usize, arity: u64) bucket {
+    level == 0 => Action.invalid
+    op == 16 && level == 2 && arg == 0 => Action.bind
+    op == 17 && level >= limits.depth && arg == 0 => Action.read
+    op == 18 && level >= limits.depth && level % limits.depth > 1 && arg == 0 => Action.add
+    op == 19 && level % limits.depth > 1 && arity >= 2 && arg == 0 => Action.index
+    op >= 20 && op <= 22 => Action.jump
+    op >= 2 && op <= 13 => Action.scalar
+    _ => Action.invalid
+}
+
+fn legacy(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) -> flow.Outcome {
+    let op = words[index]
+    let arg = words[index + 1]
+    let level = levels[index / 2]
+    switch action(op, arg, level, block.arity) {
+        Action.invalid => flow.outcome(false, false)
+        Action.bind => flow.land(levels, index, limits.depth + 1)
+        Action.read => flow.land(levels, index, level + 1)
+        Action.add => flow.land(levels, index, level - 1)
+        Action.index => flow.land(levels, index, level)
+        Action.jump => flow.jump(words, index, block, levels)
+        Action.scalar => switch op == instruction.call {
+            true => memory.invoke(words, block, index, levels)
+            false => flow.land(levels, index, operands.scalar(words, index, block.arity, level))
+        }
+    }
+}
+
+fn advance(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) -> flow.Outcome {
+    switch levels[index / 2] == 0 {
+        true => flow.outcome(true, false)
+        false => switch block.shaped {
+            true => memory.shaped(words, index, block, levels)
+            false => legacy(words, index, block, levels)
+        }
+    }
+}
+
+fn settle(found: flow.Flow, words: &[u64], block: flow.Block, levels: &var [usize]) -> flow.Flow {
+    switch found.stable {
+        false => found
+        true => flow.Flow { stable: true, live: found.live && done(words, block, levels) }
+    }
+}
+
+fn done(words: &[u64], block: flow.Block, levels: &var [usize]) -> bool {
+    levels[block.end / 2] % limits.depth == block.rets.as<usize>() + 1 && words[block.end + 1] == 0
+}
+
+struct Walk {
+    index: usize
+    live: bool
+    stable: bool
+}
+
+Walk : Copy {}
+
+fn moved(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) -> Walk {
+    let step = advance(words, index, block, levels)
+    Walk { index: index + 2, live: step.live, stable: step.shrunk == false }
+}
+
+fn sweep(words: &[u64], block: flow.Block, levels: &var [usize]) -> flow.Flow {
+    let index = block.begin
+    let live = true
+    let stable = true
+    loop switch live && index < block.end {
+        true => {
+            let step = moved(words, index, block, levels)
+            live = step.live
+            stable = stable && step.stable
+            index = step.index
+        }
+        false => break settle(flow.Flow { stable: stable, live: live }, words, block, levels)
+    }
+}
+
+fn covered(block: flow.Block, levels: &var [usize]) -> bool {
+    let index = block.begin
+    let live = true
+    loop switch live && index <= block.end {
+        true => {
+            live = levels[index / 2] != 0
+            index += 2
+        }
+        false => break live
+    }
+}
+
+pub fn function(words: &[u64], block: flow.Block, levels: &var [usize]) -> bool {
+    switch levels[block.begin / 2] == 0 {
+        true => { levels[block.begin / 2] = 1 }
+        false => {}
+    }
+    let pass: usize = 0
+    let flow = flow.Flow { stable: false, live: true }
+    loop switch flow.live && flow.stable == false && pass < words.len() * 16 {
+        true => {
+            flow = sweep(words, block, levels)
+            pass += 1
+        }
+        false => break flow.live && flow.stable && covered(block, levels)
+    }
+}
+
+pub fn finish(words: &[u64], begin: usize, end: usize, op: u64) -> usize {
+    let index = begin
+    loop switch index < end && words[index] != op {
+        true => { index += 2 }
+        false => break index
+    }
+}
+
+pub fn opening(words: &[u64], index: usize, end: usize) -> bool {
+    switch index + 5 < end {
+        false => false
+        true => words[index + 2] == instruction.results && words[index + 4] == instruction.slots
+    }
+}
+
+pub fn terminal(rets: u64) -> u64 {
+    switch rets == 1 {
+        true => instruction.exit
+        false => switch rets == 2 {
+            true => instruction.pair
+            false => instruction.many
+        }
+    }
+}
+
+pub fn mapped(words: &[u64], index: usize, end: usize) -> bool {
+    index + 7 < end && words[index + 6] == instruction.abi
+}
+
+pub fn registers(words: &[u64], place: site.Site, end: usize) -> u64 {
+    switch mapped(words, place.index, end) {
+        true => words[place.index + 7]
+        false => 0x060504030201 & ((1 << (8 * place.arity)) - 1)
+    }
+}

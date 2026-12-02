@@ -1,0 +1,203 @@
+import names
+import packing
+
+fn lcp(sbuf: &[u8], a: &[u64], b: &[u64], depth: usize) -> usize {
+    let as0 = a[0].as<usize>()
+    let ae = a[1].as<usize>()
+    let bs0 = b[0].as<usize>()
+    let be = b[1].as<usize>()
+    let alen = ae - as0
+    let blen = be - bs0
+    let d = depth
+    loop switch d < alen && d < blen && sbuf[as0 + d] == sbuf[bs0 + d] {
+        true => { d += 1 }
+        false => break d
+    }
+}
+
+fn groupend(sbuf: &[u8], exps: &[u64], packed: u64) -> usize {
+    let idx = (packed & 0xffff).as<usize>()
+    let hi = ((packed >> 16) & 0xffff).as<usize>()
+    let depth = (packed >> 32).as<usize>()
+    let ch = sbuf[exps[idx * 3].as<usize>() + depth]
+    let g = idx + 1
+    loop switch g < hi && sbuf[exps[g * 3].as<usize>() + depth] == ch {
+        true => { g += 1 }
+        false => break g
+    }
+}
+
+fn expandchildren(sbuf: &[u8], exps: &[u64], tree: &var [u64], state: &var [u64]) -> usize {
+    let g = state[0].as<usize>()
+    let hi = state[1].as<usize>()
+    let depth = state[2].as<usize>()
+    let ebase = state[5].as<usize>()
+    let ccount: usize = 0
+    loop switch g < hi {
+        false => break ccount
+        true => {
+            let packed = g.as<u64>() | (hi.as<u64>() << 16) | (depth.as<u64>() << 32)
+            let gend = groupend(sbuf, exps, packed)
+            let cdepth = lcp(sbuf, &exps[g * 3..g * 3 + 2], &exps[(gend - 1) * 3..(gend - 1) * 3 + 2], depth)
+            let child = state[3].as<usize>()
+            tree[child * 6] = g.as<u64>()
+            tree[child * 6 + 1] = gend.as<u64>()
+            tree[child * 6 + 2] = cdepth.as<u64>()
+            state[3] += 1
+            let ecur = state[4].as<usize>()
+            let eat = ebase + ecur * 4
+            tree[eat] = exps[g * 3] + depth.as<u64>()
+            tree[eat + 1] = (cdepth - depth).as<u64>()
+            tree[eat + 2] = child.as<u64>()
+            state[4] += 1
+            ccount += 1
+            g = gend
+        }
+    }
+}
+
+fn buildtrienodes(sbuf: &[u8], exps: &[u64], nexp: usize, tree: &var [u64]) -> usize {
+    tree[0] = 0
+    tree[1] = nexp.as<u64>()
+    tree[2] = 0
+    let ebase = (2 * nexp + 4) * 6
+    let state = List.filled(6, packing.wordzero)
+    state[3] = 1
+    state[5] = ebase.as<u64>()
+    let ncursor: usize = 0
+    loop switch ncursor < state[3].as<usize>() {
+        false => break
+        true => {
+            let lo = tree[ncursor * 6].as<usize>()
+            let hi = tree[ncursor * 6 + 1].as<usize>()
+            let depth = tree[ncursor * 6 + 2].as<usize>()
+            let len0 = (exps[lo * 3 + 1] - exps[lo * 3]).as<usize>()
+            let hasterm = len0 == depth
+            tree[ncursor * 6 + 3] = switch hasterm {
+                true => 1 + exps[lo * 3 + 2]
+                false => 0
+            }
+            state[0] = (switch hasterm {
+                true => lo + 1
+                false => lo
+            }).as<u64>()
+            state[1] = hi.as<u64>()
+            state[2] = depth.as<u64>()
+            tree[ncursor * 6 + 4] = state[4]
+            let ccount = expandchildren(sbuf, exps, tree, &var state[0..6])
+            tree[ncursor * 6 + 5] = ccount.as<u64>()
+            ncursor += 1
+        }
+    }
+    let ncount = state[3].as<usize>()
+    packing.releasewords(&state[0], 48)
+    ncount
+}
+
+fn measuretrienode(tree: &[u64], idx: usize, ebase: usize, obase: usize) -> u64 {
+    let term = tree[idx * 6 + 3]
+    let total: usize = switch term == 0 {
+        true => 1
+        false => {
+            let val = term - 1
+            let pay = 1 + names.uleblen(val)
+            names.uleblen(pay.as<u64>()) + pay
+        }
+    }
+    total += 1
+    let estart = tree[idx * 6 + 4].as<usize>()
+    let ccount = tree[idx * 6 + 5].as<usize>()
+    for c in 0..ccount {
+        let eat = ebase + (estart + c) * 4
+        let elen = tree[eat + 1].as<usize>()
+        let child = tree[eat + 2].as<usize>()
+        total += elen + 1 + names.uleblen(tree[obase + child])
+    }
+    total.as<u64>()
+}
+
+fn settletrie(tree: &var [u64], ncount: usize, ebase: usize, obase: usize) -> usize {
+    let iter: usize = 0
+    let total: u64 = 0
+    loop switch iter < 16 {
+        false => break total.as<usize>()
+        true => {
+            let cur: u64 = 0
+            let changed = false
+            for idx in 0..ncount {
+                changed = changed || tree[obase + idx] != cur
+                tree[obase + idx] = cur
+                cur += measuretrienode(tree, idx, ebase, obase)
+            }
+            total = cur
+            iter = switch changed {
+                true => iter + 1
+                false => 16
+            }
+        }
+    }
+}
+
+fn encodetrienode(sbuf: &[u8], tree: &[u64], info: u64, out: &var [u8]) -> usize {
+    let idx = (info & 0xffff).as<usize>()
+    let ebase = ((info >> 16) & 0xffff).as<usize>()
+    let obase = ((info >> 32) & 0xffff).as<usize>()
+    let pos = (info >> 48).as<usize>()
+    let term = tree[idx * 6 + 3]
+    let at = switch term == 0 {
+        true => {
+            out[pos] = 0
+            pos + 1
+        }
+        false => {
+            let val = term - 1
+            let pay = (1 + names.uleblen(val)).as<u64>()
+            let p1 = names.putuleb(out, pos, pay)
+            out[p1] = 0
+            names.putuleb(out, p1 + 1, val)
+        }
+    }
+    let estart = tree[idx * 6 + 4].as<usize>()
+    let ccount = tree[idx * 6 + 5].as<usize>()
+    out[at] = ccount.as<u8>()
+    let cur = at + 1
+    for c in 0..ccount {
+        let eat = ebase + (estart + c) * 4
+        let es = tree[eat].as<usize>()
+        let el = tree[eat + 1].as<usize>()
+        let child = tree[eat + 2].as<usize>()
+        cur = names.copybytes(out, cur, &sbuf[es..es + el])
+        out[cur] = 0
+        cur = names.putuleb(out, cur + 1, tree[obase + child])
+    }
+    cur
+}
+
+fn writetrienonempty(sbuf: &[u8], exps: &[u64], nexp: usize, out: &var [u8]) -> usize {
+    let ebase = (2 * nexp + 4) * 6
+    let obase = ebase + (2 * nexp + 4) * 4
+    let tcap = obase + 2 * nexp + 8
+    let tree = List.filled(tcap, packing.wordzero)
+    let ncount = buildtrienodes(sbuf, exps, nexp, &var tree[0..tcap])
+    let raw = settletrie(&var tree[0..tcap], ncount, ebase, obase)
+    let padded = packing.align(raw, 8)
+    switch out.len() >= padded {
+        false => {}
+        true => {
+            let pos: usize = 0
+            for idx in 0..ncount {
+                let info = idx.as<u64>() | (ebase.as<u64>() << 16) | (obase.as<u64>() << 32) | (pos.as<u64>() << 48)
+                pos = encodetrienode(sbuf, &tree[0..tcap], info, out)
+            }
+        }
+    }
+    packing.releasewords(&tree[0], tcap * 8)
+    padded
+}
+
+pub fn writetrie(sbuf: &[u8], exps: &[u64], nexp: usize, out: &var [u8]) -> usize {
+    switch nexp == 0 {
+        true => 8
+        false => writetrienonempty(sbuf, exps, nexp, out)
+    }
+}

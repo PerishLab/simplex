@@ -1,0 +1,137 @@
+import intel.binary
+import intel.encode
+import intel.encoding
+import intel.operand
+import intel.operation
+import ir.instruction
+import ir.memory
+import signature
+
+fn winhostcall(bytes: &var [u8], pos: usize, symbol: u64, distance: u64) {
+    let count = memory.hostarity(symbol)
+    switch count == 3 {
+        true => encoding.code(bytes, pos, [0x41, 0x58, 0x5a, 0x59])
+        false => switch count == 1 {
+            true => encoding.code(bytes, pos, [0x90, 0x90, 0x90, 0x59])
+            false => encoding.code(bytes, pos, [0x90, 0x90, 0x90, 0x90])
+        }
+    }
+    bytes[pos + 4] = 0xe8
+    encoding.little(bytes, pos + 5, 4, 0 - distance - (pos + 9).into<u64>())
+    bytes[pos + 9] = 0x50
+}
+
+enum Winheap {
+    alloc
+    fill
+    free
+}
+
+inline winheapkind(op: u64) bucket op {
+    53 => Winheap.alloc
+    58 => Winheap.fill
+    _ => Winheap.free
+}
+
+fn winheapop(bytes: &var [u8], pos: usize, packed: u64, meta: &[u64]) {
+    let op = packed & 255
+    let arg = packed >> 8
+    switch winheapkind(op) {
+        Winheap.alloc => {
+            bytes[pos] = 0xb9
+            encoding.little(bytes, pos + 1, 4, arg)
+            bytes[pos + 5] = 0xe8
+            encoding.little(bytes, pos + 6, 4, 0 - meta[12] - (pos + 10).into<u64>())
+            encoding.code(bytes, pos + 10, [0x50, 0x52])
+        }
+        Winheap.fill => {
+            encoding.code(bytes, pos, [0x5a, 0x59, 0x41, 0xb8])
+            encoding.little(bytes, pos + 4, 4, arg)
+            bytes[pos + 8] = 0xe8
+            encoding.little(bytes, pos + 9, 4, 0 - meta[13] - (pos + 13).into<u64>())
+            encoding.code(bytes, pos + 13, [0x50, 0x52])
+        }
+        Winheap.free => {
+            encoding.code(bytes, pos, [0x5a, 0x59, 0xe8])
+            encoding.little(bytes, pos + 3, 4, 0 - meta[14] - (pos + 7).into<u64>())
+        }
+    }
+}
+
+fn iswinheap(op: u64, flavor: u64) -> bool {
+    flavor == 1 && (op == instruction.allocate || op == instruction.fill || op == instruction.free)
+}
+
+fn emithostop(bytes: &var [u8], pos: usize, arg: u64, meta: &[u64]) {
+    let dist = meta[3 + arg.as<usize>()]
+    switch meta[0] == 0 {
+        true => operand.hostcall(bytes, pos, arg, dist)
+        false => winhostcall(bytes, pos, arg, dist)
+    }
+}
+
+fn emitspecial(bytes: &var [u8], pos: usize, pair: &[u64], meta: &[u64]) {
+    let op = pair[0]
+    let arg = pair[1]
+    switch op == instruction.text {
+        true => encode.textop(bytes, pos, arg, bytes.len())
+        false => switch op == instruction.host {
+            true => emithostop(bytes, pos, arg, meta)
+            false => winheapop(bytes, pos, op | (arg << 8), meta)
+        }
+    }
+}
+
+fn fixret(bytes: &var [u8], pos: usize, op: u64) {
+    switch op == instruction.exit {
+        true => { bytes[pos + 1] = 0xc9 }
+        false => {}
+    }
+}
+
+fn emitmodone(bytes: &var [u8], pos: usize, step: &[u64], meta: &[u64]) {
+    let op = step[0]
+    let special = op == instruction.text || op == instruction.host || iswinheap(op, meta[0])
+    switch special {
+        true => emitspecial(bytes, pos, step, meta)
+        false => operation.plant(bytes, pos, op, step[2])
+    }
+    fixret(bytes, pos, op)
+}
+
+pub fn lower(words: &[u64], meta: &[u64], offsets: &[usize], bytes: &var [u8]) {
+    let end = offsets.len()
+    let nimp = meta[3].as<usize>()
+    let cursor = operand.Cursor { slots: 0, arity: 0, rets: 0 }
+    let frames: usize = 0
+    let skipping = false
+    let step = List.filled(3, binary.wordzero)
+    for pair in 0..(end / 2) {
+        let op = words[pair * 2]
+        let arg = words[pair * 2 + 1]
+        let pos = offsets[pair]
+        switch op == instruction.frame {
+            false => {}
+            true => {
+                cursor.arity = arg
+                cursor.slots = operand.slots(words, pair * 2)
+                skipping = signature.findimport(meta, frames) < nimp
+                frames += 1
+            }
+        }
+        switch op == instruction.results {
+            true => { cursor.rets = arg }
+            false => {}
+        }
+        switch skipping {
+            true => {}
+            false => {
+                step[0] = op
+                step[1] = arg
+                step[2] = operand.operand(op, arg, cursor, offsets)
+                emitmodone(bytes, pos, &step[0..3], meta)
+            }
+        }
+    }
+    binary.releasewords(&step[0], 24)
+}

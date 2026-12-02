@@ -1,0 +1,263 @@
+import store
+
+extern "c" "sx$rt$free" fn release(data: &u8, size: usize)
+
+pub fn exists(path: &[u8]) -> bool {
+    switch store.folder(path) {
+        true => false
+        false => store.readable(path)
+    }
+}
+
+pub fn candidate(prefix: Text, name: &[u8], suffix: Text, dest: &var [u8]) -> usize {
+    let first = store.puttext(dest, 0, prefix)
+    let second = switch first == 0 {
+        true => 0
+        false => store.putbytes(dest, first, name)
+    }
+    switch second == 0 {
+        true => 0
+        false => switch suffix.len() == 0 {
+            true => second
+            false => store.puttext(dest, second, suffix)
+        }
+    }
+}
+
+pub fn load(path: &[u8], dest: &var [u8]) -> i64 {
+    switch store.folder(path) {
+        true => -3
+        false => store.openread(path, dest)
+    }
+}
+
+pub fn contains(text: &[u8], key: Text) -> bool {
+    let index: usize = 0
+    let hit: bool = false
+    loop switch hit || index >= text.len() {
+        true => break hit
+        false => {
+            hit = store.same(text, index, key)
+            index += 1
+        }
+    }
+}
+
+pub fn keyed(text: &[u8], index: usize, key: Text) -> bool {
+    let after = index + key.len()
+    switch store.head(text, index) && store.same(text, index, key) && after < text.len() {
+        false => false
+        true => text[after] == ' ' || text[after] == '='
+    }
+}
+
+pub fn mark(text: &[u8], index: usize, key: Text, found: usize) -> usize {
+    switch keyed(text, index, key) {
+        true => index
+        false => found
+    }
+}
+
+pub fn copyrange(text: &[u8], start: usize, end: usize, dest: &var [u8]) -> usize {
+    let size = switch start < end && end <= text.len() {
+        true => end - start
+        false => 0
+    }
+    switch size > 0 && size <= dest.len() {
+        false => 0
+        true => store.writebytes(dest, 0, &text[start..end])
+    }
+}
+
+pub fn takequote(text: &[u8], seek: store.Seek, dest: &var [u8]) -> store.Slice {
+    let span = store.quoted(text, seek.cursor)
+    switch seek.seen == seek.want {
+        true => store.Slice { start: copyrange(text, span.start, span.end, dest), end: seek.seen, next: span.next }
+        false => store.Slice { start: 0, end: seek.seen + 1, next: span.next }
+    }
+}
+
+pub fn toml(dest: &var [u8]) -> usize {
+    store.puttext(dest, 0, "simplex.toml")
+}
+
+pub fn lockpath(dest: &var [u8]) -> usize {
+    store.puttext(dest, 0, "simplex.lock")
+}
+
+pub fn loadmanifest(text: &var [u8]) -> i64 {
+    let name = List.filled(16, store.blank)
+    switch name.len() == 16 {
+        false => -3
+        true => {
+            let nlen = toml(&var name[0..16])
+            let got = switch nlen == 0 {
+                true => -3
+                false => load(&name[0..nlen], text)
+            }
+            release(&name[0], 16)
+            got
+        }
+    }
+}
+
+pub fn pushitem(item: &[u8], data: &var [u8], spans: &var [usize], pool: &var store.Pool) {
+    let slot = pool.count * 2
+    switch item.len() > 0 && slot + 1 < spans.len() && pool.used + item.len() <= data.len() {
+        false => { pool.count = store.overflow }
+        true => {
+            store.writebytes(data, pool.used, item)
+            spans[slot] = pool.used
+            spans[slot + 1] = item.len()
+            pool.used += item.len()
+            pool.count += 1
+        }
+    }
+}
+
+pub fn orderpair(data: &[u8], spans: &var [usize], left: usize, right: usize) {
+    let ls = spans[left * 2]
+    let ll = spans[left * 2 + 1]
+    let rs = spans[right * 2]
+    let rl = spans[right * 2 + 1]
+    switch store.less(&data[rs..rs + rl], &data[ls..ls + ll]) {
+        true => store.swap(spans, left, right)
+        false => {}
+    }
+}
+
+pub fn orderfrom(data: &[u8], spans: &var [usize], left: usize, count: usize) {
+    let right: usize = left + 1
+    loop switch right >= count {
+        true => break
+        false => {
+            orderpair(data, spans, left, right)
+            right += 1
+        }
+    }
+}
+
+pub fn pushdirent(raw: &[u8], pos: usize, reclen: usize) -> usize {
+    let len = store.namelen(raw, pos + 19, pos + reclen)
+    switch (raw[pos + 18] == 4 || raw[pos + 18] == 8 || raw[pos + 18] == 0) && len > 0 && raw[pos + 19] != '.' {
+        true => len
+        false => 0
+    }
+}
+
+pub fn stepbatch(raw: &[u8], pos: usize) -> store.Slice {
+    let reclen = store.acceptdirent(raw, pos)
+    switch reclen == 0 {
+        true => store.Slice { start: 0, end: 0, next: raw.len() }
+        false => store.Slice { start: pos + 19, end: pushdirent(raw, pos, reclen), next: pos + reclen }
+    }
+}
+
+pub fn appendentry(item: &[u8], data: &var [u8], spans: &var [usize], pool: &var store.Pool) {
+    switch item.len() > 0 {
+        true => pushitem(item, data, spans, pool)
+        false => {}
+    }
+}
+
+pub fn copyunit(key: Text, name: &[u8], dest: &var [u8]) -> usize {
+    switch key.len() == 5 && store.endsx(name) {
+        true => copyrange(name, 0, name.len() - 3, dest)
+        false => copyrange(name, 0, name.len(), dest)
+    }
+}
+
+pub fn appendpath(left: &[u8], right: &[u8], dest: &var [u8]) -> usize {
+    switch left.len() + 1 + right.len() <= dest.len() {
+        false => 0
+        true => {
+            let mid = store.writebytes(dest, 0, left)
+            dest[mid] = '/'
+            store.writebytes(dest, mid + 1, right)
+        }
+    }
+}
+
+pub fn joinpath(left: &[u8], right: &[u8], dest: &var [u8]) -> usize {
+    switch left.len() == 0 {
+        true => copyrange(right, 0, right.len(), dest)
+        false => switch right.len() == 0 {
+            true => copyrange(left, 0, left.len(), dest)
+            false => appendpath(left, right, dest)
+        }
+    }
+}
+
+pub fn subpackage(full: &[u8]) -> bool {
+    let buf = List.filled(512, store.blank)
+    switch buf.len() == 512 {
+        false => false
+        true => {
+            let first = store.putbytes(&var buf[0..512], 0, full)
+            let end = switch first == 0 {
+                true => 0
+                false => store.puttext(&var buf[0..512], first, "/simplex.toml")
+            }
+            let hit = end > 0 && exists(&buf[0..end])
+            release(&buf[0], 512)
+            hit
+        }
+    }
+}
+
+pub fn record(path: &[u8], state: &var store.Walk, dest: &var [u8]) {
+    switch state.seen == state.want {
+        true => { state.size = copyrange(path, state.skip, path.len(), dest) }
+        false => {}
+    }
+    state.seen += 1
+}
+
+pub fn keyword(text: &[u8], index: usize, key: Text) -> bool {
+    let after = index + key.len()
+    store.same(text, index, key) && after < text.len() && text[after] == ' '
+}
+
+pub fn syntaxmode(text: &[u8], index: usize) -> usize {
+    switch keyword(text, index, "read") {
+        true => 5
+        false => 4
+    }
+}
+
+pub fn accumulate(text: &[u8], index: usize) -> store.Num {
+    let value: usize = 0
+    let cursor: usize = index
+    loop switch cursor < text.len() && store.digit(text[cursor]) {
+        false => break store.Num { value: value, next: cursor, ok: true }
+        true => {
+            value = value * 10 + (text[cursor] - '0').as<usize>()
+            cursor += 1
+        }
+    }
+}
+
+pub fn num(text: &[u8], index: usize) -> store.Num {
+    switch index < text.len() && store.digit(text[index]) {
+        false => store.Num { value: 0, next: index, ok: false }
+        true => accumulate(text, index)
+    }
+}
+
+pub fn plain(text: &[u8], mode: usize, index: usize, length: usize) -> store.Item {
+    let line = store.eol(text, index)
+    switch index == line {
+        true => store.Item { mode: mode, kind: 0, at: 0, next: store.after(text, line), length: length }
+        false => store.bad(store.after(text, line))
+    }
+}
+
+pub fn finish(path: &[u8], buf: &var [u8], kind: usize, at: usize) -> i64 {
+    let got = load(path, buf)
+    let code = switch got < 0 {
+        true => 3
+        false => store.judged(path, &buf[0..got.as<usize>()], kind, at)
+    }
+    release(&buf[0], buf.len())
+    code
+}

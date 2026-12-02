@@ -1,0 +1,282 @@
+import cli.site.notice
+import front.check.infer
+import front.fiber.fiber
+import front.flow.measure
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.kinds
+import front.model.frame.stack
+import front.model.frame.table
+import front.model.generic
+import front.model.projection
+import ir.instruction
+import ir.limits
+import rules
+
+pub fn scalar(data: &[u8], mem: &var [u64], token: usize, tag: usize) -> usize {
+    switch tag == 4 {
+        true => {
+            const bits = stack.number(data, mem, token)
+            let kind: usize = switch bits <= 255 {
+                true => 6
+                false => 9
+            }
+            rules.literal(mem, bits, kind)
+        }
+        false => {
+            let bits = stack.byte(data, mem, token)
+            rules.literal(mem, bits, 2)
+        }
+    }
+}
+
+pub fn bytefill(mem: &var [u64]) -> usize {
+    frame.emit(mem, instruction.fill, 1)
+    4
+}
+
+pub fn wordfill(mem: &var [u64], init: usize) -> usize {
+    frame.emit(mem, instruction.fill, 8)
+    switch init == 7 {
+        true => 8
+        false => 10
+    }
+}
+
+pub fn folded(mem: &var [u64], result: measure.Value) -> usize {
+    switch result.kind == 0 {
+        true => 0
+        false => rules.literal(mem, result.bits, result.kind)
+    }
+}
+
+pub fn location(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    table.need(data, mem, "(")
+    table.need(data, mem, ")")
+    let slot = arena.cell(mem, arena.caller)
+    switch slot > 0 {
+        true => {
+            stack.load(mem, slot, 14)
+            14
+        }
+        false => frame.diagnose(mem, token, 57)
+    }
+}
+
+pub fn coordinates(data: &[u8], mem: &var [u64], token: usize) {
+    let start = arena.cell(mem, arena.source)
+    let end = arena.start(mem, token)
+    let site = notice.place(&data[start..end], end - start)
+    frame.emit(mem, instruction.literal, site.line.as<u64>())
+    frame.emit(mem, instruction.literal, site.column.as<u64>())
+}
+
+pub fn yielded(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    table.need(data, mem, "(")
+    table.need(data, mem, ")")
+    switch arena.cell(mem, arena.asyncbase) > 0 {
+        true => {
+            fiber.emityield(mem)
+            0
+        }
+        false => frame.diagnose(mem, token, 59)
+    }
+}
+
+pub fn writing(data: &[u8], mem: &var [u64]) -> bool {
+    let token = arena.pos(mem)
+    frame.spells(data, mem, token, ".") &&
+        arena.tag(mem, token + 1) == 3 &&
+        frame.spells(data, mem, token + 2, "=")
+}
+
+pub fn plant(mem: &var [u64], slot: usize, member: usize, got: usize) -> usize {
+    let field = arena.typeof(mem, member)
+    let offset = arena.valueof(mem, member)
+    switch arena.compatible(field, got) && stack.width(mem, field) == stack.width(mem, got) {
+        true => {
+            stack.store(mem, slot + offset, field)
+            0
+        }
+        false => frame.fail(mem)
+    }
+}
+
+pub fn wordlike(mem: &var [u64], member: usize, got: usize) -> bool {
+    let field = arena.typeof(mem, member)
+    let fit = arena.compatible(field, got)
+    let left = stack.width(mem, got) == 1
+    let right = stack.width(mem, field) == 1
+    fit && left && right
+}
+
+pub fn put(mem: &var [u64], slot: usize, item: usize, member: usize) -> usize {
+    let offset = arena.valueof(mem, member)
+    let size = stack.width(mem, item + 32)
+    switch offset < size && size <= limits.parameters.as<usize>() {
+        true => {
+            let level = arena.scope(mem)
+            let held = stack.local(mem, 0, 3)
+            stack.store(mem, held, 3)
+            stack.load(mem, slot, 3)
+            frame.emit(mem, instruction.literal, size.as<u64>())
+            frame.emit(mem, instruction.literal, offset.as<u64>())
+            stack.load(mem, held, 3)
+            frame.emit(mem, instruction.write, 8)
+            table.restore(mem, level)
+            0
+        }
+        false => frame.fail(mem)
+    }
+}
+
+pub fn casted(data: &[u8], mem: &var [u64], token: usize, next: usize) -> bool {
+    switch frame.spells(data, mem, token, "as") ||
+        frame.spells(data, mem, token, "into") {
+        true => frame.spells(data, mem, next, "<")
+        false => false
+    }
+}
+
+pub fn shifted(mem: &var [u64], slot: usize, member: usize) -> usize {
+    frame.next(mem)
+    frame.next(mem)
+    slot + arena.valueof(mem, member)
+}
+
+pub fn through(data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
+    let base = arena.valueof(mem, kind - 32) + 32
+    let projection = projection.path(data, mem, base)
+    switch projection.member > 0 {
+        false => {
+            stack.load(mem, slot, kind)
+            kind
+        }
+        true => {
+            let size = stack.width(mem, base)
+            let words = stack.width(mem, projection.kind)
+            for lane in 0..words {
+                stack.load(mem, slot, 3)
+                frame.emit(mem, instruction.literal, size.as<u64>())
+                frame.emit(mem, instruction.literal, (projection.offset + lane).as<u64>())
+                frame.emit(mem, instruction.read, 8)
+            }
+            projection.kind
+        }
+    }
+}
+
+pub fn explicitgeneric(data: &[u8], mem: &var [u64], tmpl: usize) -> usize {
+    let args = kinds.parseargs(data, mem)
+    let kind = kinds.instantiate(data, mem, tmpl, args)
+    switch kind >= 32 {
+        true => kind - 32
+        false => 0
+    }
+}
+
+pub fn infergeneric(mem: &var [u64], tmpl: usize) -> usize {
+    let hinted = arena.cell(mem, arena.hint)
+    let ret = arena.cell(mem, arena.returns)
+    bucket {
+        hinted >= 32 && arena.cell(mem, hinted - 32 + 12) == tmpl => hinted - 32
+        ret >= 32 && arena.cell(mem, ret - 32 + 12) == tmpl => ret - 32
+        _ => frame.fail(mem)
+    }
+}
+
+pub fn placed(mem: &var [u64], param: usize, offset: usize, kind: usize) -> usize {
+    let formal = arena.typeof(mem, param)
+    stack.clip(mem, formal)
+    offset + stack.width(mem, kind)
+}
+
+pub fn spillwords(mem: &var [u64], base: usize, count: usize) {
+    for index in 0..count {
+        stack.store(mem, base + count - index - 1, 3)
+    }
+}
+
+pub fn loadwords(mem: &var [u64], base: usize, count: usize) {
+    for index in 0..count {
+        stack.load(mem, base + index, 3)
+    }
+}
+
+pub fn demand(mem: &var [u64], item: usize) -> usize {
+    let offset: usize = 0
+    loop {
+        const member = frame.member(mem, item, offset)
+        switch member == 0 || !arena.good(mem) {
+            true => break offset
+            false => {
+                let kind = arena.typeof(mem, member)
+                offset += stack.width(mem, kind)
+            }
+        }
+    }
+}
+
+pub fn park(mem: &var [u64]) -> usize {
+    let slot = stack.local(mem, 0, 3)
+    stack.store(mem, slot, 3)
+    slot
+}
+
+pub fn sign(mem: &var [u64], slot: usize) {
+    stack.load(mem, slot, 3)
+    frame.emit(mem, instruction.literal, 63)
+    frame.emit(mem, instruction.right, 0)
+}
+
+pub fn opcode(width: usize) -> u64 {
+    switch width == 1 {
+        true => instruction.call
+        false => switch width == 2 {
+            true => instruction.dual
+            false => instruction.invoke
+        }
+    }
+}
+
+pub fn cellof(kind: usize) -> usize {
+    switch kind == 8 {
+        true => 7
+        false => switch kind == 10 {
+            true => 3
+            false => 2
+        }
+    }
+}
+
+pub fn slicekind(kind: usize) -> bool {
+    kind == 4 || kind == 5 || kind == 8 || kind == 10
+}
+
+pub fn lift(mem: &var [u64], slot: usize, kind: usize) -> usize {
+    let item = arena.valueof(mem, kind - 32)
+    let words = stack.width(mem, item + 32)
+    switch words > 0 && words <= limits.parameters.as<usize>() {
+        false => frame.fail(mem)
+        true => {
+            let level = arena.scope(mem)
+            let held = stack.local(mem, 0, 3)
+            stack.store(mem, held, 3)
+            stack.load(mem, slot, kind)
+            stack.load(mem, held, 3)
+            table.restore(mem, level)
+            frame.emit(mem, instruction.record, words.as<u64>())
+            item + 32
+        }
+    }
+}
+
+pub fn string(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    switch arena.end(mem, token) <= data.len() {
+        true => {
+            frame.emit(mem, instruction.text, token.as<u64>())
+            5
+        }
+        false => frame.fail(mem)
+    }
+}

@@ -1,0 +1,213 @@
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import ir.instruction
+import plan
+
+fn depart(mem: &var [u64], form: plan.Form, kind: usize) -> plan.Yield {
+    let place = form
+    switch place.breaks == 0 {
+        true => { place.kind = kind }
+        false => { place.kind = plan.unite(mem, place.kind, kind) }
+    }
+    place.breaks = frame.emit(mem, instruction.jump, place.breaks.as<u64>())
+    plan.halt(place)
+}
+
+fn valued(driver: &var plan.Driver, mem: &var [u64], form: plan.Form) -> plan.Yield {
+    let got = plan.evalvalue(driver, mem, form)
+    switch got.stop {
+        true => got
+        false => depart(mem, got.place, got.kind)
+    }
+}
+
+fn line(data: &[u8], from: usize, to: usize) -> bool {
+    let index: usize = from
+    let found: bool = false
+    loop switch index < to && index < data.len() && !found {
+        false => break found
+        true => switch data[index] == '\n' {
+            true => { found = true }
+            false => { index += 1 }
+        }
+    }
+}
+
+fn gapline(data: &[u8], mem: &var [u64]) -> bool {
+    let next = arena.pos(mem)
+    switch next == 0 {
+        true => false
+        false => {
+            let prior = next - 1
+            line(data, arena.end(mem, prior), arena.start(mem, next))
+        }
+    }
+}
+
+fn carrying(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    switch stack.at(data, mem, "}") || stack.at(data, mem, ",") ||
+        gapline(data, mem) {
+        true => depart(mem, form, 0)
+        false => valued(driver, mem, form)
+    }
+}
+
+fn breaker(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    switch form.head == 0 {
+        true => {
+            frame.fail(mem)
+            plan.halt(form)
+        }
+        false => carrying(driver, data, mem, form)
+    }
+}
+
+fn again(mem: &var [u64], form: plan.Form) -> plan.Yield {
+    switch form.head == 0 {
+        true => {
+            frame.fail(mem)
+            plan.halt(form)
+        }
+        false => {
+            frame.emit(mem, instruction.jump, form.head.as<u64>())
+            plan.halt(form)
+        }
+    }
+}
+
+fn onward(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    switch table.take(data, mem, "continue") {
+        true => again(mem, form)
+        false => brace(driver, data, mem, form)
+    }
+}
+
+fn brace(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    switch stack.at(data, mem, "{") {
+        true => plan.evalblock(driver, mem, form)
+        false => plan.evalvalue(driver, mem, form)
+    }
+}
+
+pub fn outcome(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    switch table.take(data, mem, "break") {
+        true => breaker(driver, data, mem, form)
+        false => onward(driver, data, mem, form)
+    }
+}
+
+fn seal(mem: &var [u64], form: plan.Form, kind: usize, join: usize) -> usize {
+    switch form.kept == 0 {
+        true => {
+            plan.forget(mem, kind)
+            frame.emit(mem, instruction.jump, form.head.as<u64>())
+            join
+        }
+        false => frame.emit(mem, instruction.jump, join.as<u64>())
+    }
+}
+
+fn breadth(wide: usize, size: usize) -> usize {
+    switch wide == 0 {
+        true => size
+        false => wide
+    }
+}
+
+fn stash(mem: &var [u64], kind: usize, chain: plan.Park) -> plan.Park {
+    let size = stack.width(mem, kind)
+    switch chain.wide == 0 || chain.wide == size {
+        true => plan.Park {
+            join: frame.emit(mem, instruction.jump, chain.join.as<u64>()),
+            slot: chain.slot,
+            wide: breadth(chain.wide, size),
+        }
+        false => {
+            plan.forget(mem, kind)
+            frame.fail(mem)
+            plan.parked(chain.join, frame.emit(mem, instruction.jump, chain.slot.as<u64>()), chain.wide)
+        }
+    }
+}
+
+fn route(mem: &var [u64], kind: usize, chain: plan.Park) -> plan.Park {
+    switch kind == 0 {
+        true => plan.parked(chain.join, frame.emit(mem, instruction.jump, chain.slot.as<u64>()), chain.wide)
+        false => stash(mem, kind, chain)
+    }
+}
+
+pub fn park(mem: &var [u64], form: plan.Form, kind: usize, chain: plan.Park) -> plan.Park {
+    switch form.kept == 0 {
+        true => plan.parked(seal(mem, form, kind, chain.join), chain.slot, chain.wide)
+        false => route(mem, kind, chain)
+    }
+}
+
+fn fresh(mem: &var [u64], prior: plan.Yield, kind: usize) -> usize {
+    switch prior.stop {
+        true => kind
+        false => plan.unite(mem, prior.kind, kind)
+    }
+}
+
+fn voided(prior: plan.Yield, kind: usize) -> bool {
+    switch kind == 0 {
+        true => true
+        false => prior.kind == 0 && !prior.stop
+    }
+}
+
+fn mixed(mem: &var [u64], prior: plan.Yield, kind: usize) -> usize {
+    switch voided(prior, kind) {
+        true => 0
+        false => fresh(mem, prior, kind)
+    }
+}
+
+fn blended(mem: &var [u64], prior: plan.Yield, out: plan.Yield) -> usize {
+    switch out.stop {
+        true => prior.kind
+        false => mixed(mem, prior, out.kind)
+    }
+}
+
+pub fn merge(mem: &var [u64], prior: plan.Yield, out: plan.Yield, chain: plan.Park) -> plan.Yield {
+    plan.Yield {
+        place: out.place,
+        kind: blended(mem, prior, out),
+        stop: prior.stop && out.stop,
+        join: chain.join,
+        wild: false,
+        mask: 0,
+        slot: chain.slot,
+        wide: chain.wide,
+    }
+}
+
+fn drops(mem: &var [u64], count: usize) {
+    let index: usize = 0
+    loop switch index < count {
+        false => break
+        true => {
+            frame.emit(mem, instruction.drop, 0)
+            index += 1
+        }
+    }
+}
+
+pub fn drain(mem: &var [u64], prior: plan.Yield) {
+    switch prior.wide > 0 && prior.kind == 0 && prior.place.kept != 0 {
+        true => {
+            plan.mend(mem, prior.join)
+            drops(mem, prior.wide)
+            plan.mend(mem, prior.slot)
+        }
+        false => {
+            plan.mend(mem, prior.join)
+            plan.mend(mem, prior.slot)
+        }
+    }
+}

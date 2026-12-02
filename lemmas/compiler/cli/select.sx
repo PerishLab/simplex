@@ -1,0 +1,268 @@
+import cli.site.output
+import host
+import manifest
+import store
+
+extern "c" "sx$rt$free" fn release(data: &u8, size: usize)
+extern "c" "sx$rt$free" fn releasewords(data: &usize, size: usize)
+
+pub fn tool(name: &[u8], dest: &var [u8]) -> usize {
+    let len = manifest.candidate("tools/", name, ".sx", dest)
+    switch len > 0 && manifest.exists(&dest[0..len]) {
+        true => len
+        false => 0
+    }
+}
+
+pub fn app(name: &[u8], dest: &var [u8]) -> usize {
+    let app = manifest.candidate("apps/", name, "/main.sx", dest)
+    switch app > 0 && manifest.exists(&dest[0..app]) {
+        true => app
+        false => 0
+    }
+}
+
+pub fn resolve(name: &[u8], dest: &var [u8]) -> usize {
+    let len = app(name, dest)
+    switch len > 0 {
+        true => len
+        false => tool(name, dest)
+    }
+}
+
+pub fn findkey(text: &[u8], key: Text) -> usize {
+    let index: usize = 0
+    let found: usize = text.len()
+    loop switch found < text.len() || index >= text.len() {
+        true => break found
+        false => {
+            found = manifest.mark(text, index, key, found)
+            index += 1
+        }
+    }
+}
+
+pub fn step(text: &[u8], seek: &var store.Seek, dest: &var [u8]) -> usize {
+    switch text[seek.cursor] == '"' {
+        true => {
+            let span = manifest.takequote(text, store.Seek { cursor: seek.cursor, seen: seek.seen, want: seek.want }, dest)
+            seek.seen = span.end
+            seek.cursor = span.next
+            span.start
+        }
+        false => {
+            seek.cursor += 1
+            0
+        }
+    }
+}
+
+pub fn pick(text: &[u8], origin: usize, want: usize, dest: &var [u8]) -> usize {
+    let seek = store.Seek { cursor: origin, seen: 0, want: want }
+    let hit: usize = 0
+    loop switch hit > 0 || seek.cursor >= text.len() || text[seek.cursor] == ']' {
+        true => break hit
+        false => { hit = step(text, &var seek, dest) }
+    }
+}
+
+pub fn haslock() -> bool {
+    let buf = List.filled(16, store.blank)
+    switch buf.len() == 16 {
+        false => false
+        true => {
+            let len = manifest.lockpath(&var buf[0..16])
+            let locked = len > 0 && (manifest.exists(&buf[0..len]) || store.folder(&buf[0..len]))
+            release(&buf[0], 16)
+            locked
+        }
+    }
+}
+
+pub fn checkworkspace() -> bool {
+    let text = List.filled(store.room, store.blank)
+    switch text.len() == store.room {
+        false => false
+        true => {
+            let got = manifest.loadmanifest(&var text[0..store.room])
+            let ok = got > 0 && manifest.contains(&text[0..got.as<usize>()], "simplex.workspace/v1")
+            release(&text[0], store.room)
+            ok
+        }
+    }
+}
+
+pub fn workspace() -> bool {
+    switch haslock() {
+        true => false
+        false => checkworkspace()
+    }
+}
+
+pub fn sortpool(data: &[u8], spans: &var [usize], count: usize) {
+    let left: usize = 0
+    loop switch left >= count || count > spans.len() / 2 {
+        true => break
+        false => {
+            manifest.orderfrom(data, spans, left, count)
+            left += 1
+        }
+    }
+}
+
+pub fn parsebatch(raw: &[u8], data: &var [u8], spans: &var [usize], pool: &var store.Pool) {
+    let pos: usize = 0
+    loop switch pos + 19 >= raw.len() {
+        true => break
+        false => {
+            let item = manifest.stepbatch(raw, pos)
+            manifest.appendentry(&raw[item.start..item.start + item.end], data, spans, pool)
+            pos = item.next
+        }
+    }
+}
+
+pub fn drainloop(handle: i64, raw: &var [u8], data: &var [u8], spans: &var [usize]) -> store.Pool {
+    let pool = store.Pool { used: 0, count: 0 }
+    loop {
+        let got = output.entries(handle, raw)
+        switch got <= 0 {
+            true => break pool
+            false => parsebatch(&raw[0..got.as<usize>()], data, spans, &var pool)
+        }
+    }
+}
+
+pub fn readentries(handle: i64, data: &var [u8], spans: &var [usize]) -> usize {
+    let raw = List.filled(4096, store.blank)
+    switch raw.len() == 4096 {
+        false => 0
+        true => {
+            let pool = drainloop(handle, &var raw[0..4096], data, spans)
+            release(&raw[0], 4096)
+            pool.count
+        }
+    }
+}
+
+pub fn listdir(path: &[u8], data: &var [u8], spans: &var [usize]) -> usize {
+    let handle = host.open(path, 0)
+    switch handle < 0 {
+        true => 0
+        false => {
+            let count = readentries(handle, data, spans)
+            host.close(handle)
+            sortpool(data, spans, count)
+            count
+        }
+    }
+}
+
+pub fn unitpath(key: Text, name: &[u8], probe: &var [u8]) -> usize {
+    switch key.len() == 4 {
+        true => manifest.candidate("apps/", name, "/main.sx", probe)
+        false => switch key.len() == 6 {
+            true => manifest.candidate("lemmas/", name, "/simplex.toml", probe)
+            false => toolpath(name, probe)
+        }
+    }
+}
+
+pub fn toolpath(name: &[u8], probe: &var [u8]) -> usize {
+    switch store.endsx(name) {
+        true => manifest.candidate("tools/", name, "", probe)
+        false => 0
+    }
+}
+
+pub fn unitok(key: Text, name: &[u8], probe: &var [u8]) -> bool {
+    let len = unitpath(key, name, probe)
+    len > 0 && manifest.exists(&probe[0..len])
+}
+
+pub fn consider(key: Text, name: &[u8], state: &var store.Search, dest: &var [u8]) {
+    let probe = List.filled(512, store.blank)
+    switch unitok(key, name, &var probe[0..512]) {
+        true => {
+            state.size = switch state.seen == state.want {
+                true => manifest.copyunit(key, name, dest)
+                false => 0
+            }
+            state.seen += 1
+        }
+        false => {}
+    }
+    release(&probe[0], 512)
+}
+
+pub fn manifestitem(key: Text, index: usize, text: &[u8], dest: &var [u8]) -> store.Slice {
+    let origin = findkey(text, key)
+    switch origin >= text.len() {
+        true => store.Slice { start: 0, end: 0, next: 0 }
+        false => store.Slice { start: pick(text, origin, index, dest), end: 0, next: 1 }
+    }
+}
+
+pub fn modeof(text: &[u8], index: usize) -> usize {
+    switch manifest.keyword(text, index, "pass") {
+        true => 1
+        false => switch manifest.keyword(text, index, "fail") {
+            true => 3
+            false => switch manifest.keyword(text, index, "reject") {
+                true => 2
+                false => manifest.syntaxmode(text, index)
+            }
+        }
+    }
+}
+
+pub fn rejected(text: &[u8], index: usize, length: usize) -> store.Item {
+    let kind = manifest.num(text, index)
+    let mid = store.skipspaces(text, kind.next)
+    let site = manifest.num(text, mid)
+    let tail = store.skipspaces(text, site.next)
+    let line = store.eol(text, tail)
+    switch kind.ok && site.ok && tail == line {
+        true => store.Item {
+            mode: 2,
+            kind: kind.value,
+            at: site.value,
+            next: store.after(text, line),
+            length: length,
+        }
+        false => store.bad(store.after(text, line))
+    }
+}
+
+pub fn tails(text: &[u8], mode: usize, end: usize, length: usize) -> store.Item {
+    let spaced = store.skipspaces(text, end)
+    switch mode == 2 {
+        true => rejected(text, spaced, length)
+        false => manifest.plain(text, mode, spaced, length)
+    }
+}
+
+pub fn rest(text: &[u8], mode: usize, index: usize, path: &var [u8]) -> store.Item {
+    let end = store.pathend(text, index)
+    let length = manifest.copyrange(text, index, end, path)
+    switch length == 0 {
+        true => store.bad(index)
+        false => tails(text, mode, end, length)
+    }
+}
+
+pub fn parseitem(text: &[u8], start: usize, path: &var [u8]) -> store.Item {
+    let mode = modeof(text, start)
+    switch mode == 4 {
+        true => store.bad(start)
+        false => rest(text, mode, store.skipword(mode, start), path)
+    }
+}
+
+pub fn reject(path: &[u8], kind: usize, at: usize) -> i64 {
+    let buf = List.filled(store.room, store.blank)
+    switch buf.len() == store.room {
+        false => 8
+        true => manifest.finish(path, &var buf[0..store.room], kind, at)
+    }
+}

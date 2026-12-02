@@ -1,0 +1,235 @@
+import front.flow.expr.expr
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import ir.instruction
+import plan
+import probe
+
+fn note(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+    switch sub.open != 0 {
+        true => 0
+        false => switch sub.kind == 1 {
+            true => truth(data, mem)
+            false => field(data, mem, sub)
+        }
+    }
+}
+
+fn truth(data: &[u8], mem: &var [u64]) -> usize {
+    let token = arena.pos(mem)
+    switch frame.spells(data, mem, token, "true") {
+        true => 2
+        false => switch frame.spells(data, mem, token, "false") {
+            true => 1
+            false => 0
+        }
+    }
+}
+
+fn field(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+    let token = arena.pos(mem)
+    switch arena.tag(mem, token) == 3 &&
+        frame.spells(data, mem, token + 1, ".") &&
+        arena.tag(mem, token + 2) == 3 &&
+        frame.spells(data, mem, token + 3, "(") == false {
+        true => named(data, mem, sub, token)
+        false => 0
+    }
+}
+
+fn named(data: &[u8], mem: &var [u64], sub: plan.Subject, token: usize) -> usize {
+    let item = table.lookup(data, mem, token)
+    let matches = item + 32 == sub.kind || (item > 0 && sub.kind >= 32 &&
+        arena.cell(mem, sub.kind - 32 + 12) == item)
+    switch matches {
+        false => 0
+        true => {
+            let found = table.variant(data, mem, sub.kind, token + 2)
+            switch found > 0 {
+                true => probe.bit(arena.valueof(mem, found))
+                false => 0
+            }
+        }
+    }
+}
+
+fn tails(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+    let holes: usize = 0
+    let bits: usize = 0
+    loop switch table.take(data, mem, "|") && arena.good(mem) {
+        false => break
+        true => {
+            holes = frame.emit(mem, instruction.nonzero, holes.as<u64>())
+            bits = bits | alternate(data, mem, sub)
+        }
+    }
+    plan.finish(mem, holes, 1)
+    bits
+}
+
+fn badge(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+    let token = arena.pos(mem)
+    switch field(data, mem, sub) == 0 {
+        true => 0
+        false => {
+            let found = table.variant(data, mem, sub.kind, token + 2)
+            switch found > 0 {
+                true => arena.valueof(mem, found) + 1
+                false => 0
+            }
+        }
+    }
+}
+
+fn titles(data: &[u8], mem: &var [u64]) {
+    stack.name(mem)
+    table.need(data, mem, ".")
+    stack.name(mem)
+}
+
+fn matched(data: &[u8], mem: &var [u64], sub: plan.Subject, tag: usize) -> usize {
+    titles(data, mem)
+    probe.trial(mem, sub, plan.Bind { slot: 0, kind: 0, tag: tag })
+    probe.bit(tag)
+}
+
+fn direct(data: &[u8], mem: &var [u64], sub: plan.Subject, mark: usize) -> usize {
+    let tag = mark - 1
+    matched(data, mem, sub, tag)
+}
+
+fn relay(data: &[u8], mem: &var [u64], sub: plan.Subject, mark: usize) -> usize {
+    direct(data, mem, sub, mark) | tails(data, mem, sub)
+}
+
+fn ordinary(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+    let bits = note(data, mem, sub)
+    let kind = expr.atom(data, mem)
+    switch stack.at(data, mem, "..") {
+        true => {
+            frame.fail(mem)
+            bits
+        }
+        false => {
+            probe.compare(mem, sub, kind)
+            bits
+        }
+    }
+}
+
+fn plain(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+    let mark = badge(data, mem, sub)
+    switch mark > 0 {
+        true => direct(data, mem, sub, mark)
+        false => ordinary(data, mem, sub)
+    }
+}
+
+fn alternate(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+    switch probe.star(data, mem) {
+        true => {
+            frame.fail(mem)
+            0
+        }
+        false => follow(data, mem, sub)
+    }
+}
+
+fn follow(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+    switch probe.shaped(data, mem) {
+        true => probe.payload(data, mem, sub)
+        false => plain(data, mem, sub)
+    }
+}
+
+fn taken(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Test {
+    let head = probe.carry(data, mem, sub)
+    let rest = tails(data, mem, sub)
+    plan.tested(false, 0, head.mask | rest)
+}
+
+fn forms(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Test {
+    switch probe.shaped(data, mem) {
+        true => taken(data, mem, sub)
+        false => {
+            let mask = same(data, mem, sub)
+            plan.tested(false, 0, mask)
+        }
+    }
+}
+
+fn span(data: &[u8], mem: &var [u64], sub: plan.Subject, kind: usize) -> bool {
+    probe.range(data, mem, sub, kind)
+    false
+}
+
+fn literal(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+    let bits = note(data, mem, sub)
+    let kind = expr.atom(data, mem)
+    switch table.take(data, mem, "..") {
+        true => {
+            span(data, mem, sub, kind)
+            bits
+        }
+        false => {
+            probe.compare(mem, sub, kind)
+            bits | tails(data, mem, sub)
+        }
+    }
+}
+
+fn same(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+    let mark = badge(data, mem, sub)
+    switch mark > 0 {
+        true => relay(data, mem, sub, mark)
+        false => literal(data, mem, sub)
+    }
+}
+
+fn accept(mem: &var [u64], sub: plan.Subject) -> bool {
+    frame.next(mem)
+    switch sub.open == 0 {
+        true => {
+            frame.fail(mem)
+            false
+        }
+        false => true
+    }
+}
+
+fn decide(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Test {
+    switch probe.star(data, mem) {
+        true => plan.tested(accept(mem, sub), 0, 0)
+        false => forms(data, mem, sub)
+    }
+}
+
+fn predicate(data: &[u8], mem: &var [u64]) -> bool {
+    let kind = expr.value(data, mem)
+    switch kind == 1 {
+        true => false
+        false => {
+            frame.fail(mem)
+            false
+        }
+    }
+}
+
+fn guard(data: &[u8], mem: &var [u64]) -> bool {
+    switch probe.star(data, mem) {
+        true => {
+            frame.next(mem)
+            true
+        }
+        false => predicate(data, mem)
+    }
+}
+
+pub fn pattern(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Test {
+    switch sub.live == 0 {
+        true => plan.tested(guard(data, mem), 0, 0)
+        false => decide(data, mem, sub)
+    }
+}

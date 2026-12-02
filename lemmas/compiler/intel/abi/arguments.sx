@@ -1,0 +1,105 @@
+import intel.binary
+import intel.startup
+import signature
+
+fn sysvargstep(bytes: &var [u8], pos: usize, w: usize, state: &var [usize]) -> usize {
+    let at = pos
+    let gp = state[0]
+    let soff = state[1]
+    switch w <= 2 && gp + w <= 6 {
+        true => {
+            for lane in 0..w { at = startup.pushsysvreg(bytes, at, gp + lane) }
+            state[0] = gp + w
+        }
+        false => {
+            for lane in 0..w {
+                at = signature.put(bytes, at, [0xff, 0xb5])
+                at = signature.putnum(bytes, at, 4, (soff + lane * 8).as<u64>())
+            }
+            state[1] = soff + w * 8
+        }
+    }
+    state[2] += w
+    at
+}
+
+fn sysvfallback(bytes: &var [u8], pos: usize, arity: usize, startgp: usize) -> usize {
+    let at = pos
+    let gp = startgp
+    let soff: u64 = 16
+    for idx in 0..arity {
+        switch gp < 6 {
+            true => {
+                at = startup.pushsysvreg(bytes, at, gp)
+                gp += 1
+            }
+            false => {
+                at = signature.put(bytes, at, [0xff, 0xb5])
+                at = signature.putnum(bytes, at, 4, soff)
+                soff += 8
+            }
+        }
+    }
+    at
+}
+
+fn sysvargs(bytes: &var [u8], pos: usize, spec: signature.Spec) -> usize {
+    let at = pos
+    let startgp: usize = switch spec.rets > 2 {
+        true => 1
+        false => 0
+    }
+    let state = List.filled(3, binary.sizezero)
+    state[0] = startgp
+    state[1] = 16
+    for p in 0..8 {
+        let w = ((spec.shapes >> (p * 8).as<u64>()) & 127).as<usize>()
+        switch w > 0 {
+            true => { at = sysvargstep(bytes, at, w, &var state[0..3]) }
+            false => {}
+        }
+    }
+    let pushed = state[2]
+    binary.release(&state[0], 24)
+    switch pushed == 0 && spec.arity > 0 {
+        false => at
+        true => sysvfallback(bytes, at, spec.arity, startgp)
+    }
+}
+
+pub fn outbound(bytes: &var [u8], pos: usize, spec: signature.Spec, info: u64) -> usize {
+    let target = (info & 0xffffffff).as<usize>()
+    let heap = (info >> 32) != 0
+    let at = signature.put(bytes, pos, [0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x45, 0x31, 0xff])
+    at = switch spec.rets > 2 {
+        true => signature.put(bytes, at, [0x57])
+        false => signature.put(bytes, at, [0x48, 0x83, 0xec, 0x08])
+    }
+    at = switch spec.arity % 2 == 1 {
+        true => signature.put(bytes, at, [0x48, 0x83, 0xec, 0x08])
+        false => at
+    }
+    at = sysvargs(bytes, at, spec)
+    at = signature.put(bytes, at, [0xe8])
+    at = signature.putnum(bytes, at, 4, target.as<u64>() - (at + 4).as<u64>())
+    switch spec.rets > 2 {
+        false => {}
+        true => {
+            at = signature.put(bytes, at, [0x48, 0x8b, 0x7d, 0xf0])
+            for k in 0..spec.rets {
+                at = signature.put(bytes, at, [0x58, 0x48, 0x89, 0x87])
+                at = signature.putnum(bytes, at, 4, ((spec.rets - 1 - k) * 8).as<u64>())
+            }
+            at = signature.put(bytes, at, [0x48, 0x89, 0xf8])
+        }
+    }
+    switch heap {
+        false => {}
+        true => {
+            at = signature.put(bytes, at, [0x50, 0x52, 0x4d, 0x85, 0xff, 0x74, 0x13, 0x4c, 0x89, 0xff])
+            at = signature.put(bytes, at, [0x48, 0x8b, 0x77, 0x08, 0x4c, 0x8b, 0x3f, 0xb8, 0x0b, 0x00, 0x00, 0x00])
+            at = signature.put(bytes, at, [0x0f, 0x05, 0xeb, 0xe8, 0x5a, 0x58])
+        }
+    }
+    signature.put(bytes, at, [0x4c, 0x8b, 0x7d, 0xf8, 0xc9, 0xc3])
+}

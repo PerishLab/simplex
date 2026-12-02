@@ -1,0 +1,138 @@
+import ink.expr.leading
+import ink.expr.precedence
+import ink.grammar.items
+import ink.grammar.routine
+import ink.grammar.statement
+import ink.text.directives
+import ink.text.lex
+import ink.text.output
+import ink.text.sort
+import ink.text.token
+import state
+
+const room: usize = comptime { 32768 }
+
+pub struct Page {
+    pub code: i64
+    pub size: usize
+}
+
+fn rest(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
+    switch pen.dent > 0 {
+        true => {
+            output.nl(driver, pen)
+            output.nl(driver, pen)
+        }
+        false => {}
+    }
+    pen.dent = 0
+    items.items(source, toks, driver, pen)
+}
+
+fn program(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
+    let raw = List.filled(state.many, 0)
+    let uses = raw.map((word) {
+        word
+        sort.Use { at: 0, end: 0, dynamic: false }
+    })
+    let count: usize = 0
+    switch uses.len() == state.many {
+        false => token.fail(pen, 8)
+        true => { count = directives.fill(source, toks, pen, &var uses[0..state.many]) }
+    }
+    let index: usize = 0
+    loop switch pen.code == 0 && index < count {
+        false => break
+        true => {
+            pen.dent = index
+            pen.mark = uses[index].at
+            pen.stop = uses[index].end
+            pen.bare = uses[index].dynamic
+            directives.render(source, toks, driver, pen)
+            index = pen.dent + 1
+        }
+    }
+    pen.bare = false
+    pen.mark = 0
+    pen.stop = 0
+    switch pen.code == 0 && pen.at < pen.len {
+        true => {
+            pen.dent = count
+            rest(source, toks, driver, pen)
+        }
+        false => {}
+    }
+    switch pen.code == 0 && pen.used > 0 {
+        true => output.nl(driver, pen)
+        false => {}
+    }
+    switch pen.code == 0 && pen.at < pen.len {
+        true => token.fail(pen, 7)
+        false => {}
+    }
+}
+
+pub fn render(source: &[u8], dest: &var [u8]) -> Page {
+    let raw = List.filled(room, 0)
+    let toks = raw.map((word) {
+        word
+        state.Tok { kind: 0, gap: false, at: 0, end: 0 }
+    })
+    let pen = state.Pen {
+        at: 0,
+        len: 0,
+        dent: 0,
+        used: 0,
+        capacity: dest.len(),
+        code: 0,
+        brace: false,
+        bare: false,
+        lower: false,
+        predicate: false,
+        ready: true,
+        minimum: 0,
+        mark: 0,
+        stop: 0,
+    }
+    switch toks.len() == room {
+        false => Page { code: 8, size: 0 }
+        true => finish(source, &var toks[0..room], dest, &var pen)
+    }
+}
+
+fn finish(source: &[u8], toks: &var [state.Tok], dest: &var [u8], pen: &var state.Pen) -> Page {
+    lex.collect(source, toks, pen)
+    switch pen.code == 0 {
+        true => {
+            const request = state.Request { task: state.Task.program, pen: state.snapshot(pen), byte: 0 }
+            const rendered = run(source, &toks[0..pen.len], dest, request)
+            Page { code: rendered.code, size: rendered.used }
+        }
+        false => Page { code: pen.code, size: pen.used }
+    }
+}
+
+fn dispatch(driver: &var state.Driver, source: &[u8], toks: &[state.Tok], request: state.Request) -> state.Pen {
+    let pen = request.pen
+    bucket {
+        request.task == state.Task.program => program(source, toks, driver, &var pen)
+        request.task == state.Task.expression => precedence.expr(source, toks, driver, &var pen)
+        request.task == state.Task.value => precedence.value(source, toks, driver, &var pen)
+        request.task == state.Task.prefix => leading.prefix(source, toks, driver, &var pen)
+        request.task == state.Task.statement => statement.statement(source, toks, driver, &var pen)
+        request.task == state.Task.body => routine.body(source, toks, driver, &var pen)
+        request.task == state.Task.block => items.block(source, toks, driver, &var pen)
+        _ => {}
+    }
+    pen
+}
+
+fn run(source: &[u8], toks: &[state.Tok], dest: &var [u8], request: state.Request) -> state.Pen {
+    switch request.task == state.Task.byte {
+        true => {
+            dest[request.pen.used] = request.byte
+            request.pen
+        }
+        false => dispatch(&var (next) { run(source, toks, dest, next) }, source, toks, request)
+    }
+}

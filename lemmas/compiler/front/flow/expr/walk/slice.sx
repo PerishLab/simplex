@@ -1,0 +1,182 @@
+import driver
+import front.check.infer
+import front.check.ownership
+import front.flow.expr.coerce
+import front.flow.expr.lookup
+import front.flow.expr.rules
+import front.flow.expr.stock
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import ir.instruction
+
+fn advance(eval: &var driver.Eval, mem: &var [u64], kind: usize, seen: bool) -> usize {
+    switch seen {
+        true => { rules.shed(mem, kind) }
+        false => {}
+    }
+    eval.value(mem)
+}
+
+fn suite(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    table.need(data, mem, "{")
+    let level = arena.scope(mem)
+    let kind: usize = 0
+    let seen = false
+    loop switch !stack.at(data, mem, "}") && arena.good(mem) {
+        false => break
+        true => {
+            kind = advance(eval, mem, kind, seen)
+            seen = true
+        }
+    }
+    table.need(data, mem, "}")
+    table.restore(mem, level)
+    switch seen && arena.good(mem) {
+        true => kind
+        false => frame.fail(mem)
+    }
+}
+
+fn laymap(eval: &var driver.Eval, data: &[u8], mem: &var [u64], packed: usize, list: usize) -> usize {
+    let src = packed & 65535
+    let param = packed >> 16
+    let srckind = frame.bound(mem, src)
+    let elem = coerce.itemof(mem, srckind)
+    let out = coerce.itemof(mem, list)
+    let words = stack.width(mem, out)
+    let idx = stack.local(mem, 0, 3)
+    frame.emit(mem, instruction.literal, 0)
+    stack.store(mem, idx, 3)
+    let dest = coerce.reserve(mem, src, list, words)
+    let head = arena.here(mem)
+    stack.load(mem, idx, 3)
+    stack.load(mem, src + 1, 3)
+    frame.emit(mem, instruction.ge, 0)
+    let leave = frame.emit(mem, instruction.nonzero, 0)
+    coerce.bring(mem, src, idx, elem)
+    stack.store(mem, param, coerce.mapitem(mem, elem))
+    let got = suite(eval, data, mem)
+    let fit = rules.sameish(mem, got, out)
+    switch fit {
+        true => { stock.sink(mem, dest, idx, out) }
+        false => {
+            rules.shed(mem, got)
+            frame.fail(mem)
+        }
+    }
+    stack.load(mem, idx, 3)
+    frame.emit(mem, instruction.literal, 1)
+    frame.emit(mem, instruction.add, 0)
+    stack.store(mem, idx, 3)
+    frame.emit(mem, instruction.jump, head.as<u64>())
+    let landat = arena.here(mem)
+    frame.patch(mem, leave, landat)
+    stack.load(mem, dest, list)
+    list
+}
+
+fn emitmap(eval: &var driver.Eval, data: &[u8], mem: &var [u64], packed: usize) -> usize {
+    let start = arena.pos(mem)
+    let site = arena.here(mem)
+    let depth = arena.scope(mem)
+    let top = arena.cell(mem, arena.slots)
+    let probed = suite(eval, data, mem)
+    let list = coerce.listof(mem, probed)
+    arena.set(mem, arena.used, site)
+    arena.set(mem, arena.names, depth)
+    arena.set(mem, arena.slots, top)
+    arena.seek(mem, start)
+    switch list == 0 || !arena.good(mem) {
+        true => frame.fail(mem)
+        false => laymap(eval, data, mem, packed, list)
+    }
+}
+
+fn capture(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
+    let level = arena.scope(mem)
+    let src = stack.local(mem, 0, kind)
+    stack.store(mem, src, kind)
+    table.need(data, mem, "(")
+    table.need(data, mem, "(")
+    let token = stack.name(mem)
+    table.need(data, mem, ")")
+    let elem = coerce.itemof(mem, kind)
+    let param = stack.local(mem, token, coerce.mapitem(mem, elem))
+    let out = emitmap(eval, data, mem, src | (param << 16))
+    table.need(data, mem, ")")
+    table.restore(mem, level)
+    out
+}
+
+pub fn mapping(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
+    switch coerce.rows(mem, kind) {
+        true => capture(eval, data, mem, kind)
+        false => {
+            rules.shed(mem, kind)
+            frame.fail(mem)
+        }
+    }
+}
+
+fn spanned(eval: &var driver.Eval, data: &[u8], mem: &var [u64], spec: rules.Borrow) -> usize {
+    const high = stack.local(mem, 0, 3)
+    bound(eval, mem, high)
+    table.need(data, mem, "]")
+    switch spec.kind == 8 || spec.kind == 10 || stock.single(mem, spec.kind) {
+        true => { rules.wide(mem, spec.base, spec.low, high) }
+        false => { lookup.narrow(mem, spec, high) }
+    }
+    spec.kind
+}
+
+fn orient(eval: &var driver.Eval, data: &[u8], mem: &var [u64], base: usize, kind: usize) -> usize {
+    table.need(data, mem, "[")
+    let level = arena.scope(mem)
+    const low = stack.local(mem, 0, 3)
+    let got = eval.value(mem)
+    rules.require(mem, arena.compatible(got, 3))
+    stack.store(mem, low, 3)
+    let spec = rules.Borrow { base: base, kind: kind, low: low }
+    let out = switch table.take(data, mem, "..") {
+        true => spanned(eval, data, mem, spec)
+        false => stock.pointed(data, mem, spec)
+    }
+    table.restore(mem, level)
+    out
+}
+
+fn sliceat(eval: &var driver.Eval, data: &[u8], mem: &var [u64], base: usize, kind: usize) -> usize {
+    switch kind == 4 || kind == 8 || kind == 10 || rules.recordslice(mem, kind) {
+        true => orient(eval, data, mem, base, kind)
+        false => frame.fail(mem)
+    }
+}
+
+pub fn borrowed(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    let start = arena.pos(mem) - 1
+    let write = table.take(data, mem, "var")
+    let name = stack.name(mem)
+    const row = stack.find(data, mem, name)
+    let kind = arena.kind(mem, row)
+    switch row > 0 {
+        false => frame.fail(mem)
+        true => {
+            rules.permission(data, mem, row, start, write)
+            infer.escape(data, mem, row, start)
+            ownership.useat(mem, row, name, false)
+            let base = arena.slot(mem, row)
+            switch stack.at(data, mem, "[") {
+                true => sliceat(eval, data, mem, base, kind)
+                false => stock.located(data, mem, base, kind)
+            }
+        }
+    }
+}
+
+fn bound(eval: &var driver.Eval, mem: &var [u64], slot: usize) {
+    let kind = eval.value(mem)
+    rules.require(mem, arena.compatible(kind, 3))
+    stack.store(mem, slot, 3)
+}

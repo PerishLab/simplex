@@ -1,0 +1,281 @@
+import commands
+import packing
+
+fn samebytes(left: &[u8], right: &[u8]) -> bool {
+    let ok = left.len() == right.len()
+    let n = switch left.len() < right.len() {
+        true => left.len()
+        false => right.len()
+    }
+    for idx in 0..n {
+        ok = ok && left[idx] == right[idx]
+    }
+    ok
+}
+
+pub fn lessbytes(left: &[u8], right: &[u8]) -> bool {
+    let n = switch left.len() < right.len() {
+        true => left.len()
+        false => right.len()
+    }
+    let decided = false
+    let res = false
+    for idx in 0..n {
+        let diff = !decided && left[idx] != right[idx]
+        res = switch diff {
+            true => left[idx] < right[idx]
+            false => res
+        }
+        decided = decided || diff
+    }
+    switch decided {
+        true => res
+        false => left.len() < right.len()
+    }
+}
+
+pub fn copybytes(dest: &var [u8], at: usize, src: &[u8]) -> usize {
+    for idx in 0..src.len() { dest[at + idx] = src[idx] }
+    at + src.len()
+}
+
+fn endsdylib(name: &[u8]) -> bool {
+    let n = name.len()
+    n >= 6 && name[n - 6] == '.' && name[n - 5] == 'd' && name[n - 4] == 'y' &&
+        name[n - 3] == 'l' && name[n - 2] == 'i' && name[n - 1] == 'b'
+}
+
+fn islibsys(name: &[u8]) -> bool {
+    let n = name.len()
+    n == 0 || (n == 17 && name[0] == 'l' && name[3] == 'S' && name[16] == 'b') ||
+        (n == 26 && name[0] == '/' && name[9] == 'l' && name[12] == 'S')
+}
+
+fn normcustom(dest: &var [u8], at: usize, raw: &[u8]) -> usize {
+    let prefixed = raw[0] == '/' || raw[0] == '@'
+    let p = switch prefixed {
+        true => copybytes(dest, at, raw)
+        false => {
+            let q = commands.putexecprefix(dest, at)
+            copybytes(dest, q, raw)
+        }
+    }
+    switch prefixed || endsdylib(raw) {
+        true => p
+        false => commands.putdylibext(dest, p)
+    }
+}
+
+pub fn normpath(dest: &var [u8], at: usize, raw: &[u8], isid: bool) -> usize {
+    switch !isid && islibsys(raw) {
+        true => commands.putlibsys(dest, at)
+        false => switch raw.len() == 0 {
+            true => {
+                let p = commands.putexecprefix(dest, at)
+                commands.putmoddefault(dest, p)
+            }
+            false => normcustom(dest, at, raw)
+        }
+    }
+}
+
+pub fn copymsym(dest: &var [u8], at: usize, raw: &[u8]) -> usize {
+    let p = switch raw.len() > 0 && raw[0] == '_' {
+        true => at
+        false => {
+            dest[at] = '_'
+            at + 1
+        }
+    }
+    copybytes(dest, p, raw)
+}
+
+pub fn uleblen(value: u64) -> usize {
+    let v = value
+    let n: usize = 0
+    loop {
+        v = v >> 7
+        n += 1
+        switch v == 0 {
+            true => break n
+            false => {}
+        }
+    }
+}
+
+pub fn putuleb(out: &var [u8], at: usize, value: u64) -> usize {
+    let v = value
+    let pos = at
+    loop {
+        let low = (v & 0x7f).as<u8>()
+        v = v >> 7
+        out[pos] = switch v != 0 {
+            true => low | 0x80
+            false => low
+        }
+        pos += 1
+        switch v == 0 {
+            true => break pos
+            false => {}
+        }
+    }
+}
+
+fn findlib(lbuf: &[u8], lspans: &[u64], lcount: usize, cand: &[u8]) -> usize {
+    let hit = lcount
+    for idx in 0..lcount {
+        let s = lspans[idx * 2].as<usize>()
+        let e = lspans[idx * 2 + 1].as<usize>()
+        hit = switch hit == lcount && samebytes(&lbuf[s..e], cand) {
+            true => idx
+            false => hit
+        }
+    }
+    hit
+}
+
+pub fn buildlibs(spec: &[u64], blob: &[u8], lbuf: &var [u8], lspans: &var [u64]) -> usize {
+    let nimp = spec[6].as<usize>()
+    let end0 = commands.putlibsys(lbuf, 0)
+    lspans[0] = 0
+    lspans[1] = end0.as<u64>()
+    let lcount: usize = 1
+    let cur = end0
+    for i in 0..nimp {
+        let ls = spec[8 + i * 4].as<usize>()
+        let le = spec[8 + i * 4 + 1].as<usize>()
+        let next = normpath(lbuf, cur, &blob[ls..le], false)
+        let hit = findlib(&lbuf[0..next], lspans, lcount, &lbuf[cur..next])
+        switch hit < lcount {
+            true => { lspans[32 + i] = (hit + 1).as<u64>() }
+            false => {
+                lspans[lcount * 2] = cur.as<u64>()
+                lspans[lcount * 2 + 1] = next.as<u64>()
+                lcount += 1
+                lspans[32 + i] = lcount.as<u64>()
+                cur = next
+            }
+        }
+    }
+    lcount
+}
+
+pub fn dylibcmdlen(pathlen: usize) -> usize {
+    packing.align(24 + pathlen + 1, 8)
+}
+
+pub inline bcount(ok: bool) -> usize switch ok {
+    true => 1
+    false => 0
+}
+
+pub fn measurecmds(spec: &[u64], blob: &[u8], lspans: &[u64], lcount: usize) -> usize {
+    let shared = spec[0] == 1
+    let datalen = spec[3].as<usize>()
+    let nimp = spec[6].as<usize>()
+    let dcount = bcount(nimp > 0) + bcount(datalen > 0)
+    let total: usize = switch shared {
+        true => 0
+        false => 72
+    }
+    total += 72 + (1 + bcount(nimp > 0)) * 80
+    total += switch dcount > 0 {
+        true => 72 + dcount * 80
+        false => 0
+    }
+    total += 72
+    let tmp = List.filled(256, packing.bytezero)
+    let ms = spec[4].as<usize>()
+    let me = spec[5].as<usize>()
+    let idlen = normpath(&var tmp[0..256], 0, &blob[ms..me], true)
+    packing.dispose(&tmp[0], 256)
+    total += switch shared {
+        true => dylibcmdlen(idlen)
+        false => 32 + 24
+    }
+    total += 24 + 24 + 16 + 16 + 24 + 80 + 16
+    for k in 0..lcount {
+        let plen = (lspans[k * 2 + 1] - lspans[k * 2]).as<usize>()
+        total += dylibcmdlen(plen)
+    }
+    total
+}
+
+fn patchbranch(code: &var [u8], off: usize, place: u64, target: u64) {
+    let delta = target - place
+    let cur = code[off].as<usize>() | (code[off + 1].as<usize>() << 8) |
+        (code[off + 2].as<usize>() << 16) | (code[off + 3].as<usize>() << 24)
+    let opbase = switch cur == 0 {
+        true => 0x94000000
+        false => cur & 0xfc000000
+    }
+    let imm = ((delta >> 2).as<usize>()) & 0x03ffffff
+    packing.word(code, off, opbase | imm)
+}
+
+fn patchpage(code: &var [u8], off: usize, place: u64, target: u64) {
+    let orig = place & 0xfffffffffffff000
+    let dest = target & 0xfffffffffffff000
+    let pages = (dest - orig) >> 12
+    let cur = code[off].as<usize>() | (code[off + 1].as<usize>() << 8) |
+        (code[off + 2].as<usize>() << 16) | (code[off + 3].as<usize>() << 24)
+    let low = ((pages & 3).as<usize>()) << 29
+    let high = (((pages >> 2) & 0x7ffff).as<usize>()) << 5
+    packing.word(code, off, (cur & 0x9f00001f) | low | high)
+}
+
+fn patchlow(code: &var [u8], off: usize, scale: usize, target: u64) {
+    let rem = (target & 0xfff).as<usize>()
+    let cur = code[off].as<usize>() | (code[off + 1].as<usize>() << 8) |
+        (code[off + 2].as<usize>() << 16) | (code[off + 3].as<usize>() << 24)
+    let imm = ((rem >> scale) & 0xfff) << 10
+    packing.word(code, off, (cur & 0xffc003ff) | imm)
+}
+
+pub fn emitstubs(out: &var [u8], jumps: usize, segment: usize, info: u64) {
+    let nimp = (info & 0xffffffff).as<usize>()
+    let base = info >> 32
+    for idx in 0..nimp {
+        let at = jumps + idx * 12
+        let place = base + at.as<u64>()
+        let slot = base + segment.as<u64>() + (idx * 8).as<u64>()
+        packing.word(out, at, 0x90000010)
+        packing.word(out, at + 4, 0xf9400210)
+        packing.word(out, at + 8, 0xd61f0200)
+        patchpage(&var out[at..at + 12], 0, place, slot)
+        patchlow(&var out[at..at + 12], 4, 3, slot)
+    }
+}
+
+enum Machrel {
+    stub
+    page
+    low
+    rebase
+    none
+}
+
+inline machrelkind(k: u64) bucket k {
+    1 => Machrel.stub
+    2 => Machrel.page
+    3 => Machrel.low
+    4 => Machrel.rebase
+    _ => Machrel.none
+}
+
+pub fn applycoderel(code: &var [u8], geom: &[u64], item: &[u64]) {
+    let base = geom[0]
+    let start = geom[1]
+    let jumps = geom[2]
+    let payload = geom[4]
+    let off = item[1].as<usize>()
+    let arg = item[2]
+    let place = base + start + item[1]
+    switch machrelkind(item[0]) {
+        Machrel.stub => patchbranch(code, off, place, base + jumps + arg * 12)
+        Machrel.page => patchpage(code, off, place, base + payload + arg)
+        Machrel.low => patchlow(code, off, 0, base + payload + arg)
+        Machrel.rebase => {}
+        Machrel.none => {}
+    }
+}

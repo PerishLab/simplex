@@ -1,0 +1,132 @@
+import signature
+import system
+
+enum Winslot {
+    rcx
+    rdx
+    r8
+    r9
+    stack
+}
+
+inline winslot(slot: usize) bucket slot {
+    0 => Winslot.rcx
+    1 => Winslot.rdx
+    2 => Winslot.r8
+    3 => Winslot.r9
+    _ => Winslot.stack
+}
+
+fn storeslot(bytes: &var [u8], pos: usize, slot: usize) -> usize {
+    switch winslot(slot) {
+        Winslot.rcx => signature.put(bytes, pos, [0x48, 0x89, 0xc1])
+        Winslot.rdx => signature.put(bytes, pos, [0x48, 0x89, 0xc2])
+        Winslot.r8 => signature.put(bytes, pos, [0x49, 0x89, 0xc0])
+        Winslot.r9 => signature.put(bytes, pos, [0x49, 0x89, 0xc1])
+        Winslot.stack => {
+            let at = signature.put(bytes, pos, [0x48, 0x89, 0x84, 0x24])
+            signature.putnum(bytes, at, 4, (slot * 8).as<u64>())
+        }
+    }
+}
+
+fn winloadarg(bytes: &var [u8], pos: usize, spec: signature.Spec, packed: u64) -> usize {
+    let off = (packed & 0xffff).as<usize>()
+    let w = ((packed >> 16) & 0xffff).as<usize>()
+    let copytop = (packed >> 32).as<usize>()
+    switch w == 1 {
+        true => {
+            let disp = 16 + (spec.arity - 1 - off) * 8
+            let at = signature.put(bytes, pos, [0x48, 0x8b, 0x85])
+            signature.putnum(bytes, at, 4, disp.as<u64>())
+        }
+        false => {
+            let base = 0 - copytop.as<u64>() + (off * 8).as<u64>()
+            let at = pos
+            for lane in 0..w {
+                let disp = 16 + (spec.arity - 1 - (off + lane)) * 8
+                at = signature.put(bytes, at, [0x48, 0x8b, 0x85])
+                at = signature.putnum(bytes, at, 4, disp.as<u64>())
+                at = signature.put(bytes, at, [0x48, 0x89, 0x85])
+                at = signature.putnum(bytes, at, 4, base + (lane * 8).as<u64>())
+            }
+            at = signature.put(bytes, at, [0x48, 0x8d, 0x85])
+            signature.putnum(bytes, at, 4, base)
+        }
+    }
+}
+
+fn winimportargs(bytes: &var [u8], pos: usize, spec: signature.Spec, copytop: usize) -> usize {
+    let at = pos
+    let slot: usize = switch spec.rets >= 2 {
+        true => 1
+        false => 0
+    }
+    let off: usize = 0
+    for p in 0..8 {
+        let w = ((spec.shapes >> (p * 8).as<u64>()) & 127).as<usize>()
+        switch w == 0 {
+            true => {}
+            false => {
+                let packed = off.as<u64>() | (w.as<u64>() << 16) | (copytop.as<u64>() << 32)
+                at = winloadarg(bytes, at, spec, packed)
+                at = storeslot(bytes, at, slot)
+                off += w
+                slot += 1
+            }
+        }
+    }
+    switch off == 0 && spec.arity > 0 {
+        false => at
+        true => {
+            for idx in 0..spec.arity {
+                let packed = idx.as<u64>() | (1 << 16) | (copytop.as<u64>() << 32)
+                at = winloadarg(bytes, at, spec, packed)
+                at = storeslot(bytes, at, slot + idx)
+            }
+            at
+        }
+    }
+}
+
+fn winpairload(bytes: &var [u8], pos: usize, sretbytes: usize) -> usize {
+    let at = signature.put(bytes, pos, [0x48, 0x8b, 0x85])
+    at = signature.putnum(bytes, at, 4, 0 - sretbytes.as<u64>())
+    at = signature.put(bytes, at, [0x48, 0x8b, 0x95])
+    signature.putnum(bytes, at, 4, 0 - sretbytes.as<u64>() + 8)
+}
+
+pub fn inbound(bytes: &var [u8], pos: usize, spec: signature.Spec, callsite: &var [u64]) -> usize {
+    let sretbytes: usize = switch spec.rets >= 2 {
+        true => spec.rets * 16
+        false => 0
+    }
+    let copybytes = ((spec.arity + 1) / 2) * 16
+    let callarea = ((spec.arity + 9) / 2) * 16
+    let totalsub = sretbytes + copybytes + callarea
+    let at = signature.put(bytes, pos, [0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec])
+    at = signature.putnum(bytes, at, 4, totalsub.as<u64>())
+    at = signature.put(bytes, at, [0x48, 0x83, 0xe4, 0xf0])
+    switch sretbytes > 0 {
+        false => {}
+        true => {
+            at = signature.put(bytes, at, [0x48, 0x8d, 0x8d])
+            at = signature.putnum(bytes, at, 4, 0 - sretbytes.as<u64>())
+        }
+    }
+    at = winimportargs(bytes, at, spec, sretbytes + copybytes)
+    at = signature.put(bytes, at, [0xe8])
+    callsite[0] = at.as<u64>()
+    at = signature.putnum(bytes, at, 4, 0)
+    switch spec.rets > 2 {
+        true => system.manyreturn(bytes, at, spec, sretbytes)
+        false => {
+            at = switch spec.rets == 2 {
+                true => winpairload(bytes, at, sretbytes)
+                false => at
+            }
+            at = signature.put(bytes, at, [0xc9, 0xc2])
+            signature.putnum(bytes, at, 2, (spec.arity * 8).as<u64>())
+        }
+    }
+}

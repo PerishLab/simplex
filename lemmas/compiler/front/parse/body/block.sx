@@ -1,0 +1,127 @@
+import front.lex.operators
+import front.lex.stream
+import plan
+
+fn iteration(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    stream.need(data, words, slots, "for")
+    stream.name(words, slots)
+    stream.need(data, words, slots, "in")
+    plan.call(driver, slots, plan.taskexpr, depth, 0)
+    switch stream.take(data, words, slots, "..") {
+        true => { plan.call(driver, slots, plan.taskexpr, depth, 0) }
+        false => {}
+    }
+    block(driver, data, words, slots, depth + 1)
+}
+
+pub fn action(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    bucket {
+        stream.same(data, words, slots[0], "for") => iteration(driver, data, words, slots, depth)
+        stream.same(data, words, slots[0], "comptime") && stream.same(data, words, slots[0] + 1, "for") => {
+            slots[0] += 1
+            iteration(driver, data, words, slots, depth)
+        }
+        stream.same(data, words, slots[0], "loop") => { plan.call(driver, slots, plan.taskrep, depth, 0) }
+        operators.retired(data, words, slots) => {}
+        _ => assign(driver, data, words, slots, depth)
+    }
+}
+
+fn assign(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    plan.call(driver, slots, plan.taskexpr, depth, 0)
+    switch operators.assignment(data, words, slots[0]) {
+        true => {
+            slots[0] += 1
+            plan.call(driver, slots, plan.taskexpr, depth, 0)
+        }
+        false => {}
+    }
+}
+
+fn statement(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    let start = slots[0]
+    bucket {
+        stream.same(data, words, slots[0], "pub") => stream.fault(slots, operators.visibility, start)
+        stream.same(data, words, slots[0], "@") => stream.fault(slots, operators.placement, start)
+        stream.same(data, words, slots[0], "import") => stream.fault(slots, operators.importation, start)
+        stream.same(data, words, slots[0], "dylib") => stream.fault(slots, operators.boundary, start)
+        stream.same(data, words, slots[0], "impl") => stream.fault(slots, operators.nominal, start)
+        operators.test(data, words, start) => stream.fault(slots, operators.testing, start)
+        plan.call(driver, slots, plan.taskdecl, depth, 0) == 0 => action(driver, data, words, slots, depth)
+        _ => {}
+    }
+}
+
+struct Tail {
+    depth: usize
+    prior: usize
+    name: usize
+    hit: bool
+}
+
+fn item(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], tail: &var Tail) {
+    let depth = tail.depth
+    let start = slots[0]
+    let previous = tail.name
+    let binding = switch operators.variable(data, words, start) {
+        true => start + 1
+        false => operators.declared(data, words, start)
+    }
+    switch binding != 0 && stream.same(data, words, binding, "_") {
+        true => stream.prefer(slots, 65, binding)
+        false => {}
+    }
+    statement(driver, data, words, slots, depth)
+    tail.hit = previous > 0 && slots[0] == start + 1 && stream.kind(words, start) == 3 && operators.equal(data, words, previous, start)
+    switch binding != 0 {
+        true => {
+            tail.prior = start
+            tail.name = binding
+        }
+        false => { tail.name = 0 }
+    }
+}
+
+pub fn block(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
+    let open = slots[0]
+    stream.need(data, words, slots, "{")
+    plan.nested(slots, depth, open)
+    let breaks = stream.lines(words, slots)
+    let compact = breaks == 0
+    switch breaks > 1 {
+        true => stream.current(slots, operators.formatting)
+        false => {}
+    }
+    let count: usize = 0
+    let tail = Tail { depth: depth, prior: 0, name: 0, hit: false }
+    loop switch slots[1] == 0 && stream.kind(words, slots[0]) != 0 && !stream.same(data, words, slots[0], "}") {
+        false => break
+        true => {
+            item(driver, data, words, slots, &var tail)
+            count += 1
+            breaks = stream.lines(words, slots)
+            delimiter(data, words, slots, breaks)
+        }
+    }
+    switch breaks == 2 {
+        true => stream.current(slots, operators.formatting)
+        false => {}
+    }
+    stream.need(data, words, slots, "}")
+    switch compact && count > 1 {
+        true => stream.fault(slots, operators.formatting, open)
+        false => {}
+    }
+    switch tail.hit {
+        true => stream.defer(slots, operators.binding, tail.prior)
+        false => {}
+    }
+}
+
+fn delimiter(data: &[u8], words: &[u64], slots: &var [usize], breaks: usize) {
+    bucket {
+        breaks > 2 => stream.current(slots, operators.formatting)
+        breaks == 0 && stream.kind(words, slots[0]) != 0 && !stream.same(data, words, slots[0], "}") => stream.current(slots, operators.syntax)
+        _ => {}
+    }
+}

@@ -1,0 +1,269 @@
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+
+pub fn declared(data: &[u8], mem: &var [u64], token: usize) -> bool {
+    frame.spells(data, mem, token + 1, ":") && frame.spells(data, mem, token + 2, "&")
+}
+
+pub fn writable(data: &[u8], mem: &var [u64], row: usize) -> bool {
+    let token = arena.cell(mem, row)
+    switch mem[row + 3] > 0 {
+        true => (mem[row + 4] & 1) > 0
+        false => switch declared(data, mem, token) {
+            true => frame.spells(data, mem, token + 3, "var")
+            false => frame.spells(data, mem, token - 1, "let")
+        }
+    }
+}
+
+pub fn require(data: &[u8], mem: &var [u64], row: usize, token: usize) {
+    switch row > 0 && !writable(data, mem, row) {
+        true => { frame.diagnose(mem, token, 46) }
+        false => {}
+    }
+}
+
+pub fn used(data: &[u8], mem: &var [u64], name: usize, token: usize) -> bool {
+    let stop = arena.cell(mem, arena.stop)
+    let index = token
+    loop switch index < stop {
+        false => break false
+        true => switch arena.tag(mem, index) == 3 && frame.equal(data, mem, name, index) {
+            true => break true
+            false => { index += 1 }
+        }
+    }
+}
+
+pub fn conflict(mem: &var [u64]) -> usize {
+    switch arena.cell(mem, arena.asyncbase) > 0 {
+        true => 60
+        false => 55
+    }
+}
+
+pub fn access(data: &[u8], mem: &var [u64], row: usize, token: usize, exclusive: bool) {
+    let name = arena.cell(mem, row)
+    let holder = mem.len() - arena.scope(mem) * arena.binding
+    loop {
+        switch holder >= mem.len() || !arena.good(mem) {
+            true => break
+            false => {}
+        }
+        switch name > 0 && mem[holder + 3] == name.as<u64>() && (exclusive || (mem[holder + 4] & 1) > 0) &&
+            (mem[holder] == 0 || used(data, mem, arena.cell(mem, holder), token)) {
+            true => { frame.diagnose(mem, token, conflict(mem)) }
+            false => {}
+        }
+        holder += arena.binding
+    }
+}
+
+pub fn link(mem: &var [u64], row: usize, root: usize, write: bool) {
+    mem[row + 3] = switch mem[root + 3] > 0 {
+        true => mem[root + 3]
+        false => mem[root]
+    }
+    mem[row + 4] = switch write {
+        true => 1
+        false => 0
+    }
+}
+
+pub fn explicit(data: &[u8], mem: &var [u64], row: usize, token: usize) {
+    let write = frame.spells(data, mem, token + 1, "var")
+    let name = switch write {
+        true => token + 2
+        false => token + 1
+    }
+    let root = stack.find(data, mem, name)
+    switch root > 0 && root != row {
+        true => link(mem, row, root, write)
+        false => {}
+    }
+}
+
+pub fn checkindirect(data: &[u8], mem: &var [u64], row: usize, token: usize, fiber: bool) {
+    let root = stack.find(data, mem, token)
+    let kind = switch root > 0 {
+        true => arena.kind(mem, root)
+        false => 0
+    }
+    let isref = kind >= 32 && (mem[kind - 32] == 10 || mem[kind - 32] == 15)
+    switch root > 0 && root != row && isref {
+        true => link(mem, row, root, fiber && writable(data, mem, root))
+        false => {}
+    }
+}
+
+pub fn indirect(data: &[u8], mem: &var [u64], row: usize, start: usize, fiber: bool) {
+    let token = start
+    let stop = arena.pos(mem)
+    loop {
+        switch token >= stop || mem[row + 3] > 0 {
+            true => break
+            false => {}
+        }
+        switch arena.tag(mem, token) == 3 && !frame.spells(data, mem, token + 1, "(") {
+            true => checkindirect(data, mem, row, token, fiber)
+            false => {}
+        }
+        token += 1
+    }
+}
+
+pub struct Pin {
+    next: usize
+    dirty: bool
+}
+
+Pin : Copy {}
+
+pub fn pinone(data: &[u8], mem: &var [u64], token: usize, prior: bool) -> Pin {
+    let dirty = prior
+    let write = frame.spells(data, mem, token, "&") && frame.spells(data, mem, token + 1, "var")
+    let next = bucket {
+        write => token + 2
+        frame.spells(data, mem, token, "&") => token + 1
+        _ => token
+    }
+    let root = switch arena.tag(mem, next) == 3 && !frame.spells(data, mem, next + 1, "(") {
+        true => stack.find(data, mem, next)
+        false => 0
+    }
+    let kind = switch root > 0 {
+        true => arena.kind(mem, root)
+        false => 0
+    }
+    let isref = kind >= 32 && (mem[kind - 32] == 10 || mem[kind - 32] == 15)
+    let mutref = isref && writable(data, mem, root)
+    let mutcap = root > 0 && (frame.spells(data, mem, next + 1, "=") ||
+        frame.spells(data, mem, next + 1, "+=") || frame.spells(data, mem, next + 1, "-="))
+    let excl = write || mutref || mutcap
+    switch write || (root > 0 && excl) {
+        true => { dirty = true }
+        false => {}
+    }
+    switch root > 0 && (excl || next > token) {
+        true => {
+            access(data, mem, root, next, excl)
+            stack.local(mem, 0, 3)
+            let holder = mem.len() - arena.scope(mem) * arena.binding
+            link(mem, holder, root, excl)
+        }
+        false => {}
+    }
+    Pin { next: next + 1, dirty: dirty }
+}
+
+pub fn alias(data: &[u8], mem: &var [u64], token: usize) -> usize {
+    let start = token
+    switch frame.spells(data, mem, token, "&") {
+        true => { start += 1 }
+        false => {}
+    }
+    switch frame.spells(data, mem, start, "var") {
+        true => { start += 1 }
+        false => {}
+    }
+    stack.find(data, mem, start)
+}
+
+pub fn depth(data: &[u8], mem: &var [u64], token: usize, prior: usize) -> usize {
+    bucket {
+        frame.spells(data, mem, token, "(") || frame.spells(data, mem, token, "[") || frame.spells(data, mem, token, "{") => prior + 1
+        prior > 0 && (frame.spells(data, mem, token, ")") || frame.spells(data, mem, token, "]") || frame.spells(data, mem, token, "}")) => prior - 1
+        _ => prior
+    }
+}
+
+pub struct Argument {
+    pub begin: usize
+    pub actual: usize
+    pub param: usize
+    pub first: usize
+}
+
+pub fn exclusive(data: &[u8], mem: &var [u64], name: usize) -> bool {
+    declared(data, mem, name) && frame.spells(data, mem, name + 3, "var")
+}
+
+pub fn borrowed(data: &[u8], mem: &var [u64], site: Argument, write: bool) {
+    let row = alias(data, mem, site.actual)
+    switch write && row > 0 {
+        true => require(data, mem, row, site.actual)
+        false => {}
+    }
+    switch write && frame.spells(data, mem, site.actual, "&") &&
+        !frame.spells(data, mem, site.actual + 1, "var") {
+        true => { frame.diagnose(mem, site.actual, 46) }
+        false => {}
+    }
+    switch row > 0 && site.begin < site.actual {
+        true => overlap(data, mem, site, row)
+        false => {}
+    }
+}
+
+pub fn overlap(data: &[u8], mem: &var [u64], site: Argument, row: usize) {
+    let name = arena.cell(mem, site.param + 2)
+    let write = exclusive(data, mem, name)
+    let prior = site.first
+    let token = site.begin
+    let start = token
+    let level: usize = 0
+    loop {
+        switch token >= site.actual || !arena.good(mem) {
+            true => break
+            false => {}
+        }
+        switch level == 0 && frame.spells(data, mem, token, ",") {
+            true => {
+                let other = arena.cell(mem, prior + 2)
+                let clash = declared(data, mem, other) && (write || exclusive(data, mem, other))
+                check(mem, clash && alias(data, mem, start) == row, site.actual)
+                prior += arena.stride
+                start = token + 1
+            }
+            false => {}
+        }
+        level = depth(data, mem, token, level)
+        token += 1
+    }
+}
+
+pub fn check(mem: &var [u64], clash: bool, token: usize) {
+    switch clash {
+        true => { frame.diagnose(mem, token, conflict(mem)) }
+        false => {}
+    }
+}
+
+pub fn replica(data: &[u8], mem: &var [u64], item: usize) {
+    let token = arena.cell(mem, item + 9)
+    let row = item + arena.stride
+    loop switch row < arena.cell(mem, arena.ceiling) && mem[row + 7] == item.as<u64>() && mem[row] == 5 {
+        false => break
+        true => {
+            let kind = arena.typeof(mem, row)
+            let valid = duplicable(mem, kind)
+            validate(mem, valid, token)
+            row += arena.stride
+        }
+    }
+}
+
+pub fn validate(mem: &var [u64], valid: bool, token: usize) {
+    switch valid {
+        true => {}
+        false => { frame.diagnose(mem, token, 56) }
+    }
+}
+
+pub fn duplicable(mem: &var [u64], kind: usize) -> bool {
+    switch kind >= 32 {
+        true => mem[kind - 32 + 9] > 0
+        false => kind != 4 && kind != 8 && kind != 10
+    }
+}

@@ -1,0 +1,143 @@
+import audit
+import cli.site.modules
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.pool
+import ir.instruction
+import slices
+import symbols
+
+pub fn appendanchor(sdata: &[u8], mem: &var [u64]) -> bool {
+    let anchor = mem[arena.routines]
+    mem[arena.names] = 0
+    frame.emit(mem, instruction.frame, 0)
+    frame.emit(mem, instruction.results, 1)
+    frame.emit(mem, instruction.slots, 0)
+    frame.emit(mem, instruction.literal, 0)
+    frame.emit(mem, instruction.exit, 0)
+    frame.emit(mem, instruction.end, anchor)
+    arena.good(mem) && pool.finish(sdata, mem)
+}
+
+fn fillimports(sdata: &[u8], mem: &var [u64], meta: &var [u64], names: &var [u8]) {
+    let fidx = meta[6].as<usize>()
+    let liboff = meta[7]
+    let liblen = meta[8]
+    let coords = &names[meta[9].as<usize>()..meta[9].as<usize>() + 578]
+    let npos = meta[10].as<usize>()
+    let k = meta[2].as<usize>() + meta[3].as<usize>()
+    let item = mem[arena.symbols].as<usize>()
+    let ceil = mem[arena.ceiling].as<usize>()
+    let spec = List.filled(4, slices.wordzero)
+    loop {
+        switch item >= ceil {
+            true => break
+            false => {}
+        }
+        switch mem[item] == 2 && mem[item + 1].as<usize>() == fidx && !symbols.isinline(sdata, mem, item) {
+            false => {}
+            true => {
+                symbols.fnspec(mem, item, &var spec[0..4])
+                let ntok = mem[item + 2].as<usize>()
+                let ns = arena.start(mem, ntok)
+                let ne = arena.end(mem, ntok)
+                let symend = symbols.putmangled(names, npos, coords, &sdata[ns..ne])
+                let b = 16 + k * 8
+                meta[b] = spec[0]
+                meta[b + 1] = spec[1]
+                meta[b + 2] = spec[2]
+                meta[b + 3] = spec[3]
+                meta[b + 4] = npos.as<u64>()
+                meta[b + 5] = (symend - npos).as<u64>()
+                meta[b + 6] = liboff
+                meta[b + 7] = liblen
+                npos = symend
+                k += 1
+                meta[3] += 1
+            }
+        }
+        item += arena.stride
+    }
+    slices.disposewords(spec)
+    meta[10] = npos.as<u64>()
+}
+
+pub fn buildmeta(data: &[u8], files: &[modules.File], sdata: &[u8], mem: &var [u64]) -> List<u64> {
+    let tail = mem.len() - 8
+    let shared = mem[tail] == 1
+    let rooted = mem[tail + 1] != 0
+    let target = mem[tail + 2]
+    let expoff = mem[tail + 3].as<usize>()
+    let roleoff = mem[tail + 4].as<usize>()
+    let meta = List.filled(16 + 512 * 8, slices.wordzero)
+    let names = List.filled(32768, slices.bytezero)
+    let coords = List.filled(578, slices.bytezero)
+    let fv0 = symbols.fspath(data, files[0], rooted)
+    let slen0 = symbols.packcoords(&data[fv0.start..fv0.end], &var coords[0..578])
+    let npos = switch shared {
+        true => slices.copybytes(&var names[0..32768], 0, &coords[322..322 + slen0])
+        false => slices.fileleaf(&data[fv0.start..fv0.end], &var names[0..32768])
+    }
+    meta[0] = target
+    meta[1] = mem[tail]
+    meta[4] = 0
+    meta[5] = npos.as<u64>()
+    let spec = List.filled(4, slices.wordzero)
+    let ecnt = switch shared {
+        true => mem[expoff].as<usize>()
+        false => 0
+    }
+    meta[2] = ecnt.as<u64>()
+    let f0src = files[0].source
+    for i in 0..ecnt {
+        let s = f0src + mem[expoff + 1 + i * 2].as<usize>()
+        let e = f0src + mem[expoff + 1 + i * 2 + 1].as<usize>()
+        let item = audit.findfnitem(sdata, mem, 0, &data[s..e])
+        symbols.fnspec(mem, item, &var spec[0..4])
+        let symend = symbols.putmangled(&var names[0..32768], npos, &coords[0..578], &data[s..e])
+        let b = 16 + i * 8
+        meta[b] = spec[0]
+        meta[b + 1] = spec[1]
+        meta[b + 2] = spec[2]
+        meta[b + 3] = spec[3]
+        meta[b + 4] = npos.as<u64>()
+        meta[b + 5] = (symend - npos).as<u64>()
+        npos = symend
+    }
+    for f in 0..files.len() {
+        switch mem[roleoff + f] == 2 {
+            false => {}
+            true => {
+                let fvf = symbols.fspath(data, files[f], rooted)
+                let slenf = symbols.packcoords(&data[fvf.start..fvf.end], &var coords[0..578])
+                let liboff = npos
+                npos = slices.copybytes(&var names[0..32768], npos, &coords[322..322 + slenf])
+                let scratch = 32000
+                slices.copybytes(&var names[0..32768], scratch, &coords[0..578])
+                meta[6] = f.as<u64>()
+                meta[7] = liboff.as<u64>()
+                meta[8] = slenf.as<u64>()
+                meta[9] = scratch.as<u64>()
+                meta[10] = npos.as<u64>()
+                fillimports(sdata, mem, &var meta[0..meta.len()], &var names[0..32768])
+                npos = meta[10].as<usize>()
+            }
+        }
+    }
+    for j in 6..16 { meta[j] = 0 }
+    let total = 16 + (meta[2].as<usize>() + meta[3].as<usize>()) * 8
+    let nwords = (npos + 7) / 8
+    let packed = List.filled(2 + total + nwords, slices.wordzero)
+    packed[0] = total.as<u64>()
+    packed[1] = npos.as<u64>()
+    for k in 0..total { packed[2 + k] = meta[k] }
+    for bi in 0..npos {
+        let wi = 2 + total + bi / 8
+        packed[wi] = packed[wi] | (names[bi].as<u64>() << ((bi % 8) * 8).as<u64>())
+    }
+    slices.disposewords(spec)
+    slices.disposewords(meta)
+    slices.dispose(coords)
+    slices.dispose(names)
+    packed
+}

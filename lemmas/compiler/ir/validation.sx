@@ -1,0 +1,169 @@
+import control
+import effect
+import flow
+import instruction
+import limits
+import memory
+import site
+
+extern "c" "sx$rt$free" fn release(base: &usize, size: usize)
+
+pub fn check(words: &[u64]) -> site.Verdict {
+    switch effect.callable(words) {
+        true => extended(words)
+        false => switch words.len() % 2 == 0 {
+            true => effect.walk(words)
+            false => site.judgment(0, false)
+        }
+    }
+}
+
+fn ordered(mask: u64, arity: u64) -> bool {
+    let rest = mask
+    let last: u64 = 0
+    let count: usize = 0
+    let valid = true
+    loop switch rest > 0 && valid {
+        false => break valid
+        true => {
+            let lane = rest & 255
+            valid = lane > last && lane <= arity && count < 6
+            last = lane
+            rest = rest >> 8
+            count += 1
+        }
+    }
+}
+
+fn header(words: &[u64], index: usize, end: usize) -> flow.Head {
+    let arity = words[index + 1]
+    switch control.opening(words, index, end) {
+        true => {
+            let rets = words[index + 3]
+            let slots = words[index + 5]
+            let term = control.terminal(rets)
+            let abi = control.mapped(words, index, end)
+            let begin = switch abi {
+                true => index + 8
+                false => index + 6
+            }
+            flow.Head {
+                begin: begin,
+                rets: rets,
+                slots: slots,
+                term: term,
+                shaped: true,
+                live: rets <= limits.parameters && slots <= limits.locals && (!abi || ordered(words[index + 7], arity)),
+                limit: end,
+            }
+        }
+        false => flow.Head {
+            begin: index + 2,
+            rets: 1,
+            slots: 1,
+            term: instruction.exit,
+            shaped: false,
+            live: arity <= 3,
+            limit: end,
+        }
+    }
+}
+
+fn block(words: &[u64], index: usize, head: flow.Head, stop: usize) -> flow.Block {
+    flow.Block {
+        begin: head.begin,
+        end: stop,
+        arity: words[index + 1],
+        base: 0,
+        slots: head.slots,
+        rets: head.rets,
+        shaped: head.shaped,
+        limit: head.limit,
+    }
+}
+
+struct Take {
+    index: usize
+    valid: bool
+}
+
+Take : Copy {}
+
+fn windows(words: &[u64], block: flow.Block, levels: &var [usize]) -> bool {
+    let part = block
+    let live = control.function(words, part, levels)
+    loop switch live && part.base + 48 < part.slots {
+        false => break live
+        true => {
+            for index in part.begin / 2..(part.end / 2 + 1) { levels[index] = 0 }
+            part.base += 48
+            live = control.function(words, part, levels)
+        }
+    }
+}
+
+fn accept(words: &[u64], index: usize, head: flow.Head, levels: &var [usize]) -> Take {
+    let stop = control.finish(words, head.begin, head.limit, head.term)
+    switch stop < head.limit && words[stop] == head.term {
+        false => Take { index: index, valid: false }
+        true => Take {
+            index: stop + 2,
+            valid: windows(words, block(words, index, head, stop), levels),
+        }
+    }
+}
+
+fn take(words: &[u64], index: usize, end: usize, levels: &var [usize]) -> Take {
+    let head = header(words, index, end)
+    switch words[index] == instruction.frame && words[index + 1] <= limits.parameters && head.live {
+        false => Take { index: index, valid: false }
+        true => accept(words, index, head, levels)
+    }
+}
+
+fn functions(words: &[u64], end: usize, levels: &var [usize]) -> bool {
+    let index: usize = 0
+    let valid = true
+    loop switch valid && index < end {
+        false => break valid && index == end
+        true => {
+            let step = take(words, index, end, levels)
+            valid = step.valid
+            index = step.index
+        }
+    }
+}
+
+fn dispose(levels: List<usize>) {
+    switch levels.len() > 0 {
+        true => { release(&levels[0], levels.len() * 8) }
+        false => {}
+    }
+}
+
+fn directory(words: &[u64], end: usize, levels: &var [usize]) -> bool {
+    let base = end / 2
+    let ordinal: usize = 0
+    for pair in 0..base {
+        switch words[pair * 2] == instruction.frame {
+            true => {
+                levels[base + ordinal] = pair * 2 + 1
+                ordinal += 1
+            }
+            false => {}
+        }
+    }
+    words[end + 1] < ordinal.into<u64>()
+}
+
+fn extended(words: &[u64]) -> site.Verdict {
+    let end = site.mark(words)
+    let entry = words[end + 1]
+    let place = site.site(words, entry)
+    let levels = List.filled(words.len(), 0)
+    let live = levels.len() == words.len() && directory(words, end, &var levels[0..levels.len()]) &&
+        place.live && (place.arity <= 6 || control.mapped(words, place.index, end)) && memory.retwidth(words, place.index, end) <= 2 &&
+        functions(words, end, &var levels[0..levels.len()])
+    dispose(levels)
+    site.judgment(entry, live)
+}

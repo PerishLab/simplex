@@ -1,0 +1,94 @@
+import arm.emit.relocate
+import arm.host.names
+import boot
+import layout
+import object.mach.link
+import tables
+import word
+
+fn ocapmark(modout: &[u64]) -> usize {
+    modout.len() - 2
+}
+
+fn finish(meta: &[u64], modout: &[u64], blob: &var [u8], out: &var [u8]) -> usize {
+    let shared = meta[1] == 1
+    let nexp = meta[2].as<usize>()
+    let nimp = meta[3].as<usize>()
+    let plan = layout.makeplan(shared, modout[1])
+    let modlen = modout[ocapmark(modout)].as<usize>()
+    let codelen = plan.modoff + modlen
+    let modentry = plan.modoff + modout[0].as<usize>()
+    boot.emitprefix(blob, plan, modentry)
+    let osbase = codelen + plan.datalen
+    names.putosnames(blob, osbase)
+    let totalblob = modout[ocapmark(modout) + 1].as<usize>()
+    let scap = 16 + (nimp + 24) * 4 + (nexp + 4) * 3
+    let rcap = (nimp + 48 + modout[2].as<usize>()) * 3
+    let spec = List.filled(scap, word.wordzero)
+    let relocs = List.filled(rcap, word.wordzero)
+    spec[0] = meta[1]
+    spec[1] = 0
+    spec[2] = codelen.as<u64>()
+    spec[3] = plan.datalen.as<u64>()
+    let rcount = tables.buildtables(meta, modout, &var spec[0..scap], &var relocs[0..rcap])
+    let written = link.link(&spec[0..scap], &blob[0..totalblob], &relocs[0..rcount * 3], out)
+    word.releasewords(&spec[0], scap * 8)
+    word.releasewords(&relocs[0], rcap * 8)
+    written
+}
+
+fn probeir(words: &[u64], ameta: &[u64]) -> u64 {
+    let dummy = List.filled(1, word.bytezero)
+    let probe = List.filled(4, word.wordzero)
+    let ignored = relocate.modular(words, ameta, &var probe[0..4], &var dummy[0..0])
+    let flags = probe[1] + (ignored - ignored).as<u64>()
+    word.dispose(&dummy[0], 1)
+    word.releasewords(&probe[0], 32)
+    flags
+}
+
+fn assemble(words: &[u64], meta: &[u64], names: &[u8], bytes: &var [u8]) -> usize {
+    let shared = meta[1] == 1
+    let nexp = meta[2].as<usize>()
+    let nimp = meta[3].as<usize>()
+    let mlen = 16 + (nexp + nimp) * 8
+    let ameta = List.filled(mlen, word.wordzero)
+    for k in 0..mlen { ameta[k] = meta[k] }
+    let flags = probeir(words, &ameta[0..mlen])
+    let plan = layout.makeplan(shared, flags)
+    layout.filldistances(&var ameta[0..mlen], plan)
+    let bcap = bytes.len() + plan.datalen + 148 + names.len() + 4096
+    let blob = List.filled(bcap, word.bytezero)
+    let ocap = 10 + (nexp + nimp + 8) * 2
+    let modout = List.filled(ocap, word.wordzero)
+    modout[0] = plan.modoff.as<u64>()
+    let ccap = switch bytes.len() > plan.modoff {
+        true => bytes.len() - plan.modoff
+        false => 0
+    }
+    let modlen = switch shared && (flags & 2) != 0 {
+        true => 0
+        false => relocate.modular(words, &ameta[0..mlen], &var modout[0..ocap - 2], &var blob[plan.modoff..plan.modoff + ccap])
+    }
+    let size = switch modlen > 0 {
+        false => 0
+        true => {
+            let namebase = plan.modoff + modlen + plan.datalen + 148
+            tables.copyinto(&var blob[0..bcap], namebase, names)
+            modout[ocap - 2] = modlen.as<u64>()
+            modout[ocap - 1] = (namebase + names.len()).as<u64>()
+            finish(meta, &modout[0..ocap], &var blob[0..bcap], bytes)
+        }
+    }
+    word.releasewords(&ameta[0], mlen * 8)
+    word.releasewords(&modout[0], ocap * 8)
+    word.dispose(&blob[0], bcap)
+    size
+}
+
+pub fn build(words: &[u64], meta: &[u64], names: &[u8], bytes: &var [u8]) -> usize {
+    switch meta.len() >= 16 {
+        false => 0
+        true => assemble(words, meta, names, bytes)
+    }
+}

@@ -1,0 +1,193 @@
+import front.lex.directives
+import slices
+import tokens
+
+fn isblankdylib(toks: &[u64], items: &[u64], off: usize) -> bool {
+    let cnt = items[0].as<usize>()
+    let i: usize = 0
+    let hit = false
+    loop switch hit || i >= cnt {
+        true => break hit
+        false => {
+            let tag = items[1 + i * 3]
+            let kw = items[1 + i * 3 + 1].as<usize>()
+            hit = tag >= 1 && tag <= 6 && kw > 0 && toks[(kw - 1) * 3].as<usize>() == off
+            i += 1
+        }
+    }
+}
+
+fn collectdyedges(source: &[u8], dylibedges: &var [usize]) -> usize {
+    let ecount: usize = 0
+    let off: usize = 0
+    loop {
+        let edge = directives.next(source, off)
+        switch edge.kind == 0 || edge.next <= off {
+            true => break ecount
+            false => {}
+        }
+        switch edge.kind == 4 && ecount < dylibedges.len() {
+            true => {
+                dylibedges[ecount] = edge.offset
+                ecount += 1
+            }
+            false => {}
+        }
+        off = edge.next
+    }
+}
+
+pub fn copyrewritten(source: &[u8], toks: &[u64], items: &[u64], dest: &var [u8]) -> usize {
+    let dylibedges = List.filled(256, slices.sizezero)
+    let ecount = collectdyedges(source, &var dylibedges[0..256])
+    let pos: usize = 0
+    let out: usize = 0
+    let eidx: usize = 0
+    loop {
+        switch pos >= source.len() || out + 8 >= dest.len() {
+            true => break
+            false => {}
+        }
+        let isedge = eidx < ecount && pos == dylibedges[eidx]
+        let isblank = !isedge && isblankdylib(toks, items, pos)
+        switch isedge {
+            true => {
+                out = slices.putlit(dest, out, [0x69, 0x6d, 0x70, 0x6f, 0x72, 0x74])
+                pos += 5
+                eidx += 1
+            }
+            false => {}
+        }
+        switch isblank {
+            true => {
+                out = slices.putlit(dest, out, [0x20, 0x20, 0x20, 0x20, 0x20])
+                pos += 5
+            }
+            false => {}
+        }
+        switch !isedge && !isblank {
+            true => {
+                dest[out] = source[pos]
+                out += 1
+                pos += 1
+            }
+            false => {}
+        }
+    }
+    slices.disposesizes(dylibedges)
+    out
+}
+
+fn appendparamname(dest: &var [u8], at: usize, name: &[u8], count: usize) -> usize {
+    let p = switch count > 0 {
+        true => slices.putlit(dest, at, [0x2c, 0x20])
+        false => at
+    }
+    slices.copybytes(dest, p, name)
+}
+
+fn emitparamnames(source: &[u8], toks: &[u64], oparen: usize, dest: &var [u8]) -> usize {
+    let cparen = tokens.matchpair(source, toks, oparen, 0x2928)
+    let cur = oparen + 1
+    let depth: usize = 0
+    let expect = true
+    let count: usize = 0
+    let at: usize = 0
+    loop {
+        switch cur >= cparen {
+            true => break at
+            false => {}
+        }
+        let ch = tokens.tokchar(source, toks, cur, cparen + 1)
+        switch depth == 0 && expect {
+            false => {}
+            true => {
+                let v = tokens.tokslice(source, toks, cur)
+                at = appendparamname(dest, at, &source[v.start..v.end], count)
+                count += 1
+                expect = false
+            }
+        }
+        let open = ch == '(' || ch == '[' || ch == '<'
+        let shut = ch == ')' || ch == ']' || ch == '>'
+        depth = switch open {
+            true => depth + 1
+            false => switch shut && depth > 0 {
+                true => depth - 1
+                false => depth
+            }
+        }
+        expect = expect || (depth == 0 && ch == ',')
+        cur += 1
+    }
+}
+
+fn projectfn(source: &[u8], toks: &[u64], kw: usize, dest: &var [u8]) -> usize {
+    let ntoks = toks.len() / 3
+    let oparen = kw + 2
+    let cparen = tokens.matchpair(source, toks, oparen, 0x2928)
+    let bopen = tokens.fnbodyopen(source, toks, cparen, ntoks)
+    let fnstart = toks[kw * 3].as<usize>()
+    let sigend = toks[(bopen - 1) * 3 + 1].as<usize>()
+    let nv = tokens.tokslice(source, toks, kw + 1)
+    let pbuf = List.filled(512, slices.bytezero)
+    let plen = emitparamnames(source, toks, oparen, &var pbuf[0..512])
+    let at = slices.putlit(dest, 0, [0x70, 0x75, 0x62, 0x20])
+    at = slices.copybytes(dest, at, &source[fnstart..sigend])
+    at = slices.putlit(dest, at, [0x20, 0x7b, 0x0a, 0x20, 0x20, 0x20, 0x20])
+    at = slices.copybytes(dest, at, &source[nv.start..nv.end])
+    dest[at] = '('
+    at = slices.copybytes(dest, at + 1, &pbuf[0..plen])
+    at = slices.putlit(dest, at, [0x29, 0x0a, 0x7d, 0x0a])
+    slices.dispose(pbuf)
+    at
+}
+
+fn projectone(source: &[u8], toks: &[u64], entry: &[u64], dest: &var [u8]) -> usize {
+    let tag = entry[0]
+    let kw = entry[1].as<usize>()
+    let close = entry[2].as<usize>()
+    switch tag == 1 {
+        true => projectfn(source, toks, kw, dest)
+        false => switch tag >= 2 && tag <= 6 {
+            true => {
+                let s = toks[kw * 3].as<usize>()
+                let e = toks[close * 3 + 1].as<usize>()
+                let at = slices.putlit(dest, 0, [0x70, 0x75, 0x62, 0x20])
+                let p = slices.copybytes(dest, at, &source[s..e])
+                dest[p] = '\n'
+                p + 1
+            }
+            false => {
+                let s = toks[kw * 3].as<usize>()
+                let e = toks[close * 3 + 1].as<usize>()
+                let p = slices.copybytes(dest, 0, &source[s..e])
+                dest[p] = '\n'
+                p + 1
+            }
+        }
+    }
+}
+
+pub fn projectmodule(source: &[u8], toks: &[u64], items: &[u64], pubtypes: &[u64]) -> List<u8> {
+    let fidx = pubtypes[pubtypes.len() - 1].as<usize>()
+    let cap = source.len() * 2 + 1024
+    let out = List.filled(cap, slices.bytezero)
+    let pos: usize = 0
+    let cnt = items[0].as<usize>()
+    for i in 0..cnt {
+        let base = 1 + i * 3
+        let tag = items[base]
+        let kw = items[base + 1].as<usize>()
+        let keep = tag != 7 || tokens.ispubtypename(source, pubtypes, fidx, tokens.tokslice(source, toks, kw))
+        switch keep && pos + 512 < cap {
+            false => {}
+            true => { pos += projectone(source, toks, &items[base..base + 3], &var out[pos..cap]) }
+        }
+    }
+    let trimmed = List.filled(pos + 1, slices.bytezero)
+    slices.copybytes(&var trimmed[0..pos + 1], 0, &out[0..pos])
+    trimmed[pos] = 1
+    slices.dispose(out)
+    trimmed
+}

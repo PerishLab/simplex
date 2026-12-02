@@ -1,0 +1,175 @@
+import driver
+import front.flow.expr.coerce
+import front.flow.expr.lookup
+import front.flow.expr.rules
+import front.flow.expr.stock
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.stack
+import front.model.frame.table
+import front.model.infix
+import ir.instruction
+import primary
+import slice
+
+fn branch(eval: &var driver.Eval, data: &[u8], mem: &var [u64], left: usize, op: infix.Operator) -> usize {
+    let test: u64 = switch op.code == instruction.and {
+        true => instruction.zero
+        false => instruction.nonzero
+    }
+    let fork = frame.emit(mem, test, 0)
+    let actual = binary(eval, data, mem, op.rank + 1)
+    let done = frame.emit(mem, instruction.jump, 0)
+    let site = arena.here(mem)
+    frame.patch(mem, fork, site)
+    let result: u64 = switch op.code == instruction.and {
+        true => 0
+        false => 1
+    }
+    frame.emit(mem, instruction.literal, result)
+    let end = arena.here(mem)
+    frame.patch(mem, done, end)
+    switch actual == 1 && left == 1 {
+        true => 1
+        false => frame.fail(mem)
+    }
+}
+
+fn combine(eval: &var driver.Eval, data: &[u8], mem: &var [u64], left: usize, op: infix.Operator) -> usize {
+    let delayed = arena.cell(mem, arena.asyncbase) > 0 && stack.width(mem, left) == 1
+    let level = arena.scope(mem)
+    let saved: usize = 0
+    switch delayed {
+        true => {
+            saved = stack.local(mem, 0, 3)
+            stack.store(mem, saved, 3)
+        }
+        false => {}
+    }
+    const right = binary(eval, data, mem, op.rank + 1)
+    let leftw = stack.width(mem, left)
+    let rightw = stack.width(mem, right)
+    switch delayed && rightw == 1 {
+        true => {
+            let held = stack.local(mem, 0, 3)
+            stack.store(mem, held, 3)
+            stack.load(mem, saved, 3)
+            stack.load(mem, held, 3)
+        }
+        false => {}
+    }
+    switch delayed {
+        true => { table.restore(mem, level) }
+        false => {}
+    }
+    let same = arena.compatible(left, right)
+    let words = rules.numeric(left) && rules.numeric(right) && leftw == 1 && rightw == 1
+    switch (same && leftw == 1 && (op.rank == 3 || rules.numeric(left))) || (op.rank <= 4 && words) {
+        false => coerce.badbinary(mem, left, right, op.rank)
+        true => switch op.rank >= 5 {
+            true => coerce.arithmetic(mem, left, right, op.code)
+            false => lookup.relate(mem, left, right, op)
+        }
+    }
+}
+
+fn binary(eval: &var driver.Eval, data: &[u8], mem: &var [u64], min: usize) -> usize {
+    let left = atom(eval, data, mem)
+    loop {
+        const op = infix.operator(data, mem)
+        switch !arena.good(mem) || op.rank < min {
+            true => break left
+            false => {
+                left = operation(eval, data, mem, left, op)
+            }
+        }
+    }
+}
+
+fn operation(eval: &var driver.Eval, data: &[u8], mem: &var [u64], left: usize, op: infix.Operator) -> usize {
+    frame.next(mem)
+    switch op.rank <= 2 {
+        true => branch(eval, data, mem, left, op)
+        false => combine(eval, data, mem, left, op)
+    }
+}
+
+pub fn value(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    binary(eval, data, mem, 1)
+}
+
+fn minus(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    let kind = atom(eval, data, mem)
+    switch rules.numeric(kind) && stack.width(mem, kind) == 1 {
+        false => frame.fail(mem)
+        true => {
+            let level = arena.scope(mem)
+            let slot = stack.local(mem, 0, 3)
+            stack.store(mem, slot, 3)
+            frame.emit(mem, instruction.literal, 0)
+            stack.load(mem, slot, 3)
+            frame.emit(mem, instruction.subtract, 0)
+            table.restore(mem, level)
+            11
+        }
+    }
+}
+
+fn invert(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    switch atom(eval, data, mem) == 1 {
+        true => {
+            frame.emit(mem, instruction.invert, 0)
+            1
+        }
+        false => frame.fail(mem)
+    }
+}
+
+fn prefix(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    let kind = switch table.take(data, mem, "&") {
+        true => slice.borrowed(eval, data, mem)
+        false => primary.operand(eval, data, mem)
+    }
+    postfix(eval, data, mem, kind)
+}
+
+pub fn atom(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
+    switch table.take(data, mem, "!") {
+        true => invert(eval, data, mem)
+        false => switch table.take(data, mem, "-") {
+            true => minus(eval, data, mem)
+            false => prefix(eval, data, mem)
+        }
+    }
+}
+
+fn postfix(eval: &var driver.Eval, data: &[u8], mem: &var [u64], initial: usize) -> usize {
+    let kind = initial
+    loop {
+        switch !arena.good(mem) {
+            true => break kind
+            false => {}
+        }
+        bucket {
+            table.take(data, mem, ".") => { kind = method(eval, data, mem, kind) }
+            table.take(data, mem, "?") => { kind = rules.tryop(mem, kind) }
+            _ => break kind
+        }
+    }
+}
+
+fn method(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
+    bucket {
+        table.take(data, mem, "await") => rules.awaited(mem, kind, arena.pos(mem) - 1)
+        table.take(data, mem, "all") => stock.batchop(data, mem, kind, 28)
+        table.take(data, mem, "race") => stock.batchop(data, mem, kind, 29)
+        table.take(data, mem, "len") => {
+            table.need(data, mem, "(")
+            table.need(data, mem, ")")
+            stock.length(mem, kind)
+        }
+        table.take(data, mem, "into") || table.take(data, mem, "as") => coerce.cast(data, mem, kind)
+        table.take(data, mem, "map") => slice.mapping(eval, data, mem, kind)
+        _ => lookup.project(data, mem, kind)
+    }
+}
