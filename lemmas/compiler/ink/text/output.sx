@@ -3,65 +3,123 @@ import token
 
 const blank: u8 = comptime { 0 }
 
-fn store(driver: &var state.Driver, pen: &var state.Pen, value: u8) {
-    const written = driver.submit(state.Request { task: state.Task.byte, pen: state.snapshot(pen), byte: value })
-    pen.used = written.used + 1
-}
-
-pub fn put(driver: &var state.Driver, pen: &var state.Pen, value: u8) {
+pub fn put(dest: &var [u8], pen: &var state.Pen, value: u8) {
     early pen.output.code != 0
     bucket {
-        pen.used < pen.output.capacity => store(driver, pen, value)
+        pen.used < pen.output.capacity => {
+            dest[pen.used] = value
+            pen.used += 1
+        }
         _ => token.fail(pen, 8)
     }
 }
 
-pub fn write(driver: &var state.Driver, pen: &var state.Pen, spelling: Text) {
+fn writeslow(dest: &var [u8], pen: &var state.Pen, spelling: Text) {
     let buf: [u8; 64] = [blank; 64]
     const size = spelling.write(&var buf, 0)
     let index: usize = 0
     loop {
         early pen.output.code != 0 || index >= size => break
-        put(driver, pen, buf[index])
+        put(dest, pen, buf[index])
         index += 1
     }
 }
 
-pub fn paste(source: &[u8], driver: &var state.Driver, pen: &var state.Pen, tok: state.Tok) {
-    let index = tok.at
-    loop {
-        early pen.output.code != 0 || index >= tok.end || index >= source.len() => break
-        put(driver, pen, source[index])
-        index += 1
+pub fn write(dest: &var [u8], pen: &var state.Pen, spelling: Text) {
+    early pen.output.code != 0
+    bucket {
+        pen.used + 64 <= pen.output.capacity => { pen.used = spelling.write(dest, pen.used) }
+        _ => writeslow(dest, pen, spelling)
     }
 }
 
-fn spaces(driver: &var state.Driver, pen: &var state.Pen, count: usize) {
-    let index: usize = 0
-    loop {
-        early pen.output.code != 0 || index >= count => break
-        put(driver, pen, 0x20)
-        index += 1
+pub fn paste(source: &[u8], dest: &var [u8], pen: &var state.Pen, tok: state.Tok) {
+    early pen.output.code != 0 || tok.at >= tok.end || tok.end > source.len()
+    let len = tok.end - tok.at
+    bucket {
+        pen.used + len <= pen.output.capacity => {
+            let used = pen.used
+            for i in 0..len { dest[used + i] = source[tok.at + i] }
+            pen.used = used + len
+        }
+        _ => token.fail(pen, 8)
     }
 }
 
-pub fn margin(driver: &var state.Driver, pen: &var state.Pen) {
+fn spaces(dest: &var [u8], pen: &var state.Pen, count: usize) {
+    early pen.output.code != 0 || count == 0
+    bucket {
+        pen.used + count <= pen.output.capacity => {
+            let used = pen.used
+            for i in 0..count { dest[used + i] = 0x20 }
+            pen.used = used + count
+        }
+        _ => token.fail(pen, 8)
+    }
+}
+
+pub fn margin(dest: &var [u8], pen: &var state.Pen) {
     let count = pen.layout.dent * 4
-    spaces(driver, pen, count)
+    spaces(dest, pen, count)
 }
 
-pub fn nl(driver: &var state.Driver, pen: &var state.Pen) {
-    put(driver, pen, 0x0a)
+pub fn nl(dest: &var [u8], pen: &var state.Pen) {
+    put(dest, pen, 0x0a)
 }
 
-pub fn comma(driver: &var state.Driver, pen: &var state.Pen) {
+pub fn comma(dest: &var [u8], pen: &var state.Pen) {
     early pen.phrase.ready
-    write(driver, pen, ", ")
+    write(dest, pen, ", ")
 }
 
-pub fn finishbrace(source: &[u8], toks: &[state.Tok], driver: &var state.Driver, pen: &var state.Pen) {
+pub fn finishbrace(source: &[u8], toks: &[state.Tok], dest: &var [u8], pen: &var state.Pen) {
     token.demand(source, toks, pen, "}")
     early pen.output.code != 0
     token.bump(toks, pen)
-    write(driver, pen, "}")
+    write(dest, pen, "}")
+}
+
+fn isatomword(source: &[u8], tok: state.Tok) -> bool {
+    early tok.at >= tok.end || tok.end > source.len() => false
+    let first = source[tok.at]
+    early first != 0x61 && first != 0x62 && first != 0x63 && first != 0x65 && first != 0x66 && first != 0x69 && first != 0x6c && first != 0x73 => true
+    !token.same(source, tok, "async") && !token.same(source, tok, "bucket") && !token.same(source, tok, "comptime") &&
+        !token.same(source, tok, "early") && !token.same(source, tok, "fn") && !token.same(source, tok, "inline") &&
+        !token.same(source, tok, "loop") && !token.same(source, tok, "switch")
+}
+
+fn iscloser(source: &[u8], tok: state.Tok) -> bool {
+    early tok.kind == 2 => true
+    early tok.kind != 5 || tok.at >= tok.end || tok.end > source.len() => false
+    let len = tok.end - tok.at
+    let c = source[tok.at]
+    (len == 1 && (c == 0x2c || c == 0x29 || c == 0x5d || c == 0x7d || c == 0x3b)) ||
+        (len == 2 && c == 0x2e && source[tok.at + 1] == 0x2e)
+}
+
+fn isdotfield(source: &[u8], toks: &[state.Tok], pen: &state.Pen, next: state.Tok) -> bool {
+    early next.kind != 5 || next.at + 1 != next.end || next.end > source.len() || source[next.at] != 0x2e => false
+    let field = token.look(toks, pen, 2)
+    early field.kind != 3 || !token.lower(source, field) => false
+    iscloser(source, token.look(toks, pen, 3))
+}
+
+pub fn fastvalue(source: &[u8], toks: &[state.Tok], dest: &var [u8], driver: &var state.Driver, pen: &var state.Pen) {
+    let tok = token.peek(toks, pen)
+    let next = token.look(toks, pen, 1)
+    let lit = tok.kind == 4 || tok.kind == 6 || tok.kind == 7 || tok.kind == 24
+    let plain = lit || (tok.kind == 3 && isatomword(source, tok))
+    bucket {
+        plain && iscloser(source, next) => {
+            paste(source, dest, pen, tok)
+            token.bump(toks, pen)
+        }
+        plain && isdotfield(source, toks, pen, next) => {
+            paste(source, dest, pen, tok)
+            put(dest, pen, 0x2e)
+            paste(source, dest, pen, token.look(toks, pen, 2))
+            pen.at += 3
+        }
+        _ => state.exchange(driver, dest, state.Task.value, pen)
+    }
 }

@@ -2,14 +2,6 @@ import front.lex.scan
 import ink.state
 import token
 
-struct Walk {
-    offset: usize
-    gap: bool
-    count: usize
-    kind: u8
-    end: usize
-}
-
 fn tag(kind: scan.Kind) -> u8 {
     early kind == scan.Kind.eof => 0
     early kind == scan.Kind.space => 1
@@ -23,49 +15,136 @@ fn tag(kind: scan.Kind) -> u8 {
     31
 }
 
-fn full(pen: &var state.Pen) -> bool {
-    token.fail(pen, 8)
+fn isunit(b: u8) -> bool {
+    b == 0x28 || b == 0x29 || b == 0x5b || b == 0x5d || b == 0x7b || b == 0x7d || b == 0x2c || b == 0x3b || b == 0x3f || b == 0x40 || b == 0x7e
+}
+
+fn sympair(a: u8, b: u8) -> bool {
+    early b == 0x3d => a == 0x21 || a == 0x25 || a == 0x26 || a == 0x2a || a == 0x2b || a == 0x2d || a == 0x2f || a == 0x3a || a == 0x3c || a == 0x3d || a == 0x3e || a == 0x5e || a == 0x7c
+    (b == 0x3e && (a == 0x2d || a == 0x3d)) || (a == b && (a == 0x26 || a == 0x2e || a == 0x3a || a == 0x7c))
+}
+
+fn isopsym(b: u8) -> bool {
+    b == 0x3d || b == 0x2b || b == 0x2d || b == 0x2a || b == 0x2f || b == 0x25 || b == 0x26 || b == 0x7c || b == 0x5e || b == 0x21 || b == 0x3c || b == 0x3e || b == 0x2e || b == 0x3a
+}
+
+fn fastsym(source: &[u8], offset: usize, spaced: bool) -> usize {
+    let a = source[offset]
+    early isunit(a) => offset + 1
+    early !isopsym(a) => 0
+    early offset + 1 >= source.len() => offset + 1
+    let b = source[offset + 1]
+    early (a == 0x2f && (b == 0x2f || b == 0x2a)) || (a == b && (a == 0x2b || a == 0x2d)) || (a == 0x2e && b >= 0x30 && b <= 0x39) => 0
+    early spaced && a == b && (a == 0x3c || a == 0x3e) => bucket {
+        offset + 2 < source.len() && source[offset + 2] == 0x3d => offset + 3
+        _ => offset + 2
+    }
+    early sympair(a, b) => offset + 2
+    offset + 1
+}
+
+fn fastword(data: &[u8], offset: usize) -> usize {
+    let dlen = data.len()
+    let end = offset + 1
+    loop {
+        early end >= dlen => break end
+        let c = data[end]
+        early !((c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39)) => break end
+        end += 1
+    }
+}
+
+fn fastnum(data: &[u8], offset: usize) -> usize {
+    let dlen = data.len()
+    let end = offset + 1
+    loop {
+        early end >= dlen || data[end] < 0x30 || data[end] > 0x39 => break
+        end += 1
+    }
+    early end > offset + 1 && data[offset] == 0x30 => 0
+    early end >= dlen => end
+    let c = data[end]
+    early (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || c == 0x5f => 0
+    early c == 0x2e && (end + 1 >= dlen || data[end + 1] != 0x2e) => 0
+    end
+}
+
+fn slowtok(source: &[u8], offset: usize, gap: bool) -> state.Tok {
+    let lex = scan.scan(source, offset, gap)
+    state.Tok { kind: tag(lex.kind), gap: gap, at: offset, end: lex.end }
+}
+
+fn wordtok(source: &[u8], offset: usize, gap: bool) -> state.Tok {
+    let end = fastword(source, offset)
+    let len = end - offset
+    let b = source[offset]
+    let banned = len >= 2 && len <= 6 && (b == 0x69 || b == 0x65 || b == 0x6d || b == 0x77 || b == 0x72 || b == 0x74 || b == 0x63 || b == 0x75)
+    early banned || (end < source.len() && ((source[end] >= 0x41 && source[end] <= 0x5a) || source[end] == 0x5f)) => slowtok(source, offset, gap)
+    state.Tok { kind: 3, gap: gap, at: offset, end: end }
+}
+
+fn numtok(source: &[u8], offset: usize, gap: bool) -> state.Tok {
+    let end = fastnum(source, offset)
+    early end == 0 => slowtok(source, offset, gap)
+    state.Tok { kind: 4, gap: gap, at: offset, end: end }
+}
+
+fn symtok(source: &[u8], offset: usize, gap: bool) -> state.Tok {
+    let end = fastsym(source, offset, gap)
+    early end == 0 => slowtok(source, offset, gap)
+    state.Tok { kind: 5, gap: gap, at: offset, end: end }
+}
+
+fn nexttok(source: &[u8], offset: usize, gap: bool) -> state.Tok {
+    let b = source[offset]
+    early b == 0x0a => state.Tok { kind: 2, gap: gap, at: offset, end: offset + 1 }
+    early (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) => wordtok(source, offset, gap)
+    early b >= 0x30 && b <= 0x39 => numtok(source, offset, gap)
+    early b == 0x22 || b == 0x60 || b == 0x27 || b == 0x5f => slowtok(source, offset, gap)
+    symtok(source, offset, gap)
+}
+
+fn failcode(pen: &var state.Pen, code: i64) -> bool {
+    token.fail(pen, code)
     false
 }
 
-fn keep(toks: &var [state.Tok], pen: &var state.Pen, walk: &var Walk) -> bool {
-    early walk.count >= toks.len() => full(pen)
-    toks[walk.count] = state.Tok { kind: walk.kind, gap: walk.gap, at: walk.offset, end: walk.end }
-    walk.count += 1
-    walk.offset = walk.end
-    walk.gap = walk.kind == 2
+fn push(toks: &var [state.Tok], pen: &var state.Pen, tok: state.Tok, count: usize) -> bool {
+    early count >= toks.len() => failcode(pen, 8)
+    toks[count] = tok
     true
-}
-
-fn failbad(pen: &var state.Pen) -> bool {
-    token.fail(pen, 7)
-    false
-}
-
-fn skipspace(walk: &var Walk, end: usize) -> bool {
-    walk.gap = true
-    walk.offset = end
-    true
-}
-
-fn store(source: &[u8], toks: &var [state.Tok], pen: &var state.Pen, walk: &var Walk) -> bool {
-    let lex = scan.scan(source, walk.offset, walk.gap)
-    let kind = tag(lex.kind)
-    early kind == 0 => false
-    early lex.end <= walk.offset => failbad(pen)
-    early kind == 1 => skipspace(walk, lex.end)
-    early kind > 7 && kind != 24 => failbad(pen)
-    walk.kind = kind
-    walk.end = lex.end
-    keep(toks, pen, walk)
 }
 
 pub fn collect(source: &[u8], toks: &var [state.Tok], pen: &var state.Pen) {
-    let walk = Walk { offset: 0, gap: true, count: 0, kind: 0, end: 0 }
-    let live = true
+    let offset: usize = 0
+    let count: usize = 0
+    let gap = true
+    let dlen = source.len()
     loop {
-        early !live || pen.output.code != 0 => break
-        live = store(source, toks, pen, &var walk)
+        loop {
+            early offset >= dlen || (source[offset] != 0x20 && source[offset] != 0x09) => break
+            gap = true
+            offset += 1
+        }
+        early offset >= dlen => break
+        let tok = nexttok(source, offset, gap)
+        early tok.kind == 0 => break
+        let ok = bucket {
+            tok.end <= offset || (tok.kind > 7 && tok.kind != 24) => failcode(pen, 7)
+            tok.kind == 1 => {
+                gap = true
+                offset = tok.end
+                true
+            }
+            _ => {
+                let kept = push(toks, pen, tok, count)
+                count += 1
+                offset = tok.end
+                gap = tok.kind == 2
+                kept
+            }
+        }
+        early !ok => break
     }
-    pen.len = walk.count
+    pen.len = count
 }

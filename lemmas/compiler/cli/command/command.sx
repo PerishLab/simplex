@@ -1,33 +1,56 @@
 import buffer
 import cli.select
 import cli.site.topology
+import cli.store
 import host
+import loader
+import modes
 import pack.parcel.publish
 import session
 import spec
 import verify
 import workspace
 
-extern "c" "sx$rt$free" fn release(data: &u8, size: usize)
-extern "c" "sx$rt$free" fn releasewords(data: &u64, size: usize)
-extern "c" "sx$rt$free" fn releasesizes(data: &usize, size: usize)
-
-fn checktopo(mode: u64) -> i64 {
-    early mode == 1 => topology.workspace()
-    0
+fn buildworkspace(plat: u64) -> i64 {
+    let tcode = topology.workspace()
+    early tcode != 0 => tcode
+    let code = workspace.buildplan(plat)
+    early code == -2 => session.everyfast(plat)
+    code
 }
 
-pub fn visitall(mode: u64) -> i64 {
-    early !select.workspace() => 2
-    let code = checktopo(mode)
-    early code != 0 => code
-    early mode == 1 => workspace.checkall()
-    session.visitgroups(mode)
+fn buildall(plat: u64) -> i64 {
+    early select.workspace() => buildworkspace(plat)
+    early select.lemma() => workspace.checkdot()
+    2
 }
 
-pub fn visit(entry: &var [u8], mode: u64) -> i64 {
-    early host.count() == 2 => visitall(mode)
-    session.visitone(entry, mode)
+fn buildlemma(name: &[u8]) -> i64 {
+    let dir: [u8; 512] = [spec.blank; 512]
+    let dlen = modes.lemmadir(name, &var dir)
+    early dlen == 0 || !store.folder(&dir[0..dlen]) => 2
+    workspace.checkdir(&dir[0..dlen])
+}
+
+fn buildnamed(entry: &var [u8], output: &var [u8], parsed: spec.Lens) -> i64 {
+    let probe: [u8; 512] = [spec.blank; 512]
+    early select.resolve(&entry[0..parsed.entry], &var probe) > 0 => verify.launchone(entry, output, parsed)
+    buildlemma(&entry[0..parsed.entry])
+}
+
+fn buildone(entry: &var [u8], output: &var [u8], parsed: spec.Lens) -> i64 {
+    early parsed.build.shared != 0 || parsed.output != 0 => verify.launchone(entry, output, parsed)
+    early store.folder(&entry[0..parsed.entry]) => workspace.checkdir(&entry[0..parsed.entry])
+    early !modes.direct(&entry[0..parsed.entry]) => buildnamed(entry, output, parsed)
+    verify.launchone(entry, output, parsed)
+}
+
+fn buildcmd(token: &var [u8], entry: &var [u8], output: &var [u8]) -> i64 {
+    let parsed = loader.parse(token, entry, output)
+    early parsed.code != 0 => parsed.code
+    early parsed.entry != 0 => buildone(entry, output, parsed)
+    early parsed.build.shared != 0 || parsed.output != 0 => 2
+    buildall(spec.targetid(parsed.build.target))
 }
 
 pub fn provebody(buf: &var [u8]) -> i64 {
@@ -42,27 +65,28 @@ pub fn prove() -> i64 {
     provebody(&var buf[0..spec.limit])
 }
 
-pub fn publishor(token: &var [u8], entry: &var [u8]) -> i64 {
-    early buffer.fits(1, token, "publish") => publish.release()
-    early buffer.fits(1, token, "prove") => prove()
-    early buffer.fits(1, token, "run") => session.runexplicit(entry)
-    verify.runimplicit(token, entry)
+fn implicitword(word: &[u8], entry: &var [u8]) -> i64 {
+    early word.len() == 0 || spec.dashed(word) || modes.direct(word) => 2
+    verify.launchtool(word, entry)
 }
 
-pub fn parcel(token: &var [u8], entry: &var [u8]) -> i64 {
-    early buffer.fits(1, token, "seal") => publish.seal()
-    publishor(token, entry)
-}
-
-pub fn daily(token: &var [u8], entry: &var [u8]) -> i64 {
-    early buffer.fits(1, token, "check") => visit(entry, 1)
-    early buffer.fits(1, token, "format") => visit(entry, 2)
-    parcel(token, entry)
+pub fn dispatchword(word: &[u8], token: &var [u8], entry: &var [u8], output: &var [u8]) -> i64 {
+    early word == "build" => buildcmd(token, entry, output)
+    early word == "seal" => publish.seal()
+    early word == "publish" => publish.release()
+    early word == "prove" => prove()
+    early word == "run" => session.runexplicit(entry)
+    implicitword(word, entry)
 }
 
 pub fn route(token: &var [u8], entry: &var [u8], output: &var [u8]) -> i64 {
-    early buffer.fits(1, token, "build") => session.invoke(token, entry, output)
-    daily(token, entry)
+    let got = spec.take(1, token)
+    early got <= 0 => 2
+    let word: [u8; 64] = [spec.blank; 64]
+    let len = got.as<usize>()
+    early len > 64 => 2
+    spec.copyinto(&token[0..len], &var word)
+    dispatchword(&word[0..len], token, entry, output)
 }
 
 pub fn launch() -> i64 {

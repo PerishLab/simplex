@@ -1,0 +1,184 @@
+import compiler.cli.command.command
+import compiler.cli.command.spec
+import compiler.cli.site.platform
+import compiler.host
+import runner
+import scratch
+
+extern "c" "sx$rt$finish" fn rawfinish(handle: i64, buf: &var u8, action: i64) -> i64
+
+pub struct Stamp {
+    pub ok: bool
+    pub sec: u64
+    pub nsec: u64
+}
+
+Stamp : Copy {}
+
+pub struct Trap {
+    pub saved: i64
+    pub fd: i64
+}
+
+Trap : Copy {}
+
+fn le64(buf: &[u8], off: usize) -> u64 {
+    runner.le32(buf, off) | (runner.le32(buf, off + 4) << 32)
+}
+
+pub fn mtime(root: &[u8], rel: Text) -> Stamp {
+    early platform.native() != 0 => Stamp { ok: true, sec: 0, nsec: 0 }
+    let path: [u8; 512] = [runner.blank; 512]
+    let plen = scratch.text(root, rel, &var path[0..512])
+    let fd = host.open(&path[0..plen], 0)
+    early fd < 0 => Stamp { ok: false, sec: 0, nsec: 0 }
+    let st: [u8; 144] = [runner.blank; 144]
+    let rc = rawfinish(fd, &var st[0], 9)
+    host.close(fd)
+    early rc != 0 => Stamp { ok: false, sec: 0, nsec: 0 }
+    Stamp { ok: true, sec: le64(&st, 88), nsec: le64(&st, 96) }
+}
+
+pub fn samestamp(a: Stamp, b: Stamp) -> bool {
+    a.ok && b.ok && a.sec == b.sec && a.nsec == b.nsec
+}
+
+fn failcap(fd: i64) -> Trap {
+    host.close(fd)
+    Trap { saved: -1, fd: -1 }
+}
+
+pub fn begincap(root: &[u8], rel: Text) -> Trap {
+    early platform.native() != 0 => Trap { saved: -1, fd: -1 }
+    let path: [u8; 512] = [runner.blank; 512]
+    let plen = scratch.text(root, rel, &var path[0..512])
+    let fd = host.open(&path[0..plen], 1)
+    early fd < 0 => Trap { saved: -1, fd: -1 }
+    let tmp: [u8; 1] = [2; 1]
+    let saved = rawfinish(2, &var tmp[0], 11)
+    let rc = rawfinish(fd, &var tmp[0], 10)
+    early saved < 0 || rc < 0 => failcap(fd)
+    Trap { saved: saved, fd: fd }
+}
+
+pub fn endcap(trap: Trap) {
+    early trap.saved < 0 || trap.fd < 0
+    let tmp: [u8; 1] = [2; 1]
+    rawfinish(trap.saved, &var tmp[0], 10)
+    host.close(trap.saved)
+    host.close(trap.fd)
+}
+
+pub fn haslog(root: &[u8], rel: Text, needle: Text) -> bool {
+    early platform.native() != 0 => true
+    let buf: [u8; 1024] = [runner.blank; 1024]
+    let got = scratch.read(root, rel, &var buf[0..1024])
+    got > 0 && runner.hasbytes(&buf[0..got.as<usize>()], needle)
+}
+
+fn putdec(buf: &var [u8], at: usize, value: u64) -> usize {
+    let digits: [u8; 24] = [runner.blank; 24]
+    let n = value
+    let len: usize = 0
+    loop {
+        digits[len] = (0x30 + (n % 10)).as<u8>()
+        len += 1
+        n = n / 10
+        early n == 0 => break
+    }
+    let pos = at
+    let i = len
+    loop {
+        early i == 0 || pos >= buf.len() => break pos
+        i -= 1
+        buf[pos] = digits[i]
+        pos += 1
+    }
+}
+
+fn addbytes(buf: &var [u8], at: usize, src: &[u8]) -> usize {
+    early at == 0 || at + src.len() + 1 > buf.len() => 0
+    for i in 0..src.len() { buf[at + i] = src[i] }
+    buf[at + src.len()] = 0
+    at + src.len() + 1
+}
+
+fn addtext(buf: &var [u8], at: usize, text: Text) -> usize {
+    early at == 0 || at + 2 > buf.len() => 0
+    let end = text.write(&var buf[0..buf.len() - 1], at)
+    early end <= at => 0
+    buf[end] = 0
+    end + 1
+}
+
+fn addcli(buf: &var [u8]) -> usize {
+    let tmp: [u8; 1] = [runner.blank; 1]
+    let ppid = rawfinish(0, &var tmp[0], 15)
+    early ppid <= 0 => 0
+    let p1 = "/proc/".write(buf, 0)
+    let p2 = putdec(buf, p1, ppid.as<u64>())
+    let p3 = "/exe".write(buf, p2)
+    early p3 + 1 > buf.len() => 0
+    buf[p3] = 0
+    p3 + 1
+}
+
+pub fn run1(arg1: Text) -> i64 {
+    early platform.native() != 0 => dispatch(arg1)
+    let buf: [u8; 1024] = [runner.blank; 1024]
+    let at = addtext(&var buf[0..1024], addcli(&var buf[0..1024]), arg1)
+    early at == 0 => 8
+    rawfinish(2, &var buf[0], 14)
+}
+
+pub fn run2(arg1: Text, arg2: &[u8]) -> i64 {
+    let buf: [u8; 1536] = [runner.blank; 1536]
+    let p1 = addtext(&var buf[0..1536], addcli(&var buf[0..1536]), arg1)
+    let p2 = addbytes(&var buf[0..1536], p1, arg2)
+    early p2 == 0 => 8
+    rawfinish(3, &var buf[0], 14)
+}
+
+pub fn run4(arg1: Text, arg2: &[u8], arg3: Text, arg4: &[u8]) -> i64 {
+    let buf: [u8; 2048] = [runner.blank; 2048]
+    let p1 = addtext(&var buf[0..2048], addcli(&var buf[0..2048]), arg1)
+    let p2 = addbytes(&var buf[0..2048], p1, arg2)
+    let p3 = addtext(&var buf[0..2048], p2, arg3)
+    let p4 = addbytes(&var buf[0..2048], p3, arg4)
+    early p4 == 0 => 8
+    rawfinish(5, &var buf[0], 14)
+}
+
+pub fn dispatch(verb: Text) -> i64 {
+    let word: [u8; 32] = [runner.blank; 32]
+    let wlen = verb.write(&var word, 0)
+    let token = List.filled(spec.limit, spec.blank)
+    let entry = List.filled(spec.limit, spec.blank)
+    let dest = List.filled(spec.limit, spec.blank)
+    let code = bucket {
+        token.len() == spec.limit && entry.len() == spec.limit && dest.len() == spec.limit => command.dispatchword(&word[0..wlen], &var token[0..spec.limit], &var entry[0..spec.limit], &var dest[0..spec.limit])
+        _ => 8
+    }
+    runner.dispose(token)
+    runner.dispose(entry)
+    runner.dispose(dest)
+    code
+}
+
+fn faildir(cwd: i64) -> i64 {
+    host.close(cwd)
+    8
+}
+
+pub fn buildin(root: &[u8], dir: Text) -> i64 {
+    let dot: [u8; 1] = [0x2e; 1]
+    let cwd = host.open(&dot[0..1], 3)
+    early cwd < 0 => 8
+    let path: [u8; 512] = [runner.blank; 512]
+    let plen = scratch.text(root, dir, &var path[0..512])
+    early plen == 0 || rawfinish(0, &var path[0], 12) != 0 => faildir(cwd)
+    let code = run1("build")
+    rawfinish(cwd, &var dot[0], 13)
+    host.close(cwd)
+    code
+}
