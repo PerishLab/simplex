@@ -1,5 +1,6 @@
 import cli.site.modules
 import front.model.frame.arena
+import front.model.frame.lens
 import input
 import ir.limits
 import ir.validation
@@ -12,43 +13,48 @@ import object.linux.program
 const maximum: usize = 18446744073709551615
 const zero: u64 = 0
 
+pub view Out {
+    pub words: &var [u64]
+    pub bytes: &var [u8]
+}
+
 fn copy(ir: &[u64], words: &var [u64]) {
     for index in 0..ir.len() { words[index] = ir[index] }
 }
 
-fn deliver(mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
-    const base = arena.cell(mem, arena.origin)
-    const count = arena.here(mem)
-    early count <= words.len() => write(&mem[base..base + count], words, bytes)
+fn deliver(slab: lens.Slab, out: &var Out) -> usize {
+    const base = arena.cell(slab.mem, arena.origin)
+    const count = arena.here(slab.mem)
+    early count <= out.words.len() => write(lens.Words { mem: &slab.mem[base..base + count] }, out)
     0
 }
 
-fn store(ok: bool, ir: &[u64], words: &var [u64]) {
+fn store(ok: bool, ir: lens.Words, words: &var [u64]) {
     early !ok
-    copy(ir, words)
+    copy(ir.mem, words)
 }
 
-fn write(ir: &[u64], words: &var [u64], bytes: &var [u8]) -> usize {
-    const size = program.image(ir, bytes)
-    store(size > 0, ir, words)
+fn write(ir: lens.Words, out: &var Out) -> usize {
+    const size = program.image(ir.mem, out.bytes)
+    store(size > 0, ir, out.words)
     size
 }
 
 fn irroom(files: &[modules.File], output: usize) -> usize {
-    early output >= 65536 => bounded(output, limits.words)
+    early output >= 65536 => bounded(lens.Bounds { first: output, second: limits.words })
     let bytes: usize = 0
     for i in 0..files.len() { bytes += files[i].end - files[i].source }
     let need = bytes * 8 + 16384
-    bounded(need, limits.words)
+    bounded(lens.Bounds { first: need, second: limits.words })
 }
 
-fn room(data: &[u8], files: &[modules.File], output: usize) -> usize {
-    let terms = irroom(files, output) + arena.header + 1024 +
+fn room(g: modules.Graph, output: usize) -> usize {
+    let terms = irroom(g.files, output) + arena.header + 1024 +
         arena.binding * (limits.parameters + limits.locals).as<usize>()
     let index: usize = 0
     loop {
-        early !(index < files.len() && terms > 0) => break terms
-        terms = extend(data.len(), files[index], terms)
+        early !(index < g.files.len() && terms > 0) => break terms
+        terms = extend(lens.Bounds { first: g.data.len(), second: terms }, g.files[index])
         index += 1
     }
 }
@@ -58,55 +64,30 @@ fn spanwords(len: usize) -> usize {
     8 * (len + 1)
 }
 
-fn extend(size: usize, file: modules.File, terms: usize) -> usize {
-    early !(file.source <= file.end && file.end <= size) => 0
+fn extend(bounds: lens.Bounds, file: modules.File) -> usize {
+    early !(file.source <= file.end && file.end <= bounds.first) => 0
     let need = spanwords(file.end - file.source)
-    early need < maximum - terms => terms + need
+    early need < maximum - bounds.second => bounds.second + need
     0
 }
 
-fn bounded(size: usize, limit: usize) -> usize {
-    early size < limit => size
-    limit
+fn bounded(bounds: lens.Bounds) -> usize {
+    early bounds.first < bounds.second => bounds.first
+    bounds.second
 }
 
-fn accept(mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
-    const base = arena.cell(mem, arena.origin)
-    const count = arena.here(mem)
-    early count > 0 && count <= words.len() => machine(&mem[base..base + count], words, bytes)
+fn deliverif(ready: bool, slab: lens.Slab, out: &var Out) -> usize {
+    early ready => deliver(slab, out)
     0
 }
 
-fn machine(ir: &[u64], words: &var [u64], bytes: &var [u8]) -> usize {
-    const size = program.process(ir, bytes)
-    store(size > 0, ir, words)
-    size
-}
-
-fn deliverif(ready: bool, mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
-    early ready => deliver(mem, words, bytes)
-    0
-}
-
-fn acceptif(ready: bool, mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
-    early ready => accept(mem, words, bytes)
-    0
-}
-
-pub fn image(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
-    let mem = List.filled(room(data, files, words.len()), zero)
+pub fn image(g: modules.Graph, words: &var [u64], bytes: &var [u8]) -> usize {
+    let mem = List.filled(room(g, words.len()), zero)
     const size = mem.len()
-    let ready = size >= arena.header && input.survey(data, files, &var mem[..size]) &&
-        lower.program(data, &var mem[..size])
-    deliverif(ready, &var mem[..size], words, bytes)
-}
-
-pub fn process(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
-    let mem = List.filled(room(data, files, words.len()), zero)
-    const size = mem.len()
-    let ready = size >= arena.header && input.prepare(data, files, &var mem[..size]) &&
-        lower.program(data, &var mem[..size])
-    acceptif(ready, &var mem[..size], words, bytes)
+    let ready = size >= arena.header && input.survey(g, &var mem[..size]) &&
+        lower.program(g.data, &var mem[..size])
+    let out = Out { words, bytes }
+    deliverif(ready, lens.Slab { mem: &var mem[..size] }, &var out)
 }
 
 pub const mark: u64 = 1
@@ -119,7 +100,9 @@ fn reveal(words: &var [u64], packed: u64, at: u64) -> usize {
     0
 }
 
-fn locatefile(files: &[modules.File], start: usize, hint: usize) -> usize {
+fn locatefile(files: &[modules.File], bounds: lens.Bounds) -> usize {
+    const start = bounds.first
+    const hint = bounds.second
     early hint < files.len() && files[hint].source <= start && start <= files[hint].end => hint
     let i: usize = 0
     loop {
@@ -135,9 +118,9 @@ fn pickowner(mem: &[u64], limit: usize) -> usize {
     0
 }
 
-fn clampfault(raw: usize, total: usize) -> usize {
-    early raw < total => raw
-    total - 1
+fn clampfault(bounds: lens.Bounds) -> usize {
+    early bounds.first < bounds.second => bounds.first
+    bounds.second - 1
 }
 
 fn fileoff(file: modules.File, start: usize) -> u64 {
@@ -145,30 +128,30 @@ fn fileoff(file: modules.File, start: usize) -> u64 {
     0
 }
 
-fn fallback(files: &[modules.File], mem: &var [u64], words: &var [u64]) -> usize {
-    early words.len() < 8 || words[7] == 2 || files.len() == 0 => 0
-    let fault = mem[arena.fault].as<usize>()
-    let total = mem[arena.tokens].as<usize>()
-    early fault == 0 || total == 0 => reveal(words, (pickowner(mem, files.len()) * 256 + 79).as<u64>(), 0)
-    let tok = clampfault(fault - 1, total)
-    let start = arena.start(mem, tok)
-    let owner = locatefile(files, start, mem[arena.owner].as<usize>())
-    reveal(words, (owner * 256 + 79).as<u64>(), fileoff(files[owner], start))
+fn fallback(g: modules.Graph, slab: lens.Slab, out: lens.Slab) -> usize {
+    early out.mem.len() < 8 || out.mem[7] == 2 || g.files.len() == 0 => 0
+    let fault = slab.mem[arena.fault].as<usize>()
+    let total = slab.mem[arena.tokens].as<usize>()
+    early fault == 0 || total == 0 => reveal(out.mem, (pickowner(slab.mem, g.files.len()) * 256 + 79).as<u64>(), 0)
+    let tok = clampfault(lens.Bounds { first: fault - 1, second: total })
+    let start = arena.start(lens.Words { mem: slab.mem }, tok)
+    let owner = locatefile(g.files, lens.Bounds { first: start, second: slab.mem[arena.owner].as<usize>() })
+    reveal(out.mem, (owner * 256 + 79).as<u64>(), fileoff(g.files[owner], start))
 }
 
-fn stamp(files: &[modules.File], mem: &var [u64], words: &var [u64]) -> usize {
-    let packed = mem[arena.notice]
-    early words.len() < 7 => 0
-    early packed == 0 => fallback(files, mem, words)
+fn stamp(g: modules.Graph, slab: lens.Slab, out: lens.Slab) -> usize {
+    let packed = slab.mem[arena.notice]
+    early out.mem.len() < 7 => 0
+    early packed == 0 => fallback(g, slab, out)
     let file = (packed / 256).as<usize>()
-    let at = mem[arena.locus]
-    early at >= arena.absolute && file < files.len() => reveal(words, packed, at - arena.absolute - files[file].source.as<u64>())
-    reveal(words, packed, at)
+    let at = slab.mem[arena.locus]
+    early at >= arena.absolute && file < g.files.len() => reveal(out.mem, packed, at - arena.absolute - g.files[file].source.as<u64>())
+    reveal(out.mem, packed, at)
 }
 
-fn keep(files: &[modules.File], mem: &var [u64], words: &var [u64]) -> usize {
-    early mem.len() > arena.locus => stamp(files, mem, words)
-    early words.len() >= 8 && words[7] != 2 => reveal(words, 80, 0)
+fn keep(g: modules.Graph, slab: lens.Slab, out: lens.Slab) -> usize {
+    early slab.mem.len() > arena.locus => stamp(g, slab, out)
+    early out.mem.len() >= 8 && out.mem[7] != 2 => reveal(out.mem, 80, 0)
     0
 }
 
@@ -177,101 +160,103 @@ fn capfault(words: &var [u64]) -> usize {
     0
 }
 
-fn emitaccept(mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
-    const base = arena.cell(mem, arena.origin)
-    const count = arena.here(mem)
-    early count == 0 || count > words.len() => 0
-    const ir = &mem[base..base + count]
-    const size = program.emit(ir, bytes)
-    store(size > 0, ir, words)
+fn emitaccept(slab: lens.Slab, out: &var Out) -> usize {
+    const base = arena.cell(slab.mem, arena.origin)
+    const count = arena.here(slab.mem)
+    early count == 0 || count > out.words.len() => 0
+    const ir = &slab.mem[base..base + count]
+    const size = program.emit(ir, out.bytes)
+    store(size > 0, lens.Words { mem: ir }, out.words)
     size
 }
 
-fn emitimage(mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
-    let base = arena.cell(mem, arena.origin)
-    let count = arena.here(mem)
-    early count > words.len() => program.emit(&mem[base..base + count], bytes)
-    emitaccept(mem, words, bytes)
+fn emitimage(slab: lens.Slab, out: &var Out) -> usize {
+    let base = arena.cell(slab.mem, arena.origin)
+    let count = arena.here(slab.mem)
+    early count > out.words.len() => program.emit(&slab.mem[base..base + count], out.bytes)
+    emitaccept(slab, out)
 }
 
-fn output(mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
-    let size = emitimage(mem, words, bytes)
+fn output(slab: lens.Slab, out: &var Out) -> usize {
+    let size = emitimage(slab, out)
     early size > 0 => size
-    capfault(words)
+    capfault(out.words)
 }
 
-fn outputif(ready: bool, files: &[modules.File], mem: &var [u64], words: &var [u64], bytes: &var [u8]) -> usize {
-    early ready => output(mem, words, bytes)
-    keep(files, mem, words)
+fn outputif(ready: bool, g: modules.Graph, slab: lens.Slab, out: &var Out) -> usize {
+    early ready => output(slab, out)
+    keep(g, slab, lens.Slab { mem: out.words })
 }
 
-fn commitstatic(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
-    let mem = List.filled(room(data, files, words.len()), zero)
+fn commitstatic(g: modules.Graph, out: &var Out) -> usize {
+    let mem = List.filled(room(g, out.words.len()), zero)
     const size = mem.len()
-    let ready = size >= arena.header && input.preparefast(data, files, &var mem[..size]) &&
-        lower.program(data, &var mem[..size])
-    outputif(ready, files, &var mem[..size], words, bytes)
+    let ready = size >= arena.header && input.preparefast(g, &var mem[..size]) &&
+        lower.program(g.data, &var mem[..size])
+    outputif(ready, g, lens.Slab { mem: &var mem[..size] }, out)
 }
 
 pub fn commit(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
     let custom = words.len() >= 11 && (words[8] != 0 || words[9] != 0 || coordinate.hasdylib(data, files))
     early custom => native.compile(data, files, words, bytes)
-    commitstatic(data, files, words, bytes)
+    let out = Out { words, bytes }
+    commitstatic(modules.Graph { data, files }, &var out)
 }
 
-fn keepif(ready: bool, files: &[modules.File], mem: &var [u64], words: &var [u64]) -> usize {
+fn keepif(ready: bool, g: modules.Graph, slab: lens.Slab, out: lens.Slab) -> usize {
     early ready => 1
-    keep(files, mem, words)
+    keep(g, slab, out)
 }
 
-fn checkirif(ready: bool, files: &[modules.File], mem: &var [u64], words: &var [u64]) -> usize {
-    early ready => checkir(mem, words)
-    keep(files, mem, words)
+fn checkirif(ready: bool, g: modules.Graph, slab: lens.Slab, out: lens.Slab) -> usize {
+    early ready => checkir(slab, out.mem)
+    keep(g, slab, out)
 }
 
-fn verifystatic(data: &[u8], files: &[modules.File], words: &var [u64]) -> usize {
-    let mem = List.filled(room(data, files, words.len()), zero)
+fn verifystatic(g: modules.Graph, words: &var [u64]) -> usize {
+    let mem = List.filled(room(g, words.len()), zero)
     let size = mem.len()
-    let ready = size >= arena.header && input.libraryfast(data, files, &var mem[..size]) &&
-        lower.routines(data, &var mem[..size])
-    keepif(ready, files, &var mem[..size], words)
+    let ready = size >= arena.header && input.libraryfast(g, &var mem[..size]) &&
+        lower.routines(g.data, &var mem[..size])
+    keepif(ready, g, lens.Slab { mem: &var mem[..size] }, lens.Slab { mem: words })
 }
 
-fn checkir(mem: &var [u64], words: &var [u64]) -> usize {
-    const base = arena.cell(mem, arena.origin)
-    const count = arena.here(mem)
-    early count > 0 && validation.check(&mem[base..base + count]).live => 1
+fn checkir(slab: lens.Slab, words: &var [u64]) -> usize {
+    const base = arena.cell(slab.mem, arena.origin)
+    const count = arena.here(slab.mem)
+    early count > 0 && validation.check(&slab.mem[base..base + count]).live => 1
     capfault(words)
 }
 
-pub fn check(data: &[u8], files: &[modules.File], words: &var [u64]) -> usize {
-    let mem = List.filled(room(data, files, words.len()), zero)
+pub fn check(g: modules.Graph, words: &var [u64]) -> usize {
+    let mem = List.filled(room(g, words.len()), zero)
     const size = mem.len()
-    let ready = size >= arena.header && input.preparefast(data, files, &var mem[..size]) &&
-        lower.program(data, &var mem[..size])
-    checkirif(ready, files, &var mem[..size], words)
+    let ready = size >= arena.header && input.preparefast(g, &var mem[..size]) &&
+        lower.program(g.data, &var mem[..size])
+    checkirif(ready, g, lens.Slab { mem: &var mem[..size] }, lens.Slab { mem: words })
 }
 
-pub fn workspace(data: &[u8], files: &[modules.File], entries: &[usize], words: &var [u64]) -> usize {
-    let mem = List.filled(room(data, files, words.len()), zero)
+pub fn workspace(g: modules.Graph, entries: &[usize], words: &var [u64]) -> usize {
+    let mem = List.filled(room(g, words.len()), zero)
     const size = mem.len()
-    let ready = size >= arena.header && input.workspace(data, files, entries, &var mem[..size]) &&
-        lower.routines(data, &var mem[..size])
-    keepif(ready, files, &var mem[..size], words)
+    let ready = size >= arena.header && input.workspace(g, entries, &var mem[..size]) &&
+        lower.routines(g.data, &var mem[..size])
+    keepif(ready, g, lens.Slab { mem: &var mem[..size] }, lens.Slab { mem: words })
 }
 
-pub fn workspaceemit(data: &[u8], files: &[modules.File], entries: &[usize], words: &var [u64], bytes: &var [u8]) -> usize {
-    let mem = List.filled(room(data, files, words.len()), zero)
+pub fn workspaceemit(g: modules.Graph, entries: &[usize], out: Out) -> usize {
+    let mutout = out
+    let mem = List.filled(room(g, mutout.words.len()), zero)
     const size = mem.len()
     let ready = size >= arena.header && entries.len() >= 2 &&
-        input.workspace(data, files, entries, &var mem[..size]) &&
-        lower.routines(data, &var mem[..size]) &&
-        input.selectentry(data, &var mem[..size], entries[1]) &&
-        lower.entry(data, &var mem[..size])
-    outputif(ready, files, &var mem[..size], words, bytes)
+        input.workspace(g, entries, &var mem[..size]) &&
+        lower.routines(g.data, &var mem[..size]) &&
+        input.selectentry(lens.Analysis { data: g.data, mem: &var mem[..size] }, entries[1]) &&
+        lower.entry(lens.Analysis { data: g.data, mem: &var mem[..size] })
+    outputif(ready, g, lens.Slab { mem: &var mem[..size] }, &var mutout)
 }
 
-pub fn verify(data: &[u8], files: &[modules.File], words: &var [u64]) -> usize {
-    early coordinate.needsverify(data, files) => audit.verify(data, files, words)
-    verifystatic(data, files, words)
+pub fn verify(g: modules.Graph, words: &var [u64]) -> usize {
+    early coordinate.needsverify(g.data, g.files) => audit.verify(g.data, g.files, words)
+    verifystatic(g, words)
 }

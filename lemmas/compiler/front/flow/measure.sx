@@ -1,6 +1,7 @@
 import front.model.frame.arena
 import front.model.frame.array
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.model.infix
@@ -19,156 +20,160 @@ pub fn integer(bits: u64) -> Value {
 }
 
 pub fn truth(flag: bool) -> Value {
-    let bits: u64 = bits(flag)
-    Value { bits, kind: 1 }
+    let b: u64 = bits(flag)
+    Value { bits: b, kind: 1 }
 }
 
-pub fn failed(mem: &var [u64], token: usize, code: usize) -> Value {
-    frame.diagnose(mem, token, code)
+pub fn failed(slab: lens.Slab, bounds: lens.Bounds) -> Value {
+    frame.diagnose(slab.mem, bounds.first, bounds.second)
     integer(0)
 }
 
-fn primitive(data: &[u8], mem: &var [u64], token: usize) -> usize {
-    early frame.spells(data, mem, token, "u8") || frame.spells(data, mem, token, "i8") ||
-        frame.spells(data, mem, token, "bool") => 1
-    early frame.spells(data, mem, token, "u16") || frame.spells(data, mem, token, "i16") => 2
-    early frame.spells(data, mem, token, "u32") || frame.spells(data, mem, token, "i32") => 4
-    early frame.spells(data, mem, token, "u64") || frame.spells(data, mem, token, "usize") ||
-        frame.spells(data, mem, token, "isize") || frame.spells(data, mem, token, "i64") => 8
+fn primitive(ctx: &var lens.Analysis, token: usize) -> usize {
+    early frame.spells(ctx.data, ctx.mem, token, "u8") || frame.spells(ctx.data, ctx.mem, token, "i8") ||
+        frame.spells(ctx.data, ctx.mem, token, "bool") => 1
+    early frame.spells(ctx.data, ctx.mem, token, "u16") || frame.spells(ctx.data, ctx.mem, token, "i16") => 2
+    early frame.spells(ctx.data, ctx.mem, token, "u32") || frame.spells(ctx.data, ctx.mem, token, "i32") => 4
+    early frame.spells(ctx.data, ctx.mem, token, "u64") || frame.spells(ctx.data, ctx.mem, token, "usize") ||
+        frame.spells(ctx.data, ctx.mem, token, "isize") || frame.spells(ctx.data, ctx.mem, token, "i64") => 8
     0
 }
 
-fn genericenum(data: &[u8], mem: &var [u64], item: usize, token: usize) -> usize {
-    let got = types.gensize(data, mem, item)
+fn genericenum(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let got = types.gensize(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.first)
     early got > 0 => got
-    frame.diagnose(mem, token, 49)
+    frame.diagnose(ctx.mem, bounds.second, 49)
 }
 
-pub fn measure(data: &[u8], mem: &var [u64], token: usize, depth: usize) -> usize {
-    let size = primitive(data, mem, token)
+fn measure(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    const token = bounds.first
+    const depth = bounds.second
+    let size = primitive(ctx, token)
     early size > 0 => size
-    let pooled = types.poolsize(data, mem, token)
+    let pooled = types.poolsize(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
     early pooled > 0 => pooled
-    let item = table.lookup(data, mem, token)
-    early item > 0 && mem[item] == 32 && table.take(data, mem, "<") => genericenum(data, mem, item, token)
-    early item > 0 && mem[item] == 4 && depth < 64 => fields(data, mem, item, depth + 1)
-    early item > 0 && mem[item] == 3 && mem[item + 13] == 2 => 4
-    frame.diagnose(mem, token, 49)
+    let item = table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    early item > 0 && ctx.mem[item] == 32 && table.take(ctx.data, ctx.mem, "<") => genericenum(ctx, lens.Bounds { first: item, second: token })
+    early item > 0 && ctx.mem[item] == 4 && depth < 64 => fields(ctx, lens.Bounds { first: item, second: depth + 1 })
+    early item > 0 && ctx.mem[item] == 3 && ctx.mem[item + 13] == 2 => 4
+    frame.diagnose(ctx.mem, token, 49)
 }
 
-pub fn fields(data: &[u8], mem: &var [u64], item: usize, depth: usize) -> usize {
+fn fields(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    const item = bounds.first
     let row = item + arena.stride
     let total: usize = 0
     loop {
-        early !(arena.good(mem) && row < mem[arena.ceiling].as<usize>() &&
-            mem[row + 7] == item.as<u64>()) => break total
-        let at = arena.cell(mem, row + 10)
-        total += width(data, mem, at, depth)
+        early !(arena.good(ctx.mem) && row < ctx.mem[arena.ceiling].as<usize>() &&
+            ctx.mem[row + 7] == item.as<u64>()) => break total
+        let at = arena.cell(ctx.mem, row + 10)
+        total += width(ctx, lens.Bounds { first: at, second: bounds.second })
         row += arena.stride
     }
 }
 
-fn measureat(data: &[u8], mem: &var [u64], at: usize, depth: usize) -> usize {
-    let saved = arena.pos(mem)
-    arena.seek(mem, at)
-    let size = measuretype(data, mem, depth)
-    arena.seek(mem, saved)
+fn measureat(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let saved = arena.pos(ctx.mem)
+    arena.seek(lens.Slab { mem: ctx.mem }, bounds.first)
+    let size = measuretype(ctx, bounds.second)
+    arena.seek(lens.Slab { mem: ctx.mem }, saved)
     size
 }
 
-fn measuretype(data: &[u8], mem: &var [u64], depth: usize) -> usize {
-    early table.take(data, mem, "[") => measurearray(data, mem, depth)
-    let token = stack.name(mem)
-    measure(data, mem, token, depth)
+fn measuretype(ctx: &var lens.Analysis, depth: usize) -> usize {
+    early table.take(ctx.data, ctx.mem, "[") => measurearray(ctx, depth)
+    let token = stack.name(ctx.mem)
+    measure(ctx, lens.Bounds { first: token, second: depth })
 }
 
-fn measurearray(data: &[u8], mem: &var [u64], depth: usize) -> usize {
-    let elem = measuretype(data, mem, depth + 1)
-    table.need(data, mem, ";")
-    let count = array.constlen(data, mem)
-    table.need(data, mem, "]")
+fn measurearray(ctx: &var lens.Analysis, depth: usize) -> usize {
+    let elem = measuretype(ctx, depth + 1)
+    table.need(ctx.data, ctx.mem, ";")
+    let count = array.constlen(ctx.data, ctx.mem)
+    table.need(ctx.data, ctx.mem, "]")
     elem * count
 }
 
-pub fn reflect(data: &[u8], mem: &var [u64], op: usize, form: usize) -> Value {
-    table.need(data, mem, "<")
-    early form == 0 => reflectsize(data, mem)
-    let token = stack.name(mem)
-    table.need(data, mem, ">")
-    table.need(data, mem, "(")
-    table.need(data, mem, ")")
-    let item = table.lookup(data, mem, token)
-    early !(item > 0 && mem[item] == form.as<u64>()) => failed(mem, op, 49)
-    table.need(data, mem, ".")
-    table.need(data, mem, "len")
-    table.need(data, mem, "(")
-    table.need(data, mem, ")")
-    integer(fields(data, mem, item, 0).as<u64>())
+fn reflect(ctx: &var lens.Analysis, bounds: lens.Bounds) -> Value {
+    table.need(ctx.data, ctx.mem, "<")
+    early bounds.second == 0 => reflectsize(ctx)
+    let token = stack.name(ctx.mem)
+    table.need(ctx.data, ctx.mem, ">")
+    table.need(ctx.data, ctx.mem, "(")
+    table.need(ctx.data, ctx.mem, ")")
+    let item = table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    early !(item > 0 && ctx.mem[item] == bounds.second.as<u64>()) => failed(lens.Slab { mem: ctx.mem }, lens.Bounds { first: bounds.first, second: 49 })
+    table.need(ctx.data, ctx.mem, ".")
+    table.need(ctx.data, ctx.mem, "len")
+    table.need(ctx.data, ctx.mem, "(")
+    table.need(ctx.data, ctx.mem, ")")
+    integer(fields(ctx, lens.Bounds { first: item, second: 0 }).as<u64>())
 }
 
-fn reflectsize(data: &[u8], mem: &var [u64]) -> Value {
-    let bytes = measuretype(data, mem, 0)
-    table.need(data, mem, ">")
-    table.need(data, mem, "(")
-    table.need(data, mem, ")")
+fn reflectsize(ctx: &var lens.Analysis) -> Value {
+    let bytes = measuretype(ctx, 0)
+    table.need(ctx.data, ctx.mem, ">")
+    table.need(ctx.data, ctx.mem, "(")
+    table.need(ctx.data, ctx.mem, ")")
     integer(bytes.as<u64>())
 }
 
-pub fn effectful(mem: &var [u64], item: usize) -> bool {
-    item > 0 && (mem[item] == 9 || (mem[item] == 2 && (mem[item + 13] & 1) > 0))
+fn effectful(words: lens.Words, item: usize) -> bool {
+    item > 0 && (words.mem[item] == 9 || (words.mem[item] == 2 && (words.mem[item + 13] & 1) > 0))
 }
 
-fn resolveconst(data: &[u8], mem: &var [u64], token: usize) -> usize {
-    let item = table.lookup(data, mem, token)
-    early !(item > 0 && mem[item] == 1 && table.take(data, mem, ".")) => item
-    let target = stack.name(mem)
-    stack.resolve(data, mem, arena.Domain { module: arena.valueof(mem, item), parent: 0 }, target)
+fn resolveconst(ctx: &var lens.Analysis, token: usize) -> usize {
+    let item = table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    early !(item > 0 && ctx.mem[item] == 1 && table.take(ctx.data, ctx.mem, ".")) => item
+    let target = stack.name(ctx.mem)
+    let home = arena.valueof(ctx.mem, item)
+    stack.resolve(lens.Analysis { data: ctx.data, mem: ctx.mem }, arena.Domain { module: home, parent: 0 }, target)
 }
 
-fn scalarconst(mem: &var [u64], item: usize) -> bool {
-    item > 0 && mem[item] == 8 && mem[item + 6] == 0 && mem[item + 5] != 4 && mem[item + 5] != 5
+fn scalarconst(words: lens.Words, item: usize) -> bool {
+    item > 0 && words.mem[item] == 8 && words.mem[item + 6] == 0 && words.mem[item + 5] != 4 && words.mem[item + 5] != 5
 }
 
-pub fn named(data: &[u8], mem: &var [u64], token: usize) -> Value {
-    let local = stack.find(data, mem, token)
-    early local > 0 => Value { bits: mem[local + 3], kind: arena.kind(mem, local) }
-    let item = resolveconst(data, mem, token)
-    early scalarconst(mem, item) => Value { bits: mem[item + 4], kind: mem[item + 5].as<usize>() }
-    early effectful(mem, item) => failed(mem, token, 50)
-    failed(mem, token, 51)
+fn named(ctx: &var lens.Analysis, token: usize) -> Value {
+    let local = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    early local > 0 => Value { bits: ctx.mem[local + 3], kind: arena.kind(lens.Words { mem: ctx.mem }, local) }
+    let item = resolveconst(ctx, token)
+    early scalarconst(lens.Words { mem: ctx.mem }, item) => Value { bits: ctx.mem[item + 4], kind: ctx.mem[item + 5].as<usize>() }
+    early effectful(lens.Words { mem: ctx.mem }, item) => failed(lens.Slab { mem: ctx.mem }, lens.Bounds { first: token, second: 50 })
+    failed(lens.Slab { mem: ctx.mem }, lens.Bounds { first: token, second: 51 })
 }
 
-pub fn group(data: &[u8], mem: &var [u64]) -> Value {
-    let result = binary(data, mem, 1)
-    table.need(data, mem, ")")
+fn group(ctx: &var lens.Analysis) -> Value {
+    let result = binary(ctx.data, ctx.mem, 1)
+    table.need(ctx.data, ctx.mem, ")")
     result
 }
 
-fn negate(data: &[u8], mem: &var [u64]) -> Value {
-    let got = atom(data, mem)
+fn negate(ctx: &var lens.Analysis) -> Value {
+    let got = atom(ctx)
     integer(0 - got.bits)
 }
 
-fn invert(data: &[u8], mem: &var [u64]) -> Value {
-    let got = atom(data, mem)
+fn invert(ctx: &var lens.Analysis) -> Value {
+    let got = atom(ctx)
     truth(got.bits == 0)
 }
 
-pub fn atom(data: &[u8], mem: &var [u64]) -> Value {
-    let token = frame.next(mem)
-    early arena.tag(mem, token) == 4 => integer(stack.number(data, mem, token))
-    early frame.spells(data, mem, token, "true") => truth(true)
-    early frame.spells(data, mem, token, "false") => truth(false)
-    early frame.spells(data, mem, token, "-") => negate(data, mem)
-    early frame.spells(data, mem, token, "!") => invert(data, mem)
-    early frame.spells(data, mem, token, "(") => group(data, mem)
-    early frame.spells(data, mem, token, "fields") => reflect(data, mem, token, 4)
-    early frame.spells(data, mem, token, "variants") => reflect(data, mem, token, 3)
-    early frame.spells(data, mem, token, "size") => reflect(data, mem, token, 0)
-    named(data, mem, token)
+fn atom(ctx: &var lens.Analysis) -> Value {
+    let token = frame.next(ctx.mem)
+    early arena.tag(ctx.mem, token) == 4 => integer(stack.number(lens.Analysis { data: ctx.data, mem: ctx.mem }, token))
+    early frame.spells(ctx.data, ctx.mem, token, "true") => truth(true)
+    early frame.spells(ctx.data, ctx.mem, token, "false") => truth(false)
+    early frame.spells(ctx.data, ctx.mem, token, "-") => negate(ctx)
+    early frame.spells(ctx.data, ctx.mem, token, "!") => invert(ctx)
+    early frame.spells(ctx.data, ctx.mem, token, "(") => group(ctx)
+    early frame.spells(ctx.data, ctx.mem, token, "fields") => reflect(ctx, lens.Bounds { first: token, second: 4 })
+    early frame.spells(ctx.data, ctx.mem, token, "variants") => reflect(ctx, lens.Bounds { first: token, second: 3 })
+    early frame.spells(ctx.data, ctx.mem, token, "size") => reflect(ctx, lens.Bounds { first: token, second: 0 })
+    named(ctx, token)
 }
 
-pub fn compute(mem: &var [u64], left: Value, op: infix.Operator, right: Value) -> Value {
+fn compute(slab: lens.Slab, left: Value, op: infix.Operator, right: Value) -> Value {
     let a = left.bits
     let b = right.bits
     early op.rank == 1 => truth(a != 0 || b != 0)
@@ -189,82 +194,94 @@ pub fn compute(mem: &var [u64], left: Value, op: infix.Operator, right: Value) -
     early op.code == instruction.multiply => integer(a * b)
     early op.code == instruction.divide && b > 0 => integer(a / b)
     early op.code == instruction.remainder && b > 0 => integer(a % b)
-    failed(mem, arena.pos(mem) - 1, 51)
+    let tok = arena.pos(slab.mem) - 1
+    failed(slab, lens.Bounds { first: tok, second: 51 })
 }
 
 pub fn binary(data: &[u8], mem: &var [u64], min: usize) -> Value {
-    let result = atom(data, mem)
+    let ctx = lens.Analysis { data, mem }
+    let result = atom(&var ctx)
     loop {
-        let op = infix.operator(data, mem)
-        early !arena.good(mem) || op.rank < min => break result
-        frame.next(mem)
-        let right = binary(data, mem, op.rank + 1)
-        result = compute(mem, result, op, right)
+        let op = infix.operator(ctx.data, ctx.mem)
+        early !arena.good(ctx.mem) || op.rank < min => break result
+        frame.next(ctx.mem)
+        let right = binary(ctx.data, ctx.mem, op.rank + 1)
+        result = compute(lens.Slab { mem: ctx.mem }, result, op, right)
     }
 }
 
-pub fn assertion(data: &[u8], mem: &var [u64], token: usize) -> Value {
-    table.need(data, mem, "(")
-    let got = group(data, mem)
+pub fn assertion(ctx: lens.Analysis, token: usize) -> Value {
+    let mutctx = ctx
+    table.need(mutctx.data, mutctx.mem, "(")
+    let got = group(&var mutctx)
     early got.kind == 1 && got.bits == 1 => Value { bits: 0, kind: 0 }
-    failed(mem, token, 48)
+    failed(lens.Slab { mem: mutctx.mem }, lens.Bounds { first: token, second: 48 })
 }
 
-pub fn bindlocal(data: &[u8], mem: &var [u64]) -> Value {
-    let name = stack.name(mem)
-    annotation(data, mem)
-    table.need(data, mem, "=")
-    let got = binary(data, mem, 1)
-    stack.local(mem, name, got.kind)
-    let row = mem.len() - arena.scope(mem) * arena.binding
-    mem[row + 3] = got.bits
+pub fn bindlocal(ctx: lens.Analysis) -> Value {
+    let mutctx = ctx
+    let name = stack.name(mutctx.mem)
+    annotation(&var mutctx)
+    table.need(mutctx.data, mutctx.mem, "=")
+    let got = binary(mutctx.data, mutctx.mem, 1)
+    stack.local(mutctx.mem, lens.Bounds { first: name, second: got.kind })
+    const total = lens.wordslen(lens.Words { mem: mutctx.mem })
+    let row = total - arena.scope(mutctx.mem) * arena.binding
+    mutctx.mem[row + 3] = got.bits
     Value { bits: 0, kind: 0 }
 }
 
-pub fn assignval(mem: &var [u64], row: usize, plus: bool, bits: u64) {
-    mem[row + 3] = assigned(mem, row, plus, bits)
+fn pickassign(cur: u64, plus: bool, value: u64) -> u64 {
+    early plus => cur + value
+    value
 }
 
-pub fn updatelocal(data: &[u8], mem: &var [u64], name: usize) -> Value {
-    let row = stack.find(data, mem, name)
-    let plus = table.take(data, mem, "+=")
-    update(plus, data, mem)
-    let got = binary(data, mem, 1)
-    early row == 0 => unknown(mem, name)
-    assignval(mem, row, plus, got.bits)
+fn assignval(slab: lens.Slab, row: usize, plus: bool, value: u64) {
+    slab.mem[row + 3] = pickassign(slab.mem[row + 3], plus, value)
+}
+
+pub fn updatelocal(ctx: lens.Analysis, name: usize) -> Value {
+    let mutctx = ctx
+    let row = stack.find(lens.Analysis { data: mutctx.data, mem: mutctx.mem }, name)
+    let plus = table.take(mutctx.data, mutctx.mem, "+=")
+    update(&var mutctx, plus)
+    let got = binary(mutctx.data, mutctx.mem, 1)
+    early row == 0 => failed(lens.Slab { mem: mutctx.mem }, lens.Bounds { first: name, second: 51 })
+    assignval(lens.Slab { mem: mutctx.mem }, row, plus, got.bits)
     Value { bits: 0, kind: 0 }
 }
 
-fn stepdepth(data: &[u8], mem: &var [u64], at: usize, depth: usize) -> usize {
-    early frame.spells(data, mem, at, "{") => depth + 1
-    early frame.spells(data, mem, at, "}") => depth - 1
-    early arena.tag(mem, at) == 0 => frame.fail(mem)
-    depth
+fn stepdepth(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "{") => bounds.second + 1
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "}") => bounds.second - 1
+    early arena.tag(ctx.mem, bounds.first) == 0 => frame.fail(ctx.mem)
+    bounds.second
 }
 
 pub fn skipblock(data: &[u8], mem: &var [u64]) {
-    table.need(data, mem, "{")
+    let ctx = lens.Analysis { data, mem }
+    table.need(ctx.data, ctx.mem, "{")
     let depth: usize = 1
     loop {
-        early !arena.good(mem) || depth == 0 => break
-        let at = frame.next(mem)
-        depth = stepdepth(data, mem, at, depth)
+        early !arena.good(ctx.mem) || depth == 0 => break
+        let at = frame.next(ctx.mem)
+        depth = stepdepth(&var ctx, lens.Bounds { first: at, second: depth })
     }
 }
 
-pub fn isassign(data: &[u8], mem: &var [u64], token: usize) -> bool {
-    arena.tag(mem, token) == 3 &&
-        (frame.spells(data, mem, token + 1, "=") || frame.spells(data, mem, token + 1, "+="))
+pub fn isassign(ctx: lens.Analysis, token: usize) -> bool {
+    arena.tag(ctx.mem, token) == 3 &&
+        (frame.spells(ctx.data, ctx.mem, token + 1, "=") || frame.spells(ctx.data, ctx.mem, token + 1, "+="))
 }
 
-fn update(plus: bool, data: &[u8], mem: &var [u64]) {
+fn update(ctx: &var lens.Analysis, plus: bool) {
     early plus
-    table.need(data, mem, "=")
+    table.need(ctx.data, ctx.mem, "=")
 }
 
-fn annotation(data: &[u8], mem: &var [u64]) {
-    early !(table.take(data, mem, ":"))
-    let typed = stack.name(mem)
+fn annotation(ctx: &var lens.Analysis) {
+    early !(table.take(ctx.data, ctx.mem, ":"))
+    stack.name(ctx.mem)
 }
 
 fn bits(flag: bool) -> u64 {
@@ -272,17 +289,7 @@ fn bits(flag: bool) -> u64 {
     0
 }
 
-fn width(data: &[u8], mem: &var [u64], at: usize, depth: usize) -> usize {
-    early depth == 0 => 1
-    measureat(data, mem, at, depth)
-}
-
-fn assigned(mem: &var [u64], row: usize, plus: bool, bits: u64) -> u64 {
-    early plus => mem[row + 3] + bits
-    bits
-}
-
-fn unknown(mem: &var [u64], name: usize) -> Value {
-    frame.diagnose(mem, name, 51)
-    Value { bits: 0, kind: 0 }
+fn width(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early bounds.second == 0 => 1
+    measureat(ctx, bounds)
 }

@@ -4,8 +4,9 @@ import front.lex.cursor
 import front.pool.types
 import index
 import ir.instruction
+import lens
 
-pub fn at(data: &[u8], mem: &var [u64], spelling: Text) -> bool {
+pub fn at(data: &[u8], mem: &[u64], spelling: Text) -> bool {
     let token = mem[arena.position].as<usize>()
     early token >= mem[arena.tokens].as<usize>() => false
     let base = arena.header + 3 * token
@@ -18,25 +19,25 @@ pub fn name(mem: &var [u64]) -> usize {
     frame.fail(mem)
 }
 
-pub fn resolve(data: &[u8], mem: &var [u64], domain: arena.Domain, token: usize) -> usize {
-    let item = index.resolvehead(mem, domain, token)
+pub fn resolve(ctx: lens.Analysis, domain: arena.Domain, token: usize) -> usize {
+    let item = index.resolvehead(ctx.mem, domain, token)
     loop {
         early item == 0 => break 0
-        early mem[item + 1].as<usize>() == domain.module && mem[item + 7].as<usize>() == domain.parent &&
-            frame.equal(data, mem, mem[item + 2].as<usize>(), token) => break item
-        item = mem[item + index.link].as<usize>()
+        early ctx.mem[item + 1].as<usize>() == domain.module && ctx.mem[item + 7].as<usize>() == domain.parent &&
+            frame.equal(lens.Reader { data: ctx.data, words: ctx.mem }, lens.Bounds { first: ctx.mem[item + 2].as<usize>(), second: token }) => break item
+        item = ctx.mem[item + index.link].as<usize>()
     }
 }
 
 pub fn width(mem: &var [u64], kind: usize) -> usize {
-    early kind >= 32 => frame.stored(mem, kind - 32)
+    early kind >= 32 => frame.stored(lens.Words { mem }, kind - 32)
     early kind == 4 || kind == 5 || kind == 8 || kind == 10 || kind == 14 || kind == 19 => 2
     early kind == 0 => 0
     1
 }
 
-pub fn settle(mem: &var [u64], left: usize, right: usize) -> usize {
-    early arena.compatible(left, right) => frame.joined(left, right)
+pub fn settle(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    early arena.compatible(bounds.first, bounds.second) => frame.joined(bounds)
     frame.fail(mem)
 }
 
@@ -53,39 +54,40 @@ pub fn clip(mem: &var [u64], kind: usize) {
     frame.emit(mem, instruction.mask, mask)
 }
 
-pub fn ending(mem: &var [u64], row: usize) -> usize {
-    const at = arena.slot(mem, row)
-    let shape = arena.kind(mem, row)
-    early at < arena.argument => at + width(mem, shape)
+pub fn ending(slab: lens.Slab, row: usize) -> usize {
+    const at = arena.slot(lens.Words { mem: slab.mem }, row)
+    let shape = arena.kind(lens.Words { mem: slab.mem }, row)
+    early at < arena.argument => at + width(slab.mem, shape)
     0
 }
 
-pub fn local(mem: &var [u64], token: usize, kind: usize) -> usize {
+pub fn local(mem: &var [u64], bounds: lens.Bounds) -> usize {
     const free = arena.cell(mem, arena.slots)
-    early !(frame.bind(mem, token, kind, free)) => 0
-    let top = free + width(mem, kind)
-    arena.grow(mem, top)
+    early !(frame.bind(mem, lens.Triple { first: bounds.first, second: bounds.second, third: free })) => 0
+    let top = free + width(mem, bounds.second)
+    arena.grow(lens.Slab { mem }, top)
     free
 }
 
-pub fn find(data: &[u8], mem: &var [u64], token: usize) -> usize {
-    let depth = mem[arena.names].as<usize>()
-    let row = mem.len() - depth * arena.binding
+pub fn find(ctx: lens.Analysis, token: usize) -> usize {
+    const total = lens.wordslen(lens.Words { mem: ctx.mem })
+    let depth = ctx.mem[arena.names].as<usize>()
+    let row = total - depth * arena.binding
     loop {
-        early row >= mem.len() => break 0
-        let tok = mem[row].as<usize>()
-        early tok > 0 && frame.equal(data, mem, tok, token) => break row
+        early row >= total => break 0
+        let tok = ctx.mem[row].as<usize>()
+        early tok > 0 && frame.equal(lens.Reader { data: ctx.data, words: ctx.mem }, lens.Bounds { first: tok, second: token }) => break row
         row += arena.binding
     }
 }
 
-fn birth(mem: &var [u64], item: usize, form: usize, target: usize) {
-    early !(item > 0)
-    arena.initfresh(mem, item, form, target)
+fn birth(slab: lens.Slab, triple: lens.Triple) {
+    early !(triple.first > 0)
+    arena.initfresh(slab.mem, triple)
 }
 
-fn reuse(mem: &var [u64], form: usize, target: usize, item: usize) -> usize {
-    early item == 0 => fresh(mem, form, target)
+fn reuse(slab: lens.Slab, bounds: lens.Bounds, item: usize) -> usize {
+    early item == 0 => fresh(slab, bounds)
     item
 }
 
@@ -94,188 +96,194 @@ fn bit(ok: bool) -> usize {
     0
 }
 
-fn pick(choice: bool, count: usize, total: usize) -> u64 {
-    early choice => count.as<u64>()
-    total.as<u64>()
+fn pick(choice: bool, bounds: lens.Bounds) -> u64 {
+    early choice => bounds.first.as<u64>()
+    bounds.second.as<u64>()
 }
 
-pub fn fresh(mem: &var [u64], form: usize, target: usize) -> usize {
-    let item = frame.reserve(mem)
-    birth(mem, item, form, target)
-    index.addtype(mem, item, form, target)
+fn fresh(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    let item = frame.reserve(slab.mem)
+    const triple = lens.Triple { first: item, second: bounds.first, third: bounds.second }
+    birth(lens.Slab { mem: slab.mem }, triple)
+    index.addtype(slab.mem, triple)
     item
 }
 
-pub fn share(mem: &var [u64], form: usize, target: usize) -> usize {
-    let item = frame.search(mem, form, target)
-    item = reuse(mem, form, target, item)
+pub fn share(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    let item = frame.search(mem, bounds)
+    item = reuse(lens.Slab { mem }, bounds, item)
     early item == 0 => 0
     item + 32
 }
 
-pub fn findinst(mem: &var [u64], tmpl: usize, target: usize, args: arena.Args) -> usize {
-    let row = index.insthead(mem, tmpl)
+pub fn findinst(mem: &var [u64], bounds: lens.Bounds, args: arena.Args) -> usize {
+    let row = index.insthead(lens.Words { mem }, bounds.first)
     loop {
         early row == 0 => break 0
-        early arena.cell(mem, row) == target && arena.cell(mem, row + 12) == tmpl &&
-            frame.matchbind(mem, row, args) => break row
+        early arena.cell(mem, row) == bounds.second && arena.cell(mem, row + 12) == bounds.first &&
+            frame.matchbind(lens.Slab { mem }, row, args) => break row
         row = arena.cell(mem, row + index.link)
     }
 }
 
-fn indexcopy(mem: &var [u64], row: usize, parent: usize) {
-    early parent == 0
-    index.addresolve(mem, row)
+fn indexcopy(slab: lens.Slab, bounds: lens.Bounds) {
+    early bounds.second == 0
+    index.addresolve(slab, bounds.first)
 }
 
-pub fn copyrow(mem: &var [u64], src: usize, form: usize, parent: usize) -> usize {
+pub fn copyrow(mem: &var [u64], triple: lens.Triple) -> usize {
     let row = frame.reserve(mem)
     early row <= 0 => frame.fail(mem)
-    for lane in 0..index.link { mem[row + lane] = mem[src + lane] }
+    for lane in 0..index.link { mem[row + lane] = mem[triple.first + lane] }
     mem[row + index.link] = 0
-    mem[row] = form.as<u64>()
-    mem[row + 7] = parent.as<u64>()
-    indexcopy(mem, row, parent)
+    mem[row] = triple.second.as<u64>()
+    mem[row + 7] = triple.third.as<u64>()
+    indexcopy(lens.Slab { mem }, lens.Bounds { first: row, second: triple.third })
     row
 }
 
-pub fn copymemberone(mem: &var [u64], row: usize, tmpl: usize, inst: usize, want: usize) {
-    early !(arena.cell(mem, row) == want && arena.cell(mem, row + 7) == tmpl)
-    copyrow(mem, row, want, inst)
+pub fn copymemberone(slab: lens.Slab, triple: lens.Triple, want: usize) {
+    early !(arena.cell(slab.mem, triple.first) == want && arena.cell(slab.mem, triple.first + 7) == triple.second)
+    copyrow(slab.mem, lens.Triple { second: want, ..triple })
 }
 
-pub fn layoutinst(mem: &var [u64], inst: usize) {
-    let choice = arena.cell(mem, inst) == 3
+pub fn layoutinst(slab: lens.Slab, inst: usize) {
+    let choice = arena.cell(slab.mem, inst) == 3
     let total: usize = bit(choice)
     let count: usize = 0
     let row = inst + arena.stride
     loop {
-        early row >= arena.cell(mem, arena.ceiling) || arena.cell(mem, row + 7) != inst || arena.cell(mem, row) != 5 => break
-        let kind = arena.typeof(mem, row)
-        let size = width(mem, kind)
-        mem[row + 4] = pick(choice, count, total)
-        total = arena.nextwidth(choice, total, size)
+        early row >= arena.cell(slab.mem, arena.ceiling) || arena.cell(slab.mem, row + 7) != inst || arena.cell(slab.mem, row) != 5 => break
+        let kind = arena.typeof(slab.mem, row)
+        let size = width(slab.mem, kind)
+        slab.mem[row + 4] = pick(choice, lens.Bounds { first: count, second: total })
+        total = arena.nextwidth(choice, lens.Bounds { first: total, second: size })
         count += 1
         row += arena.stride
     }
-    mem[inst + 4] = total.as<u64>()
-    types.checkniche(mem, inst)
+    slab.mem[inst + 4] = total.as<u64>()
+    types.checkniche(slab.mem, inst)
 }
 
-pub fn layoutparams(mem: &var [u64], method: usize) {
+pub fn layoutparams(slab: lens.Slab, method: usize) {
     let offset: usize = 0
     let row = method + arena.stride
     loop {
-        early row >= arena.cell(mem, arena.ceiling) || arena.cell(mem, row + 7) != method || arena.cell(mem, row) != 6 => break
-        mem[row + 4] = offset.as<u64>()
-        offset += width(mem, arena.typeof(mem, row))
+        early row >= arena.cell(slab.mem, arena.ceiling) || arena.cell(slab.mem, row + 7) != method || arena.cell(slab.mem, row) != 6 => break
+        slab.mem[row + 4] = offset.as<u64>()
+        offset += width(slab.mem, arena.typeof(slab.mem, row))
         row += arena.stride
     }
 }
 
-pub fn decimal(data: &[u8], mem: &var [u64], token: usize) -> u64 {
+fn decimal(ctx: lens.Analysis, token: usize) -> u64 {
     let tb = arena.header + 3 * token
-    let at = mem[tb].as<usize>()
-    let stop = mem[tb + 1].as<usize>()
-    early at >= stop || (stop > at + 1 && data[at] == 0x30) => frame.fail(mem).as<u64>()
+    let at = ctx.mem[tb].as<usize>()
+    let stop = ctx.mem[tb + 1].as<usize>()
+    early at >= stop || (stop > at + 1 && ctx.data[at] == 0x30) => frame.fail(ctx.mem).as<u64>()
     let value: u64 = 0
     loop {
         early at >= stop => break value
-        let raw = data[at]
-        early raw < 0x30 || raw > 0x39 => break frame.fail(mem).as<u64>()
+        let raw = ctx.data[at]
+        early raw < 0x30 || raw > 0x39 => break frame.fail(ctx.mem).as<u64>()
         let d: u64 = (raw - 0x30).into<u64>()
-        early value > 1844674407370955161 || (value == 1844674407370955161 && d > 5) => break frame.fail(mem).as<u64>()
+        early value > 1844674407370955161 || (value == 1844674407370955161 && d > 5) => break frame.fail(ctx.mem).as<u64>()
         value = value * 10 + d
         at += 1
     }
 }
 
-pub fn number(data: &[u8], mem: &var [u64], token: usize) -> u64 {
+pub fn number(ctx: lens.Analysis, token: usize) -> u64 {
     let tb = arena.header + 3 * token
-    let from = mem[tb].as<usize>()
-    let to = mem[tb + 1].as<usize>()
-    early to <= from + 2 || data[from] != 0x30 => decimal(data, mem, token)
-    let base = arena.code(data[from + 1])
-    early base == 10 => decimal(data, mem, token)
-    frame.accumulate(data, mem, token, base)
+    let from = ctx.mem[tb].as<usize>()
+    let to = ctx.mem[tb + 1].as<usize>()
+    early to <= from + 2 || ctx.data[from] != 0x30 => decimal(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    let base = arena.code(ctx.data[from + 1])
+    early base == 10 => decimal(ctx, token)
+    frame.accumulate(ctx, lens.Bounds { first: token, second: base })
 }
 
-pub fn byte(data: &[u8], mem: &var [u64], token: usize) -> u64 {
-    cursor.unit(data, frame.mark(mem, token)).as<u64>()
+pub fn byte(ctx: lens.Analysis, token: usize) -> u64 {
+    cursor.unit(ctx.data, frame.mark(lens.Words { mem: ctx.mem }, token)).as<u64>()
 }
 
-pub fn parameter(mem: &var [u64], token: usize, kind: usize, offset: usize) {
-    frame.bind(mem, token, kind, arena.argument + offset)
+pub fn parameter(mem: &var [u64], triple: lens.Triple) {
+    frame.bind(mem, lens.Triple { third: arena.argument + triple.third, ..triple })
 }
 
-fn loadshifted(mem: &var [u64], slot: usize) -> bool {
-    frame.emit(mem, instruction.argument, 0)
-    frame.emit(mem, instruction.load, 0)
-    frame.emit(mem, instruction.literal, slot.as<u64>())
-    frame.emit(mem, instruction.read, 8)
+fn loadshifted(slab: lens.Slab, slot: usize) -> bool {
+    frame.emit(slab.mem, instruction.argument, 0)
+    frame.emit(slab.mem, instruction.load, 0)
+    frame.emit(slab.mem, instruction.literal, slot.as<u64>())
+    frame.emit(slab.mem, instruction.read, 8)
     true
 }
 
-fn loadlocal(mem: &var [u64], slot: usize) -> bool {
-    frame.emit(mem, instruction.load, slot.as<u64>())
+fn loadlocal(slab: lens.Slab, slot: usize) -> bool {
+    frame.emit(slab.mem, instruction.load, slot.as<u64>())
     true
 }
 
-pub fn loadword(mem: &var [u64], shift: usize, base: usize, lane: usize) {
-    early shift > 0 && base < arena.argument && loadshifted(mem, shift + base + lane)
-    early base < arena.argument && loadlocal(mem, base + lane)
-    frame.emit(mem, instruction.argument, (base - arena.argument + lane).as<u64>())
+fn loadword(slab: lens.Slab, triple: lens.Triple) {
+    const shift = triple.first
+    const base = triple.second
+    const lane = triple.third
+    early shift > 0 && base < arena.argument && loadshifted(lens.Slab { mem: slab.mem }, shift + base + lane)
+    early base < arena.argument && loadlocal(lens.Slab { mem: slab.mem }, base + lane)
+    frame.emit(slab.mem, instruction.argument, (base - arena.argument + lane).as<u64>())
 }
 
-pub fn load(mem: &var [u64], base: usize, kind: usize) {
+pub fn load(mem: &var [u64], bounds: lens.Bounds) {
     let shift = arena.cell(mem, arena.asyncbase)
-    for lane in 0..width(mem, kind) { loadword(mem, shift, base, lane) }
-    early !(base >= arena.argument && kind == 1)
+    for lane in 0..width(mem, bounds.second) {
+        loadword(lens.Slab { mem }, lens.Triple { first: shift, second: bounds.first, third: lane })
+    }
+    early !(bounds.first >= arena.argument && bounds.second == 1)
     frame.emit(mem, instruction.literal, 1)
     frame.emit(mem, instruction.and, 0)
 }
 
-pub fn store(mem: &var [u64], base: usize, kind: usize) {
-    clip(mem, kind)
-    const size = width(mem, kind)
+pub fn store(mem: &var [u64], bounds: lens.Bounds) {
+    clip(mem, bounds.second)
+    const size = width(mem, bounds.second)
     let shift = arena.cell(mem, arena.asyncbase)
     for lane in 0..size {
-        let slot = base + size - lane - 1
-        remote(mem, shift, slot)
-        nearby(mem, shift, slot)
+        let slot = bounds.first + size - lane - 1
+        remote(lens.Slab { mem }, lens.Bounds { first: shift, second: slot })
+        nearby(lens.Slab { mem }, lens.Bounds { first: shift, second: slot })
     }
 }
 
-fn remote(mem: &var [u64], shift: usize, slot: usize) {
-    early !(shift > 0)
-    frame.emit(mem, instruction.store, 1)
-    frame.emit(mem, instruction.argument, 0)
-    frame.emit(mem, instruction.load, 0)
-    frame.emit(mem, instruction.literal, (shift + slot).as<u64>())
-    frame.emit(mem, instruction.load, 1)
-    frame.emit(mem, instruction.write, 8)
+fn remote(slab: lens.Slab, bounds: lens.Bounds) {
+    early !(bounds.first > 0)
+    frame.emit(slab.mem, instruction.store, 1)
+    frame.emit(slab.mem, instruction.argument, 0)
+    frame.emit(slab.mem, instruction.load, 0)
+    frame.emit(slab.mem, instruction.literal, (bounds.first + bounds.second).as<u64>())
+    frame.emit(slab.mem, instruction.load, 1)
+    frame.emit(slab.mem, instruction.write, 8)
 }
 
-fn nearby(mem: &var [u64], shift: usize, slot: usize) {
-    early shift > 0
-    frame.emit(mem, instruction.store, slot.as<u64>())
+fn nearby(slab: lens.Slab, bounds: lens.Bounds) {
+    early bounds.first > 0
+    frame.emit(slab.mem, instruction.store, bounds.second.as<u64>())
 }
 
-fn away(mem: &var [u64], shift: usize, slot: usize) {
-    early !(shift > 0)
-    frame.emit(mem, instruction.argument, 0)
-    frame.emit(mem, instruction.load, 0)
-    frame.emit(mem, instruction.literal, (shift + slot).as<u64>())
-    frame.emit(mem, instruction.address, 8)
+fn away(slab: lens.Slab, bounds: lens.Bounds) {
+    early !(bounds.first > 0)
+    frame.emit(slab.mem, instruction.argument, 0)
+    frame.emit(slab.mem, instruction.load, 0)
+    frame.emit(slab.mem, instruction.literal, (bounds.first + bounds.second).as<u64>())
+    frame.emit(slab.mem, instruction.address, 8)
 }
 
-fn home(mem: &var [u64], shift: usize, slot: usize, words: usize) {
-    early shift > 0
-    frame.emit(mem, instruction.local, (words.as<u64>() << 32) | slot.as<u64>())
+fn home(slab: lens.Slab, triple: lens.Triple) {
+    early triple.first > 0
+    frame.emit(slab.mem, instruction.local, (triple.third.as<u64>() << 32) | triple.second.as<u64>())
 }
 
-pub fn localaddr(mem: &var [u64], slot: usize, words: usize) {
+pub fn localaddr(mem: &var [u64], bounds: lens.Bounds) {
     let shift = arena.cell(mem, arena.asyncbase)
-    away(mem, shift, slot)
-    home(mem, shift, slot, words)
+    away(lens.Slab { mem }, lens.Bounds { first: shift, second: bounds.first })
+    home(lens.Slab { mem }, lens.Triple { first: shift, second: bounds.first, third: bounds.second })
 }

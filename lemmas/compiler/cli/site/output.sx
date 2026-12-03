@@ -12,42 +12,61 @@ const readdir: i64 = 4
 const plain: i64 = 5
 const spawn: i64 = 6
 
+view Payload {
+    path: &[u8]
+    bytes: &[u8]
+    mode: i64
+}
+
+Payload : Copy {}
+
+view Stage {
+    folder: i64
+    names: &var [u8]
+}
+
+view Blob {
+    bytes: &[u8]
+}
+
+Blob : Copy {}
+
 fn directory(path: &[u8], end: usize) -> i64 {
     early end > 0 => host.open(&path[..end], 3)
     let dot: [u8; 1] = [0x2e; 1]
     host.open(&dot, 3)
 }
 
-fn write(handle: i64, bytes: &[u8]) -> bool {
+fn write(handle: i64, blob: Blob) -> bool {
     let done: usize = 0
     loop {
-        early done >= bytes.len() => break true
-        let wrote = host.write(handle, &bytes[done..])
+        early done >= blob.bytes.len() => break true
+        let wrote = host.write(handle, &blob.bytes[done..])
         early wrote <= 0 => break false
         done += wrote.as<usize>()
     }
 }
 
-fn stage(folder: i64, names: &var [u8]) -> i64 {
+fn stage(st: &var Stage) -> i64 {
     loop {
-        let handle = host.finish(folder, names, create)
+        let handle = host.finish(st.folder, st.names, create)
         early handle != -17 => break handle
     }
 }
 
-fn settle(folder: i64, names: &var [u8], ready: bool) -> i64 {
-    early ready && host.finish(folder, names, commit) == 0 => 0
-    host.finish(folder, names, discard)
+fn settle(st: &var Stage, ready: bool) -> i64 {
+    early ready && host.finish(st.folder, st.names, commit) == 0 => 0
+    host.finish(st.folder, st.names, discard)
     early ready => 4
     6
 }
 
-fn save(folder: i64, names: &var [u8], bytes: &[u8], mode: i64) -> i64 {
-    let handle = stage(folder, &var names)
+fn save(st: &var Stage, pay: Payload) -> i64 {
+    let handle = stage(st)
     early handle < 0 => -1
-    let ready = write(handle, bytes) && host.finish(handle, names, mode) == 0
+    let ready = write(handle, Blob { bytes: pay.bytes }) && host.finish(handle, st.names, pay.mode) == 0
     let closed = host.close(handle)
-    settle(folder, &var names, ready && closed == 0)
+    settle(st, ready && closed == 0)
 }
 
 fn leadmark(first: u8) -> u8 {
@@ -55,79 +74,80 @@ fn leadmark(first: u8) -> u8 {
     0x2e
 }
 
-fn name(folder: i64, path: &[u8], bytes: &[u8], mode: i64) -> i64 {
-    let names = List.filled(leaf + path.len() + 1, blank)
-    early names.len() <= leaf + path.len() => 4
-    names[0] = leadmark(path[0])
-    for index in 0..path.len() { names[leaf + index] = path[index] }
-    save(folder, &var names, bytes, mode)
+fn name(folder: i64, pay: Payload) -> i64 {
+    let names = List.filled(leaf + pay.path.len() + 1, blank)
+    early names.len() <= leaf + pay.path.len() => 4
+    names[0] = leadmark(pay.path[0])
+    for index in 0..pay.path.len() { names[leaf + index] = pay.path[index] }
+    let st = Stage { folder, names: &var names }
+    save(&var st, pay)
 }
 
 fn winunseat(path: &[u8]) {
     early platform.native() != 2
-    unseat(-2, path)
+    unseat(-2, Blob { bytes: path })
 }
 
-fn precreate(path: &[u8], mode: i64) -> i64 {
-    early mode != permit => 0
-    let fresh = host.open(path, 2)
+fn precreate(pay: Payload) -> i64 {
+    early pay.mode != permit => 0
+    let fresh = host.open(pay.path, 2)
     early fresh < 0 => 0
     host.close(fresh)
 }
 
-fn direct(path: &[u8], bytes: &[u8], mode: i64) -> i64 {
-    winunseat(path)
-    precreate(path, mode)
-    let handle = host.open(path, 1)
+fn direct(pay: Payload) -> i64 {
+    winunseat(pay.path)
+    precreate(pay)
+    let handle = host.open(pay.path, 1)
     early handle < 0 => 4
-    let ready = write(handle, bytes)
+    let ready = write(handle, Blob { bytes: pay.bytes })
     let closed = host.close(handle)
     early ready && closed == 0 => 0
     6
 }
 
-fn unseat(folder: i64, path: &[u8]) {
-    let names = List.filled(path.len() + 1, blank)
-    for index in 0..path.len() { names[index] = path[index] }
+fn unseat(folder: i64, blob: Blob) {
+    let names = List.filled(blob.bytes.len() + 1, blank)
+    for index in 0..blob.bytes.len() { names[index] = blob.bytes[index] }
     host.finish(folder, &var names, discard)
 }
 
-fn cleanup(folder: i64, path: &[u8], status: i64) {
+fn cleanup(folder: i64, blob: Blob, status: i64) {
     early status >= 0
-    unseat(folder, path)
+    unseat(folder, blob)
 }
 
-fn stagedat(folder: i64, path: &[u8], bytes: &[u8], mode: i64) -> i64 {
-    let status = name(folder, path, bytes, mode)
-    cleanup(folder, path, status)
+fn stagedat(folder: i64, pay: Payload) -> i64 {
+    let status = name(folder, pay)
+    cleanup(folder, Blob { bytes: pay.path }, status)
     host.close(folder)
     status
 }
 
-fn trystage(path: &[u8], split: usize, bytes: &[u8], mode: i64) -> i64 {
-    let folder = directory(path, split)
+fn trystage(pay: Payload, split: usize) -> i64 {
+    let folder = directory(pay.path, split)
     early folder < 0 => -1
-    stagedat(folder, &path[split..], bytes, mode)
+    stagedat(folder, Payload { path: &pay.path[split..], ..pay })
 }
 
-fn writeat(path: &[u8], split: usize, bytes: &[u8], mode: i64) -> i64 {
-    let status = trystage(path, split, bytes, mode)
-    early status < 0 => direct(path, bytes, mode)
+fn writeat(pay: Payload, split: usize) -> i64 {
+    let status = trystage(pay, split)
+    early status < 0 => direct(pay)
     status
 }
 
-fn putmode(path: &[u8], bytes: &[u8], mode: i64) -> i64 {
-    let split = paths.directory(path)
-    early split == path.len() || path.len() >= 4096 => 4
-    writeat(path, split, bytes, mode)
+fn putmode(pay: Payload) -> i64 {
+    let split = paths.directory(pay.path)
+    early split == pay.path.len() || pay.path.len() >= 4096 => 4
+    writeat(pay, split)
 }
 
 pub fn publish(path: &[u8], bytes: &[u8]) -> i64 {
-    putmode(path, bytes, permit)
+    putmode(Payload { path, bytes, mode: permit })
 }
 
 pub fn store(path: &[u8], bytes: &[u8]) -> i64 {
-    putmode(path, bytes, plain)
+    putmode(Payload { path, bytes, mode: plain })
 }
 
 pub fn entries(folder: i64, buf: &var [u8]) -> i64 {
@@ -135,39 +155,39 @@ pub fn entries(folder: i64, buf: &var [u8]) -> i64 {
     host.finish(folder, buf, readdir)
 }
 
-fn launchstaged(names: &var [u8], full: &var [u8], prefix: Text, shift: i64) -> i64 {
+fn launchstaged(blob: Blob, full: &var [u8], prefix: Text, shift: i64) -> i64 {
     let at = prefix.write(full, 0)
-    for index in 0..17 { full[at + index] = names[index] }
+    for index in 0..17 { full[at + index] = blob.bytes[index] }
     full[at + 17] = 0
     let status = host.finish(shift, full, spawn)
     early status < 0 => 5
     status
 }
 
-fn launchbuf(names: &var [u8], prefix: Text, shift: i64) -> i64 {
+fn launchbuf(blob: Blob, prefix: Text, shift: i64) -> i64 {
     let full: [u8; 64] = [0; 64]
-    launchstaged(names, &var full, prefix, shift)
+    launchstaged(blob, &var full, prefix, shift)
 }
 
-fn runfile(folder: i64, names: &var [u8], prefix: Text, shift: i64) -> i64 {
-    let status = launchbuf(names, prefix, shift)
-    host.finish(folder, names, discard)
+fn runfile(st: &var Stage, prefix: Text, shift: i64) -> i64 {
+    let status = launchbuf(Blob { bytes: &st.names }, prefix, shift)
+    host.finish(st.folder, st.names, discard)
     status
 }
 
-fn prepared(folder: i64, names: &var [u8], bytes: &[u8], handle: i64) -> bool {
-    let ready = write(handle, bytes) && host.finish(handle, names, permit) == 0
+fn prepared(st: &var Stage, blob: Blob, handle: i64) -> bool {
+    let ready = write(handle, blob) && host.finish(handle, st.names, permit) == 0
     let closed = host.close(handle)
     early ready && closed == 0 => true
-    host.finish(folder, names, discard)
+    host.finish(st.folder, st.names, discard)
     false
 }
 
-fn stagewrite(folder: i64, names: &var [u8], bytes: &[u8]) -> i64 {
-    names[0] = 0x2e
-    let handle = stage(folder, names)
+fn stagewrite(st: &var Stage, blob: Blob) -> i64 {
+    st.names[0] = 0x2e
+    let handle = stage(st)
     early handle < 0 => -1
-    early prepared(folder, names, bytes, handle) => 0
+    early prepared(st, blob, handle) => 0
     0 - 2
 }
 
@@ -176,22 +196,23 @@ fn mapstage(state: i64) -> i64 {
     6
 }
 
-fn runstage(folder: i64, names: &var [u8], prefix: Text, bytes: &[u8], shift: i64) -> i64 {
-    let state = stagewrite(folder, names, bytes)
+fn runstage(st: &var Stage, prefix: Text, blob: Blob, shift: i64) -> i64 {
+    let state = stagewrite(st, blob)
     early state != 0 => mapstage(state)
-    runfile(folder, names, prefix, shift)
+    runfile(st, prefix, shift)
 }
 
-fn finishstage(folder: i64, prefix: Text, bytes: &[u8], shift: i64) -> i64 {
+fn finishstage(folder: i64, prefix: Text, blob: Blob, shift: i64) -> i64 {
     let names: [u8; 32] = [0; 32]
-    runstage(folder, &var names, prefix, bytes, shift)
+    let st = Stage { folder, names: &var names }
+    runstage(&var st, prefix, blob, shift)
 }
 
-fn runhere(bytes: &[u8], shift: i64) -> i64 {
+fn runhere(blob: Blob, shift: i64) -> i64 {
     let dot: [u8; 1] = [0x2e; 1]
     let folder = host.open(&dot, 3)
     early folder < 0 => 4
-    let status = finishstage(folder, "./", bytes, shift)
+    let status = finishstage(folder, "./", blob, shift)
     host.close(folder)
     status
 }
@@ -200,8 +221,9 @@ pub fn execute(bytes: &[u8], shift: i64) -> i64 {
     let tmp: [u8; 4] = [0; 4]
     "/tmp".write(&var tmp, 0)
     let folder = host.open(&tmp, 3)
-    early folder < 0 => runhere(bytes, shift)
-    let status = finishstage(folder, "/tmp/", bytes, shift)
+    let blob = Blob { bytes }
+    early folder < 0 => runhere(blob, shift)
+    let status = finishstage(folder, "/tmp/", blob, shift)
     host.close(folder)
     status
 }

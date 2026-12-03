@@ -3,36 +3,44 @@ import front.flow.policy
 import slices
 import tokens
 
-fn checkpubtype(source: &[u8], toks: &[u64], kw: usize, ntoks: usize) -> usize {
-    early !(kw + 2 < ntoks && tokens.tokchar(source, toks, kw + 2, ntoks) == 0x3d) => ntoks
-    let after = tokens.skiptypespec(source, toks, kw + 3, ntoks)
+view Sink {
+    items: &var [u64]
+    kw: usize
+}
+
+fn checkpubtype(s: slices.Stream, pair: slices.Pair) -> usize {
+    const kw = pair.first
+    const ntoks = pair.second
+    early !(kw + 2 < ntoks && tokens.tokchar(s, slices.Pair { first: kw + 2, second: ntoks }) == 0x3d) => ntoks
+    let after = tokens.skiptypespec(s, slices.Pair { first: kw + 3, second: ntoks })
     early after > kw + 3 && after <= ntoks => after - 1
     ntoks
 }
 
-fn recorditem(items: &var [u64], kind: u64, kw: usize, close: usize) -> bool {
+fn recorditem(items: &var [u64], kind: u64, pair: slices.Pair) -> bool {
     let cnt = items[0].as<usize>()
     let slot = 1 + cnt * 3
     early !(slot + 2 < items.len()) => false
     items[slot] = kind
-    items[slot + 1] = kw.as<u64>()
-    items[slot + 2] = close.as<u64>()
+    items[slot + 1] = pair.first.as<u64>()
+    items[slot + 2] = pair.second.as<u64>()
     items[0] = (cnt + 1).as<u64>()
     true
 }
 
-fn checkpub(isfn: bool, source: &[u8], toks: &[u64], kw: usize, ntoks: usize) -> usize {
-    early isfn => tokens.checkpubfn(source, toks, kw, ntoks)
-    tokens.checkpubbucket(source, toks, kw, ntoks)
+fn checkpub(isfn: bool, s: slices.Stream, pair: slices.Pair) -> usize {
+    early isfn => tokens.checkpubfn(s, pair)
+    tokens.checkpubbucket(s, pair)
 }
 
-fn inspectpubdylib(source: &[u8], toks: &[u64], kw: usize, items: &var [u64]) -> usize {
-    let ntoks = toks.len() / 3
-    let isfn = tokens.tokeq(source, toks, kw, &[0x66, 0x6e])
-    let isbk = !isfn && tokens.tokeq(source, toks, kw, &[0x62, 0x75, 0x63, 0x6b, 0x65, 0x74])
-    early !(isfn || isbk) => inspectpubother(source, toks, kw, items)
-    let close = checkpub(isfn, source, toks, kw, ntoks)
-    early close < ntoks && recorditem(items, 1, kw, close) => close
+fn inspectpubdylib(s: slices.Stream, sink: Sink) -> usize {
+    let ntoks = s.toks.len() / 3
+    const kw = sink.kw
+    let isfn = tokens.tokeq(s, kw, &[0x66, 0x6e])
+    let isbk = !isfn && tokens.tokeq(s, kw, &[0x62, 0x75, 0x63, 0x6b, 0x65, 0x74])
+    early !(isfn || isbk) => inspectpubother(s, sink)
+    let close = checkpub(isfn, s, slices.Pair { first: kw, second: ntoks })
+    early close < ntoks && recorditem(sink.items, 1, slices.Pair { first: kw, second: close }) => close
     ntoks
 }
 
@@ -41,14 +49,15 @@ fn tag(isst: bool) -> u64 {
     3
 }
 
-fn inspectpubother(source: &[u8], toks: &[u64], kw: usize, items: &var [u64]) -> usize {
-    let ntoks = toks.len() / 3
-    let isst = tokens.tokeq(source, toks, kw, &[0x73, 0x74, 0x72, 0x75, 0x63, 0x74])
-    let isen = !isst && tokens.tokeq(source, toks, kw, &[0x65, 0x6e, 0x75, 0x6d])
-    early !(isst || isen) => inspectpubmisc(source, toks, kw, items)
-    let close = tokens.checkpubagg(source, toks, kw, isst)
-    let tag: u64 = tag(isst)
-    early close < ntoks && recorditem(items, tag, kw, close) => close
+fn inspectpubother(s: slices.Stream, sink: Sink) -> usize {
+    let ntoks = s.toks.len() / 3
+    const kw = sink.kw
+    let isst = tokens.tokeq(s, kw, &[0x73, 0x74, 0x72, 0x75, 0x63, 0x74])
+    let isen = !isst && tokens.tokeq(s, kw, &[0x65, 0x6e, 0x75, 0x6d])
+    early !(isst || isen) => inspectpubmisc(s, sink)
+    let close = tokens.checkpubagg(s, kw, isst)
+    let kind: u64 = tag(isst)
+    early close < ntoks && recorditem(sink.items, kind, slices.Pair { first: kw, second: close }) => close
     ntoks
 }
 
@@ -61,19 +70,20 @@ enum Declaration {
 
 Declaration : Copy {}
 
-fn category(source: &[u8], toks: &[u64], kw: usize) -> Declaration {
-    early tokens.tokeq(source, toks, kw, &[0x74, 0x79, 0x70, 0x65]) => Declaration.alias
-    early tokens.tokeq(source, toks, kw, &[0x63, 0x6f, 0x6e, 0x73, 0x74]) => Declaration.constant
-    early !policy.bucketstrict && tokens.tokeq(source, toks, kw, &[0x69, 0x6e, 0x6c, 0x69, 0x6e, 0x65]) => Declaration.inlined
+fn category(s: slices.Stream, kw: usize) -> Declaration {
+    early tokens.tokeq(s, kw, &[0x74, 0x79, 0x70, 0x65]) => Declaration.alias
+    early tokens.tokeq(s, kw, &[0x63, 0x6f, 0x6e, 0x73, 0x74]) => Declaration.constant
+    early !policy.bucketstrict && tokens.tokeq(s, kw, &[0x69, 0x6e, 0x6c, 0x69, 0x6e, 0x65]) => Declaration.inlined
     Declaration.other
 }
 
-fn terminal(source: &[u8], toks: &[u64], kw: usize, kind: Declaration) -> usize {
-    let ntoks = toks.len() / 3
+fn terminal(s: slices.Stream, kw: usize, kind: Declaration) -> usize {
+    let ntoks = s.toks.len() / 3
+    const pair = slices.Pair { first: kw, second: ntoks }
     switch kind {
-        Declaration.alias => checkpubtype(source, toks, kw, ntoks)
-        Declaration.constant => tokens.checkpubconst(source, toks, kw, ntoks)
-        Declaration.inlined => tokens.checkpubinline(source, toks, kw, ntoks)
+        Declaration.alias => checkpubtype(s, pair)
+        Declaration.constant => tokens.checkpubconst(s, pair)
+        Declaration.inlined => tokens.checkpubinline(s, pair)
         Declaration.other => ntoks
     }
 }
@@ -87,71 +97,75 @@ fn code(kind: Declaration) -> u64 {
     }
 }
 
-fn inspectpubmisc(source: &[u8], toks: &[u64], kw: usize, items: &var [u64]) -> usize {
-    let ntoks = toks.len() / 3
-    let kind = category(source, toks, kw)
-    let close = terminal(source, toks, kw, kind)
-    early close < ntoks && recorditem(items, code(kind), kw, close) => close
+fn inspectpubmisc(s: slices.Stream, sink: Sink) -> usize {
+    let ntoks = s.toks.len() / 3
+    const kw = sink.kw
+    let kind = category(s, kw)
+    let close = terminal(s, kw, kind)
+    early close < ntoks && recorditem(sink.items, code(kind), slices.Pair { first: kw, second: close }) => close
     ntoks
 }
 
-fn iscopyadopt(source: &[u8], toks: &[u64], idx: usize, ntoks: usize) -> bool {
-    idx + 4 < ntoks && tokens.tokchar(source, toks, idx + 1, ntoks) == 0x3a &&
-        tokens.tokeq(source, toks, idx + 2, &[0x43, 0x6f, 0x70, 0x79]) &&
-        tokens.tokchar(source, toks, idx + 3, ntoks) == 0x7b &&
-        tokens.tokchar(source, toks, idx + 4, ntoks) == 0x7d
+fn iscopyadopt(s: slices.Stream, pair: slices.Pair) -> bool {
+    const idx = pair.first
+    const ntoks = pair.second
+    idx + 4 < ntoks && tokens.tokchar(s, slices.Pair { first: idx + 1, second: ntoks }) == 0x3a &&
+        tokens.tokeq(s, idx + 2, &[0x43, 0x6f, 0x70, 0x79]) &&
+        tokens.tokchar(s, slices.Pair { first: idx + 3, second: ntoks }) == 0x7b &&
+        tokens.tokchar(s, slices.Pair { first: idx + 4, second: ntoks }) == 0x7d
 }
 
-fn advancepub(source: &[u8], toks: &[u64], st: &var [usize], items: &var [u64]) -> bool {
+fn advancepub(s: slices.Stream, st: &var [usize], items: &var [u64]) -> bool {
     let ntoks = st[4]
-    let close = inspectpubdylib(source, &toks[..ntoks * 3], st[0] + 2, items)
+    let close = inspectpubdylib(slices.Stream { source: s.source, toks: &s.toks[..ntoks * 3] }, Sink { items, kw: st[0] + 2 })
     st[0] = close + 1
     close < ntoks
 }
 
-fn advancecopy(st: &var [usize], items: &var [u64], idx: usize) -> bool {
+fn advancecopy(st: &var [usize], sink: Sink) -> bool {
+    const idx = sink.kw
     st[0] = idx + 5
-    recorditem(items, 7, idx, idx + 4)
+    recorditem(sink.items, 7, slices.Pair { first: idx, second: idx + 4 })
 }
 
-fn stepscanitem(source: &[u8], toks: &[u64], st: &var [usize], items: &var [u64]) -> bool {
+fn stepscanitem(s: slices.Stream, st: &var [usize], items: &var [u64]) -> bool {
     let idx = st[0]
     let ntoks = st[4]
-    let v = tokens.tokslice(source, toks, idx)
+    let v = tokens.tokslice(s, idx)
     let top = v.start >= st[5] && st[1] == 0 && st[2] == 0 && st[3] == 0
-    let pubdy = top && idx + 1 < ntoks && coordinate.ispubword(&source[v.start..v.end]) &&
-        coordinate.isdylibword(&source[toks[(idx + 1) * 3].as<usize>()..toks[(idx + 1) * 3 + 1].as<usize>()])
-    let copyad = !pubdy && top && iscopyadopt(source, toks, idx, ntoks)
-    early pubdy => advancepub(source, toks, st, items)
-    early copyad => advancecopy(st, items, idx)
-    let ch = tokens.tokchar(source, toks, idx, ntoks)
-    st[1] = tokens.upddepth(ch, 0x7b, 0x7d, st[1])
-    st[2] = tokens.upddepth(ch, 0x28, 0x29, st[2])
-    st[3] = tokens.upddepth(ch, 0x5b, 0x5d, st[3])
+    let pubdy = top && idx + 1 < ntoks && coordinate.ispubword(&s.source[v.start..v.end]) &&
+        coordinate.isdylibword(&s.source[s.toks[(idx + 1) * 3].as<usize>()..s.toks[(idx + 1) * 3 + 1].as<usize>()])
+    let copyad = !pubdy && top && iscopyadopt(s, slices.Pair { first: idx, second: ntoks })
+    early pubdy => advancepub(s, st, items)
+    early copyad => advancecopy(st, Sink { items, kw: idx })
+    let ch = tokens.tokchar(s, slices.Pair { first: idx, second: ntoks })
+    st[1] = tokens.upddepth(ch, slices.Pair { first: 0x7b, second: 0x7d }, st[1])
+    st[2] = tokens.upddepth(ch, slices.Pair { first: 0x28, second: 0x29 }, st[2])
+    st[3] = tokens.upddepth(ch, slices.Pair { first: 0x5b, second: 0x5d }, st[3])
     st[0] = idx + 1
     true
 }
 
-pub fn scanfileitems(source: &[u8], toks: &[u64], ntoks: usize, items: &var [u64]) -> bool {
+pub fn scanfileitems(s: slices.Stream, ntoks: usize, items: &var [u64]) -> bool {
     let st: [usize; 6] = [slices.sizezero; 6]
     st[4] = ntoks
-    st[5] = tokens.prolend(source)
+    st[5] = tokens.prolend(s.source)
     let ok = true
     loop {
         early !ok || st[0] >= ntoks => break
-        ok = stepscanitem(source, toks, &var st[..6], items)
+        ok = stepscanitem(s, &var st[..6], items)
     }
     ok
 }
 
-pub fn registerpubtypes(source: &[u8], toks: &[u64], items: &[u64], pubtypes: &var [u64]) {
+pub fn registerpubtypes(s: slices.Stream, items: slices.Words, pubtypes: &var [u64]) {
     let fidx = pubtypes[pubtypes.len() - 1].as<usize>()
-    let cnt = items[0].as<usize>()
+    let cnt = items.data[0].as<usize>()
     for i in 0..cnt {
-        let tag = items[1 + i * 3]
-        let kw = items[1 + i * 3 + 1].as<usize>()
-        early !(tag == 2 || tag == 3) => continue
-        tokens.pushpubtype(pubtypes, fidx, tokens.tokslice(source, toks, kw + 1))
+        let kind = items.data[1 + i * 3]
+        let kw = items.data[1 + i * 3 + 1].as<usize>()
+        early !(kind == 2 || kind == 3) => continue
+        tokens.pushpubtype(pubtypes, fidx, tokens.tokslice(s, kw + 1))
     }
 }
 
@@ -164,12 +178,12 @@ fn pushexport(expnames: &var [u64], v: slices.View) {
     expnames[0] = (ecnt + 1).as<u64>()
 }
 
-pub fn recordexports(source: &[u8], toks: &[u64], items: &[u64], expnames: &var [u64]) {
-    let cnt = items[0].as<usize>()
+pub fn recordexports(s: slices.Stream, items: slices.Words, expnames: &var [u64]) {
+    let cnt = items.data[0].as<usize>()
     for i in 0..cnt {
-        let tag = items[1 + i * 3]
-        let kw = items[1 + i * 3 + 1].as<usize>()
-        early !(tag == 1) => continue
-        pushexport(expnames, tokens.tokslice(source, toks, kw + 1))
+        let kind = items.data[1 + i * 3]
+        let kw = items.data[1 + i * 3 + 1].as<usize>()
+        early !(kind == 1) => continue
+        pushexport(expnames, tokens.tokslice(s, kw + 1))
     }
 }

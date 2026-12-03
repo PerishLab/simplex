@@ -3,6 +3,7 @@ import front.check.borrow
 import front.check.cleanup
 import front.check.infer
 import front.check.ownership
+import front.check.provenance
 import front.fiber.fiber
 import front.flow.expr.atom
 import front.flow.expr.coerce
@@ -14,6 +15,7 @@ import front.model.dispatch
 import front.model.frame.arena
 import front.model.frame.array
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.model.projection
@@ -25,87 +27,93 @@ import ir.instruction
 import view
 
 pub fn variable(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> usize {
-    let kind = arena.kind(mem, row)
+    let kind = arena.kind(lens.Words { mem }, row)
     let at = arena.pos(mem)
-    let item = method(data, mem, kind, at)
-    early item > 0 => receiver(eval, data, mem, row, item)
-    local(eval, data, mem, row)
+    let ctx = lens.Analysis { data, mem }
+    let item = method(&var ctx, lens.Bounds { first: kind, second: at })
+    early item > 0 => receiver(eval, &var ctx, lens.Bounds { first: row, second: item })
+    local(eval, &var ctx, row)
 }
 
-fn receiver(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize, item: usize) -> usize {
-    let kind = arena.kind(mem, row)
-    let slot = arena.slot(mem, row)
-    let formal = arena.typeof(mem, item + arena.stride)
-    let pointer = formal >= 32 && mem[formal - 32] == 10
-    let name = arena.cell(mem, item + arena.stride + 2)
-    let write = frame.spells(data, mem, name + 3, "var")
-    pos(write, data, mem, row)
-    borrow.access(data, mem, row, arena.pos(mem) - 1, write)
-    ownership.useat(mem, row, arena.pos(mem) - 1, !pointer)
-    disarmif(!pointer, mem, row)
-    let actual = prepare(pointer, mem, kind, slot)
-    rules.require(mem, arena.compatible(actual, formal))
-    frame.next(mem)
-    frame.next(mem)
-    invoke.arguments(eval, data, mem, item, stack.width(mem, formal))
+fn receiver(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let kind = arena.kind(lens.Words { mem: ctx.mem }, bounds.first)
+    let slot = arena.slot(lens.Words { mem: ctx.mem }, bounds.first)
+    let formal = arena.typeof(ctx.mem, bounds.second + arena.stride)
+    let pointer = formal >= 32 && ctx.mem[formal - 32] == 10
+    let name = arena.cell(ctx.mem, bounds.second + arena.stride + 2)
+    let write = frame.spells(ctx.data, ctx.mem, name + 3, "var")
+    rules.permission(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: bounds.first, second: arena.pos(ctx.mem) - 1 }, write)
+    ownership.useat(ctx.mem, lens.Bounds { first: bounds.first, second: arena.pos(ctx.mem) - 1 }, !pointer)
+    disarmif(!pointer, lens.Slab { mem: ctx.mem }, bounds.first)
+    let actual = prepare(pointer, lens.Slab { mem: ctx.mem }, lens.Bounds { first: kind, second: slot })
+    rules.require(ctx.mem, arena.compatible(actual, formal))
+    frame.next(ctx.mem)
+    frame.next(ctx.mem)
+    let fwidth = stack.width(ctx.mem, formal)
+    invoke.arguments(eval, lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: bounds.second, second: fwidth })
 }
 
-fn local(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize) -> usize {
-    let token = arena.pos(mem) - 1
-    const kind = arena.kind(mem, row)
-    let whole = ownership.transfer(data, mem, token) || (!stack.at(data, mem, ".") && !stack.at(data, mem, "[") && frame.spells(data, mem, token - 1, "switch") && cleanup.needsdrop(mem, kind))
-    borrow.access(data, mem, row, token, whole && ownership.owned(mem, kind))
-    ownership.useat(mem, row, token, whole)
-    disarmif(whole, mem, row)
-    let slot = arena.slot(mem, row)
-    cleardrop(whole, mem, slot)
-    early array.isarray(mem, kind) && table.take(data, mem, "[") => index.indexplace(eval, data, mem, index.Place { slot, kind, indirect: false, row, start: token })
-    let target = array.targetarr(mem, kind)
-    early target > 0 && table.take(data, mem, "[") => index.indexplace(eval, data, mem, index.Place { slot, kind: target, indirect: true, row, start: token })
-    early types.poolref(mem, kind) > 0 && table.take(data, mem, "[") => vault.index(eval, data, mem, vault.Place { row, slot, kind, write: false, tok: token })
-    early kind == 5 && table.take(data, mem, "[") => textindex(eval, data, mem, slot, token)
-    early table.take(data, mem, "[") => sliceindex(eval, data, mem, view.Slot { slot, kind, basestart: token, baseend: arena.pos(mem) - 1 })
-    early (rules.structure(mem, kind) || rules.reference(mem, kind)) && stack.at(data, mem, ".") => fieldindex(eval, data, mem, row, token)
-    let out = viewlocal(mem, whole, read(eval, data, mem, slot, kind))
-    escapeif(data, mem, row, token)
+fn local(eval: &var driver.Eval, ctx: &var lens.Analysis, row: usize) -> usize {
+    let token = arena.pos(ctx.mem) - 1
+    const kind = arena.kind(lens.Words { mem: ctx.mem }, row)
+    let whole = ownership.transfer(lens.Analysis { data: ctx.data, mem: ctx.mem }, token) || (!stack.at(ctx.data, ctx.mem, ".") && !stack.at(ctx.data, ctx.mem, "[") && frame.spells(ctx.data, ctx.mem, token - 1, "switch") && cleanup.needsdrop(ctx.mem, kind))
+    borrow.access(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: token }, whole && ownership.owned(ctx.mem, kind))
+    ownership.useat(ctx.mem, lens.Bounds { first: row, second: token }, whole)
+    disarmif(whole, lens.Slab { mem: ctx.mem }, row)
+    let slot = arena.slot(lens.Words { mem: ctx.mem }, row)
+    early array.isarray(ctx.mem, kind) && table.take(ctx.data, ctx.mem, "[") => index.indexplace(eval, ctx.data, ctx.mem, index.Place { slot, kind, indirect: false, row, start: token })
+    let target = array.targetarr(lens.Words { mem: ctx.mem }, kind)
+    early target > 0 && table.take(ctx.data, ctx.mem, "[") => index.indexplace(eval, ctx.data, ctx.mem, index.Place { slot, kind: target, indirect: true, row, start: token })
+    early types.poolref(lens.Words { mem: ctx.mem }, kind) > 0 && table.take(ctx.data, ctx.mem, "[") => vault.index(eval, ctx.data, ctx.mem, vault.Place { row, slot, kind, write: false, tok: token })
+    early kind == 5 && table.take(ctx.data, ctx.mem, "[") => textindex(eval, ctx, lens.Bounds { first: slot, second: token })
+    early table.take(ctx.data, ctx.mem, "[") => sliceindex(eval, ctx, view.Slot { slot, kind, basestart: token, baseend: arena.pos(ctx.mem) - 1 })
+    early (rules.structure(ctx.mem, kind) || rules.reference(ctx.mem, kind)) && stack.at(ctx.data, ctx.mem, ".") => fieldindex(eval, ctx, lens.Bounds { first: row, second: token })
+    let got = read(eval, ctx, row)
+    let out = viewlocal(lens.Slab { mem: ctx.mem }, whole, got)
+    escapeif(ctx, lens.Bounds { first: row, second: token })
     out
 }
 
-fn viewlocal(mem: &var [u64], whole: bool, out: usize) -> usize {
-    early !whole && array.islist(mem, out) => array.sliceof(mem, array.elemof(mem, out))
+fn viewlocal(slab: lens.Slab, whole: bool, out: usize) -> usize {
+    early !whole && array.islist(lens.Words { mem: slab.mem }, out) => array.sliceof(slab.mem, array.elemof(lens.Words { mem: slab.mem }, out))
     out
 }
 
-fn disarmif(whole: bool, mem: &var [u64], row: usize) {
+fn disarmif(whole: bool, slab: lens.Slab, row: usize) {
     early !whole
-    cleanup.disarm(mem, row)
+    cleanup.disarm(lens.Slab { mem: slab.mem }, row)
+    early arena.cell(slab.mem, arena.asyncitem) == 0
+    let dropat = arena.slot(lens.Words { mem: slab.mem }, row)
+    fiber.cleardrop(lens.Slab { mem: slab.mem }, dropat)
 }
 
-fn escapeif(data: &[u8], mem: &var [u64], row: usize, token: usize) {
-    early mem[row + 3] == 0
-    infer.escape(data, mem, row, token)
+fn escapeif(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early ctx.mem[bounds.first + 3] == 0
+    infer.escape(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds)
 }
 
-fn fieldindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], row: usize, token: usize) -> usize {
-    let kind = arena.kind(mem, row)
-    let slot = arena.slot(mem, row)
-    let saved = arena.pos(mem)
-    let isref = rules.reference(mem, kind)
-    let base = targetof(mem, kind, isref)
-    let proj = projection.path(data, mem, base)
-    early proj.member > 0 && array.isarray(mem, proj.kind) && table.take(data, mem, "[") => fieldarr(eval, data, mem, Origin { slot, base, offset: proj.offset, kind: proj.kind, row, indirect: isref }, token)
-    early proj.member > 0 && array.islist(mem, proj.kind) && !isref && table.take(data, mem, "[") => sliceindex(eval, data, mem, view.Slot { slot: slot + proj.offset, kind: proj.kind, basestart: token, baseend: arena.pos(mem) - 1 })
-    const movefield = proj.member > 0 && !isref && cleanup.needsdrop(mem, proj.kind) && !stack.at(data, mem, ".") && !stack.at(data, mem, "[") && !stack.at(data, mem, "=")
-    early movefield => takefield(mem, row, slot + proj.offset, proj.kind)
-    arena.seek(mem, saved)
-    viewlocal(mem, false, read(eval, data, mem, slot, kind))
+fn fieldindex(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let kind = arena.kind(lens.Words { mem: ctx.mem }, bounds.first)
+    let slot = arena.slot(lens.Words { mem: ctx.mem }, bounds.first)
+    let saved = arena.pos(ctx.mem)
+    let isref = rules.reference(ctx.mem, kind)
+    let base = provenance.targetbase(ctx.mem, kind)
+    let proj = projection.path(ctx.data, ctx.mem, base)
+    early proj.member > 0 && array.isarray(ctx.mem, proj.kind) && table.take(ctx.data, ctx.mem, "[") => fieldarr(eval, ctx, Origin { slot, base, offset: proj.offset, kind: proj.kind, row: bounds.first, indirect: isref }, bounds.second)
+    early proj.member > 0 && array.islist(lens.Words { mem: ctx.mem }, proj.kind) && !isref && table.take(ctx.data, ctx.mem, "[") => sliceindex(eval, ctx, view.Slot { slot: slot + proj.offset, kind: proj.kind, basestart: bounds.second, baseend: arena.pos(ctx.mem) - 1 })
+    early proj.member > 0 && coerce.rows(ctx.mem, proj.kind) && table.take(ctx.data, ctx.mem, "[") => fieldslice(eval, ctx, Origin { slot, base, offset: proj.offset, kind: proj.kind, row: bounds.first, indirect: isref }, lens.Bounds { first: proj.member, second: bounds.second })
+    const movefield = proj.member > 0 && !isref && cleanup.needsdrop(ctx.mem, proj.kind) && !stack.at(ctx.data, ctx.mem, ".") && !stack.at(ctx.data, ctx.mem, "[") && !stack.at(ctx.data, ctx.mem, "=")
+    early movefield => takefield(lens.Slab { mem: ctx.mem }, lens.Triple { first: bounds.first, second: slot + proj.offset, third: proj.kind })
+    arena.seek(lens.Slab { mem: ctx.mem }, saved)
+    let got = read(eval, ctx, bounds.first)
+    viewlocal(lens.Slab { mem: ctx.mem }, false, got)
 }
 
-fn takefield(mem: &var [u64], row: usize, at: usize, kind: usize) -> usize {
-    ownership.useat(mem, row, arena.pos(mem) - 1, true)
-    stack.load(mem, at, kind)
-    cleanup.zerofield(mem, at, kind)
-    kind
+fn takefield(slab: lens.Slab, triple: lens.Triple) -> usize {
+    ownership.useat(slab.mem, lens.Bounds { first: triple.first, second: arena.pos(slab.mem) - 1 }, true)
+    stack.load(slab.mem, lens.Bounds { first: triple.second, second: triple.third })
+    cleanup.zerofield(slab.mem, lens.Bounds { first: triple.second, second: triple.third })
+    triple.third
 }
 
 struct Origin {
@@ -119,162 +127,171 @@ struct Origin {
 
 Origin : Copy {}
 
-fn targetof(mem: &var [u64], kind: usize, isref: bool) -> usize {
-    early isref => arena.valueof(mem, kind - 32) + 32
-    kind
-}
-
-fn fieldarr(eval: &var driver.Eval, data: &[u8], mem: &var [u64], f: Origin, start: usize) -> usize {
-    early !f.indirect => index.indexplace(eval, data, mem, index.Place { slot: f.slot + f.offset, kind: f.kind, indirect: false, row: f.row, start })
-    let level = arena.scope(mem)
-    let ptr = stack.local(mem, 0, 3)
-    stack.load(mem, f.slot, 3)
-    frame.emit(mem, instruction.literal, stack.width(mem, f.base).as<u64>())
-    frame.emit(mem, instruction.literal, f.offset.as<u64>())
-    frame.emit(mem, instruction.address, 8)
-    stack.store(mem, ptr, 3)
-    let out = index.indexplace(eval, data, mem, index.Place { slot: ptr, kind: f.kind, indirect: true, row: f.row, start })
-    table.restore(mem, level)
+fn fieldarr(eval: &var driver.Eval, ctx: &var lens.Analysis, f: Origin, start: usize) -> usize {
+    early !f.indirect => index.indexplace(eval, ctx.data, ctx.mem, index.Place { slot: f.slot + f.offset, kind: f.kind, indirect: false, row: f.row, start })
+    let level = arena.scope(ctx.mem)
+    let ptr = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    stack.load(ctx.mem, lens.Bounds { first: f.slot, second: 3 })
+    frame.emit(ctx.mem, instruction.literal, stack.width(ctx.mem, f.base).as<u64>())
+    frame.emit(ctx.mem, instruction.literal, f.offset.as<u64>())
+    frame.emit(ctx.mem, instruction.address, 8)
+    stack.store(ctx.mem, lens.Bounds { first: ptr, second: 3 })
+    let out = index.indexplace(eval, ctx.data, ctx.mem, index.Place { slot: ptr, kind: f.kind, indirect: true, row: f.row, start })
+    table.restore(ctx.mem, level)
     out
 }
 
-fn assign(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    let item = arena.valueof(mem, kind - 32)
-    table.need(data, mem, ".")
-    let token = stack.name(mem)
-    let member = table.variant(data, mem, item + 32, token)
-    table.need(data, mem, "=")
-    let got = eval.value(mem)
-    early member == 0 => frame.fail(mem)
-    early atom.wordlike(mem, member, got) => atom.put(mem, slot, item, member)
-    frame.fail(mem)
+fn fieldslice(eval: &var driver.Eval, ctx: &var lens.Analysis, f: Origin, bounds: lens.Bounds) -> usize {
+    let member = bounds.first
+    let end = arena.pos(ctx.mem) - 1
+    let level = arena.scope(ctx.mem)
+    let tmp = atom.loadfield(ctx.mem, atom.Field { slot: f.slot, base: f.base, offset: f.offset, kind: f.kind, indirect: f.indirect })
+    let writing = !stack.at(ctx.data, ctx.mem, "..")
+    let mutok = (provenance.isreffield(lens.Analysis { data: ctx.data, mem: ctx.mem }, member) && provenance.ismutfield(lens.Analysis { data: ctx.data, mem: ctx.mem }, member) && (!f.indirect || borrow.writable(lens.Analysis { data: ctx.data, mem: ctx.mem }, f.row))) ||
+        (!provenance.isreffield(lens.Analysis { data: ctx.data, mem: ctx.mem }, member) && borrow.writable(lens.Analysis { data: ctx.data, mem: ctx.mem }, f.row))
+    let out = sliceindex(eval, ctx, view.Slot { slot: tmp, kind: f.kind, basestart: bounds.second, baseend: end })
+    early writing && out == 0 && arena.good(ctx.mem) && !mutok => frame.diagnose(ctx.mem, end, 46)
+    table.restore(ctx.mem, level)
+    out
 }
 
-fn revise(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    early rules.reference(mem, kind) => assign(eval, data, mem, slot, kind)
-    table.need(data, mem, ".")
-    let token = stack.name(mem)
-    let member = table.variant(data, mem, kind, token)
-    table.need(data, mem, "=")
-    let prior = mem[arena.hint]
-    mem[arena.hint] = hintof(mem, member)
-    let got = eval.value(mem)
-    mem[arena.hint] = prior
-    early member > 0 && slot < arena.argument => atom.plant(mem, slot, member, got)
-    frame.fail(mem)
+fn assign(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let item = arena.valueof(ctx.mem, bounds.second - 32)
+    table.need(ctx.data, ctx.mem, ".")
+    let token = stack.name(ctx.mem)
+    let member = table.variant(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: item + 32, second: token })
+    table.need(ctx.data, ctx.mem, "=")
+    let got = eval.value(ctx.mem)
+    early member == 0 => frame.fail(ctx.mem)
+    early provenance.isreffield(lens.Analysis { data: ctx.data, mem: ctx.mem }, member) => frame.diagnose(ctx.mem, token, 47)
+    early atom.wordlike(ctx.mem, lens.Bounds { first: member, second: got }) => atom.put(ctx.mem, lens.Triple { first: bounds.first, second: item, third: member })
+    frame.fail(ctx.mem)
 }
 
-fn hintof(mem: &var [u64], member: usize) -> u64 {
+fn revise(eval: &var driver.Eval, ctx: &var lens.Analysis, row: usize) -> usize {
+    let kind = arena.kind(lens.Words { mem: ctx.mem }, row)
+    let slot = arena.slot(lens.Words { mem: ctx.mem }, row)
+    borrow.require(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: arena.pos(ctx.mem) - 1 })
+    borrow.access(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: arena.pos(ctx.mem) - 1 }, true)
+    early rules.reference(ctx.mem, kind) => assign(eval, ctx, lens.Bounds { first: slot, second: kind })
+    table.need(ctx.data, ctx.mem, ".")
+    let token = stack.name(ctx.mem)
+    let member = table.variant(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: kind, second: token })
+    table.need(ctx.data, ctx.mem, "=")
+    let rhs = arena.pos(ctx.mem)
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = hintof(ctx.mem, member)
+    let got = eval.value(ctx.mem)
+    ctx.mem[arena.hint] = prior
+    early !(member > 0 && slot < arena.argument) => frame.fail(ctx.mem)
+    let out = atom.plant(ctx.mem, lens.Triple { first: slot, second: member, third: got })
+    infer.recordrow(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: rhs })
+    out
+}
+
+fn hintof(mem: &[u64], member: usize) -> u64 {
     early member > 0 => mem[member + 3]
     0
 }
 
-fn read(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    early atom.writing(data, mem) => revise(eval, data, mem, slot, kind)
-    lookup.load(data, mem, slot, kind)
+fn read(eval: &var driver.Eval, ctx: &var lens.Analysis, row: usize) -> usize {
+    early atom.writing(ctx.data, ctx.mem) => revise(eval, ctx, row)
+    let slot = arena.slot(lens.Words { mem: ctx.mem }, row)
+    let kind = arena.kind(lens.Words { mem: ctx.mem }, row)
+    lookup.load(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: slot, second: kind })
 }
 
-fn sliceindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], s: view.Slot) -> usize {
-    early stack.at(data, mem, "..") => view.sliceopen(eval, data, mem, s)
-    let lowstart = arena.pos(mem)
-    let at = eval.value(mem)
-    let lowend = arena.pos(mem)
-    early stack.at(data, mem, "..") => slicerange(eval, data, mem, view.From { slot: s.slot, kind: s.kind, basestart: s.basestart, baseend: s.baseend, lowstart, lowend }, at)
-    table.need(data, mem, "]")
-    early arena.compatible(at, 3) => access(eval, data, mem, s.slot, s.kind)
-    frame.fail(mem)
+fn sliceindex(eval: &var driver.Eval, ctx: &var lens.Analysis, s: view.Slot) -> usize {
+    early stack.at(ctx.data, ctx.mem, "..") => view.sliceopen(eval, ctx, s)
+    let lowstart = arena.pos(ctx.mem)
+    let at = eval.value(ctx.mem)
+    let lowend = arena.pos(ctx.mem)
+    early stack.at(ctx.data, ctx.mem, "..") => slicerange(eval, ctx, view.From { slot: s.slot, kind: s.kind, basestart: s.basestart, baseend: s.baseend, lowstart, lowend }, at)
+    table.need(ctx.data, ctx.mem, "]")
+    early arena.compatible(at, 3) => access(eval, ctx, lens.Bounds { first: s.slot, second: s.kind })
+    frame.fail(ctx.mem)
 }
 
-fn slicerange(eval: &var driver.Eval, data: &[u8], mem: &var [u64], f: view.From, at: usize) -> usize {
-    rules.require(mem, arena.compatible(at, 3))
-    let level = arena.scope(mem)
-    let idx = stack.local(mem, 0, 3)
-    stack.store(mem, idx, 3)
-    let out = view.slicefrom(eval, data, mem, f, idx)
-    table.restore(mem, level)
+fn slicerange(eval: &var driver.Eval, ctx: &var lens.Analysis, f: view.From, at: usize) -> usize {
+    rules.require(ctx.mem, arena.compatible(at, 3))
+    let level = arena.scope(ctx.mem)
+    let idx = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(ctx.mem, lens.Bounds { first: idx, second: 3 })
+    let out = view.slicefrom(eval, ctx, f, idx)
+    table.restore(ctx.mem, level)
     out
 }
 
-fn plusat(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    let level = arena.scope(mem)
-    let held = stack.local(mem, 0, 3)
-    stack.store(mem, held, 3)
-    let got = eval.value(mem)
-    let words = stack.width(mem, got)
-    let open = stock.accept(mem, kind, got)
-    lookup.reject(mem, words, !open)
-    lookup.plus(mem, slot, kind, lookup.Position { index: held, fit: open })
-    table.restore(mem, level)
+fn plusat(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let level = arena.scope(ctx.mem)
+    let held = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(ctx.mem, lens.Bounds { first: held, second: 3 })
+    let got = eval.value(ctx.mem)
+    let words = stack.width(ctx.mem, got)
+    let open = stock.accept(ctx.mem, lens.Bounds { first: bounds.second, second: got })
+    lookup.reject(lens.Slab { mem: ctx.mem }, words, !open)
+    lookup.plus(ctx.mem, bounds, lookup.Position { index: held, fit: open })
+    table.restore(ctx.mem, level)
     0
 }
 
-fn access(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    early table.take(data, mem, "=") => deposit(eval, data, mem, slot, kind)
-    early table.take(data, mem, "+=") => plusat(eval, data, mem, slot, kind)
-    lookup.fetch(mem, slot, kind)
+fn access(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early table.take(ctx.data, ctx.mem, "=") => deposit(eval, ctx, bounds)
+    early table.take(ctx.data, ctx.mem, "+=") => plusat(eval, ctx, bounds)
+    lookup.fetch(ctx.mem, bounds)
 }
 
-fn inscribe(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    let level = arena.scope(mem)
-    let held = stack.local(mem, 0, 3)
-    stack.store(mem, held, 3)
-    let got = eval.value(mem)
-    const fit = stock.accept(mem, kind, got)
-    rules.require(mem, fit)
-    lookup.commit(mem, slot, kind, lookup.Position { index: held, fit })
-    table.restore(mem, level)
+fn inscribe(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let level = arena.scope(ctx.mem)
+    let held = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(ctx.mem, lens.Bounds { first: held, second: 3 })
+    let got = eval.value(ctx.mem)
+    const fit = stock.accept(ctx.mem, lens.Bounds { first: bounds.second, second: got })
+    rules.require(ctx.mem, fit)
+    lookup.commit(ctx.mem, bounds, lookup.Position { index: held, fit })
+    table.restore(ctx.mem, level)
     0
 }
 
-fn writefit(mem: &var [u64], fit: bool, elem: usize, got: usize, slot: usize, held: usize) -> usize {
-    early fit && elem != 0 => lookup.write(mem, elem, slot, held)
-    rules.shed(mem, got)
-    frame.fail(mem)
+fn writefit(slab: lens.Slab, fit: bool, bounds: lens.Bounds, pair: lens.Bounds) -> usize {
+    early fit && bounds.first != 0 => lookup.write(slab.mem, lens.Triple { first: bounds.first, second: pair.first, third: pair.second })
+    rules.shed(slab.mem, bounds.second)
+    frame.fail(slab.mem)
 }
 
-fn engrave(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    let level = arena.scope(mem)
-    let held = stack.local(mem, 0, 3)
-    stack.store(mem, held, 3)
-    let elem = coerce.itemof(mem, kind)
-    let prior = mem[arena.hint]
-    mem[arena.hint] = elem.as<u64>()
-    let got = eval.value(mem)
-    mem[arena.hint] = prior
-    let fit = rules.sameish(mem, elem, got)
-    let out = writefit(mem, fit, elem, got, slot, held)
-    table.restore(mem, level)
+fn engrave(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let level = arena.scope(ctx.mem)
+    let held = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(ctx.mem, lens.Bounds { first: held, second: 3 })
+    let elem = coerce.itemof(ctx.mem, bounds.second)
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = elem.as<u64>()
+    let got = eval.value(ctx.mem)
+    ctx.mem[arena.hint] = prior
+    let fit = rules.sameish(ctx.mem, lens.Bounds { first: elem, second: got })
+    let out = writefit(lens.Slab { mem: ctx.mem }, fit, lens.Bounds { first: elem, second: got }, lens.Bounds { first: bounds.first, second: held })
+    table.restore(ctx.mem, level)
     out
 }
 
-fn deposit(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, kind: usize) -> usize {
-    early rules.recordslice(mem, kind) || (array.islist(mem, kind) && stack.width(mem, array.elemof(mem, kind)) > 1) => engrave(eval, data, mem, slot, kind)
-    inscribe(eval, data, mem, slot, kind)
+fn deposit(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early rules.recordslice(lens.Words { mem: ctx.mem }, bounds.second) || (array.islist(lens.Words { mem: ctx.mem }, bounds.second) && stack.width(ctx.mem, array.elemof(lens.Words { mem: ctx.mem }, bounds.second)) > 1) => engrave(eval, ctx, bounds)
+    inscribe(eval, ctx, bounds)
 }
 
-fn cleardrop(whole: bool, mem: &var [u64], slot: usize) {
-    early !(whole && arena.cell(mem, arena.asyncitem) > 0)
-    fiber.cleardrop(mem, slot)
+fn prepare(pointer: bool, slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    early pointer && rules.structure(slab.mem, bounds.first) => coerce.residing(slab.mem, lens.Bounds { first: bounds.second, second: bounds.first })
+    stack.load(slab.mem, lens.Bounds { first: bounds.second, second: bounds.first })
+    bounds.first
 }
 
-fn prepare(pointer: bool, mem: &var [u64], kind: usize, slot: usize) -> usize {
-    early pointer && rules.structure(mem, kind) => coerce.residing(mem, slot, kind)
-    stack.load(mem, slot, kind)
-    kind
+fn method(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early bounds.first < 32 || !stack.at(ctx.data, ctx.mem, ".") || !frame.spells(ctx.data, ctx.mem, bounds.second + 2, "(") => 0
+    dispatch.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: bounds.first, second: bounds.second + 1 })
 }
 
-fn pos(write: bool, data: &[u8], mem: &var [u64], row: usize) {
-    early !write
-    borrow.require(data, mem, row, arena.pos(mem) - 1)
-}
-
-fn method(data: &[u8], mem: &var [u64], kind: usize, at: usize) -> usize {
-    early kind < 32 || !stack.at(data, mem, ".") || !frame.spells(data, mem, at + 2, "(") => 0
-    dispatch.lookup(data, mem, kind, at + 1)
-}
-
-fn textindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, start: usize) -> usize {
-    early policy.regexpstrict => frame.diagnose(mem, arena.pos(mem) - 1, 78)
-    stack.load(mem, slot, 5)
-    view.sliceval(eval, data, mem, 5, start)
+fn textindex(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early policy.regexpstrict => frame.diagnose(ctx.mem, arena.pos(ctx.mem) - 1, 78)
+    stack.load(ctx.mem, lens.Bounds { first: bounds.first, second: 5 })
+    view.sliceval(eval, ctx, lens.Bounds { first: 5, second: bounds.second })
 }

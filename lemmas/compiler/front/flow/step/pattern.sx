@@ -2,6 +2,7 @@ import front.flow.expr.expr
 import front.model.frame.arena
 import front.model.frame.builtin
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.pool.match
@@ -10,192 +11,194 @@ import ir.instruction
 import plan
 import probe
 
-fn note(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+fn note(ctx: &var lens.Analysis, sub: plan.Subject) -> usize {
     early sub.open != 0 => 0
-    early sub.kind == 1 => truth(data, mem)
-    field(data, mem, sub)
+    early sub.kind == 1 => truth(ctx)
+    field(ctx, sub)
 }
 
-fn truth(data: &[u8], mem: &var [u64]) -> usize {
-    let token = arena.pos(mem)
-    early frame.spells(data, mem, token, "true") => 2
-    early frame.spells(data, mem, token, "false") => 1
+fn truth(ctx: &var lens.Analysis) -> usize {
+    let token = arena.pos(ctx.mem)
+    early frame.spells(ctx.data, ctx.mem, token, "true") => 2
+    early frame.spells(ctx.data, ctx.mem, token, "false") => 1
     0
 }
 
-fn field(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
-    let token = arena.pos(mem)
-    let head = probe.enumhead(data, mem, token)
-    let ok = head.item > 0 || (head.variant > 0 && builtin.tagof(data, mem, token) > 0)
-    early ok && !frame.spells(data, mem, head.variant + 1, "(") => named(data, mem, sub, token, head)
+fn field(ctx: &var lens.Analysis, sub: plan.Subject) -> usize {
+    let token = arena.pos(ctx.mem)
+    let head = probe.enumhead(ctx, token)
+    let ok = head.item > 0 || (head.variant > 0 && builtin.tagof(lens.Analysis { data: ctx.data, mem: ctx.mem }, token) > 0)
+    early ok && !frame.spells(ctx.data, ctx.mem, head.variant + 1, "(") => named(ctx, sub, token, head)
     0
 }
 
-fn matchtag(data: &[u8], mem: &var [u64], sub: plan.Subject, token: usize) -> bool {
-    let btag = builtin.tagof(data, mem, token)
-    btag > 0 && sub.kind >= 32 && arena.cell(mem, sub.kind - 32) == 3 &&
-        arena.cell(mem, sub.kind - 32 + 12) == btag
+fn matchtag(ctx: &var lens.Analysis, sub: plan.Subject, token: usize) -> bool {
+    let btag = builtin.tagof(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    btag > 0 && sub.kind >= 32 && arena.cell(ctx.mem, sub.kind - 32) == 3 &&
+        arena.cell(ctx.mem, sub.kind - 32 + 12) == btag
 }
 
-fn named(data: &[u8], mem: &var [u64], sub: plan.Subject, token: usize, head: probe.Head) -> usize {
+fn named(ctx: &var lens.Analysis, sub: plan.Subject, token: usize, head: probe.Head) -> usize {
     let matches = head.item + 32 == sub.kind || (head.item > 0 && sub.kind >= 32 &&
-        arena.cell(mem, sub.kind - 32 + 12) == head.item) || (head.item == 0 && matchtag(data, mem, sub, token))
+        arena.cell(ctx.mem, sub.kind - 32 + 12) == head.item) || (head.item == 0 && matchtag(ctx, sub, token))
     early !matches => 0
-    let found = table.variant(data, mem, sub.kind, head.variant)
-    early found > 0 => probe.bit(arena.valueof(mem, found))
+    let found = table.variant(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: sub.kind, second: head.variant })
+    early found > 0 => probe.bit(arena.valueof(ctx.mem, found))
     0
 }
 
-fn tails(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
+fn tails(ctx: &var lens.Analysis, sub: plan.Subject) -> usize {
     let holes: usize = 0
     let bits: usize = 0
     loop {
-        early !(table.take(data, mem, "|") && arena.good(mem)) => break
-        holes = frame.emit(mem, instruction.nonzero, holes.as<u64>())
-        bits = bits | alternate(data, mem, sub)
+        early !(table.take(ctx.data, ctx.mem, "|") && arena.good(ctx.mem)) => break
+        holes = frame.emit(ctx.mem, instruction.nonzero, holes.as<u64>())
+        bits = bits | alternate(ctx, sub)
     }
-    plan.finish(mem, holes, 1)
+    plan.finish(lens.Slab { mem: ctx.mem }, holes, 1)
     bits
 }
 
-fn badge(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
-    early field(data, mem, sub) == 0 => 0
-    let head = probe.enumhead(data, mem, arena.pos(mem))
-    let found = table.variant(data, mem, sub.kind, head.variant)
-    early found > 0 => arena.valueof(mem, found) + 1
+fn badge(ctx: &var lens.Analysis, sub: plan.Subject) -> usize {
+    early field(ctx, sub) == 0 => 0
+    let pos = arena.pos(ctx.mem)
+    let head = probe.enumhead(ctx, pos)
+    let found = table.variant(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: sub.kind, second: head.variant })
+    early found > 0 => arena.valueof(ctx.mem, found) + 1
     0
 }
 
-fn titles(data: &[u8], mem: &var [u64]) {
-    let head = probe.enumhead(data, mem, arena.pos(mem))
-    arena.seek(mem, head.variant + 1)
+fn titles(ctx: &var lens.Analysis) {
+    let pos = arena.pos(ctx.mem)
+    let head = probe.enumhead(ctx, pos)
+    arena.seek(lens.Slab { mem: ctx.mem }, head.variant + 1)
 }
 
-fn matched(data: &[u8], mem: &var [u64], sub: plan.Subject, tag: usize) -> usize {
-    titles(data, mem)
-    probe.trial(mem, sub, plan.Bind { slot: 0, kind: 0, tag })
+fn matched(ctx: &var lens.Analysis, sub: plan.Subject, tag: usize) -> usize {
+    titles(ctx)
+    probe.trial(lens.Slab { mem: ctx.mem }, sub, plan.Bind { slot: 0, kind: 0, tag })
     probe.bit(tag)
 }
 
-fn direct(data: &[u8], mem: &var [u64], sub: plan.Subject, mark: usize) -> usize {
+fn direct(ctx: &var lens.Analysis, sub: plan.Subject, mark: usize) -> usize {
     let tag = mark - 1
-    matched(data, mem, sub, tag)
+    matched(ctx, sub, tag)
 }
 
-fn relay(data: &[u8], mem: &var [u64], sub: plan.Subject, mark: usize) -> usize {
-    direct(data, mem, sub, mark) | tails(data, mem, sub)
+fn relay(ctx: &var lens.Analysis, sub: plan.Subject, mark: usize) -> usize {
+    direct(ctx, sub, mark) | tails(ctx, sub)
 }
 
-fn ordinary(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
-    let bits = note(data, mem, sub)
-    let kind = expr.atom(data, mem)
-    early stack.at(data, mem, "..") => compare(mem, bits)
-    probe.compare(mem, sub, kind)
+fn ordinary(ctx: &var lens.Analysis, sub: plan.Subject) -> usize {
+    let bits = note(ctx, sub)
+    let kind = expr.atom(ctx.data, ctx.mem)
+    early stack.at(ctx.data, ctx.mem, "..") => compare(lens.Slab { mem: ctx.mem }, bits)
+    probe.compare(lens.Slab { mem: ctx.mem }, sub, kind)
     bits
 }
 
-fn plain(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
-    let mark = badge(data, mem, sub)
-    early mark > 0 => direct(data, mem, sub, mark)
-    ordinary(data, mem, sub)
+fn plain(ctx: &var lens.Analysis, sub: plan.Subject) -> usize {
+    let mark = badge(ctx, sub)
+    early mark > 0 => direct(ctx, sub, mark)
+    ordinary(ctx, sub)
 }
 
-fn alternate(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
-    early !(probe.star(data, mem)) => follow(data, mem, sub)
-    frame.fail(mem)
+fn alternate(ctx: &var lens.Analysis, sub: plan.Subject) -> usize {
+    early !(probe.star(ctx)) => follow(ctx, sub)
+    frame.fail(ctx.mem)
     0
 }
 
-fn follow(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
-    early probe.shaped(data, mem) => probe.payload(data, mem, sub)
-    plain(data, mem, sub)
+fn follow(ctx: &var lens.Analysis, sub: plan.Subject) -> usize {
+    early probe.shaped(ctx) => probe.payload(ctx, sub)
+    plain(ctx, sub)
 }
 
-fn taken(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Test {
-    let head = probe.carry(data, mem, sub)
-    let rest = tails(data, mem, sub)
+fn taken(ctx: &var lens.Analysis, sub: plan.Subject) -> plan.Test {
+    let head = probe.carry(ctx, sub)
+    let rest = tails(ctx, sub)
     plan.tested(false, 0, head.mask | rest)
 }
 
-fn forms(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Test {
-    early probe.shaped(data, mem) => taken(data, mem, sub)
-    let mask = same(data, mem, sub)
+fn forms(ctx: &var lens.Analysis, sub: plan.Subject) -> plan.Test {
+    early probe.shaped(ctx) => taken(ctx, sub)
+    let mask = same(ctx, sub)
     plan.tested(false, 0, mask)
 }
 
-fn span(data: &[u8], mem: &var [u64], sub: plan.Subject, kind: usize) -> bool {
-    probe.range(data, mem, sub, kind)
+fn span(ctx: &var lens.Analysis, sub: plan.Subject, kind: usize) -> bool {
+    probe.range(ctx, sub, kind)
     false
 }
 
-fn literal(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
-    let bits = note(data, mem, sub)
-    let kind = expr.atom(data, mem)
-    early ranging(data, mem, sub, kind) => bits
-    probe.compare(mem, sub, kind)
-    bits | tails(data, mem, sub)
+fn literal(ctx: &var lens.Analysis, sub: plan.Subject) -> usize {
+    let bits = note(ctx, sub)
+    let kind = expr.atom(ctx.data, ctx.mem)
+    early ranging(ctx, sub, kind) => bits
+    probe.compare(lens.Slab { mem: ctx.mem }, sub, kind)
+    bits | tails(ctx, sub)
 }
 
-fn same(data: &[u8], mem: &var [u64], sub: plan.Subject) -> usize {
-    let mark = badge(data, mem, sub)
-    early mark > 0 => relay(data, mem, sub, mark)
-    literal(data, mem, sub)
+fn same(ctx: &var lens.Analysis, sub: plan.Subject) -> usize {
+    let mark = badge(ctx, sub)
+    early mark > 0 => relay(ctx, sub, mark)
+    literal(ctx, sub)
 }
 
-fn accept(mem: &var [u64], sub: plan.Subject) -> bool {
-    frame.next(mem)
+fn accept(slab: lens.Slab, sub: plan.Subject) -> bool {
+    frame.next(slab.mem)
     early !(sub.open == 0) => true
-    frame.fail(mem)
+    frame.fail(slab.mem)
     false
 }
 
-fn decide(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Test {
-    early probe.star(data, mem) => plan.tested(accept(mem, sub), 0, 0)
-    early sub.open >= 1 && sub.pool > 0 => match.arm(data, mem, sub)
-    early sub.open >= 1 && lower.subject(sub.kind) => regex(data, mem, sub)
-    forms(data, mem, sub)
+fn decide(ctx: &var lens.Analysis, sub: plan.Subject) -> plan.Test {
+    early probe.star(ctx) => plan.tested(accept(lens.Slab { mem: ctx.mem }, sub), 0, 0)
+    early sub.open >= 1 && sub.pool > 0 => match.arm(lens.Analysis { data: ctx.data, mem: ctx.mem }, sub)
+    early sub.open >= 1 && lower.subject(sub.kind) => regex(ctx, sub)
+    forms(ctx, sub)
 }
 
-fn predicate(data: &[u8], mem: &var [u64]) -> bool {
-    let prior = mem[arena.hint]
-    mem[arena.hint] = 0
-    let kind = expr.value(data, mem)
-    mem[arena.hint] = prior
+fn predicate(ctx: &var lens.Analysis) -> bool {
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = 0
+    let kind = expr.value(ctx.data, ctx.mem)
+    ctx.mem[arena.hint] = prior
     early kind == 1 => false
-    frame.fail(mem)
+    frame.fail(ctx.mem)
     false
 }
 
-fn guard(data: &[u8], mem: &var [u64]) -> bool {
-    early !(probe.star(data, mem)) => predicate(data, mem)
-    frame.next(mem)
+fn guard(ctx: &var lens.Analysis) -> bool {
+    early !(probe.star(ctx)) => predicate(ctx)
+    frame.next(ctx.mem)
     true
 }
 
-pub fn pattern(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Test {
-    early sub.live == 0 => plan.tested(guard(data, mem), 0, 0)
-    decide(data, mem, sub)
+pub fn pattern(ctx: &var lens.Analysis, sub: plan.Subject) -> plan.Test {
+    early sub.live == 0 => plan.tested(guard(ctx), 0, 0)
+    decide(ctx, sub)
 }
 
-fn compare(mem: &var [u64], bits: usize) -> usize {
-    frame.fail(mem)
+fn compare(slab: lens.Slab, bits: usize) -> usize {
+    frame.fail(slab.mem)
     bits
 }
 
-fn ranging(data: &[u8], mem: &var [u64], sub: plan.Subject, kind: usize) -> bool {
-    early !table.take(data, mem, "..") => false
-    span(data, mem, sub, kind)
+fn ranging(ctx: &var lens.Analysis, sub: plan.Subject, kind: usize) -> bool {
+    early !table.take(ctx.data, ctx.mem, "..") => false
+    span(ctx, sub, kind)
     true
 }
 
-fn regex(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Test {
-    early arena.tag(mem, arena.pos(mem)) != lower.token => refuse(mem)
-    lower.arm(data, mem, sub.slot, sub.kind)
-    early !stack.at(data, mem, "=>") => refuse(mem)
+fn regex(ctx: &var lens.Analysis, sub: plan.Subject) -> plan.Test {
+    early arena.tag(ctx.mem, arena.pos(ctx.mem)) != lower.token => refuse(lens.Slab { mem: ctx.mem })
+    lower.arm(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: sub.slot, second: sub.kind })
+    early !stack.at(ctx.data, ctx.mem, "=>") => refuse(lens.Slab { mem: ctx.mem })
     plan.tested(false, 0, 0)
 }
 
-fn refuse(mem: &var [u64]) -> plan.Test {
-    frame.diagnose(mem, arena.pos(mem), 64)
+fn refuse(slab: lens.Slab) -> plan.Test {
+    frame.diagnose(slab.mem, arena.pos(slab.mem), 64)
     plan.tested(false, 0, 0)
 }

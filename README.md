@@ -13,7 +13,7 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`08035c37355c4f5e7fc6edb9118e9332efa1d2214ad69c7bbf327d42c0ef164c`.
+`8a579d529b7f682304ec51bfa7b2a16ca1c98a23fd6829210376f732f9e401a2`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -82,4 +82,9 @@ zero-import built-in `Option<T>` and `Result<T, E>` wired through postfix `?`
 error propagation. Issue #150 adds append-only contiguous `Pool<T>`, compact
 handles `Id<T>`/`Span<T>`, 4-byte niche `Option<Id<T>>`, post-order
 `pool <- expr` insertion, and anchored `switch` / top-level `bucket ... on pool[id]`
-pattern matching (`model.pool` and `borrow.pool`).
+pattern matching (`model.pool` and `borrow.pool`). Issue #143 and Issue #171
+introduce `'a`-free lexical `view` declarations (`View : Interface`, read-only
+`View : Copy {}`, `{ field }` shorthand and `..base` updates, `borrow.storage`
+and `borrow.escape` provenance) and enforce `param <= 4` (`module.arity`, `89`)
+and per-file unordered bare basic-parameter pair cap `<= 2` piercing `type`
+aliases (`module.signature`, `90`).

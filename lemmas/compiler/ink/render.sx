@@ -17,26 +17,31 @@ pub struct Page {
     pub size: usize
 }
 
-fn gap(dest: &var [u8], pen: &var state.Pen) {
+view Call {
+    slots: &var [usize]
+    task: state.Task
+}
+
+fn gap(buf: state.Buffer, pen: &var state.Pen) {
     early pen.layout.dent == 0
-    output.nl(dest, pen)
-    output.nl(dest, pen)
+    output.nl(state.Buffer { dest: buf.dest }, pen)
+    output.nl(buf, pen)
 }
 
-fn rest(source: &[u8], toks: &[state.Tok], dest: &var [u8], driver: &var state.Driver, pen: &var state.Pen) {
-    gap(dest, pen)
+fn rest(s: state.Stream, buf: state.Buffer, driver: &var state.Driver, pen: &var state.Pen) {
+    gap(state.Buffer { dest: buf.dest }, pen)
     pen.layout.dent = 0
-    items.items(source, toks, dest, driver, pen)
+    items.items(s, buf, driver, pen)
 }
 
-fn tail(source: &[u8], toks: &[state.Tok], dest: &var [u8], driver: &var state.Driver, pen: &var state.Pen) {
+fn tail(s: state.Stream, buf: state.Buffer, driver: &var state.Driver, pen: &var state.Pen) {
     early pen.output.code != 0 || pen.at >= pen.len
-    rest(source, toks, dest, driver, pen)
+    rest(s, buf, driver, pen)
 }
 
-fn newline(dest: &var [u8], pen: &var state.Pen) {
+fn newline(buf: state.Buffer, pen: &var state.Pen) {
     early pen.output.code != 0 || pen.used == 0
-    output.nl(dest, pen)
+    output.nl(buf, pen)
 }
 
 fn checkend(pen: &var state.Pen) {
@@ -44,9 +49,9 @@ fn checkend(pen: &var state.Pen) {
     token.fail(pen, 7)
 }
 
-fn emituses(source: &[u8], toks: &[state.Tok], dest: &var [u8], pen: &var state.Pen) -> usize {
+fn emituses(s: state.Stream, buf: state.Buffer, pen: &var state.Pen) -> usize {
     let uses: [sort.Use; 64] = [sort.Use { at: 0, end: 0, dynamic: false }; 64]
-    let count = directives.fill(source, toks, pen, &var uses[..state.many])
+    let count = directives.fill(s, pen, &var uses[..state.many])
     let index: usize = 0
     loop {
         early pen.output.code != 0 || index >= count => break
@@ -54,20 +59,20 @@ fn emituses(source: &[u8], toks: &[state.Tok], dest: &var [u8], pen: &var state.
         pen.phrase.mark = uses[index].at
         pen.phrase.stop = uses[index].end
         state.bare(&var pen.layout, uses[index].dynamic)
-        directives.render(source, toks, dest, pen)
+        directives.render(s, state.Buffer { dest: buf.dest }, pen)
         index = pen.layout.dent + 1
     }
     count
 }
 
-fn program(source: &[u8], toks: &[state.Tok], dest: &var [u8], driver: &var state.Driver, pen: &var state.Pen) {
-    let count = emituses(source, toks, dest, pen)
+fn program(s: state.Stream, buf: state.Buffer, driver: &var state.Driver, pen: &var state.Pen) {
+    let count = emituses(s, state.Buffer { dest: buf.dest }, pen)
     state.bare(&var pen.layout, false)
     pen.phrase.mark = 0
     pen.phrase.stop = 0
     pen.layout.dent = count
-    tail(source, toks, dest, driver, pen)
-    newline(dest, pen)
+    tail(s, state.Buffer { dest: buf.dest }, driver, pen)
+    newline(buf, pen)
     checkend(pen)
 }
 
@@ -86,7 +91,7 @@ pub fn renderwith(source: &[u8], toks: &var [state.Tok], dest: &var [u8]) -> Pag
         layout: state.Layout { dent: 0, brace: false, bare: false },
         phrase: state.Phrase { lower: false, predicate: false, ready: true, minimum: 0, mark: 0, stop: 0 },
     }
-    finish(source, toks, dest, &var pen)
+    finish(source, toks, state.Buffer { dest }, &var pen)
 }
 
 pub fn render(source: &[u8], dest: &var [u8]) -> Page {
@@ -100,12 +105,12 @@ pub fn render(source: &[u8], dest: &var [u8]) -> Page {
     Page { code: 8, size: 0 }
 }
 
-fn finish(source: &[u8], toks: &var [state.Tok], dest: &var [u8], pen: &var state.Pen) -> Page {
+fn finish(source: &[u8], toks: &var [state.Tok], buf: state.Buffer, pen: &var state.Pen) -> Page {
     lex.collect(source, toks, pen)
     early pen.output.code != 0 => Page { code: pen.output.code, size: pen.used }
     let slots: [usize; 14] = [0; 14]
     state.packpen(pen, &var slots)
-    run(source, &toks[..pen.len], dest, &var slots, state.Task.program)
+    run(state.Stream { source, toks: &toks[..pen.len] }, buf, Call { slots: &var slots, task: state.Task.program })
     state.unpackpen(&slots, pen)
     Page { code: pen.output.code, size: pen.used }
 }
@@ -132,7 +137,7 @@ fn route(task: state.Task) -> Route {
     Route.bad
 }
 
-fn dispatch(driver: &var state.Driver, source: &[u8], toks: &[state.Tok], dest: &var [u8], slots: &var [usize], task: state.Task) {
+fn dispatch(driver: &var state.Driver, s: state.Stream, buf: state.Buffer, call: Call) {
     let pen = state.Pen {
         at: 0,
         len: 0,
@@ -141,24 +146,24 @@ fn dispatch(driver: &var state.Driver, source: &[u8], toks: &[state.Tok], dest: 
         layout: state.Layout { dent: 0, brace: false, bare: false },
         phrase: state.Phrase { lower: false, predicate: false, ready: true, minimum: 0, mark: 0, stop: 0 },
     }
-    state.unpackpen(slots, &var pen)
-    switch route(task) {
-        Route.program => program(source, toks, dest, driver, &var pen)
-        Route.expression => precedence.expr(source, toks, dest, driver, &var pen)
-        Route.value => precedence.value(source, toks, dest, driver, &var pen)
-        Route.prefix => leading.prefix(source, toks, dest, driver, &var pen)
-        Route.statement => statement.statement(source, toks, dest, driver, &var pen)
-        Route.body => routine.body(source, toks, dest, driver, &var pen)
-        Route.block => items.block(source, toks, dest, driver, &var pen)
+    state.unpackpen(call.slots, &var pen)
+    switch route(call.task) {
+        Route.program => program(s, buf, driver, &var pen)
+        Route.expression => precedence.expr(s, buf, driver, &var pen)
+        Route.value => precedence.value(s, buf, driver, &var pen)
+        Route.prefix => leading.prefix(s, buf, driver, &var pen)
+        Route.statement => statement.statement(s, buf, driver, &var pen)
+        Route.body => routine.body(s, buf, driver, &var pen)
+        Route.block => items.block(s, buf, driver, &var pen)
         Route.bad => token.fail(&var pen, 7)
     }
-    state.packpen(&pen, slots)
+    state.packpen(&pen, call.slots)
 }
 
-fn run(source: &[u8], toks: &[state.Tok], dest: &var [u8], slots: &var [usize], task: state.Task) {
-    dispatch(&var (buf, cur, next) {
-        let out = buf
+fn run(s: state.Stream, buf: state.Buffer, call: Call) {
+    dispatch(&var (dest, cur, next) {
+        let out = dest
         let active = cur
-        run(source, toks, out, active, next)
-    }, source, toks, dest, slots, task)
+        run(s, state.Buffer { dest: out }, Call { slots: active, task: next })
+    }, s, buf, call)
 }

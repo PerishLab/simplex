@@ -3,6 +3,7 @@ import cli.select
 import cli.site.modules
 import cli.site.output
 import cli.site.paths
+import cli.store
 import front.lex.directives
 import host
 import ink.render
@@ -14,25 +15,21 @@ pub fn fits(index: i64, dest: &var [u8], spelling: Text) -> bool {
     &dest[..got.as<usize>()] == spelling
 }
 
-fn stemend(path: &[u8], start: usize, end: usize) -> usize {
-    early end >= start + 3 && path[end - 3] == 0x2e && path[end - 2] == 0x73 && path[end - 1] == 0x78 => end - 3
-    end
+fn stemend(path: &[u8], span: spec.Span) -> usize {
+    early span.end >= span.start + 3 && path[span.end - 3] == 0x2e && path[span.end - 2] == 0x73 && path[span.end - 1] == 0x78 => span.end - 3
+    span.end
 }
 
 pub fn leaf(path: &[u8], dest: &var [u8]) -> usize {
     let start = paths.directory(path)
-    let stop = stemend(path, start, path.len())
+    let stop = stemend(path, spec.Span { start, end: path.len() })
     early stop <= start || stop - start > dest.len() => 0
     spec.copyinto(&path[start..stop], &var dest)
     stop - start
 }
 
-pub fn kept(code: i64, entry: usize, output: usize, skip: usize) -> spec.Lens {
-    spec.Lens { code, entry, output, index: 0, skip, build: spec.Target { target: 0, shared: 0 } }
-}
-
-pub fn carry(base: spec.Lens, code: i64, entry: usize, output: usize) -> spec.Lens {
-    spec.Lens { code, entry, output, index: 0, ..base }
+pub fn carry(base: spec.Lens, code: i64, span: spec.Span) -> spec.Lens {
+    spec.Lens { code, entry: span.start, output: span.end, index: 0, ..base }
 }
 
 pub fn withskip(base: spec.Lens, skip: usize) -> spec.Lens {
@@ -41,10 +38,6 @@ pub fn withskip(base: spec.Lens, skip: usize) -> spec.Lens {
 
 pub fn step(base: spec.Lens, index: i64) -> spec.Lens {
     spec.Lens { index, ..base }
-}
-
-pub fn matchseq(word: &[u8], seq: &[u8]) -> bool {
-    spec.same(word, seq)
 }
 
 pub fn ended(used: usize, code: i64) -> spec.Step {
@@ -61,14 +54,14 @@ pub fn zone(len: usize) -> usize {
     0
 }
 
-fn originof(data: &var [u8], at: usize, rooted: bool) -> usize {
-    early rooted => spec.slash(data, at)
-    at
+fn originof(buf: store.Buffer, rooted: bool) -> usize {
+    early rooted => spec.slash(buf.dest, buf.at)
+    buf.at
 }
 
-pub fn lay(data: &var [u8], at: usize, fs: &[u8], rooted: bool) -> usize {
-    let origin = originof(data, at, rooted)
-    spec.copyinto(fs, &var data[origin..])
+pub fn lay(buf: store.Buffer, fs: &[u8], rooted: bool) -> usize {
+    let origin = originof(store.Buffer { dest: buf.dest, at: buf.at }, rooted)
+    spec.copyinto(fs, &var buf.dest[origin..])
     origin + fs.len()
 }
 
@@ -85,16 +78,16 @@ pub fn record(table: &var [modules.File], cursor: &var spec.Cursor) -> i64 {
     0
 }
 
-pub fn copied(data: &[u8], span: spec.Span, dest: &var [u8]) -> usize {
-    let dir = paths.directory(&data[span.start..span.end])
+pub fn copied(cur: store.Cursor, end: usize, dest: &var [u8]) -> usize {
+    let dir = paths.directory(&cur.text[cur.index..end])
     early dir > dest.len() => 0
-    spec.copyinto(&data[span.start..span.start + dir], dest)
+    spec.copyinto(&cur.text[cur.index..cur.index + dir], dest)
     dir
 }
 
-pub fn within(dir: &[u8], rel: &[u8]) -> bool {
-    early rel.len() >= spec.limit => false
-    dir.len() < spec.limit - rel.len()
+pub fn within(pair: store.Pair) -> bool {
+    early pair.right.len() >= spec.limit => false
+    pair.left.len() < spec.limit - pair.right.len()
 }
 
 pub fn second(dir: &[u8]) -> usize {
@@ -107,15 +100,15 @@ pub fn second(dir: &[u8]) -> usize {
     }
 }
 
-pub fn feed(out: usize, index: usize, bad: bool) -> spec.Feed {
-    spec.Feed { out, index, bad }
+pub fn feed(span: spec.Span, bad: bool) -> spec.Feed {
+    spec.Feed { out: span.start, index: span.end, bad }
 }
 
-pub fn snippet(data: &[u8], file: modules.File, edge: directives.Edge, dest: &var [u8]) -> usize {
+pub fn snippet(cur: store.Cursor, file: modules.File, edge: directives.Edge, dest: &var [u8]) -> usize {
     let start = file.source + edge.start
     let end = file.source + edge.end
     early file.source > start || start > end || end > file.end || end - start > dest.len() => 0
-    spec.copyinto(&data[start..end], dest)
+    spec.copyinto(&cur.text[start..end], dest)
     end - start
 }
 
@@ -137,14 +130,14 @@ pub fn edgeleaf(source: &[u8], edge: directives.Edge) -> spec.Span {
     spec.Span { start, end }
 }
 
-pub fn seenleaf(source: &[u8], seen: &[usize], count: usize, sp: spec.Span) -> bool {
+pub fn seenleaf(cur: store.Cursor, seen: &[usize], sp: spec.Span) -> bool {
     let idx: usize = 0
     let hit = false
     loop {
-        early hit || idx >= count => break hit
+        early hit || idx >= cur.index => break hit
         let s = seen[idx * 2]
         let e = seen[idx * 2 + 1]
-        hit = spec.same(&source[s..e], &source[sp.start..sp.end])
+        hit = spec.same(&cur.text[s..e], &cur.text[sp.start..sp.end])
         idx += 1
     }
 }
@@ -192,30 +185,30 @@ pub fn remember(words: &var [u64], got: spec.Loaded) -> i64 {
     0
 }
 
-pub fn rendersave(path: &[u8], source: &[u8], dest: &var [u8]) -> i64 {
-    let page = render.render(source, dest)
+pub fn rendersave(pair: store.Pair, dest: &var [u8]) -> i64 {
+    let page = render.render(pair.right, dest)
     early page.code != 0 => page.code
-    early spec.same(source, &dest[..page.size]) => 0
-    output.store(path, &dest[..page.size])
+    early spec.same(pair.right, &dest[..page.size]) => 0
+    output.store(pair.left, &dest[..page.size])
 }
 
-pub fn rendercheck(source: &[u8], dest: &var [u8]) -> i64 {
-    let page = render.render(source, dest)
+pub fn rendercheck(cur: store.Cursor, dest: &var [u8]) -> i64 {
+    let page = render.render(cur.text, dest)
     early page.code != 0 => page.code
-    early spec.same(source, &dest[..page.size]) => 0
+    early spec.same(cur.text, &dest[..page.size]) => 0
     7
 }
 
-pub fn walkmode(dir: &[u8], path: &[u8], mode: u64) -> u64 {
+pub fn walkmode(pair: store.Pair, mode: u64) -> u64 {
     early mode != 4 => mode
-    early dir.len() <= path.len() && &path[dir.len()..] == "/main.sx" => 1
+    early pair.left.len() <= pair.right.len() && &pair.right[pair.left.len()..] == "/main.sx" => 1
     3
 }
 
-pub fn groupkey(kind: usize, index: usize, dest: &var [u8]) -> usize {
-    early kind == 1 => query.each("apps", index, dest)
-    early kind == 2 => query.each("tools", index, dest)
-    query.each("lemmas", index, dest)
+pub fn groupkey(span: spec.Span, dest: &var [u8]) -> usize {
+    early span.start == 1 => query.each("apps", span.end, dest)
+    early span.start == 2 => query.each("tools", span.end, dest)
+    query.each("lemmas", span.end, dest)
 }
 
 pub fn takenpath(dest: &var [u8]) -> i64 {

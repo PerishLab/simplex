@@ -64,6 +64,13 @@ bucket classify(value: u8) -> Rule on value {
     _ => Rule.unit(Kind.invalid)
 }
 
+view Slice {
+    source: &[u8]
+    start: usize
+}
+
+Slice : Copy {}
+
 fn peek(source: &[u8], offset: usize) -> u8 {
     early offset < source.len() => source[offset]
     0
@@ -83,22 +90,22 @@ fn banned(word: &[u8]) -> Kind {
     Kind.word
 }
 
-fn spaces(source: &[u8], start: usize) -> Lexeme {
-    let end = start + 1
-    let n = source.len()
+fn spaces(cur: Slice) -> Lexeme {
+    let end = cur.start + 1
+    let n = cur.source.len()
     loop {
-        early end >= n || (source[end] != 0x20 && source[end] != 0x09) => break Lexeme { kind: Kind.space, end }
+        early end >= n || (cur.source[end] != 0x20 && cur.source[end] != 0x09) => break Lexeme { kind: Kind.space, end }
         end += 1
     }
 }
 
-fn word(source: &[u8], start: usize) -> Lexeme {
-    let n = source.len()
-    let end = start + 1
-    let bad = source[start] == 0x5f
+fn word(cur: Slice) -> Lexeme {
+    let n = cur.source.len()
+    let end = cur.start + 1
+    let bad = cur.source[cur.start] == 0x5f
     loop {
         early end >= n => break
-        let b = source[end]
+        let b = cur.source[end]
         let lower = b >= 0x61 && b <= 0x7a
         let upper = b >= 0x41 && b <= 0x5a
         let num = b >= 0x30 && b <= 0x39
@@ -106,10 +113,10 @@ fn word(source: &[u8], start: usize) -> Lexeme {
         bad = bad || upper || b == 0x5f
         end += 1
     }
-    let slice = &source[start..end]
+    let slice = &cur.source[cur.start..end]
     let hit = banned(slice)
     early hit != Kind.word => Lexeme { kind: hit, end }
-    early bad && end > start + 1 => Lexeme { kind: Kind.singleword, end }
+    early bad && end > cur.start + 1 => Lexeme { kind: Kind.singleword, end }
     Lexeme { kind: Kind.word, end }
 }
 
@@ -120,22 +127,22 @@ enum Step {
     take
 }
 
-bucket step(source: &[u8], start: usize, end: usize) -> Step {
-    end >= source.len() => Step.stop
-    source[end] == source[start] => Step.close
-    source[end] == 0x0a || source[end] == 0x0d => Step.stop
-    source[end] == 0x5c => Step.slash
+bucket step(cur: Slice, end: usize) -> Step {
+    end >= cur.source.len() => Step.stop
+    cur.source[end] == cur.source[cur.start] => Step.close
+    cur.source[end] == 0x0a || cur.source[end] == 0x0d => Step.stop
+    cur.source[end] == 0x5c => Step.slash
     _ => Step.take
 }
 
-fn text(source: &[u8], start: usize) -> Lexeme {
-    let end: usize = start + 1
+fn text(cur: Slice) -> Lexeme {
+    let end: usize = cur.start + 1
     loop {
-        switch step(source, start, end) {
+        switch step(cur, end) {
             Step.stop => break Lexeme { kind: Kind.literal, end }
             Step.close => break Lexeme { kind: Kind.text, end: end + 1 }
             Step.slash => {
-                early !ascii.escape(peek(source, end + 1)) => break Lexeme { kind: Kind.literal, end: end + 1 }
+                early !ascii.escape(peek(cur.source, end + 1)) => break Lexeme { kind: Kind.literal, end: end + 1 }
                 end += 2
             }
             Step.take => { end += 1 }
@@ -148,26 +155,26 @@ fn character(end: usize) -> Lexeme {
     Lexeme { kind: Kind.byte, end }
 }
 
-fn byte(source: &[u8], start: usize) -> Lexeme {
-    const first = peek(source, start + 1)
-    const end = start + 2
-    switch step(source, start, start + 1) {
-        Step.stop | Step.close => Lexeme { kind: Kind.literal, end: start + 1 }
+fn byte(cur: Slice) -> Lexeme {
+    const first = peek(cur.source, cur.start + 1)
+    const end = cur.start + 2
+    switch step(cur, cur.start + 1) {
+        Step.stop | Step.close => Lexeme { kind: Kind.literal, end: cur.start + 1 }
         Step.slash => {
-            early ascii.escape(peek(source, end)) && peek(source, end + 1) == 0x27 => character(end + 2)
+            early ascii.escape(peek(cur.source, end)) && peek(cur.source, end + 1) == 0x27 => character(end + 2)
             Lexeme { kind: Kind.literal, end }
         }
         Step.take => {
-            early peek(source, end) == 0x27 => character(end + 1)
+            early peek(cur.source, end) == 0x27 => character(end + 1)
             early (first >= 0x61 && first <= 0x7a) || (first >= 0x41 && first <= 0x5a) => Lexeme { kind: Kind.lifetime, end }
             Lexeme { kind: Kind.literal, end }
         }
     }
 }
 
-fn shiftlex(source: &[u8], offset: usize) -> Lexeme {
-    early offset + 2 < source.len() && source[offset + 2] == 0x3d => Lexeme { kind: Kind.symbol, end: offset + 3 }
-    Lexeme { kind: Kind.symbol, end: offset + 2 }
+fn shiftlex(cur: Slice) -> Lexeme {
+    early cur.start + 2 < cur.source.len() && cur.source[cur.start + 2] == 0x3d => Lexeme { kind: Kind.symbol, end: cur.start + 3 }
+    Lexeme { kind: Kind.symbol, end: cur.start + 2 }
 }
 
 fn pair(first: u8, second: u8) -> bool {
@@ -179,19 +186,19 @@ fn pair(first: u8, second: u8) -> bool {
         (first == second && (first == 0x26 || first == 0x2e || first == 0x3a || first == 0x7c))
 }
 
-fn symbol(source: &[u8], offset: usize, spaced: bool) -> Lexeme {
-    const first = source[offset]
-    const second = peek(source, offset + 1)
-    early first == 0x2e && second >= 0x30 && second <= 0x39 => Lexeme { kind: Kind.literal, end: offset + 1 }
-    early first == 0x2f && (second == 0x2f || second == 0x2a) => Lexeme { kind: Kind.comment, end: offset + 2 }
-    early first == second && (first == 0x2b || first == 0x2d) => Lexeme { kind: Kind.assignment, end: offset + 2 }
-    early spaced && first == second && (first == 0x3c || first == 0x3e) => shiftlex(source, offset)
-    early pair(first, second) => Lexeme { kind: Kind.symbol, end: offset + 2 }
-    Lexeme { kind: Kind.symbol, end: offset + 1 }
+fn symbol(cur: Slice, spaced: bool) -> Lexeme {
+    const first = cur.source[cur.start]
+    const second = peek(cur.source, cur.start + 1)
+    early first == 0x2e && second >= 0x30 && second <= 0x39 => Lexeme { kind: Kind.literal, end: cur.start + 1 }
+    early first == 0x2f && (second == 0x2f || second == 0x2a) => Lexeme { kind: Kind.comment, end: cur.start + 2 }
+    early first == second && (first == 0x2b || first == 0x2d) => Lexeme { kind: Kind.assignment, end: cur.start + 2 }
+    early spaced && first == second && (first == 0x3c || first == 0x3e) => shiftlex(cur)
+    early pair(first, second) => Lexeme { kind: Kind.symbol, end: cur.start + 2 }
+    Lexeme { kind: Kind.symbol, end: cur.start + 1 }
 }
 
-fn radix(source: &[u8], offset: usize) -> usize {
-    early source[offset] == 0x30 => prefix(peek(source, offset + 1))
+fn radix(cur: Slice) -> usize {
+    early cur.source[cur.start] == 0x30 => prefix(peek(cur.source, cur.start + 1))
     10
 }
 
@@ -202,16 +209,11 @@ fn prefix(value: u8) -> usize {
     10
 }
 
-fn digit(value: u8, base: usize) -> bool {
-    early value >= 0x30 && value <= 0x39 => (value - 0x30).into<usize>() < base
-    base == 16 && ((value >= 0x61 && value <= 0x66) || (value >= 0x41 && value <= 0x46))
-}
-
-fn digits(source: &[u8], start: usize, base: usize) -> usize {
-    let end: usize = start
+fn digits(cur: Slice, base: usize) -> usize {
+    let end: usize = cur.start
     loop {
-        early end >= source.len() => break end
-        let b = source[end]
+        early end >= cur.source.len() => break end
+        let b = cur.source[end]
         early !(b >= 0x30 && b <= 0x39 && (b - 0x30).into<usize>() < base) &&
             !(base == 16 && ((b >= 0x61 && b <= 0x66) || (b >= 0x41 && b <= 0x46))) => break end
         end += 1
@@ -223,46 +225,47 @@ fn begin(base: usize, offset: usize) -> usize {
     offset + 2
 }
 
-fn frac(source: &[u8], whole: usize, base: usize, point: bool) -> usize {
-    early point && base == 10 => digits(source, whole + 1, base)
-    whole
+fn frac(cur: Slice, base: usize, point: bool) -> usize {
+    early point && base == 10 => digits(Slice { source: cur.source, start: cur.start + 1 }, base)
+    cur.start
 }
 
-fn numeric(source: &[u8], offset: usize) -> Lexeme {
-    const base = radix(source, offset)
-    const start = begin(base, offset)
-    const whole = digits(source, start, base)
-    const point = peek(source, whole) == 0x2e && peek(source, whole + 1) != 0x2e
-    const end = frac(source, whole, base, point)
-    early whole == start || ascii.alnum(peek(source, end)) ||
-        (base == 10 && source[offset] == 0x30 && whole > start + 1) ||
-        (point && peek(source, end) == 0x2e && peek(source, end + 1) != 0x2e) ||
+fn numeric(cur: Slice) -> Lexeme {
+    const base = radix(cur)
+    const start = begin(base, cur.start)
+    const whole = digits(Slice { source: cur.source, start }, base)
+    const point = peek(cur.source, whole) == 0x2e && peek(cur.source, whole + 1) != 0x2e
+    const end = frac(Slice { source: cur.source, start: whole }, base, point)
+    early whole == start || ascii.alnum(peek(cur.source, end)) ||
+        (base == 10 && cur.source[cur.start] == 0x30 && whole > start + 1) ||
+        (point && peek(cur.source, end) == 0x2e && peek(cur.source, end + 1) != 0x2e) ||
         (point && (base != 10 || end == whole + 1)) => Lexeme { kind: Kind.literal, end }
     Lexeme { kind: Kind.number, end }
 }
 
 pub dylib fn scan(source: &[u8], offset: usize, spaced: bool) -> Lexeme {
     early offset >= source.len() => Lexeme { kind: Kind.eof, end: source.len() }
+    const cur = Slice { source, start: offset }
     switch classify(source[offset]) {
         Rule.unit(kind) => Lexeme { kind, end: offset + 1 }
-        Rule.space => spaces(source, offset)
-        Rule.word => word(source, offset)
-        Rule.number => numeric(source, offset)
-        Rule.symbol => symbol(source, offset, spaced)
-        Rule.text => text(source, offset)
-        Rule.byte => byte(source, offset)
-        Rule.regexp => regexp(source, offset)
+        Rule.space => spaces(cur)
+        Rule.word => word(cur)
+        Rule.number => numeric(cur)
+        Rule.symbol => symbol(cur, spaced)
+        Rule.text => text(cur)
+        Rule.byte => byte(cur)
+        Rule.regexp => regexp(cur)
     }
 }
 
-fn regexp(source: &[u8], start: usize) -> Lexeme {
-    let end = start + 1
+fn regexp(cur: Slice) -> Lexeme {
+    let end = cur.start + 1
     loop {
-        switch step(source, start, end) {
+        switch step(cur, end) {
             Step.stop => break Lexeme { kind: Kind.malformed, end }
-            Step.close => break closed(source, start, end)
+            Step.close => break closed(cur, end)
             Step.slash => {
-                early end + 1 >= source.len() || source[end + 1] == 10 || source[end + 1] == 13 => break Lexeme { kind: Kind.malformed, end: end + 1 }
+                early end + 1 >= cur.source.len() || cur.source[end + 1] == 10 || cur.source[end + 1] == 13 => break Lexeme { kind: Kind.malformed, end: end + 1 }
                 end += 2
             }
             Step.take => { end += 1 }
@@ -279,7 +282,7 @@ pub fn legal(tag: usize) -> bool {
     tag < 8 || tag == 24
 }
 
-fn closed(source: &[u8], start: usize, end: usize) -> Lexeme {
-    early !automaton.ready(&source[start + 1..end]) => Lexeme { kind: Kind.malformed, end: end + 1 }
+fn closed(cur: Slice, end: usize) -> Lexeme {
+    early !automaton.ready(&cur.source[cur.start + 1..end]) => Lexeme { kind: Kind.malformed, end: end + 1 }
     Lexeme { kind: Kind.regexp, end: end + 1 }
 }

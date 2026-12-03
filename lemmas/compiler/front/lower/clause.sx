@@ -1,215 +1,216 @@
 import marks
 import probe
 
-pub fn directive(data: &[u8], words: &[marks.Mark], index: usize) -> bool {
-    let start = probe.linestart(words, index)
-    early probe.word(data, words, start, "import") || probe.word(data, words, start, "dylib") => true
-    probe.published(data, words, start)
+pub fn directive(s: marks.Stream, index: usize) -> bool {
+    let start = probe.linestart(s, index)
+    early probe.word(s, start, "import") || probe.word(s, start, "dylib") => true
+    probe.published(s, start)
 }
 
-pub fn bang(data: &[u8], words: &[marks.Mark], index: usize) -> marks.Fault {
-    early probe.symbyte(data, words, index + 1, 0x21) && !marks.gapof(words, index + 1) => marks.blame(21, marks.origin(words, index))
+pub fn bang(s: marks.Stream, index: usize) -> marks.Fault {
+    early probe.symbyte(s, index + 1, 0x21) && !marks.gapof(s, index + 1) => marks.blame(21, marks.origin(s, index))
     marks.clear()
 }
 
-pub fn ascast(data: &[u8], words: &[marks.Mark], index: usize) -> marks.Fault {
-    let s = marks.origin(words, index)
-    early marks.endof(words, index) == s + 2 && data[s] == 0x61 && data[s + 1] == 0x73 && !probe.dotted(data, words, index) && !directive(data, words, index) => marks.blame(24, s)
+pub fn ascast(s: marks.Stream, index: usize) -> marks.Fault {
+    let at = marks.origin(s, index)
+    early marks.endof(s, index) == at + 2 && s.data[at] == 0x61 && s.data[at + 1] == 0x73 && !probe.dotted(s, index) && !directive(s, index) => marks.blame(24, at)
     marks.clear()
 }
 
-pub fn second(words: &[marks.Mark], start: usize, end: usize) -> usize {
-    probe.earliest(words, probe.earliest(words, start, end) + 1, end)
+pub fn second(s: marks.Stream, span: marks.Pair) -> usize {
+    let first = probe.earliest(s, span) + 1
+    probe.earliest(s, marks.Pair { first, second: span.second })
 }
 
-pub fn descend(data: &[u8], words: &[marks.Mark], index: usize, depth: usize) -> usize {
-    early probe.symbol(data, words, index, ")") => depth + 1
-    probe.shrink(data, words, index, depth)
+pub fn descend(s: marks.Stream, index: usize, depth: usize) -> usize {
+    early probe.symbol(s, index, ")") => depth + 1
+    probe.shrink(s, index, depth)
 }
 
-pub fn signed(data: &[u8], words: &[marks.Mark], start: usize, end: usize) -> bool {
-    probe.symbol(data, words, probe.earliest(words, start, end), "-") && probe.atom(data, words, second(words, start, end))
+pub fn signed(s: marks.Stream, span: marks.Pair) -> bool {
+    probe.symbol(s, probe.earliest(s, span), "-") && probe.atom(s, second(s, span))
 }
 
-pub fn constant(data: &[u8], words: &[marks.Mark], start: usize, end: usize) -> bool {
-    early probe.tally(words, start, end) == 1 => probe.atom(data, words, probe.earliest(words, start, end))
-    paired(data, words, start, end)
+pub fn constant(s: marks.Stream, span: marks.Pair) -> bool {
+    early probe.tally(s, span) == 1 => probe.atom(s, probe.earliest(s, span))
+    paired(s, span)
 }
 
-pub fn paired(data: &[u8], words: &[marks.Mark], start: usize, end: usize) -> bool {
-    early probe.tally(words, start, end) == 2 => signed(data, words, start, end)
-    wrapped(data, words, start, end)
+pub fn paired(s: marks.Stream, span: marks.Pair) -> bool {
+    early probe.tally(s, span) == 2 => signed(s, span)
+    wrapped(s, span)
 }
 
-pub fn wrapped(data: &[u8], words: &[marks.Mark], start: usize, end: usize) -> bool {
-    early probe.tally(words, start, end) >= 2 && probe.symbol(data, words, probe.earliest(words, start, end), "(") &&
-        probe.symbol(data, words, probe.ultimate(words, start, end), ")") && end > start => constant(data, words, start + 1, end - 1)
+pub fn wrapped(s: marks.Stream, span: marks.Pair) -> bool {
+    early probe.tally(s, span) >= 2 && probe.symbol(s, probe.earliest(s, span), "(") &&
+        probe.symbol(s, probe.ultimate(s, span), ")") && span.second > span.first => constant(s, marks.Pair { first: span.first + 1, second: span.second - 1 })
     false
 }
 
-pub fn grouped(data: &[u8], words: &[marks.Mark], close: usize) -> bool {
+pub fn grouped(s: marks.Stream, close: usize) -> bool {
     let depth: usize = 0
     let index = close
     let done: bool = false
     let result: bool = false
     loop {
         early done => break result
-        depth = descend(data, words, index, depth)
-        result = marks.found(depth) && constant(data, words, index + 1, close)
+        depth = descend(s, index, depth)
+        result = marks.found(depth) && constant(s, marks.Pair { first: index + 1, second: close })
         done = marks.found(depth) || index == 0
         index = marks.backup(index, done)
     }
 }
 
-pub fn closed(data: &[u8], words: &[marks.Mark], index: usize) -> bool {
-    early probe.symbol(data, words, index, ")") => grouped(data, words, index)
+pub fn closed(s: marks.Stream, index: usize) -> bool {
+    early probe.symbol(s, index, ")") => grouped(s, index)
     false
 }
 
-pub fn bound(data: &[u8], words: &[marks.Mark], index: usize) -> bool {
-    early index > 0 && probe.binder(data, words, index - 1) => marks.gapof(words, index)
+pub fn bound(s: marks.Stream, index: usize) -> bool {
+    early index > 0 && probe.binder(s, index - 1) => marks.gapof(s, index)
     false
 }
 
-pub fn looseopen(words: &[marks.Mark], index: usize, generics: usize) -> marks.Depth {
-    early generics > 0 || !marks.gapof(words, index) => marks.depth(generics, marks.blame(25, marks.origin(words, index)))
-    probe.looseend(words, index)
+pub fn looseopen(s: marks.Stream, pair: marks.Pair) -> marks.Depth {
+    early pair.second > 0 || !marks.gapof(s, pair.first) => marks.depth(pair.second, marks.blame(25, marks.origin(s, pair.first)))
+    probe.looseend(s, pair.first)
 }
 
-pub fn openangle(data: &[u8], words: &[marks.Mark], index: usize, generics: usize) -> marks.Depth {
-    early probe.attached(words, index) || bound(data, words, index) => probe.tightopen(words, index, generics)
-    looseopen(words, index, generics)
+pub fn openangle(s: marks.Stream, pair: marks.Pair) -> marks.Depth {
+    early probe.attached(s, pair.first) || bound(s, pair.first) => probe.tightopen(s, pair)
+    looseopen(s, pair)
 }
 
-pub fn shutin(words: &[marks.Mark], index: usize, generics: usize) -> marks.Depth {
-    early marks.gapof(words, index) || probe.glued(words, index + 1) => marks.depth(generics, marks.blame(25, marks.origin(words, index)))
-    marks.depth(generics - 1, marks.clear())
+pub fn shutin(s: marks.Stream, pair: marks.Pair) -> marks.Depth {
+    early marks.gapof(s, pair.first) || probe.glued(s, pair.first + 1) => marks.depth(pair.second, marks.blame(25, marks.origin(s, pair.first)))
+    marks.depth(pair.second - 1, marks.clear())
 }
 
-pub fn shutout(words: &[marks.Mark], index: usize) -> marks.Depth {
-    early marks.gapof(words, index) => probe.shutnext(words, index)
-    marks.depth(0, marks.blame(25, marks.origin(words, index)))
+pub fn shutout(s: marks.Stream, index: usize) -> marks.Depth {
+    early marks.gapof(s, index) => probe.shutnext(s, index)
+    marks.depth(0, marks.blame(25, marks.origin(s, index)))
 }
 
-pub fn closeangle(words: &[marks.Mark], index: usize, generics: usize) -> marks.Depth {
-    early generics > 0 => shutin(words, index, generics)
-    shutout(words, index)
+pub fn closeangle(s: marks.Stream, pair: marks.Pair) -> marks.Depth {
+    early pair.second > 0 => shutin(s, pair)
+    shutout(s, pair.first)
 }
 
-pub fn brace(data: &[u8], words: &[marks.Mark], index: usize, generics: usize) -> marks.Depth {
-    let s = marks.origin(words, index)
-    early marks.endof(words, index) != s + 1 => marks.depth(generics, marks.clear())
-    let b = data[s]
-    early b == 0x3c => openangle(data, words, index, generics)
-    early b == 0x3e => closeangle(words, index, generics)
-    marks.depth(generics, marks.clear())
+pub fn brace(s: marks.Stream, pair: marks.Pair) -> marks.Depth {
+    let at = marks.origin(s, pair.first)
+    early marks.endof(s, pair.first) != at + 1 => marks.depth(pair.second, marks.clear())
+    let b = s.data[at]
+    early b == 0x3c => openangle(s, pair)
+    early b == 0x3e => closeangle(s, pair)
+    marks.depth(pair.second, marks.clear())
 }
 
-pub fn steer(data: &[u8], words: &[marks.Mark], index: usize, generics: usize) -> marks.Depth {
-    let kind = marks.kindof(words, index)
-    early kind == 2 && generics > 0 => marks.depth(generics, marks.blame(25, marks.origin(words, index)))
-    early kind != 5 => marks.depth(generics, marks.clear())
-    brace(data, words, index, generics)
+pub fn steer(s: marks.Stream, pair: marks.Pair) -> marks.Depth {
+    let kind = marks.kindof(s, pair.first)
+    early kind == 2 && pair.second > 0 => marks.depth(pair.second, marks.blame(25, marks.origin(s, pair.first)))
+    early kind != 5 => marks.depth(pair.second, marks.clear())
+    brace(s, pair)
 }
 
-pub fn rest(words: &[marks.Mark], state: marks.Depth) -> marks.Fault {
+pub fn rest(s: marks.Stream, state: marks.Depth) -> marks.Fault {
     early state.fault.hit => state.fault
-    probe.unclosed(words, state.generics)
+    probe.unclosed(s, state.generics)
 }
 
-pub fn opener(data: &[u8], words: &[marks.Mark], index: usize) -> bool {
-    early probe.symbyte(data, words, index, 0x2d) || probe.symbyte(data, words, index, 0x26) || probe.symbyte(data, words, index, 0x2a) => marks.follows(words, index)
-    probe.continued(data, words, index)
+pub fn opener(s: marks.Stream, index: usize) -> bool {
+    early probe.symbyte(s, index, 0x2d) || probe.symbyte(s, index, 0x26) || probe.symbyte(s, index, 0x2a) => marks.follows(s, index)
+    probe.continued(s, index)
 }
 
-pub fn trailer(data: &[u8], words: &[marks.Mark], index: usize) -> marks.Pend {
-    early probe.continued(data, words, index) || probe.symbyte(data, words, index, 0x2d) ||
-        probe.symbyte(data, words, index, 0x3d) || probe.symbol(data, words, index, ":=") => marks.Pend { live: true, at: marks.origin(words, index) }
+pub fn trailer(s: marks.Stream, index: usize) -> marks.Pend {
+    early probe.continued(s, index) || probe.symbyte(s, index, 0x2d) ||
+        probe.symbyte(s, index, 0x3d) || probe.symbol(s, index, ":=") => marks.Pend { live: true, at: marks.origin(s, index) }
     marks.Pend { live: false, at: 0 }
 }
 
-pub fn bracket(data: &[u8], words: &[marks.Mark], index: usize, rounds: usize) -> marks.Step {
-    let s = marks.origin(words, index)
-    early marks.endof(words, index) != s + 1 => marks.Step { rounds, fault: marks.clear() }
-    let b = data[s]
-    early b == 0x28 || b == 0x5b => marks.Step { rounds: rounds + 1, fault: marks.clear() }
-    early b == 0x29 || b == 0x5d => probe.shutround(words, index, rounds)
-    marks.Step { rounds, fault: marks.clear() }
+pub fn bracket(s: marks.Stream, pair: marks.Pair) -> marks.Step {
+    let at = marks.origin(s, pair.first)
+    early marks.endof(s, pair.first) != at + 1 => marks.Step { rounds: pair.second, fault: marks.clear() }
+    let b = s.data[at]
+    early b == 0x28 || b == 0x5b => marks.Step { rounds: pair.second + 1, fault: marks.clear() }
+    early b == 0x29 || b == 0x5d => probe.shutround(s, pair)
+    marks.Step { rounds: pair.second, fault: marks.clear() }
 }
 
-pub fn moved(data: &[u8], words: &[marks.Mark], index: usize, rounds: usize) -> marks.Line {
-    let pend = trailer(data, words, index)
-    marks.Line { rounds, head: false, live: pend.live, at: pend.at, fault: marks.clear() }
+pub fn moved(s: marks.Stream, pair: marks.Pair) -> marks.Line {
+    let pend = trailer(s, pair.first)
+    marks.Line { rounds: pair.second, head: false, live: pend.live, at: pend.at, fault: marks.clear() }
 }
 
-pub fn track(data: &[u8], words: &[marks.Mark], index: usize, state: marks.Line) -> marks.Line {
-    let step = bracket(data, words, index, state.rounds)
+pub fn track(s: marks.Stream, index: usize, state: marks.Line) -> marks.Line {
+    let step = bracket(s, marks.Pair { first: index, second: state.rounds })
     early step.fault.hit => marks.Line { head: false, fault: step.fault, ..state }
-    moved(data, words, index, step.rounds)
+    moved(s, marks.Pair { first: index, second: step.rounds })
 }
 
-pub fn fresh(data: &[u8], words: &[marks.Mark], index: usize, state: marks.Line) -> marks.Line {
-    early state.head && state.rounds == 0 && !state.live && opener(data, words, index) => marks.Line { head: false, fault: marks.blame(26, marks.origin(words, index)), ..state }
-    track(data, words, index, state)
+pub fn fresh(s: marks.Stream, index: usize, state: marks.Line) -> marks.Line {
+    early state.head && state.rounds == 0 && !state.live && opener(s, index) => marks.Line { head: false, fault: marks.blame(26, marks.origin(s, index)), ..state }
+    track(s, index, state)
 }
 
-pub fn scanline(data: &[u8], words: &[marks.Mark], index: usize, state: marks.Line) -> marks.Line {
-    let kind = marks.kindof(words, index)
+pub fn scanline(s: marks.Stream, index: usize, state: marks.Line) -> marks.Line {
+    let kind = marks.kindof(s, index)
     early kind == 2 => marks.Line { head: true, ..state }
     early kind != 5 => marks.Line { head: false, live: false, at: 0, ..state }
-    fresh(data, words, index, state)
+    fresh(s, index, state)
 }
 
-pub fn literal(data: &[u8], words: &[marks.Mark], dot: usize) -> bool {
+pub fn literal(s: marks.Stream, dot: usize) -> bool {
     early dot == 0 => false
-    probe.atom(data, words, dot - 1) || closed(data, words, dot - 1)
+    probe.atom(s, dot - 1) || closed(s, dot - 1)
 }
 
-pub fn dotcast(data: &[u8], words: &[marks.Mark], index: usize) -> marks.Fault {
-    early probe.symbyte(data, words, index, 0x2e) && probe.converter(data, words, index + 1) && literal(data, words, index) => marks.blame(24, marks.origin(words, index))
+pub fn dotcast(s: marks.Stream, index: usize) -> marks.Fault {
+    early probe.symbyte(s, index, 0x2e) && probe.converter(s, index + 1) && literal(s, index) => marks.blame(24, marks.origin(s, index))
     marks.clear()
 }
 
-pub fn consider(data: &[u8], words: &[marks.Mark], index: usize) -> marks.Fault {
-    let kind = marks.kindof(words, index)
-    early kind == 3 => marks.prefer(bang(data, words, index), ascast(data, words, index))
+pub fn consider(s: marks.Stream, index: usize) -> marks.Fault {
+    let kind = marks.kindof(s, index)
+    early kind == 3 => marks.prefer(bang(s, index), ascast(s, index))
     early kind != 5 => marks.clear()
-    let s = marks.origin(words, index)
-    let len = marks.endof(words, index) - s
-    early len == 1 && data[s] == 0x2e => dotcast(data, words, index)
-    early len == 2 && data[s] == 0x3a && data[s + 1] == 0x3a => marks.prefer(probe.fish(data, words, index), probe.colon(data, words, index))
+    let at = marks.origin(s, index)
+    let len = marks.endof(s, index) - at
+    early len == 1 && s.data[at] == 0x2e => dotcast(s, index)
+    early len == 2 && s.data[at] == 0x3a && s.data[at + 1] == 0x3a => marks.prefer(probe.fish(s, index), probe.colon(s, index))
     marks.clear()
 }
 
-fn finishall(words: &[marks.Mark], ang: marks.Depth, line: marks.Line) -> marks.Fault {
-    let af = rest(words, ang)
+fn finishall(s: marks.Stream, ang: marks.Depth, line: marks.Line) -> marks.Fault {
+    let af = rest(s, ang)
     early af.hit => af
     probe.endline(line)
 }
 
-fn stepang(data: &[u8], words: &[marks.Mark], index: usize, ang: marks.Depth) -> marks.Depth {
+fn stepang(s: marks.Stream, index: usize, ang: marks.Depth) -> marks.Depth {
     early ang.fault.hit => ang
-    steer(data, words, index, ang.generics)
+    steer(s, marks.Pair { first: index, second: ang.generics })
 }
 
-fn stepline(data: &[u8], words: &[marks.Mark], index: usize, line: marks.Line) -> marks.Line {
+fn stepline(s: marks.Stream, index: usize, line: marks.Line) -> marks.Line {
     early line.fault.hit => line
-    scanline(data, words, index, line)
+    scanline(s, index, line)
 }
 
 fn inertsym(b: u8) -> bool {
     b == 0x2c || b == 0x7b || b == 0x7d || b == 0x3b || b == 0x3a || b == 0x40 || b == 0x3f || b == 0x7e
 }
 
-fn checkword(data: &[u8], words: &[marks.Mark], index: usize) -> marks.Fault {
-    let cur = words[index]
-    let s = cur.start
-    let len = cur.end - s
+fn checkword(s: marks.Stream, index: usize) -> marks.Fault {
+    let cur = s.words[index]
+    let at = cur.start
+    let len = cur.end - at
     let next = index + 1
-    let hasbang = next < words.len() && (words[next].tag & 255) == 5 && words[next].tag <= 255 &&
-        words[next].end == words[next].start + 1 && data[words[next].start] == 0x21
-    early hasbang => marks.blame(21, s)
-    early len == 2 && data[s] == 0x61 && data[s + 1] == 0x73 => ascast(data, words, index)
+    let hasbang = next < marks.count(s) && (s.words[next].tag & 255) == 5 && s.words[next].tag <= 255 &&
+        s.words[next].end == s.words[next].start + 1 && s.data[s.words[next].start] == 0x21
+    early hasbang => marks.blame(21, at)
+    early len == 2 && s.data[at] == 0x61 && s.data[at + 1] == 0x73 => ascast(s, index)
     marks.clear()
 }
 
@@ -219,15 +220,15 @@ fn clearline(line: &var marks.Line) {
     line.at = 0
 }
 
-fn stepnl(data: &[u8], words: &[marks.Mark], index: usize, ang: marks.Depth) -> marks.Depth {
+fn stepnl(s: marks.Stream, index: usize, ang: marks.Depth) -> marks.Depth {
     early ang.generics == 0 || ang.fault.hit => ang
-    steer(data, words, index, ang.generics)
+    steer(s, marks.Pair { first: index, second: ang.generics })
 }
 
-fn symclass(data: &[u8], words: &[marks.Mark], index: usize) -> usize {
-    let s = words[index].start
-    early words[index].end != s + 1 => 0
-    let b = data[s]
+fn symclass(s: marks.Stream, index: usize) -> usize {
+    let at = s.words[index].start
+    early s.words[index].end != at + 1 => 0
+    let b = s.data[at]
     early inertsym(b) => 1
     early b == 0x28 || b == 0x5b => 2
     early b == 0x29 || b == 0x5d => 3
@@ -258,40 +259,41 @@ fn fastsym(sc: usize, line: &var marks.Line) -> bool {
     false
 }
 
-fn tokfault(data: &[u8], words: &[marks.Mark], cur: usize, kind: usize) -> marks.Fault {
-    early kind == 3 => checkword(data, words, cur)
-    early kind == 5 => consider(data, words, cur)
+fn tokfault(s: marks.Stream, pair: marks.Pair) -> marks.Fault {
+    early pair.second == 3 => checkword(s, pair.first)
+    early pair.second == 5 => consider(s, pair.first)
     marks.clear()
 }
 
-fn nextang(data: &[u8], words: &[marks.Mark], cur: usize, kind: usize, ang: marks.Depth) -> marks.Depth {
-    early kind == 2 => stepnl(data, words, cur, ang)
-    early kind == 5 => stepang(data, words, cur, ang)
+fn nextang(s: marks.Stream, pair: marks.Pair, ang: marks.Depth) -> marks.Depth {
+    early pair.second == 2 => stepnl(s, pair.first, ang)
+    early pair.second == 5 => stepang(s, pair.first, ang)
     ang
 }
 
-fn nextline(data: &[u8], words: &[marks.Mark], cur: usize, kind: usize, line: marks.Line) -> marks.Line {
-    early kind == 5 => stepline(data, words, cur, line)
+fn nextline(s: marks.Stream, pair: marks.Pair, line: marks.Line) -> marks.Line {
+    early pair.second == 5 => stepline(s, pair.first, line)
     let out = line
     clearline(&var out)
-    out.head = kind == 2
+    out.head = pair.second == 2
     out
 }
 
-pub fn examine(data: &[u8], words: &[marks.Mark]) -> marks.Fault {
-    let total = marks.count(words)
+pub fn examine(s: marks.Stream) -> marks.Fault {
+    let total = marks.count(s)
     let ang = marks.depth(0, marks.clear())
     let line = marks.begin()
     let index: usize = 0
     loop {
-        early index >= total => break finishall(words, ang, line)
+        early index >= total => break finishall(s, ang, line)
         let cur = index
         index += 1
-        let kind = (words[cur].tag & 255).as<usize>()
-        early kind == 5 && fastsym(symclass(data, words, cur), &var line) => continue
-        let cf = tokfault(data, words, cur, kind)
+        let kind = (s.words[cur].tag & 255).as<usize>()
+        early kind == 5 && fastsym(symclass(s, cur), &var line) => continue
+        let pair = marks.Pair { first: cur, second: kind }
+        let cf = tokfault(s, pair)
         early cf.hit => break cf
-        ang = nextang(data, words, cur, kind, ang)
-        line = nextline(data, words, cur, kind, line)
+        ang = nextang(s, pair, ang)
+        line = nextline(s, pair, line)
     }
 }

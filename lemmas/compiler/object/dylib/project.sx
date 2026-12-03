@@ -2,34 +2,32 @@ import front.lex.directives
 import slices
 import tokens
 
-fn isblankdylib(toks: &[u64], items: &[u64], off: usize) -> bool {
-    let cnt = items[0].as<usize>()
+fn isblankdylib(toks: slices.Words, items: slices.Words, off: usize) -> bool {
+    let cnt = items.data[0].as<usize>()
     let i: usize = 0
     let hit = false
     loop {
         early hit || i >= cnt => break hit
-        let tag = items[1 + i * 3]
-        let kw = items[1 + i * 3 + 1].as<usize>()
-        hit = tag >= 1 && tag <= 6 && kw > 0 && toks[(kw - 1) * 3].as<usize>() == off
+        let tag = items.data[1 + i * 3]
+        let kw = items.data[1 + i * 3 + 1].as<usize>()
+        hit = tag >= 1 && tag <= 6 && kw > 0 && toks.data[(kw - 1) * 3].as<usize>() == off
         i += 1
     }
 }
 
-fn ecount(edge: directives.Edge, ecount: usize, dylibedges: &var [usize]) -> usize {
-    early !(edge.kind == 4 && ecount < dylibedges.len()) => ecount
-    let ecount = ecount
-    dylibedges[ecount] = edge.offset
-    ecount += 1
-    ecount
+fn ecount(edge: directives.Edge, cur: usize, dylibedges: &var [usize]) -> usize {
+    early !(edge.kind == 4 && cur < dylibedges.len()) => cur
+    dylibedges[cur] = edge.offset
+    cur + 1
 }
 
 fn collectdyedges(source: &[u8], dylibedges: &var [usize]) -> usize {
-    let ecount: usize = 0
+    let cur: usize = 0
     let off: usize = 0
     loop {
         let edge = directives.next(source, off)
-        early edge.kind == 0 || edge.next <= off => break ecount
-        ecount = ecount(edge, ecount, dylibedges)
+        early edge.kind == 0 || edge.next <= off => break cur
+        cur = ecount(edge, cur, dylibedges)
         off = edge.next
     }
 }
@@ -51,14 +49,9 @@ struct Cursor {
 Cursor : Copy {}
 
 fn copyrewrittenstep(needed: bool, dest: &var [u8], context: Input) -> Cursor {
-    let out = context.out
-    let pos = context.pos
-    let eidx = context.eidx
-    early !needed => Cursor { out, pos, eidx }
-    out = slices.putlit(dest, out, &[0x69, 0x6d, 0x70, 0x6f, 0x72, 0x74])
-    pos += 5
-    eidx += 1
-    Cursor { out, pos, eidx }
+    early !needed => Cursor { out: context.out, pos: context.pos, eidx: context.eidx }
+    let out = slices.putlit(slices.Buffer { bytes: dest, at: context.out }, &[0x69, 0x6d, 0x70, 0x6f, 0x72, 0x74])
+    Cursor { out, pos: context.pos + 5, eidx: context.eidx + 1 }
 }
 
 struct Progress {
@@ -68,58 +61,54 @@ struct Progress {
 
 Progress : Copy {}
 
-fn select(needed: bool, out: usize, dest: &var [u8], pos: usize) -> Progress {
+fn select(needed: bool, buf: slices.Buffer, pos: usize) -> Progress {
+    const out = buf.at
     early !needed => Progress { out, pos }
-    let out = out
-    let pos = pos
-    out = slices.putlit(dest, out, &[0x20, 0x20, 0x20, 0x20, 0x20])
-    pos += 5
-    Progress { out, pos }
+    let next = slices.putlit(buf, &[0x20, 0x20, 0x20, 0x20, 0x20])
+    Progress { out: next, pos: pos + 5 }
 }
 
-pub fn copyrewritten(source: &[u8], toks: &[u64], items: &[u64], dest: &var [u8]) -> usize {
+pub fn copyrewritten(s: slices.Stream, items: slices.Words, dest: &var [u8]) -> usize {
     let dylibedges: [usize; 256] = [slices.sizezero; 256]
-    let ecount = collectdyedges(source, &var dylibedges[..256])
+    let count = collectdyedges(s.source, &var dylibedges[..256])
     let pos: usize = 0
     let out: usize = 0
     let eidx: usize = 0
     loop {
-        early pos >= source.len() || out + 8 >= dest.len() => break
-        let isedge = eidx < ecount && pos == dylibedges[eidx]
-        let isblank = !isedge && isblankdylib(toks, items, pos)
+        early pos >= s.source.len() || out + 8 >= dest.len() => break
+        let isedge = eidx < count && pos == dylibedges[eidx]
+        let isblank = !isedge && isblankdylib(slices.Words { data: s.toks }, items, pos)
         let change = copyrewrittenstep(isedge, dest, Input { out, pos, eidx })
         out = change.out
         pos = change.pos
         eidx = change.eidx
-        let task = select(isblank, out, dest, pos)
+        let task = select(isblank, slices.Buffer { bytes: dest, at: out }, pos)
         out = task.out
         pos = task.pos
         early !(!isedge && !isblank) => continue
-        dest[out] = source[pos]
+        dest[out] = s.source[pos]
         out += 1
         pos += 1
     }
     out
 }
 
-fn p(count: usize, dest: &var [u8], at: usize) -> usize {
-    early count > 0 => slices.putlit(dest, at, &[0x2c, 0x20])
-    at
+fn putcomma(buf: slices.Buffer, count: usize) -> usize {
+    early count > 0 => slices.putlit(buf, &[0x2c, 0x20])
+    buf.at
 }
 
-fn appendparamname(dest: &var [u8], at: usize, name: &[u8], count: usize) -> usize {
-    let p = p(count, dest, at)
-    slices.copybytes(dest, p, name)
+fn appendparamname(buf: slices.Buffer, name: &[u8], count: usize) -> usize {
+    const base = buf.at
+    const dest = buf.bytes
+    let p = putcomma(slices.Buffer { bytes: dest, at: base }, count)
+    slices.copybytes(slices.Buffer { bytes: dest, at: p }, name)
 }
 
-fn emitparamnameschoice(shut: bool, depth: usize) -> usize {
-    early shut && depth > 0 => depth - 1
+fn stepdepth(ch: u8, depth: usize) -> usize {
+    early ch == 0x28 || ch == 0x5b || ch == 0x3c => depth + 1
+    early (ch == 0x29 || ch == 0x5d || ch == 0x3e) && depth > 0 => depth - 1
     depth
-}
-
-fn choose(open: bool, depth: usize, shut: bool) -> usize {
-    early open => depth + 1
-    emitparamnameschoice(shut, depth)
 }
 
 struct Parameter {
@@ -130,14 +119,14 @@ struct Parameter {
 
 Parameter : Copy {}
 
-fn parameter(source: &[u8], dest: &var [u8], view: slices.View, state: Parameter) -> Parameter {
+fn parameter(source: &[u8], dest: &var [u8], v: slices.View, state: Parameter) -> Parameter {
     early !state.expect => state
-    let at = appendparamname(dest, state.at, &source[view.start..view.end], state.count)
+    let at = appendparamname(slices.Buffer { bytes: dest, at: state.at }, &source[v.start..v.end], state.count)
     Parameter { at, count: state.count + 1, expect: false }
 }
 
-fn emitparamnames(source: &[u8], toks: &[u64], oparen: usize, dest: &var [u8]) -> usize {
-    let cparen = tokens.matchpair(source, toks, oparen, 0x2928)
+fn emitparamnames(s: slices.Stream, oparen: usize, dest: &var [u8]) -> usize {
+    let cparen = tokens.matchpair(s, oparen, 0x2928)
     let cur = oparen + 1
     let depth: usize = 0
     let expect = true
@@ -145,73 +134,71 @@ fn emitparamnames(source: &[u8], toks: &[u64], oparen: usize, dest: &var [u8]) -
     let at: usize = 0
     loop {
         early cur >= cparen => break at
-        let ch = tokens.tokchar(source, toks, cur, cparen + 1)
-        let view = tokens.tokslice(source, toks, cur)
-        let taken = parameter(source, dest, view, Parameter { at, count, expect: depth == 0 && expect })
+        let ch = tokens.tokchar(s, slices.Pair { first: cur, second: cparen + 1 })
+        let v = tokens.tokslice(s, cur)
+        let taken = parameter(s.source, dest, v, Parameter { at, count, expect: depth == 0 && expect })
         at = taken.at
         count = taken.count
         expect = expect && !(depth == 0 && !taken.expect)
-        let open = ch == 0x28 || ch == 0x5b || ch == 0x3c
-        let shut = ch == 0x29 || ch == 0x5d || ch == 0x3e
-        depth = choose(open, depth, shut)
+        depth = stepdepth(ch, depth)
         expect = expect || (depth == 0 && ch == 0x2c)
         cur += 1
     }
 }
 
-fn projectfn(source: &[u8], toks: &[u64], kw: usize, dest: &var [u8]) -> usize {
-    let ntoks = toks.len() / 3
+fn projectfn(s: slices.Stream, kw: usize, dest: &var [u8]) -> usize {
+    let ntoks = s.toks.len() / 3
     let oparen = kw + 2
-    let cparen = tokens.matchpair(source, toks, oparen, 0x2928)
-    let bopen = tokens.fnbodyopen(source, toks, cparen, ntoks)
-    let sigend = toks[(bopen - 1) * 3 + 1].as<usize>()
-    let nv = tokens.tokslice(source, toks, kw + 1)
+    let cparen = tokens.matchpair(s, oparen, 0x2928)
+    let bopen = tokens.fnbodyopen(s, slices.Pair { first: cparen, second: ntoks })
+    let fnstart = s.toks[kw * 3].as<usize>()
+    let sigend = s.toks[(bopen - 1) * 3 + 1].as<usize>()
+    let nv = tokens.tokslice(s, kw + 1)
     let pbuf: [u8; 512] = [slices.bytezero; 512]
-    let plen = emitparamnames(source, toks, oparen, &var pbuf[..512])
-    let at = slices.putlit(dest, 0, &[0x70, 0x75, 0x62, 0x20, 0x66, 0x6e, 0x20])
-    at = slices.copybytes(dest, at, &source[nv.start..sigend])
-    at = slices.putlit(dest, at, &[0x20, 0x7b, 0x0a, 0x20, 0x20, 0x20, 0x20])
-    at = slices.copybytes(dest, at, &source[nv.start..nv.end])
+    let plen = emitparamnames(s, oparen, &var pbuf[..512])
+    let at = slices.putlit(slices.Buffer { bytes: dest, at: 0 }, &[0x70, 0x75, 0x62, 0x20])
+    at = slices.copybytes(slices.Buffer { bytes: dest, at }, &s.source[fnstart..sigend])
+    at = slices.putlit(slices.Buffer { bytes: dest, at }, &[0x20, 0x7b, 0x0a, 0x20, 0x20, 0x20, 0x20])
+    at = slices.copybytes(slices.Buffer { bytes: dest, at }, &s.source[nv.start..nv.end])
     dest[at] = 0x28
-    at = slices.copybytes(dest, at + 1, &pbuf[..plen])
-    at = slices.putlit(dest, at, &[0x29, 0x0a, 0x7d, 0x0a])
-    at
+    at = slices.copybytes(slices.Buffer { bytes: dest, at: at + 1 }, &pbuf[..plen])
+    slices.putlit(slices.Buffer { bytes: dest, at }, &[0x29, 0x0a, 0x7d, 0x0a])
 }
 
 fn prefix(tag: u64, dest: &var [u8]) -> usize {
     early tag < 2 || tag > 6 => 0
-    slices.putlit(dest, 0, &[0x70, 0x75, 0x62, 0x20])
+    slices.putlit(slices.Buffer { bytes: dest, at: 0 }, &[0x70, 0x75, 0x62, 0x20])
 }
 
-fn projectone(source: &[u8], toks: &[u64], entry: &[u64], dest: &var [u8]) -> usize {
-    let tag = entry[0]
-    let kw = entry[1].as<usize>()
-    let close = entry[2].as<usize>()
-    early tag == 1 => projectfn(source, toks, kw, dest)
-    let start = toks[kw * 3].as<usize>()
-    let end = toks[close * 3 + 1].as<usize>()
+fn projectone(s: slices.Stream, entry: slices.Words, dest: &var [u8]) -> usize {
+    let tag = entry.data[0]
+    let kw = entry.data[1].as<usize>()
+    let close = entry.data[2].as<usize>()
+    early tag == 1 => projectfn(s, kw, dest)
+    let start = s.toks[kw * 3].as<usize>()
+    let end = s.toks[close * 3 + 1].as<usize>()
     let at = prefix(tag, dest)
-    let next = slices.copybytes(dest, at, &source[start..end])
+    let next = slices.copybytes(slices.Buffer { bytes: dest, at }, &s.source[start..end])
     dest[next] = 0x0a
     next + 1
 }
 
-pub fn projectmodule(source: &[u8], toks: &[u64], items: &[u64], pubtypes: &[u64]) -> List<u8> {
-    let fidx = pubtypes[pubtypes.len() - 1].as<usize>()
-    let cap = source.len() * 2 + 1024
+pub fn projectmodule(s: slices.Stream, items: slices.Words, pubtypes: slices.Words) -> List<u8> {
+    let fidx = pubtypes.data[pubtypes.data.len() - 1].as<usize>()
+    let cap = s.source.len() * 2 + 1024
     let out = List.filled(cap, slices.bytezero)
     let pos: usize = 0
-    let cnt = items[0].as<usize>()
+    let cnt = items.data[0].as<usize>()
     for i in 0..cnt {
         let base = 1 + i * 3
-        let tag = items[base]
-        let kw = items[base + 1].as<usize>()
-        let keep = tag != 7 || tokens.ispubtypename(source, pubtypes, fidx, tokens.tokslice(source, toks, kw))
+        let tag = items.data[base]
+        let kw = items.data[base + 1].as<usize>()
+        let keep = tag != 7 || tokens.ispubtypename(s.source, pubtypes, fidx, tokens.tokslice(s, kw))
         early !(keep && pos + 512 < cap) => continue
-        pos += projectone(source, toks, &items[base..base + 3], &var out[pos..cap])
+        pos += projectone(s, slices.Words { data: &items.data[base..base + 3] }, &var out[pos..cap])
     }
     let trimmed = List.filled(pos + 1, slices.bytezero)
-    slices.copybytes(&var trimmed[..pos + 1], 0, &out[..pos])
+    slices.copybytes(slices.Buffer { bytes: &var trimmed[..pos + 1], at: 0 }, &out[..pos])
     trimmed[pos] = 1
     trimmed
 }

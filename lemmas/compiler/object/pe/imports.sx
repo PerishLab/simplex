@@ -28,76 +28,84 @@ pub fn dlllen(name: &[u8]) -> usize {
     name.len() + 4
 }
 
-fn suffix(dest: &var [u8], end: usize, suffixed: bool) -> usize {
+fn suffix(buf: layout.Buffer, suffixed: bool) -> usize {
+    const end = buf.at
     early suffixed => end
-    layout.word(dest, end, 0x6c6c642e)
+    layout.word(buf.bytes, end, 0x6c6c642e)
     end + 4
 }
 
-fn defaultdll(dest: &var [u8], at: usize) -> usize {
-    layout.quad(dest, at, 0x642e656c75646f6d)
-    layout.short(dest, at + 8, 0x6c6c)
-    dest[at + 10] = 0
-    at + 11
+fn defaultdll(buf: layout.Buffer) -> usize {
+    const base = buf.at
+    const dest = buf.bytes
+    layout.quad(layout.Buffer { bytes: dest, at: base }, 0x642e656c75646f6d)
+    layout.short(dest, base + 8, 0x6c6c)
+    dest[base + 10] = 0
+    base + 11
 }
 
-fn dlltail(dest: &var [u8], end: usize, suffixed: bool) -> usize {
-    let next = suffix(dest, end, suffixed)
+fn dlltail(buf: layout.Buffer, suffixed: bool) -> usize {
+    const end = buf.at
+    const dest = buf.bytes
+    let next = suffix(layout.Buffer { bytes: dest, at: end }, suffixed)
     dest[next] = 0
     next + 1
 }
 
-pub fn putdll(dest: &var [u8], at: usize, name: &[u8]) -> usize {
-    early name.len() == 0 => defaultdll(dest, at)
-    let end = layout.copy(dest, at, name)
-    dlltail(dest, end, endsdll(name))
+pub fn putdll(buf: layout.Buffer, name: &[u8]) -> usize {
+    const base = buf.at
+    const dest = buf.bytes
+    early name.len() == 0 => defaultdll(layout.Buffer { bytes: dest, at: base })
+    let end = layout.copy(layout.Buffer { bytes: dest, at: base }, name)
+    dlltail(layout.Buffer { bytes: dest, at: end }, endsdll(name))
 }
 
-fn matchgroup(spec: &[u64], blob: &[u8], first: usize, target: usize) -> bool {
-    let ls = spec[8 + target * 4].as<usize>()
-    let le = spec[8 + target * 4 + 1].as<usize>()
-    let gs = spec[8 + first * 4].as<usize>()
-    let ge = spec[8 + first * 4 + 1].as<usize>()
-    same(&blob[ls..le], &blob[gs..ge])
+fn matchgroup(s: layout.Spec, pair: layout.Pair) -> bool {
+    let ls = s.spec[8 + pair.span * 4].as<usize>()
+    let le = s.spec[8 + pair.span * 4 + 1].as<usize>()
+    let gs = s.spec[8 + pair.rva * 4].as<usize>()
+    let ge = s.spec[8 + pair.rva * 4 + 1].as<usize>()
+    same(&s.blob[ls..le], &s.blob[gs..ge])
 }
 
-fn findgroupchoice(matched: bool, index: usize, hit: usize) -> usize {
-    early matched => index
-    hit
+fn selecthit(matched: bool, pair: layout.Pair) -> usize {
+    early matched => pair.rva
+    pair.span
 }
 
-fn findgroup(spec: &[u64], blob: &[u8], groups: &[u64], count: usize) -> usize {
-    let target = groups[groups.len() - 3].as<usize>()
+fn findgroup(s: layout.Spec, groups: layout.Words, count: usize) -> usize {
+    let target = groups.data[groups.data.len() - 3].as<usize>()
     let index: usize = 0
     let hit: usize = count
     loop {
         early hit < count || index >= count => break hit
-        let matched = matchgroup(spec, blob, groups[index * 2].as<usize>(), target)
-        hit = findgroupchoice(matched, index, hit)
+        let matched = matchgroup(s, layout.Pair { rva: groups.data[index * 2].as<usize>(), span: target })
+        hit = selecthit(matched, layout.Pair { rva: index, span: hit })
         index += 1
     }
 }
 
-fn group(groups: &var [u64], existing: usize, count: usize, index: usize) -> usize {
-    early existing < count => existing
-    groups[count * 2] = index.as<u64>()
-    groups[count * 2 + 1] = 0
-    count
+fn group(groups: &var [u64], pair: layout.Pair, index: usize) -> usize {
+    early pair.rva < pair.span => pair.rva
+    groups[pair.span * 2] = index.as<u64>()
+    groups[pair.span * 2 + 1] = 0
+    pair.span
 }
 
-fn missing(existing: usize, count: usize) -> usize {
-    early existing < count => 0
+fn missing(pair: layout.Pair) -> usize {
+    early pair.rva < pair.span => 0
     1
 }
 
-pub fn buildgroups(spec: &[u64], blob: &[u8], groups: &var [u64], nimp: usize) -> usize {
+pub fn buildgroups(s: layout.Spec, groups: &var [u64], nimp: usize) -> usize {
     let gcount: usize = 0
     let tslot = groups.len() - 3
     for idx in 0..nimp {
         groups[tslot] = idx.as<u64>()
-        let existing = findgroup(spec, blob, &groups, gcount)
-        let gid = group(groups, existing, gcount, idx)
-        gcount += missing(existing, gcount)
+        let existing = findgroup(s, layout.Words { data: groups }, gcount)
+        let pair = layout.Pair { rva: existing, span: gcount }
+        let gid = group(groups, pair, idx)
+        gcount += missing(pair)
         groups[nimp * 2 + idx] = gid.as<u64>()
         groups[gid * 2 + 1] += 1
     }

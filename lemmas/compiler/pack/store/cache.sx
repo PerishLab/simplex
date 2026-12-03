@@ -2,49 +2,60 @@ import cli.site.output
 import pack.record.audit
 import pack.record.disk
 import pack.record.values
+import pack.source.model
 import pack.store.extract
 
-fn placed(src: &[u8], dest: &[u8]) -> i64 {
+pub view Request {
+    pub alias: &[u8]
+    pub rest: &[u8]
+    pub dest: &var [u8]
+}
+
+fn placed(pair: model.Pair) -> i64 {
     let buf = List.filled(65536, values.blank)
-    let n = disk.slurp(src, &var buf[..65536])
+    let n = disk.slurp(pair.left, &var buf[..65536])
     early n <= 0 => 0 - 8
-    early output.store(dest, &buf[..n.as<usize>()]) == 0 => 0
+    early output.store(pair.right, &buf[..n.as<usize>()]) == 0 => 0
     0 - 8
 }
 
-fn stageat(src: &[u8], dest: &[u8], folder: &var [u8]) -> i64 {
-    let pn = audit.parentof(dest, folder)
+fn stageat(pair: model.Pair, folder: &var [u8]) -> i64 {
+    let pn = audit.parentof(pair.right, folder)
     early pn == 0 || disk.mkdirp(&folder[..pn]) != 0 => 0 - 8
-    placed(src, dest)
+    placed(pair)
 }
 
-fn staged(cache: &[u8], alias: &[u8], rest: &[u8], dest: &var [u8]) -> i64 {
+fn staged(cache: &[u8], req: &var Request) -> i64 {
     let src = List.filled(512, values.blank)
     let folder = List.filled(512, values.blank)
-    let sn = disk.tack(&var src[..512], disk.lead(&var src[..512], cache), rest)
-    let n = disk.tack(dest, disk.tack(dest, disk.lead(dest, cache), alias), rest)
+    let s0 = disk.lead(&var src[..512], cache)
+    let sn = disk.tack(values.Buffer { bytes: &var src[..512], at: s0 }, req.rest)
+    let d0 = disk.lead(req.dest, cache)
+    let d1 = disk.tack(values.Buffer { bytes: req.dest, at: d0 }, req.alias)
+    let n = disk.tack(values.Buffer { bytes: req.dest, at: d1 }, req.rest)
     early sn == 0 || n == 0 => 0 - 8
-    early stageat(&src[..sn], &dest[..n], &var folder[..512]) == 0 => n.as<i64>()
+    early stageat(model.Pair { left: &src[..sn], right: &req.dest[..n] }, &var folder[..512]) == 0 => n.as<i64>()
     0 - 8
 }
 
-fn finishready(code: i64, dest: &var [u8], cache: &[u8], alias: &[u8], rest: &[u8]) -> i64 {
+fn finishready(code: i64, cache: &[u8], req: Request) -> i64 {
     early code != 0 => code
-    staged(cache, alias, rest, dest)
+    let r = req
+    staged(cache, &var r)
 }
 
-fn ready(store: &[u8], cache: &[u8], alias: &[u8], dest: &var [u8], rest: &[u8]) -> i64 {
-    let tar = disk.listed(cache, "source.tar")
-    let seal = disk.listed(cache, "seal.toml")
-    early tar && seal => finishready(extract.checkcache(cache), dest, cache, alias, rest)
+fn ready(dirs: model.Pair, req: Request) -> i64 {
+    let tar = disk.listed(dirs.right, "source.tar")
+    let seal = disk.listed(dirs.right, "seal.toml")
+    early tar && seal => finishready(extract.checkcache(dirs.right), dirs.right, req)
     early tar || seal => 0 - 14
-    finishready(extract.bring(store, cache), dest, cache, alias, rest)
+    finishready(extract.bring(dirs.left, dirs.right), dirs.right, req)
 }
 
-pub fn ensure(home: &[u8], scope: &[u8], name: &[u8], version: &[u8], channel: &[u8], alias: &[u8], dest: &var [u8], rest: &[u8]) -> i64 {
+pub fn ensure(home: &[u8], q: values.Quad, req: Request) -> i64 {
     let st = List.filled(512, values.blank)
     let ca = List.filled(512, values.blank)
-    let sn = disk.nest(&var st[..512], home, "store", scope, name, version, channel)
-    let cn = disk.nest(&var ca[..512], home, "cache", scope, name, version, channel)
-    values.ip(sn == 0 || cn == 0, 0 - 8, ready(&st[..sn], &ca[..cn], alias, dest, rest))
+    let sn = disk.nest(&var st[..512], values.Cursor { text: home, at: 0 }, "store", q)
+    let cn = disk.nest(&var ca[..512], values.Cursor { text: home, at: 0 }, "cache", q)
+    values.ip(sn == 0 || cn == 0, 0 - 8, ready(model.Pair { left: &st[..sn], right: &ca[..cn] }, req))
 }

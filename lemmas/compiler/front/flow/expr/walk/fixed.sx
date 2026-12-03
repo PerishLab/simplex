@@ -8,6 +8,7 @@ import front.flow.policy
 import front.model.frame.arena
 import front.model.frame.array
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.pool.insert
@@ -31,24 +32,26 @@ struct Span {
 
 Span : Copy {}
 
-fn bumpdepth(data: &[u8], mem: &var [u64], tok: usize, depth: usize) -> usize {
-    early frame.spells(data, mem, tok, "[") || frame.spells(data, mem, tok, "(") || frame.spells(data, mem, tok, "{") => depth + 1
-    early depth > 0 && (frame.spells(data, mem, tok, "]") || frame.spells(data, mem, tok, ")") || frame.spells(data, mem, tok, "}")) => depth - 1
+fn bumpdepth(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let tok = bounds.first
+    let depth = bounds.second
+    early frame.spells(ctx.data, ctx.mem, tok, "[") || frame.spells(ctx.data, ctx.mem, tok, "(") || frame.spells(ctx.data, ctx.mem, tok, "{") => depth + 1
+    early depth > 0 && (frame.spells(ctx.data, ctx.mem, tok, "]") || frame.spells(ctx.data, ctx.mem, tok, ")") || frame.spells(ctx.data, ctx.mem, tok, "}")) => depth - 1
     depth
 }
 
-pub fn isrepeat(data: &[u8], mem: &var [u64]) -> bool {
-    let saved = arena.pos(mem)
+pub fn isrepeat(ctx: &var lens.Analysis) -> bool {
+    let saved = arena.pos(ctx.mem)
     let depth: usize = 0
     let hit = loop {
-        let tok = arena.pos(mem)
-        early arena.tag(mem, tok) == 0 || !arena.good(mem) => break false
-        early depth == 0 && frame.spells(data, mem, tok, ";") => break true
-        early depth == 0 && frame.spells(data, mem, tok, "]") => break false
-        depth = bumpdepth(data, mem, tok, depth)
-        frame.next(mem)
+        let tok = arena.pos(ctx.mem)
+        early arena.tag(ctx.mem, tok) == 0 || !arena.good(ctx.mem) => break false
+        early depth == 0 && frame.spells(ctx.data, ctx.mem, tok, ";") => break true
+        early depth == 0 && frame.spells(ctx.data, ctx.mem, tok, "]") => break false
+        depth = bumpdepth(ctx, lens.Bounds { first: tok, second: depth })
+        frame.next(ctx.mem)
     }
-    arena.seek(mem, saved)
+    arena.seek(lens.Slab { mem: ctx.mem }, saved)
     hit
 }
 
@@ -58,209 +61,218 @@ fn concrete(kind: usize) -> usize {
     kind
 }
 
-fn zerobuf(mem: &var [u64], slot: usize, words: usize) {
-    for lane in 0..words {
-        frame.emit(mem, instruction.literal, 0)
-        stack.store(mem, slot + lane, 3)
+fn zerobuf(slab: lens.Slab, bounds: lens.Bounds) {
+    for lane in 0..bounds.second {
+        frame.emit(slab.mem, instruction.literal, 0)
+        stack.store(slab.mem, lens.Bounds { first: bounds.first + lane, second: 3 })
     }
 }
 
-fn fillloop(mem: &var [u64], arrslot: usize, valslot: usize, kind: usize) {
-    let elem = array.elemof(mem, kind)
-    let count = array.lenof(mem, kind)
-    let words = stack.width(mem, kind)
-    let idx = stack.local(mem, 0, 3)
-    frame.emit(mem, instruction.literal, 0)
-    stack.store(mem, idx, 3)
-    let head = arena.here(mem)
-    stack.load(mem, idx, 3)
-    frame.emit(mem, instruction.literal, count.as<u64>())
-    frame.emit(mem, instruction.ge, 0)
-    let leave = frame.emit(mem, instruction.nonzero, 0)
-    stack.localaddr(mem, arrslot, words)
-    frame.emit(mem, instruction.literal, count.as<u64>())
-    stack.load(mem, idx, 3)
-    stack.load(mem, valslot, elem)
-    index.emitwrite(mem, elem)
-    stack.load(mem, idx, 3)
-    frame.emit(mem, instruction.literal, 1)
-    frame.emit(mem, instruction.add, 0)
-    stack.store(mem, idx, 3)
-    frame.emit(mem, instruction.jump, head.as<u64>())
-    frame.patch(mem, leave, arena.here(mem))
+fn fillloop(slab: lens.Slab, triple: lens.Triple) {
+    let arrslot = triple.first
+    let valslot = triple.second
+    let kind = triple.third
+    let elem = array.elemof(lens.Words { mem: slab.mem }, kind)
+    let count = array.lenof(lens.Words { mem: slab.mem }, kind)
+    let words = stack.width(slab.mem, kind)
+    let idx = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    frame.emit(slab.mem, instruction.literal, 0)
+    stack.store(slab.mem, lens.Bounds { first: idx, second: 3 })
+    let head = arena.here(slab.mem)
+    stack.load(slab.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(slab.mem, instruction.literal, count.as<u64>())
+    frame.emit(slab.mem, instruction.ge, 0)
+    let leave = frame.emit(slab.mem, instruction.nonzero, 0)
+    stack.localaddr(slab.mem, lens.Bounds { first: arrslot, second: words })
+    frame.emit(slab.mem, instruction.literal, count.as<u64>())
+    stack.load(slab.mem, lens.Bounds { first: idx, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: valslot, second: elem })
+    index.emitwrite(lens.Slab { mem: slab.mem }, elem)
+    stack.load(slab.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(slab.mem, instruction.literal, 1)
+    frame.emit(slab.mem, instruction.add, 0)
+    stack.store(slab.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(slab.mem, instruction.jump, head.as<u64>())
+    frame.patch(slab.mem, leave, arena.here(slab.mem))
 }
 
-fn repeatlit(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
-    let tok = arena.pos(mem) - 1
-    let hinted = arena.cell(mem, arena.hint)
-    let helem = hintelem(mem, hinted)
-    let prior = mem[arena.hint]
-    mem[arena.hint] = helem.as<u64>()
-    let val = eval.value(mem)
-    mem[arena.hint] = prior
-    table.need(data, mem, ";")
-    let count = array.constlen(data, mem)
-    table.need(data, mem, "]")
-    early !arena.good(mem) => 0
-    let elem = pickelem(mem, helem, val)
-    early hinted > 0 && array.isarray(mem, hinted) && array.lenof(mem, hinted) != count => faildrop(mem, val)
-    early elem == 0 || !rules.sameish(mem, elem, val) => faildrop(mem, val)
-    early count > 1 && !borrow.duplicable(mem, elem) => failcopy(mem, val, tok)
-    let kind = array.make(mem, elem, count)
-    emitrepeat(mem, kind, elem)
+fn repeatlit(eval: &var driver.Eval, ctx: &var lens.Analysis) -> usize {
+    let tok = arena.pos(ctx.mem) - 1
+    let hinted = arena.cell(ctx.mem, arena.hint)
+    let helem = hintelem(lens.Slab { mem: ctx.mem }, hinted)
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = helem.as<u64>()
+    let val = eval.value(ctx.mem)
+    ctx.mem[arena.hint] = prior
+    table.need(ctx.data, ctx.mem, ";")
+    let count = array.constlen(ctx.data, ctx.mem)
+    table.need(ctx.data, ctx.mem, "]")
+    early !arena.good(ctx.mem) => 0
+    let elem = pickelem(helem, val)
+    early hinted > 0 && array.isarray(ctx.mem, hinted) && array.lenof(lens.Words { mem: ctx.mem }, hinted) != count => faildrop(lens.Slab { mem: ctx.mem }, val)
+    early elem == 0 || !rules.sameish(ctx.mem, lens.Bounds { first: elem, second: val }) => faildrop(lens.Slab { mem: ctx.mem }, val)
+    early count > 1 && !borrow.duplicable(ctx.mem, elem) => failcopy(lens.Slab { mem: ctx.mem }, lens.Bounds { first: val, second: tok })
+    let kind = array.make(ctx.mem, lens.Bounds { first: elem, second: count })
+    emitrepeat(lens.Slab { mem: ctx.mem }, lens.Bounds { first: kind, second: elem })
 }
 
-fn emitrepeat(mem: &var [u64], kind: usize, elem: usize) -> usize {
-    let words = stack.width(mem, kind)
-    let level = arena.scope(mem)
-    let valslot = stack.local(mem, 0, elem)
-    stack.store(mem, valslot, elem)
-    let arrslot = stack.local(mem, 0, kind)
-    zerobuf(mem, arrslot, words)
-    fillloop(mem, arrslot, valslot, kind)
-    stack.load(mem, arrslot, kind)
-    table.restore(mem, level)
+fn emitrepeat(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    let kind = bounds.first
+    let elem = bounds.second
+    let words = stack.width(slab.mem, kind)
+    let level = arena.scope(slab.mem)
+    let valslot = stack.local(slab.mem, lens.Bounds { first: 0, second: elem })
+    stack.store(slab.mem, lens.Bounds { first: valslot, second: elem })
+    let arrslot = stack.local(slab.mem, lens.Bounds { first: 0, second: kind })
+    zerobuf(lens.Slab { mem: slab.mem }, lens.Bounds { first: arrslot, second: words })
+    fillloop(lens.Slab { mem: slab.mem }, lens.Triple { first: arrslot, second: valslot, third: kind })
+    stack.load(slab.mem, lens.Bounds { first: arrslot, second: kind })
+    table.restore(slab.mem, level)
     kind
 }
 
-fn hintelem(mem: &var [u64], hinted: usize) -> usize {
-    early array.isarray(mem, hinted) => array.elemof(mem, hinted)
+fn hintelem(slab: lens.Slab, hinted: usize) -> usize {
+    early array.isarray(slab.mem, hinted) => array.elemof(lens.Words { mem: slab.mem }, hinted)
     0
 }
 
-fn pickelem(mem: &var [u64], helem: usize, val: usize) -> usize {
+fn pickelem(helem: usize, val: usize) -> usize {
     early helem > 0 => helem
     concrete(val)
 }
 
-fn faildrop(mem: &var [u64], got: usize) -> usize {
-    rules.shed(mem, got)
-    frame.fail(mem)
+fn faildrop(slab: lens.Slab, got: usize) -> usize {
+    rules.shed(slab.mem, got)
+    frame.fail(slab.mem)
 }
 
-fn failcopy(mem: &var [u64], got: usize, tok: usize) -> usize {
-    rules.shed(mem, got)
-    frame.diagnose(mem, tok, 56)
+fn failcopy(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    rules.shed(slab.mem, bounds.first)
+    frame.diagnose(slab.mem, bounds.second, 56)
 }
 
-fn probeelem(eval: &var driver.Eval, data: &[u8], mem: &var [u64], start: usize) -> usize {
-    let hinted = arena.cell(mem, arena.hint)
-    early array.isarray(mem, hinted) => array.elemof(mem, hinted)
-    let site = arena.here(mem)
-    let depth = arena.scope(mem)
-    let top = arena.cell(mem, arena.slots)
-    arena.seek(mem, start)
-    let first = eval.value(mem)
-    arena.set(mem, arena.used, site)
-    arena.set(mem, arena.names, depth)
-    arena.set(mem, arena.slots, top)
-    arena.seek(mem, start)
+fn probeelem(eval: &var driver.Eval, ctx: &var lens.Analysis, start: usize) -> usize {
+    let hinted = arena.cell(ctx.mem, arena.hint)
+    early array.isarray(ctx.mem, hinted) => array.elemof(lens.Words { mem: ctx.mem }, hinted)
+    let site = arena.here(ctx.mem)
+    let depth = arena.scope(ctx.mem)
+    let top = arena.cell(ctx.mem, arena.slots)
+    arena.seek(lens.Slab { mem: ctx.mem }, start)
+    let first = eval.value(ctx.mem)
+    arena.set(ctx.mem, lens.Bounds { first: arena.used, second: site })
+    arena.set(ctx.mem, lens.Bounds { first: arena.names, second: depth })
+    arena.set(ctx.mem, lens.Bounds { first: arena.slots, second: top })
+    arena.seek(lens.Slab { mem: ctx.mem }, start)
     concrete(first)
 }
 
-fn storewide(mem: &var [u64], arrslot: usize, idx: usize, elem: usize) {
-    early elem == 2
-    let ew = stack.width(mem, elem)
-    stack.store(mem, arrslot + idx * ew, elem)
+fn storewide(slab: lens.Slab, triple: lens.Triple) {
+    early triple.third == 2
+    let ew = stack.width(slab.mem, triple.third)
+    stack.store(slab.mem, lens.Bounds { first: triple.first + triple.second * ew, second: triple.third })
 }
 
-fn storeelem(mem: &var [u64], arrslot: usize, idx: usize, kind: usize) {
-    let elem = array.elemof(mem, kind)
-    storewide(mem, arrslot, idx, elem)
+fn storeelem(slab: lens.Slab, triple: lens.Triple) {
+    let arrslot = triple.first
+    let idx = triple.second
+    let kind = triple.third
+    let elem = array.elemof(lens.Words { mem: slab.mem }, kind)
+    storewide(lens.Slab { mem: slab.mem }, lens.Triple { first: arrslot, second: idx, third: elem })
     early elem != 2
-    let words = stack.width(mem, kind)
-    let count = array.lenof(mem, kind)
-    let inner = arena.scope(mem)
-    let tmp = stack.local(mem, 0, 2)
-    stack.store(mem, tmp, 2)
-    stack.localaddr(mem, arrslot, words)
-    frame.emit(mem, instruction.literal, count.as<u64>())
-    frame.emit(mem, instruction.literal, idx.as<u64>())
-    stack.load(mem, tmp, 2)
-    frame.emit(mem, instruction.write, 1)
-    table.restore(mem, inner)
+    let words = stack.width(slab.mem, kind)
+    let count = array.lenof(lens.Words { mem: slab.mem }, kind)
+    let inner = arena.scope(slab.mem)
+    let tmp = stack.local(slab.mem, lens.Bounds { first: 0, second: 2 })
+    stack.store(slab.mem, lens.Bounds { first: tmp, second: 2 })
+    stack.localaddr(slab.mem, lens.Bounds { first: arrslot, second: words })
+    frame.emit(slab.mem, instruction.literal, count.as<u64>())
+    frame.emit(slab.mem, instruction.literal, idx.as<u64>())
+    stack.load(slab.mem, lens.Bounds { first: tmp, second: 2 })
+    frame.emit(slab.mem, instruction.write, 1)
+    table.restore(slab.mem, inner)
 }
 
-fn elemlit(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
-    let start = arena.pos(mem)
-    let found = lookup.census(data, mem)
+fn elemlit(eval: &var driver.Eval, ctx: &var lens.Analysis) -> usize {
+    let start = arena.pos(ctx.mem)
+    let found = lookup.census(ctx.data, ctx.mem)
     let count = found.count
-    let hinted = arena.cell(mem, arena.hint)
-    early hinted > 0 && array.isarray(mem, hinted) && array.lenof(mem, hinted) != count => frame.fail(mem)
-    early count == 0 && !array.isarray(mem, hinted) => frame.fail(mem)
-    let elem = elemfor(eval, data, mem, Span { start, count })
-    early elem == 0 || !arena.good(mem) => 0
-    let kind = array.make(mem, elem, count)
-    let words = stack.width(mem, kind)
-    let level = arena.scope(mem)
-    let arrslot = stack.local(mem, 0, kind)
-    zerobuf(mem, arrslot, words)
-    arena.seek(mem, start)
-    let dirty = filllist(eval, data, mem, Fill { slot: arrslot, kind, elem, count })
-    table.need(data, mem, "]")
-    let after = arena.pos(mem)
-    prepare(dirty && abi.isfiber(mem, elem) &&
-        frame.spells(data, mem, after, ".") && frame.spells(data, mem, after + 1, "race"), mem, after)
-    stack.load(mem, arrslot, kind)
-    table.restore(mem, level)
+    let hinted = arena.cell(ctx.mem, arena.hint)
+    early hinted > 0 && array.isarray(ctx.mem, hinted) && array.lenof(lens.Words { mem: ctx.mem }, hinted) != count => frame.fail(ctx.mem)
+    early count == 0 && !array.isarray(ctx.mem, hinted) => frame.fail(ctx.mem)
+    let elem = elemfor(eval, ctx, Span { start, count })
+    early elem == 0 || !arena.good(ctx.mem) => 0
+    let kind = array.make(ctx.mem, lens.Bounds { first: elem, second: count })
+    let words = stack.width(ctx.mem, kind)
+    let level = arena.scope(ctx.mem)
+    let arrslot = stack.local(ctx.mem, lens.Bounds { first: 0, second: kind })
+    zerobuf(lens.Slab { mem: ctx.mem }, lens.Bounds { first: arrslot, second: words })
+    arena.seek(lens.Slab { mem: ctx.mem }, start)
+    let dirty = filllist(eval, ctx, Fill { slot: arrslot, kind, elem, count })
+    table.need(ctx.data, ctx.mem, "]")
+    let after = arena.pos(ctx.mem)
+    prepare(dirty && abi.isfiber(ctx.mem, elem) &&
+        frame.spells(ctx.data, ctx.mem, after, ".") && frame.spells(ctx.data, ctx.mem, after + 1, "race"), lens.Slab { mem: ctx.mem }, after)
+    stack.load(ctx.mem, lens.Bounds { first: arrslot, second: kind })
+    table.restore(ctx.mem, level)
     kind
 }
 
-fn filllist(eval: &var driver.Eval, data: &[u8], mem: &var [u64], f: Fill) -> bool {
-    let prior = mem[arena.hint]
+fn filllist(eval: &var driver.Eval, ctx: &var lens.Analysis, f: Fill) -> bool {
+    let prior = ctx.mem[arena.hint]
     let dirty = false
     for idx in 0..f.count {
-        mem[arena.hint] = f.elem.as<u64>()
-        let start = arena.pos(mem)
-        let got = eval.value(mem)
-        mem[arena.hint] = prior
-        dirty = paint(mem, got, data, start) || dirty
-        storefit(mem, f, idx, got)
-        table.take(data, mem, ",")
+        ctx.mem[arena.hint] = f.elem.as<u64>()
+        let start = arena.pos(ctx.mem)
+        let got = eval.value(ctx.mem)
+        ctx.mem[arena.hint] = prior
+        dirty = paint(ctx, lens.Bounds { first: got, second: start }) || dirty
+        storefit(lens.Slab { mem: ctx.mem }, f, lens.Bounds { first: idx, second: got })
+        table.take(ctx.data, ctx.mem, ",")
     }
-    mem[arena.hint] = prior
+    ctx.mem[arena.hint] = prior
     dirty
 }
 
-fn paint(mem: &var [u64], got: usize, data: &[u8], start: usize) -> bool {
-    early abi.isfiber(mem, got) => infer.pin(data, mem, start, arena.pos(mem))
+fn paint(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    early abi.isfiber(ctx.mem, bounds.first) => infer.pin(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: bounds.second, second: arena.pos(ctx.mem) })
     false
 }
 
-fn prepare(ready: bool, mem: &var [u64], after: usize) {
+fn prepare(ready: bool, slab: lens.Slab, after: usize) {
     early !ready
-    frame.diagnose(mem, after + 1, 61)
+    frame.diagnose(slab.mem, after + 1, 61)
 }
 
-fn storefit(mem: &var [u64], f: Fill, idx: usize, got: usize) {
-    let ok = rules.sameish(mem, f.elem, got)
-    dropbad(mem, got, ok)
+fn storefit(slab: lens.Slab, f: Fill, bounds: lens.Bounds) {
+    let ok = rules.sameish(slab.mem, lens.Bounds { first: f.elem, second: bounds.second })
+    dropbad(lens.Slab { mem: slab.mem }, bounds.second, ok)
     early !ok
-    storeelem(mem, f.slot, idx, f.kind)
+    storeelem(slab, lens.Triple { first: f.slot, second: bounds.first, third: f.kind })
 }
 
-fn dropbad(mem: &var [u64], got: usize, ok: bool) {
+fn dropbad(slab: lens.Slab, got: usize, ok: bool) {
     early ok
-    rules.shed(mem, got)
-    frame.fail(mem)
+    rules.shed(slab.mem, got)
+    frame.fail(slab.mem)
 }
 
-fn elemfor(eval: &var driver.Eval, data: &[u8], mem: &var [u64], s: Span) -> usize {
-    let hinted = arena.cell(mem, arena.hint)
-    early s.count == 0 => array.elemof(mem, hinted)
-    probeelem(eval, data, mem, s.start)
+fn elemfor(eval: &var driver.Eval, ctx: &var lens.Analysis, s: Span) -> usize {
+    let hinted = arena.cell(ctx.mem, arena.hint)
+    early s.count == 0 => array.elemof(lens.Words { mem: ctx.mem }, hinted)
+    probeelem(eval, ctx, s.start)
 }
 
-fn emptyspan(mem: &var [u64], kind: usize) -> usize {
-    frame.emit(mem, instruction.literal, 0)
+fn emptyspan(slab: lens.Slab, kind: usize) -> usize {
+    frame.emit(slab.mem, instruction.literal, 0)
     kind
 }
 
 pub fn literal(eval: &var driver.Eval, data: &[u8], mem: &var [u64], force: bool) -> usize {
     let hinted = arena.cell(mem, arena.hint)
-    early arena.cell(mem, arena.poolslot) > 0 && types.isspan(mem, hinted) => insert.spanlit(eval, data, mem, hinted)
-    early types.isspan(mem, hinted) && table.take(data, mem, "]") => emptyspan(mem, hinted)
-    early isrepeat(data, mem) => repeatlit(eval, data, mem)
-    early force || policy.arraystrict || array.isarray(mem, hinted) => elemlit(eval, data, mem)
+    early arena.cell(mem, arena.poolslot) > 0 && types.isspan(lens.Words { mem }, hinted) => insert.spanlit(eval, lens.Analysis { data, mem }, hinted)
+    early types.isspan(lens.Words { mem }, hinted) && table.take(data, mem, "]") => emptyspan(lens.Slab { mem }, hinted)
+    let ctx = lens.Analysis { data, mem }
+    early isrepeat(&var ctx) => repeatlit(eval, &var ctx)
+    early force || policy.arraystrict || array.isarray(ctx.mem, hinted) => elemlit(eval, &var ctx)
     0
 }

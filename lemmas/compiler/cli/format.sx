@@ -1,6 +1,7 @@
 import cli.site.modules
 import cli.site.notice
 import cli.site.output
+import cli.store
 import front.lower.input
 import ink.render
 import ink.state
@@ -9,17 +10,30 @@ const blank: u8 = 0
 const room: usize = 32768
 const dcap: usize = 262144
 
-fn firstdiff(left: &[u8], right: &[u8]) -> usize {
+pub struct Batch {
+    pub count: usize
+    pub rooted: bool
+}
+
+Batch : Copy {}
+
+view Scratch {
+    home: &[u8]
+    toks: &var [state.Tok]
+    dest: &var [u8]
+}
+
+fn firstdiff(pair: store.Pair) -> usize {
     let index: usize = 0
     loop {
-        early index >= left.len() || index >= right.len() => break index
-        early left[index] != right[index] => break index
+        early index >= pair.left.len() || index >= pair.right.len() => break index
+        early pair.left[index] != pair.right[index] => break index
         index += 1
     }
 }
 
 fn same(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && firstdiff(left, right) == left.len()
+    left.len() == right.len() && firstdiff(store.Pair { left, right }) == left.len()
 }
 
 fn zlen(buf: &[u8]) -> usize {
@@ -38,65 +52,66 @@ fn trimslash(buf: &[u8], len: usize) -> usize {
     }
 }
 
-fn iscache(path: &[u8], home: &[u8]) -> bool {
-    let hlen = trimslash(home, zlen(home))
-    early hlen == 0 || path.len() <= hlen + 7 => false
-    early !same(&path[..hlen], &home[..hlen]) || path[hlen] != 0x2f => false
-    let rest = &path[hlen + 1..]
+fn iscache(pair: store.Pair) -> bool {
+    let hlen = trimslash(pair.right, zlen(pair.right))
+    early hlen == 0 || pair.left.len() <= hlen + 7 => false
+    early !same(&pair.left[..hlen], &pair.right[..hlen]) || pair.left[hlen] != 0x2f => false
+    let rest = &pair.left[hlen + 1..]
     (rest.len() >= 6 && &rest[..6] == "cache/") || (rest.len() >= 6 && &rest[..6] == "store/")
 }
 
-fn failparse(path: &[u8], source: &[u8], diag: input.Diagnosis) -> i64 {
-    notice.report(path, source, diag.kind, diag.at)
+fn failparse(pair: store.Pair, diag: input.Diagnosis) -> i64 {
+    notice.report(pair.left, pair.right, diag.kind, diag.at)
     7
 }
 
-fn failsurface(path: &[u8], source: &[u8], at: usize) -> i64 {
-    notice.report(path, source, notice.surface, at)
+fn failsurface(pair: store.Pair, at: usize) -> i64 {
+    notice.report(pair.left, pair.right, notice.surface, at)
     7
 }
 
-fn checkrendered(path: &[u8], source: &[u8], rendered: &[u8], code: i64) -> i64 {
+fn checkrendered(pair: store.Pair, rendered: &[u8], code: i64) -> i64 {
     early code == 8 => 8
-    early code != 0 => failsurface(path, source, 0)
-    let diff = firstdiff(source, rendered)
-    early source.len() == rendered.len() && diff == source.len() => 0
-    failsurface(path, source, diff)
+    early code != 0 => failsurface(pair, 0)
+    let diff = firstdiff(store.Pair { left: pair.right, right: rendered })
+    early pair.right.len() == rendered.len() && diff == pair.right.len() => 0
+    failsurface(pair, diff)
 }
 
-fn assertbuf(path: &[u8], source: &[u8]) -> i64 {
-    let cap = source.len() * 4 + 128
+fn assertbuf(pair: store.Pair) -> i64 {
+    let cap = pair.right.len() * 4 + 128
     let dest = List.filled(cap, blank)
     early dest.len() != cap => 8
-    let page = render.render(source, &var dest[..cap])
-    checkrendered(path, source, &dest[..page.size], page.code)
+    let page = render.render(pair.right, &var dest[..cap])
+    checkrendered(pair, &dest[..page.size], page.code)
 }
 
 pub fn formatassert(path: &[u8], source: &[u8]) -> i64 {
-    let diag = input.diagnose(source, 0, source.len())
-    early diag.stage >= 1 && diag.stage <= 4 => failparse(path, source, diag)
+    const pair = store.Pair { left: path, right: source }
+    let diag = input.diagnose(source)
+    early diag.stage >= 1 && diag.stage <= 4 => failparse(pair, diag)
     early diag.stage == 255 => 8
-    assertbuf(path, source)
+    assertbuf(pair)
 }
 
-fn savepage(path: &[u8], source: &[u8], dest: &[u8], page: render.Page) -> i64 {
+fn savepage(pair: store.Pair, dest: &[u8], page: render.Page) -> i64 {
     early page.code != 0 => page.code
-    early same(source, &dest[..page.size]) => 0
-    output.store(path, &dest[..page.size])
+    early same(pair.right, &dest[..page.size]) => 0
+    output.store(pair.left, &dest[..page.size])
 }
 
-fn formatlarge(path: &[u8], source: &[u8], toks: &var [state.Tok]) -> i64 {
-    let cap = source.len() * 4 + 128
+fn formatlarge(pair: store.Pair, toks: &var [state.Tok]) -> i64 {
+    let cap = pair.right.len() * 4 + 128
     let dest = List.filled(cap, blank)
     early dest.len() != cap => 8
-    let page = render.renderwith(source, toks, &var dest[..cap])
-    savepage(path, source, &dest[..cap], page)
+    let page = render.renderwith(pair.right, toks, &var dest[..cap])
+    savepage(pair, &dest[..cap], page)
 }
 
-fn formatone(path: &[u8], source: &[u8], toks: &var [state.Tok], dest: &var [u8]) -> i64 {
-    early source.len() * 4 + 128 > dest.len() => formatlarge(path, source, toks)
-    let page = render.renderwith(source, toks, dest)
-    savepage(path, source, dest, page)
+fn formatone(pair: store.Pair, sc: &var Scratch) -> i64 {
+    early pair.right.len() * 4 + 128 > sc.dest.len() => formatlarge(pair, sc.toks)
+    let page = render.renderwith(pair.right, sc.toks, sc.dest)
+    savepage(pair, &sc.dest, page)
 }
 
 fn pathstart(file: modules.File, rooted: bool) -> usize {
@@ -104,27 +119,27 @@ fn pathstart(file: modules.File, rooted: bool) -> usize {
     file.path
 }
 
-fn stepfile(data: &[u8], file: modules.File, rooted: bool, home: &[u8], toks: &var [state.Tok], dest: &var [u8]) -> i64 {
+fn stepfile(data: &[u8], file: modules.File, rooted: bool, sc: &var Scratch) -> i64 {
     early modules.synthetic(data, file) => 0
     let start = pathstart(file, rooted)
     early start >= file.start || file.start > data.len() || file.source > file.end || file.end > data.len() => 0
     let path = &data[start..file.start]
-    early iscache(path, home) => 0
-    formatone(path, &data[file.source..file.end], toks, dest)
+    early iscache(store.Pair { left: path, right: sc.home }) => 0
+    formatone(store.Pair { left: path, right: &data[file.source..file.end] }, sc)
 }
 
-fn runbatch(data: &[u8], table: &[modules.File], count: usize, rooted: bool, home: &[u8], toks: &var [state.Tok], dest: &var [u8]) -> i64 {
+fn runbatch(g: modules.Graph, b: Batch, sc: &var Scratch) -> i64 {
     let index: usize = 0
     let code: i64 = 0
     loop {
-        early code != 0 || index >= count => break code
-        code = stepfile(data, table[index], rooted, home, toks, dest)
+        early code != 0 || index >= b.count => break code
+        code = stepfile(g.data, g.files[index], b.rooted, sc)
         index += 1
     }
 }
 
-pub fn formatbatch(data: &[u8], table: &[modules.File], count: usize, rooted: bool, home: &[u8]) -> i64 {
-    early count == 0 => 0
+pub fn formatbatch(g: modules.Graph, b: Batch, home: &[u8]) -> i64 {
+    early b.count == 0 => 0
     let raw = List.filled(room, 0)
     let toks = raw.map((word) {
         word
@@ -133,5 +148,6 @@ pub fn formatbatch(data: &[u8], table: &[modules.File], count: usize, rooted: bo
     let dest = List.filled(dcap, blank)
     let ready = raw.len() == room && toks.len() == room && dest.len() == dcap
     early !ready => 8
-    runbatch(data, table, count, rooted, home, &var toks[..room], &var dest[..dcap])
+    let sc = Scratch { home, toks: &var toks[..room], dest: &var dest[..dcap] }
+    runbatch(g, b, &var sc)
 }

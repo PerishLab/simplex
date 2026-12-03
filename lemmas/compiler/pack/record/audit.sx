@@ -6,6 +6,21 @@ import pack.record.syntax
 import pack.record.values
 import pack.source.model
 
+pub view Context {
+    pub home: &[u8]
+    pub base: &[u8]
+    pub epoch: i64
+}
+
+Context : Copy {}
+
+view Surface {
+    api: &[u8]
+    abi: &[u8]
+}
+
+Surface : Copy {}
+
 fn notetext(c: i64) -> Text {
     early c == 17 => "breaking change requires minor bump"
     early c == 18 => "major epoch requires --epoch"
@@ -21,19 +36,19 @@ fn judge(c: values.Trip, p: values.Trip, epoch: i64, br: bool) -> i64 {
     values.ip(!identity.less(p, c), 19, values.ip(c.x > p.x, values.ip(epoch == 0, 18, 0), values.ip(br && c.y <= p.y, 17, 0)))
 }
 
-fn contrast(cur: &[u8], prev: &[u8], api: &[u8], abi: &[u8], prior: &[u8], epoch: i64) -> i64 {
-    let pa = List.filled(1024, values.blank)
-    let pb = List.filled(1024, values.blank)
-    let s = surface.measure(prior, &var pa[..1024], &var pb[..1024])
-    let code = values.ip(!s.ok, 8, judged(cur, prev, api, abi, &pa[..s.x], &pb[..s.y], epoch))
-    note(code)
-    code
+fn judged(versions: model.Pair, surf: Surface, p: Surface, epoch: i64) -> i64 {
+    let a = identity.tri(versions.left)
+    let b = identity.tri(versions.right)
+    values.ip(!a.ok || !b.ok, 7, judge(a, b, epoch, surface.absent(p.api, surf.api) || surface.absent(p.abi, surf.abi)))
 }
 
-fn judged(cur: &[u8], prev: &[u8], api: &[u8], abi: &[u8], pa: &[u8], pb: &[u8], epoch: i64) -> i64 {
-    let a = identity.tri(cur)
-    let b = identity.tri(prev)
-    values.ip(!a.ok || !b.ok, 7, judge(a, b, epoch, surface.absent(pa, api) || surface.absent(pb, abi)))
+fn contrast(versions: model.Pair, surf: Surface, prior: &[u8], epoch: i64) -> i64 {
+    let pa = List.filled(1024, values.blank)
+    let pb = List.filled(1024, values.blank)
+    let s = surface.measure(prior, surface.Pairout { api: &var pa[..1024], abi: &var pb[..1024] })
+    let code = values.ip(!s.ok, 8, judged(versions, surf, Surface { api: &pa[..s.x], abi: &pb[..s.y] }, epoch))
+    note(code)
+    code
 }
 
 pub fn parentof(p: &[u8], d: &var [u8]) -> usize {
@@ -49,63 +64,70 @@ fn sealfile(p: &[u8]) -> bool {
     (&b[..n.as<usize>()]) ~ `simplex\.seal/v1(?:[ \n=:{}/"\t]|$)`
 }
 
-fn vercopy(b: &[u8], n: i64, ver: &var [u8]) -> usize {
+fn vercopy(cur: values.Cursor, n: i64, ver: &var [u8]) -> usize {
     early n <= 0 => 0
-    syntax.qcopy(&b[..n.as<usize>()], "version", ver)
+    syntax.qcopy(&cur.text[..n.as<usize>()], "version", ver)
 }
 
-fn fileprior(base: &[u8], tar: &var [u8], ver: &var [u8]) -> values.Trip {
+fn fileprior(base: values.Cursor, out: surface.Pairout) -> values.Trip {
     let b = List.filled(4096, values.blank)
     let path = List.filled(512, values.blank)
-    let n = disk.slurp(base, &var b[..4096])
-    let vn = vercopy(&b[..4096], n, ver)
-    let at = disk.tackt(&var path[..512], parentof(base, &var path[..512]), "source.tar")
-    let g = values.ip(at == 0, 0 - 1, disk.slurp(&path[..at], tar))
+    let n = disk.slurp(base.text, &var b[..4096])
+    let vn = vercopy(values.Cursor { text: &b[..4096], at: 0 }, n, out.abi)
+    let par = parentof(base.text, &var path[..512])
+    let at = disk.tackt(values.Buffer { bytes: &var path[..512], at: par }, "source.tar")
+    let g = values.ip(at == 0, 0 - 1, disk.slurp(&path[..at], out.api))
     values.tr(vn, values.pick(g <= 0, 0, g.as<usize>()), 0, vn != 0 && g > 0)
 }
 
-fn under(d: &var [u8], home: &[u8], base: &[u8], name: Text) -> usize {
-    disk.tackt(d, disk.tack(d, disk.tackt(d, disk.lead(d, home), "store"), base), name)
+fn under(d: &var [u8], ctx: Context, name: Text) -> usize {
+    let s0 = disk.lead(d, ctx.home)
+    let s1 = disk.tackt(values.Buffer { bytes: d, at: s0 }, "store")
+    let s2 = disk.tack(values.Buffer { bytes: d, at: s1 }, ctx.base)
+    disk.tackt(values.Buffer { bytes: d, at: s2 }, name)
 }
 
-fn coordprior(home: &[u8], base: &[u8], tar: &var [u8], ver: &var [u8]) -> values.Trip {
+fn coordprior(ctx: Context, out: surface.Pairout) -> values.Trip {
     let p = List.filled(512, values.blank)
     let seal = List.filled(4096, values.blank)
-    let st = under(&var p[..512], home, base, "source.tar")
-    let g = values.ip(st == 0, 0 - 1, disk.slurp(&p[..st], tar))
-    let ss = under(&var p[..512], home, base, "seal.toml")
+    let st = under(&var p[..512], ctx, "source.tar")
+    let g = values.ip(st == 0, 0 - 1, disk.slurp(&p[..st], out.api))
+    let ss = under(&var p[..512], ctx, "seal.toml")
     let n = values.ip(ss == 0, 0 - 1, disk.slurp(&p[..ss], &var seal[..4096]))
-    let vn = values.pick(n <= 0, 0, syntax.qcopy(&seal[..values.pick(n <= 0, 1, n.as<usize>())], "version", ver))
+    let vn = values.pick(n <= 0, 0, syntax.qcopy(&seal[..values.pick(n <= 0, 1, n.as<usize>())], "version", out.abi))
     values.tr(vn, values.pick(g <= 0, 0, g.as<usize>()), 0, vn != 0 && g > 0)
 }
 
-fn loadprior(home: &[u8], base: &[u8], tar: &var [u8], ver: &var [u8]) -> values.Trip {
-    let n = syntax.zlen(base)
+fn loadprior(ctx: Context, out: surface.Pairout) -> values.Trip {
+    let n = syntax.zlen(ctx.base)
     early n == 0 => values.tr(0, 0, 0, true)
-    early sealfile(&base[..n]) => fileprior(&base[..n], tar, ver)
-    coordprior(home, &base[..n], tar, ver)
+    early sealfile(&ctx.base[..n]) => fileprior(values.Cursor { text: &ctx.base[..n], at: 0 }, out)
+    coordprior(Context { base: &ctx.base[..n], ..ctx }, out)
 }
 
-fn review(home: &[u8], raw: &[u8], base: &[u8], epoch: i64, api: &[u8], abi: &[u8]) -> i64 {
+fn reviewed(ctx: Context, version: &[u8], surf: Surface, out: &var surface.Pairout) -> i64 {
+    let g = loadprior(ctx, surface.Pairout { api: out.api, abi: out.abi })
+    early !g.ok => 7
+    early g.z == 0 && g.x == 0 && g.y == 0 => 0
+    contrast(model.Pair { left: version, right: &out.abi[..g.x] }, surf, &out.api[..g.y], ctx.epoch)
+}
+
+fn review(ctx: Context, raw: &[u8], surf: Surface) -> i64 {
     let version = List.filled(32, values.blank)
     let prior = List.filled(model.volume, values.blank)
     let prev = List.filled(32, values.blank)
     let vn = syntax.qcopy(raw, "version", &var version[..32])
     early vn == 0 => 7
-    reviewed(home, base, &version[..vn], epoch, api, abi, &var prior[..model.volume], &var prev[..32])
+    let out = surface.Pairout { api: &var prior[..model.volume], abi: &var prev[..32] }
+    reviewed(ctx, &version[..vn], surf, &var out)
 }
 
-fn reviewed(home: &[u8], base: &[u8], version: &[u8], epoch: i64, api: &[u8], abi: &[u8], prior: &var [u8], prev: &var [u8]) -> i64 {
-    let g = loadprior(home, base, prior, prev)
-    early !g.ok => 7
-    early g.z == 0 && g.x == 0 && g.y == 0 => 0
-    contrast(version, &prev[..g.x], api, abi, &prior[..g.y], epoch)
-}
-
-pub fn vet(home: &[u8], raw: &[u8], tar: &[u8], base: &[u8], epoch: i64, apihex: &var [u8], abihex: &var [u8]) -> i64 {
+pub fn vet(ctx: Context, raw: &[u8], tar: &[u8], out: surface.Pairout) -> i64 {
     let api = List.filled(1024, values.blank)
     let abi = List.filled(1024, values.blank)
-    let s = surface.measure(tar, &var api[..1024], &var abi[..1024])
-    let ok = s.ok && surface.dig("simplex.api/v1\n", &api[..1024], s.x, apihex) && surface.dig("simplex.abi/v1\n", &abi[..1024], s.y, abihex)
-    values.ip(!ok, 8, review(home, raw, base, epoch, &api[..s.x], &abi[..s.y]))
+    let s = surface.measure(tar, surface.Pairout { api: &var api[..1024], abi: &var abi[..1024] })
+    let ok = s.ok &&
+        surface.dig("simplex.api/v1\n", values.Cursor { text: &api[..1024], at: s.x }, out.api) &&
+        surface.dig("simplex.abi/v1\n", values.Cursor { text: &abi[..1024], at: s.y }, out.abi)
+    values.ip(!ok, 8, review(ctx, raw, Surface { api: &api[..s.x], abi: &abi[..s.y] }))
 }

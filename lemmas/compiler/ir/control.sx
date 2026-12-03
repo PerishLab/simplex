@@ -15,51 +15,52 @@ enum Action {
     invalid
 }
 
-bucket action(op: u64, arg: u64, level: usize, arity: u64) -> Action {
-    level == 0 => Action.invalid
-    op == 16 && level == 2 && arg == 0 => Action.bind
-    op == 17 && level >= limits.depth && arg == 0 => Action.read
-    op == 18 && level >= limits.depth && (level & 511) > 1 && arg == 0 => Action.add
-    op == 19 && (level & 511) > 1 && arity >= 2 && arg == 0 => Action.index
-    op >= 20 && op <= 22 => Action.jump
-    op >= 2 && op <= 13 => Action.scalar
+bucket action(op: flow.Op, st: flow.Word) -> Action {
+    st.level == 0 => Action.invalid
+    op.code == 16 && st.level == 2 && op.arg == 0 => Action.bind
+    op.code == 17 && st.level >= limits.depth && op.arg == 0 => Action.read
+    op.code == 18 && st.level >= limits.depth && (st.level & 511) > 1 && op.arg == 0 => Action.add
+    op.code == 19 && (st.level & 511) > 1 && st.arg >= 2 && op.arg == 0 => Action.index
+    op.code >= 20 && op.code <= 22 => Action.jump
+    op.code >= 2 && op.code <= 13 => Action.scalar
     _ => Action.invalid
 }
 
-fn scalar(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) -> flow.Outcome {
-    early words[index] == instruction.call => memory.invoke(words, block, index, levels)
-    let level = levels[index >> 1]
-    flow.land(levels, index, operands.scalar(words, index, block.arity, level))
+fn scalar(pass: &var flow.Pass, index: usize, block: flow.Block) -> flow.Outcome {
+    early pass.words[index] == instruction.call => memory.invoke(pass, block, index)
+    let level = pass.levels[index >> 1]
+    let next = operands.scalar(flow.Stream { words: pass.words }, index, flow.Word { level, arg: block.arity })
+    flow.land(flow.Levels { levels: pass.levels }, flow.Pair { first: index, second: next })
 }
 
-fn legacy(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) -> flow.Outcome {
-    let op = words[index]
-    let arg = words[index + 1]
-    let level = levels[index >> 1]
-    switch action(op, arg, level, block.arity) {
+fn legacy(pass: &var flow.Pass, index: usize, block: flow.Block) -> flow.Outcome {
+    let op = pass.words[index]
+    let arg = pass.words[index + 1]
+    let level = pass.levels[index >> 1]
+    switch action(flow.Op { code: op, arg }, flow.Word { level, arg: block.arity }) {
         Action.invalid => flow.outcome(false, false)
-        Action.bind => flow.land(levels, index, limits.depth + 1)
-        Action.read => flow.land(levels, index, level + 1)
-        Action.add => flow.land(levels, index, level - 1)
-        Action.index => flow.land(levels, index, level)
-        Action.jump => flow.jump(words, index, block, levels)
-        Action.scalar => scalar(words, index, block, levels)
+        Action.bind => flow.land(flow.Levels { levels: pass.levels }, flow.Pair { first: index, second: limits.depth + 1 })
+        Action.read => flow.land(flow.Levels { levels: pass.levels }, flow.Pair { first: index, second: level + 1 })
+        Action.add => flow.land(flow.Levels { levels: pass.levels }, flow.Pair { first: index, second: level - 1 })
+        Action.index => flow.land(flow.Levels { levels: pass.levels }, flow.Pair { first: index, second: level })
+        Action.jump => flow.jump(pass, index, block)
+        Action.scalar => scalar(pass, index, block)
     }
 }
 
-fn advance(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) -> flow.Outcome {
-    early levels[index >> 1] == 0 => flow.outcome(true, false)
-    early block.shape.shaped => memory.shaped(words, index, block, levels)
-    legacy(words, index, block, levels)
+fn advance(pass: &var flow.Pass, index: usize, block: flow.Block) -> flow.Outcome {
+    early pass.levels[index >> 1] == 0 => flow.outcome(true, false)
+    early block.shape.shaped => memory.shaped(pass, index, block)
+    legacy(pass, index, block)
 }
 
-fn settle(found: flow.Flow, words: &[u64], block: flow.Block, levels: &var [usize]) -> flow.Flow {
-    early found.stable => flow.Flow { stable: true, live: found.live && done(words, block, levels) }
+fn settle(found: flow.Flow, pass: &var flow.Pass, block: flow.Block) -> flow.Flow {
+    early found.stable => flow.Flow { stable: true, live: found.live && done(pass, block) }
     found
 }
 
-fn done(words: &[u64], block: flow.Block, levels: &var [usize]) -> bool {
-    (levels[block.end >> 1] & 511) == block.shape.rets.as<usize>() + 1 && words[block.end + 1] == 0
+fn done(pass: &var flow.Pass, block: flow.Block) -> bool {
+    (pass.levels[block.end >> 1] & 511) == block.shape.rets.as<usize>() + 1 && pass.words[block.end + 1] == 0
 }
 
 struct Walk {
@@ -70,25 +71,25 @@ struct Walk {
 
 Walk : Copy {}
 
-fn moved(words: &[u64], index: usize, block: flow.Block, levels: &var [usize]) -> Walk {
-    let step = advance(words, index, block, levels)
+fn moved(pass: &var flow.Pass, index: usize, block: flow.Block) -> Walk {
+    let step = advance(pass, index, block)
     Walk { index: index + 2, live: step.live, stable: step.shrunk == false }
 }
 
-fn sweep(words: &[u64], block: flow.Block, levels: &var [usize]) -> flow.Flow {
+fn sweep(pass: &var flow.Pass, block: flow.Block) -> flow.Flow {
     let index = block.begin
     let live = true
     let stable = true
     loop {
-        early !(live && index < block.end) => break settle(flow.Flow { stable, live }, words, block, levels)
-        let step = moved(words, index, block, levels)
+        early !(live && index < block.end) => break settle(flow.Flow { stable, live }, pass, block)
+        let step = moved(pass, index, block)
         live = step.live
         stable = stable && step.stable
         index = step.index
     }
 }
 
-fn covered(block: flow.Block, levels: &var [usize]) -> bool {
+fn covered(block: flow.Block, levels: &[usize]) -> bool {
     let index = block.begin
     let live = true
     loop {
@@ -103,27 +104,28 @@ fn functionstep(levels: &var [usize], block: flow.Block) {
     levels[block.begin >> 1] = 1
 }
 
-pub fn function(words: &[u64], block: flow.Block, levels: &var [usize]) -> bool {
-    functionstep(levels, block)
-    let pass: usize = 0
-    let flow = flow.Flow { stable: false, live: true }
+pub fn function(pass: &var flow.Pass, block: flow.Block) -> bool {
+    functionstep(pass.levels, block)
+    let count: usize = 0
+    let wlen = pass.words.len()
+    let cur = flow.Flow { stable: false, live: true }
     loop {
-        early !(flow.live && flow.stable == false && pass < words.len() * 16) => break flow.live && flow.stable && covered(block, levels)
-        flow = sweep(words, block, levels)
-        pass += 1
+        early !(cur.live && cur.stable == false && count < wlen * 16) => break cur.live && cur.stable && covered(block, pass.levels)
+        cur = sweep(pass, block)
+        count += 1
     }
 }
 
-pub fn finish(words: &[u64], begin: usize, end: usize, op: u64) -> usize {
-    let index = begin
+pub fn finish(s: flow.Stream, bounds: flow.Pair, op: u64) -> usize {
+    let index = bounds.first
     loop {
-        early !(index < end && words[index] != op) => break index
+        early !(index < bounds.second && s.words[index] != op) => break index
         index += 2
     }
 }
 
-pub fn opening(words: &[u64], index: usize, end: usize) -> bool {
-    early index + 5 < end => words[index + 2] == instruction.results && words[index + 4] == instruction.slots
+pub fn opening(s: flow.Stream, bounds: flow.Pair) -> bool {
+    early bounds.first + 5 < bounds.second => s.words[bounds.first + 2] == instruction.results && s.words[bounds.first + 4] == instruction.slots
     false
 }
 

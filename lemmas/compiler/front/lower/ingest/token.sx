@@ -3,139 +3,142 @@ import front.lex.scan
 import front.lower.surface
 import front.model.frame.arena
 import front.model.frame.index
+import front.model.frame.lens
 
 const slots: usize = 0
 const paired: usize = 9223372036854775807
 
-pub struct Span {
-    pub start: usize
-    pub end: usize
+struct Window {
+    from: usize
+    to: usize
+    index: usize
 }
 
-pub struct Window {
-    pub from: usize
-    pub to: usize
-    pub index: usize
+Window : Copy {}
+
+struct Step {
+    at: usize
+    fsrc: usize
+    offset: usize
+    spaced: bool
 }
 
-pub fn token(mem: &var [u64], span: Span, kind: usize) -> bool {
+Step : Copy {}
+
+pub fn token(mem: &var [u64], span: lens.Span, kind: usize) -> bool {
     const at = arena.header + 3 * mem[arena.tokens].as<usize>()
     early at > mem.len() || mem.len() - at < 3 => false
     mem[at] = span.start.as<u64>()
-    mem[at + 1] = span.end.as<u64>()
+    mem[at + 1] = span.stop.as<u64>()
     mem[at + 2] = index.pack(kind, 0)
     mem[arena.tokens] += 1
     true
 }
 
-fn stamp(mem: &var [u64], index: usize, at: usize, kind: usize) {
-    early !((kind >= 8 && kind <= 23) || kind == 77)
-    mem[arena.notice] = (index * 256 + kind).as<u64>()
-    mem[arena.locus] = at.as<u64>()
+fn stamp(slab: lens.Slab, triple: lens.Triple) {
+    early !((triple.third >= 8 && triple.third <= 23) || triple.third == 77)
+    slab.mem[arena.notice] = (triple.first * 256 + triple.third).as<u64>()
+    slab.mem[arena.locus] = triple.second.as<u64>()
 }
 
-fn noted(mem: &var [u64], index: usize, at: usize, kind: usize) -> bool {
-    stamp(mem, index, at, kind)
+fn noted(slab: lens.Slab, triple: lens.Triple) -> bool {
+    stamp(slab, triple)
     false
 }
 
-fn wordhash(data: &[u8], st: usize, en: usize, kind: usize) -> u64 {
-    early kind == 3 => index.hashbytes(data, st, en)
+fn wordhash(data: &[u8], span: lens.Span, kind: usize) -> u64 {
+    early kind == 3 => index.hashbytes(data, span)
     0
 }
 
-fn pushword(data: &[u8], mem: &var [u64], at: usize, st: usize, en: usize, kind: usize) {
-    let h = wordhash(data, st, en, kind)
-    mem[at] = st.as<u64>()
-    mem[at + 1] = en.as<u64>()
-    mem[at + 2] = (h << 8) | (kind.as<u64>() & 255)
+fn pushword(ctx: &var lens.Analysis, triple: lens.Triple, kind: usize) {
+    let h = wordhash(ctx.data, lens.Span { start: triple.second, stop: triple.third }, kind)
+    ctx.mem[triple.first] = triple.second.as<u64>()
+    ctx.mem[triple.first + 1] = triple.third.as<u64>()
+    ctx.mem[triple.first + 2] = (h << 8) | (kind.as<u64>() & 255)
 }
 
-fn finishlex(mem: &var [u64], count: usize, ok: bool) -> bool {
-    mem[arena.tokens] = count.as<u64>()
+fn finishlex(slab: lens.Slab, count: usize, ok: bool) -> bool {
+    slab.mem[arena.tokens] = count.as<u64>()
     ok
 }
 
-fn faillex(mem: &var [u64], count: usize, index: usize, offset: usize, kind: usize) -> bool {
-    mem[arena.tokens] = count.as<u64>()
-    noted(mem, index, offset, kind)
+fn faillex(slab: lens.Slab, count: usize, triple: lens.Triple) -> bool {
+    slab.mem[arena.tokens] = count.as<u64>()
+    noted(slab, triple)
 }
 
-pub fn lex(data: &[u8], file: modules.File, mem: &var [u64], index: usize) -> bool {
-    const source = &data[file.source..file.end]
+pub fn lex(ctx: &var lens.Analysis, file: modules.File, index: usize) -> bool {
+    const source = &ctx.data[file.source..file.end]
     let offset: usize = 0
     let spaced: bool = true
-    let mlen = mem.len()
+    let mlen = ctx.mem.len()
     let slen = source.len()
     let fsrc = file.source
-    let count = mem[arena.tokens].as<usize>()
+    let count = ctx.mem[arena.tokens].as<usize>()
     loop {
-        const lexeme = scan.scan(source, offset, spaced)
+        const lexeme = scan.scan(&ctx.data[fsrc..file.end], offset, spaced)
         const kind = scan.tag(lexeme.kind)
         spaced = kind == 1 || kind == 2
-        early !(kind < 8 || kind == 24) || lexeme.end > slen || (kind > 0 && lexeme.end <= offset) => break faillex(mem, count, index, offset, kind)
+        early !(kind < 8 || kind == 24) || lexeme.end > slen || (kind > 0 && lexeme.end <= offset) => break faillex(lens.Slab { mem: ctx.mem }, count, lens.Triple { first: index, second: offset, third: kind })
         let at = arena.header + 3 * count
-        early !spaced && at + 3 > mlen => break finishlex(mem, count, false)
+        early !spaced && at + 3 > mlen => break finishlex(lens.Slab { mem: ctx.mem }, count, false)
         let start = offset
         offset = lexeme.end
         early spaced => continue
-        pushword(data, mem, at, fsrc + start, fsrc + offset, kind)
+        pushword(ctx, lens.Triple { first: at, second: fsrc + start, third: fsrc + offset }, kind)
         count += 1
-        early kind == 0 => break finishlex(mem, count, true)
+        early kind == 0 => break finishlex(lens.Slab { mem: ctx.mem }, count, true)
     }
 }
 
 pub fn preparemem(mem: &var [u64]) {
     for index in 0..arena.header { mem[index] = 0 }
-    token(mem, Span { start: 0, end: 0 }, 0)
+    token(mem, lens.Span { start: 0, stop: 0 }, 0)
 }
 
-pub fn auditfile(data: &[u8], mem: &var [u64], source: usize, end: usize) -> bool {
-    let from = arena.cell(mem, arena.tokens)
-    let file = modules.File { path: 0, start: source, source, end }
-    early !(lex(data, file, mem, 0)) => false
-    let to = arena.cell(mem, arena.tokens)
-    surface.audit(data, mem, surface.Band {
-        source,
-        end,
+pub fn auditfile(ctx: &var lens.Analysis, span: lens.Span) -> bool {
+    let from = arena.cell(ctx.mem, arena.tokens)
+    let file = modules.File { path: 0, start: span.start, source: span.start, end: span.stop }
+    early !(lex(ctx, file, 0)) => false
+    let to = arena.cell(ctx.mem, arena.tokens)
+    surface.audit(ctx.data, ctx.mem, surface.Band {
+        source: span.start,
+        end: span.stop,
         from,
         to,
         index: 0,
     })
 }
 
-fn noteat(pack: &var [usize], slot: usize, value: usize) {
-    early slot >= pack.len()
-    pack[slot] = value
+fn noteat(pack: &var [usize], bounds: lens.Bounds) {
+    early bounds.first >= pack.len()
+    pack[bounds.first] = bounds.second
 }
 
-fn surfacone(data: &[u8], mem: &var [u64], file: modules.File, window: Window) -> bool {
-    let source = file.source
-    let end = file.end
-    let from = window.from
-    let to = window.to
-    let index = window.index
-    surface.audit(data, mem, surface.Band {
-        source,
-        end,
-        from,
-        to,
-        index,
+fn surfacone(ctx: &var lens.Analysis, file: modules.File, window: Window) -> bool {
+    surface.audit(ctx.data, ctx.mem, surface.Band {
+        source: file.source,
+        end: file.end,
+        from: window.from,
+        to: window.to,
+        index: window.index,
     })
 }
 
-fn bounded(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
+fn bounded(g: modules.Graph, slab: lens.Slab, order: &[usize]) -> bool {
     let width = order.len()
     let pack = List.filled(width * 2, slots)
     let ready = pack.len() == width * 2
     let index: usize = 0
     let ok: bool = ready
+    let ctx = lens.Analysis { data: g.data, mem: slab.mem }
     loop {
         early !(index < width && ok) => break
         let owner = order[index]
-        noteat(&var pack, index * 2, arena.cell(mem, arena.tokens))
-        ok = lex(data, files[owner], mem, owner)
-        noteat(&var pack, index * 2 + 1, arena.cell(mem, arena.tokens))
+        noteat(&var pack, lens.Bounds { first: index * 2, second: arena.cell(ctx.mem, arena.tokens) })
+        ok = lex(&var ctx, g.files[owner], owner)
+        noteat(&var pack, lens.Bounds { first: index * 2 + 1, second: arena.cell(ctx.mem, arena.tokens) })
         index += 1
     }
     index = 0
@@ -144,33 +147,33 @@ fn bounded(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]
         let owner = order[index]
         let from = pack[index * 2]
         let to = pack[index * 2 + 1]
-        ok = surfacone(data, mem, files[owner], Window { from, to, index: owner })
+        ok = surfacone(&var ctx, g.files[owner], Window { from, to, index: owner })
         index += 1
     }
     ok
 }
 
-pub fn sweep(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
-    early order.len() <= paired => bounded(data, files, mem, order)
+pub fn sweep(g: modules.Graph, mem: &var [u64], order: &[usize]) -> bool {
+    early order.len() <= paired => bounded(g, lens.Slab { mem }, order)
     false
 }
 
-fn fastword(source: &[u8], mem: &var [u64], at: usize, fsrc: usize, offset: usize) -> usize {
-    let n = source.len()
-    let end = offset
+fn fastword(ctx: &var lens.Analysis, step: Step) -> usize {
+    let n = ctx.data.len()
+    let end = step.offset
     let h: u64 = 2166136261
     loop {
         early end >= n => break
-        let b = source[end]
+        let b = ctx.data[end]
         let ok = (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) || (b >= 0x30 && b <= 0x39) || b == 0x5f
         early !ok => break
         h = (h ^ b.as<u64>()) * 16777619
         end += 1
     }
-    let hashed = (h ^ (end - offset).as<u64>()) & 72057594037927935
-    mem[at] = (fsrc + offset).as<u64>()
-    mem[at + 1] = (fsrc + end).as<u64>()
-    mem[at + 2] = (hashed << 8) | 3
+    let hashed = (h ^ (end - step.offset).as<u64>()) & 72057594037927935
+    ctx.mem[step.at] = (step.fsrc + step.offset).as<u64>()
+    ctx.mem[step.at + 1] = (step.fsrc + end).as<u64>()
+    ctx.mem[step.at + 2] = (hashed << 8) | 3
     end
 }
 
@@ -183,18 +186,18 @@ fn sympair(a: u8, b: u8) -> bool {
     (b == 0x3e && (a == 0x2d || a == 0x3d)) || (a == 0x3c && b == 0x2d) || (a == b && (a == 0x26 || a == 0x2e || a == 0x3a || a == 0x7c))
 }
 
-fn shiftend(source: &[u8], offset: usize) -> usize {
-    early offset + 2 < source.len() && source[offset + 2] == 0x3d => offset + 3
-    offset + 2
+fn shiftend(source: &[u8], step: Step) -> usize {
+    early step.offset + 2 < source.len() && source[step.offset + 2] == 0x3d => step.offset + 3
+    step.offset + 2
 }
 
-fn fastsym(source: &[u8], offset: usize, spaced: bool) -> usize {
-    let a = source[offset]
-    early isunit(a) || offset + 1 >= source.len() => offset + 1
-    let b = source[offset + 1]
-    early spaced && a == b && (a == 0x3c || a == 0x3e) => shiftend(source, offset)
-    early sympair(a, b) => offset + 2
-    offset + 1
+fn fastsym(source: &[u8], step: Step) -> usize {
+    let a = source[step.offset]
+    early isunit(a) || step.offset + 1 >= source.len() => step.offset + 1
+    let b = source[step.offset + 1]
+    early step.spaced && a == b && (a == 0x3c || a == 0x3e) => shiftend(source, step)
+    early sympair(a, b) => step.offset + 2
+    step.offset + 1
 }
 
 fn fastnum(source: &[u8], offset: usize) -> usize {
@@ -211,80 +214,80 @@ fn fastnum(source: &[u8], offset: usize) -> usize {
     end
 }
 
-fn putraw(mem: &var [u64], at: usize, st: usize, en: usize, kind: usize) {
-    mem[at] = st.as<u64>()
-    mem[at + 1] = en.as<u64>()
-    mem[at + 2] = kind.as<u64>()
+fn putraw(slab: lens.Slab, triple: lens.Triple, kind: usize) {
+    slab.mem[triple.first] = triple.second.as<u64>()
+    slab.mem[triple.first + 1] = triple.third.as<u64>()
+    slab.mem[triple.first + 2] = kind.as<u64>()
 }
 
-fn slowstep(source: &[u8], mem: &var [u64], at: usize, fsrc: usize, offset: usize, spaced: bool) -> usize {
-    let lexeme = scan.scan(source, offset, spaced)
+fn slowstep(ctx: &var lens.Analysis, step: Step) -> usize {
+    let lexeme = scan.scan(ctx.data, step.offset, step.spaced)
     let raw = lexeme.kind.into<usize>()
-    early !(raw < 8 || raw == 24) || lexeme.end > source.len() || lexeme.end <= offset => 0
-    putraw(mem, at, fsrc + offset, fsrc + lexeme.end, raw)
+    early !(raw < 8 || raw == 24) || lexeme.end > ctx.data.len() || lexeme.end <= step.offset => 0
+    putraw(lens.Slab { mem: ctx.mem }, lens.Triple { first: step.at, second: step.fsrc + step.offset, third: step.fsrc + lexeme.end }, raw)
     lexeme.end
 }
 
-fn eofword(mem: &var [u64], at: usize, count: usize, pos: usize) -> bool {
-    putraw(mem, at, pos, pos, 0)
-    finishlex(mem, count + 1, true)
+fn eofword(slab: lens.Slab, triple: lens.Triple) -> bool {
+    putraw(lens.Slab { mem: slab.mem }, lens.Triple { second: triple.third, ..triple }, 0)
+    finishlex(slab, triple.second + 1, true)
 }
 
-fn fastnumstep(source: &[u8], mem: &var [u64], at: usize, fsrc: usize, offset: usize, spaced: bool) -> usize {
-    let ne = fastnum(source, offset)
-    early ne == 0 => slowstep(source, mem, at, fsrc, offset, spaced)
-    putraw(mem, at, fsrc + offset, fsrc + ne, 4)
+fn fastnumstep(ctx: &var lens.Analysis, step: Step) -> usize {
+    let ne = fastnum(ctx.data, step.offset)
+    early ne == 0 => slowstep(ctx, step)
+    putraw(lens.Slab { mem: ctx.mem }, lens.Triple { first: step.at, second: step.fsrc + step.offset, third: step.fsrc + ne }, 4)
     ne
 }
 
-fn fastsymstep(source: &[u8], mem: &var [u64], at: usize, fsrc: usize, offset: usize, spaced: bool) -> usize {
-    let se = fastsym(source, offset, spaced)
-    putraw(mem, at, fsrc + offset, fsrc + se, 5)
+fn fastsymstep(ctx: &var lens.Analysis, step: Step) -> usize {
+    let se = fastsym(ctx.data, step)
+    putraw(lens.Slab { mem: ctx.mem }, lens.Triple { first: step.at, second: step.fsrc + step.offset, third: step.fsrc + se }, 5)
     se
 }
 
-fn nextfast(source: &[u8], mem: &var [u64], at: usize, fsrc: usize, offset: usize, spaced: bool) -> usize {
-    let b = source[offset]
-    early (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) || b == 0x5f => fastword(source, mem, at, fsrc, offset)
-    early b >= 0x30 && b <= 0x39 => fastnumstep(source, mem, at, fsrc, offset, spaced)
-    early b == 0x22 || b == 0x60 || b == 0x27 => slowstep(source, mem, at, fsrc, offset, spaced)
-    fastsymstep(source, mem, at, fsrc, offset, spaced)
+fn nextfast(ctx: &var lens.Analysis, step: Step) -> usize {
+    let b = ctx.data[step.offset]
+    early (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) || b == 0x5f => fastword(ctx, step)
+    early b >= 0x30 && b <= 0x39 => fastnumstep(ctx, step)
+    early b == 0x22 || b == 0x60 || b == 0x27 => slowstep(ctx, step)
+    fastsymstep(ctx, step)
 }
 
-fn lexfast(data: &[u8], file: modules.File, mem: &var [u64]) -> bool {
-    const source = &data[file.source..file.end]
+fn lexfast(g: modules.Graph, file: modules.File, mem: &var [u64]) -> bool {
+    let ctx = lens.Analysis { data: &g.data[file.source..file.end], mem }
     let offset: usize = 0
     let spaced: bool = true
-    let mlen = mem.len()
-    let slen = source.len()
+    let mlen = ctx.mem.len()
+    let slen = ctx.data.len()
     let fsrc = file.source
-    let count = mem[arena.tokens].as<usize>()
+    let count = ctx.mem[arena.tokens].as<usize>()
     loop {
         loop {
             early offset >= slen => break
-            let ws = source[offset]
+            let ws = ctx.data[offset]
             early ws != 0x20 && ws != 0x09 && ws != 0x0a => break
             spaced = true
             offset += 1
         }
         let at = arena.header + 3 * count
-        early at + 3 > mlen => break finishlex(mem, count, false)
-        early offset >= slen => break eofword(mem, at, count, fsrc + slen)
-        let next = nextfast(source, mem, at, fsrc, offset, spaced)
-        early next == 0 => break finishlex(mem, count, false)
+        early at + 3 > mlen => break finishlex(lens.Slab { mem: ctx.mem }, count, false)
+        early offset >= slen => break eofword(lens.Slab { mem: ctx.mem }, lens.Triple { first: at, second: count, third: fsrc + slen })
+        let next = nextfast(&var ctx, Step { at, fsrc, offset, spaced })
+        early next == 0 => break finishlex(lens.Slab { mem: ctx.mem }, count, false)
         count += 1
         spaced = false
         offset = next
     }
 }
 
-pub fn lexall(data: &[u8], files: &[modules.File], mem: &var [u64], order: &[usize]) -> bool {
+pub fn lexall(g: modules.Graph, mem: &var [u64], order: &[usize]) -> bool {
     let index: usize = 0
     let ok = true
     loop {
         early !(index < order.len() && ok) => break ok
         let owner = order[index]
-        ok = lexfast(data, files[owner], mem)
+        ok = lexfast(g, g.files[owner], mem)
         index += 1
     }
 }

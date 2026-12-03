@@ -1,4 +1,6 @@
 import front.check.borrow
+import front.check.provenance
+import front.check.signatures
 import front.model.dispatch
 import front.model.frame.arena
 import front.model.frame.array
@@ -6,74 +8,66 @@ import front.model.frame.builtin
 import front.model.frame.frame
 import front.model.frame.index
 import front.model.frame.kinds
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.pool.types
 
-fn clear(mem: &var [u64], row: usize, ok: bool) {
-    early !ok
-    mem[row + 12] = 0
+fn replicaif(ctx: &var lens.Analysis, row: usize) {
+    early !((ctx.mem[row] == 3 || ctx.mem[row] == 4) && ctx.mem[row + 9] > 0)
+    ctx.mem[arena.owner] = ctx.mem[row + 1]
+    early ctx.mem[row] == 4 && ctx.mem[row + 13] == 1 && provenance.viewcopy(lens.Analysis { data: ctx.data, mem: ctx.mem }, row)
+    borrow.replica(lens.Analysis { data: ctx.data, mem: ctx.mem }, row)
 }
 
-fn blame(mem: &var [u64], tok: usize, ok: bool) {
-    early ok
-    frame.diagnose(mem, tok, 71)
+fn aspectif(ctx: &var lens.Analysis, row: usize) {
+    early !(ctx.mem[row] == 2 && ctx.mem[row + 12] >= 1000000)
+    checkaspect(ctx, row)
 }
 
-fn replicaif(data: &[u8], mem: &var [u64], row: usize) {
-    early !((mem[row] == 3 || mem[row] == 4) && mem[row + 9] > 0)
-    mem[arena.owner] = mem[row + 1]
-    borrow.replica(data, mem, row)
-}
-
-fn aspectif(data: &[u8], mem: &var [u64], row: usize) {
-    early !(mem[row] == 2 && mem[row + 12] >= 1000000)
-    checkaspect(data, mem, row)
-}
-
-fn parentof(mem: &var [u64], parent: usize) -> usize {
-    early parent > 0 => arena.cell(mem, parent + 7)
+fn parentof(slab: lens.Slab, parent: usize) -> usize {
+    early parent > 0 => arena.cell(slab.mem, parent + 7)
     0
 }
 
-fn methodof(mem: &var [u64], item: usize) -> usize {
-    early mem[item] == 6 => arena.cell(mem, item + 7)
+fn methodof(slab: lens.Slab, item: usize) -> usize {
+    early slab.mem[item] == 6 => arena.cell(slab.mem, item + 7)
     item
 }
 
-fn checkbucketret(mem: &var [u64], item: usize, at: usize, kind: usize) {
-    early !(mem[item] == 2 && (mem[item + 13] & 2) > 0 && !(kind >= 32 && mem[kind - 32] == 3))
-    frame.diagnose(mem, at, 87)
+fn checkbucketret(slab: lens.Slab, triple: lens.Triple) {
+    const item = triple.first
+    const kind = triple.third
+    early !(slab.mem[item] == 2 && (slab.mem[item + 13] & 2) > 0 && !(kind >= 32 && slab.mem[kind - 32] == 3))
+    frame.diagnose(slab.mem, triple.second, 87)
 }
 
-fn typed(data: &[u8], mem: &var [u64], item: usize, at: usize) {
+fn typed(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    const item = bounds.first
+    const at = bounds.second
     early !(at > 0)
-    mem[arena.owner] = mem[item + 1]
-    arena.seek(mem, at)
-    let kind = kinds.annotation(data, mem)
-    mem[item + 3] = kind.as<u64>()
-    checkbucketret(mem, item, at, kind)
-    let bad = mem[item] == 8 && ((mem[item + 6] == 2 && kind != 19) ||
-        (mem[item + 6] == 0 && mem[item + 5] == 5 && kind != 5) ||
-        (mem[item + 6] == 0 && mem[item + 5] == 1 && kind != 1))
+    ctx.mem[arena.owner] = ctx.mem[item + 1]
+    arena.seek(lens.Slab { mem: ctx.mem }, at)
+    let kind = kinds.annotation(ctx.data, ctx.mem)
+    ctx.mem[item + 3] = kind.as<u64>()
+    checkbucketret(lens.Slab { mem: ctx.mem }, lens.Triple { first: item, second: at, third: kind })
+    let bad = ctx.mem[item] == 8 && ((ctx.mem[item + 6] == 2 && kind != 19) ||
+        (ctx.mem[item + 6] == 0 && ctx.mem[item + 5] == 5 && kind != 5) ||
+        (ctx.mem[item + 6] == 0 && ctx.mem[item + 5] == 1 && kind != 1))
     early !bad
-    frame.diagnose(mem, at, 63)
+    frame.diagnose(ctx.mem, at, 63)
 }
 
-fn constif(mem: &var [u64], item: usize) {
-    early mem[item] != 8
-    mem[item + 3] = mem[item + 5]
+fn setconst(slab: lens.Slab, item: usize) -> bool {
+    slab.mem[item + 3] = slab.mem[item + 5]
+    true
 }
 
-fn ordinalif(mem: &var [u64], item: usize) {
-    early mem[item] == 8
-    ordinal(mem, item)
-}
-
-fn untyped(mem: &var [u64], item: usize, at: usize) {
-    early at > 0
-    constif(mem, item)
-    ordinalif(mem, item)
+fn untyped(slab: lens.Slab, bounds: lens.Bounds) {
+    early bounds.second > 0
+    early slab.mem[bounds.first] == 8 && setconst(lens.Slab { mem: slab.mem }, bounds.first)
+    early slab.mem[bounds.first] != 2
+    index.setroutine(slab.mem, bounds.first)
 }
 
 fn bit(ok: bool) -> usize {
@@ -86,129 +80,131 @@ fn pick(ready: bool, width: usize) -> usize {
     0
 }
 
-fn slot(choice: bool, count: usize, width: usize) -> u64 {
-    early choice => count.as<u64>()
-    width.as<u64>()
+fn slot(choice: bool, bounds: lens.Bounds) -> u64 {
+    early choice => bounds.first.as<u64>()
+    bounds.second.as<u64>()
 }
 
-fn rise(width: usize, size: usize) -> usize {
-    early size >= width => size + 1
-    width
+fn rise(bounds: lens.Bounds) -> usize {
+    early bounds.second >= bounds.first => bounds.second + 1
+    bounds.first
 }
 
-fn grow(choice: bool, width: usize, size: usize) -> usize {
-    early choice => rise(width, size)
-    width + size
+fn grow(choice: bool, bounds: lens.Bounds) -> usize {
+    early choice => rise(bounds)
+    bounds.first + bounds.second
 }
 
-fn checkaspect(data: &[u8], mem: &var [u64], row: usize) {
-    mem[arena.owner] = mem[row + 1]
-    let tok = arena.cell(mem, row + 12) - 1000000
-    let aspect = table.lookup(data, mem, tok)
-    let ok = aspect > 0 && mem[aspect] == 2 && mem[aspect + 3] == mem[row + 3]
-    clear(mem, row, ok)
-    blame(mem, tok, ok)
+fn checkaspect(ctx: &var lens.Analysis, row: usize) {
+    ctx.mem[arena.owner] = ctx.mem[row + 1]
+    let tok = arena.cell(ctx.mem, row + 12) - 1000000
+    let aspect = table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, tok)
+    let ok = aspect > 0 && ctx.mem[aspect] == 2 && ctx.mem[aspect + 3] == ctx.mem[row + 3]
+    early !ok && frame.diagnose(ctx.mem, tok, 71) == 0
+    ctx.mem[row + 12] = 0
 }
 
 fn refreshcopy(mem: &var [u64]) {
     let row = arena.cell(mem, arena.symbols)
     loop {
         early row >= arena.cell(mem, arena.ceiling) => break
-        markcopy(mem, row)
+        markcopy(lens.Slab { mem }, row)
         row += arena.stride
     }
 }
 
-fn markcopy(mem: &var [u64], row: usize) {
-    builtin.refreshcopy(mem, row)
-    early mem[row] != 37
-    mem[row + 9] = array.copyflag(mem, arena.typeof(mem, row))
+fn markcopy(slab: lens.Slab, row: usize) {
+    builtin.refreshcopy(slab.mem, row)
+    early slab.mem[row] != 37
+    let elem = arena.typeof(slab.mem, row)
+    slab.mem[row + 9] = array.copyflag(lens.Words { mem: slab.mem }, elem)
 }
 
-fn checkpost(data: &[u8], mem: &var [u64], row: usize) {
-    replicaif(data, mem, row)
-    aspectif(data, mem, row)
+fn checkpost(ctx: &var lens.Analysis, row: usize) {
+    provenance.fieldstore(ctx.mem, row)
+    replicaif(ctx, row)
+    aspectif(ctx, row)
 }
 
-pub fn resolve(data: &[u8], mem: &var [u64]) {
-    let limit = mem[arena.ceiling].as<usize>()
-    let item = mem[arena.symbols].as<usize>()
+pub fn resolve(ctx: &var lens.Analysis) {
+    let limit = ctx.mem[arena.ceiling].as<usize>()
+    let item = ctx.mem[arena.symbols].as<usize>()
     loop {
-        early !(arena.good(mem) && item < limit) => break
-        bind(data, mem, item)
+        early !(arena.good(ctx.mem) && item < limit) => break
+        bind(ctx, item)
         item += arena.stride
     }
-    refreshcopy(mem)
-    let row = arena.cell(mem, arena.symbols)
+    refreshcopy(ctx.mem)
+    let row = arena.cell(ctx.mem, arena.symbols)
     loop {
-        early !arena.good(mem) || row >= arena.cell(mem, arena.ceiling) => break
-        checkpost(data, mem, row)
+        early !arena.good(ctx.mem) || row >= arena.cell(ctx.mem, arena.ceiling) => break
+        checkpost(ctx, row)
         row += arena.stride
     }
-    types.verifypools(mem)
-    mem[arena.context] = 0
-    dispatch.verify(data, mem)
+    types.verifypools(ctx.mem)
+    ctx.mem[arena.context] = 0
+    dispatch.verify(ctx.data, ctx.mem)
+    signatures.verify(ctx.data, ctx.mem)
 }
 
-fn istemplate(mem: &var [u64], row: usize) -> bool {
-    let form = arena.cell(mem, row)
+fn istemplate(slab: lens.Slab, row: usize) -> bool {
+    let form = arena.cell(slab.mem, row)
     form == 19 || form == 31 || form == 32 || form == 33 || form == 34 || form == 35
 }
 
-fn intemplate(mem: &var [u64], item: usize) -> bool {
-    let parent = arena.cell(mem, item + 7)
-    let grand = parentof(mem, parent)
-    istemplate(mem, item) || (parent > 0 && istemplate(mem, parent)) || (grand > 0 && istemplate(mem, grand))
+fn intemplate(slab: lens.Slab, item: usize) -> bool {
+    let parent = arena.cell(slab.mem, item + 7)
+    let grand = parentof(lens.Slab { mem: slab.mem }, parent)
+    istemplate(lens.Slab { mem: slab.mem }, item) ||
+        (parent > 0 && istemplate(lens.Slab { mem: slab.mem }, parent)) ||
+        (grand > 0 && istemplate(slab, grand))
 }
 
-fn contract(mem: &var [u64], row: usize) -> usize {
-    let parent = arena.cell(mem, row + 7)
-    early parent > 0 && mem[parent] == 13 => arena.cell(mem, parent + 7)
-    early parent > 0 && mem[parent] == 12 => parent
+fn contract(slab: lens.Slab, row: usize) -> usize {
+    let parent = arena.cell(slab.mem, row + 7)
+    early parent > 0 && slab.mem[parent] == 13 => arena.cell(slab.mem, parent + 7)
+    early parent > 0 && slab.mem[parent] == 12 => parent
     0
 }
 
-fn context(data: &[u8], mem: &var [u64], item: usize) -> usize {
-    let method = methodof(mem, item)
-    early !(mem[method + 12] == 2 && mem[method] == 2) => contract(mem, item)
-    let claim = arena.cell(mem, method + 7)
-    table.lookup(data, mem, arena.cell(mem, claim + 2))
+fn context(ctx: &var lens.Analysis, item: usize) -> usize {
+    let method = methodof(lens.Slab { mem: ctx.mem }, item)
+    early !(ctx.mem[method + 12] == 2 && ctx.mem[method] == 2) => contract(lens.Slab { mem: ctx.mem }, item)
+    let claim = arena.cell(ctx.mem, method + 7)
+    let tok = arena.cell(ctx.mem, claim + 2)
+    table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, tok)
 }
 
-fn bind(data: &[u8], mem: &var [u64], item: usize) {
-    early intemplate(mem, item)
-    mem[arena.context] = context(data, mem, item).as<u64>()
-    const at = mem[item + 3].as<usize>()
-    typed(data, mem, item, at)
-    untyped(mem, item, at)
+fn bind(ctx: &var lens.Analysis, item: usize) {
+    early intemplate(lens.Slab { mem: ctx.mem }, item)
+    ctx.mem[arena.context] = context(ctx, item).as<u64>()
+    const at = ctx.mem[item + 3].as<usize>()
+    const bounds = lens.Bounds { first: item, second: at }
+    typed(ctx, bounds)
+    untyped(lens.Slab { mem: ctx.mem }, bounds)
 }
 
-fn ordinal(mem: &var [u64], item: usize) {
-    early mem[item] != 2
-    index.setroutine(mem, item)
-}
-
-fn layout(mem: &var [u64], parent: usize) -> usize {
-    const choice = mem[parent] == 3
+fn layout(slab: lens.Slab, parent: usize) -> usize {
+    const choice = slab.mem[parent] == 3
     let width: usize = bit(choice)
     let ready: bool = true
     let count: usize = 0
     let item = parent + arena.stride
     loop {
-        early !(item < mem[arena.ceiling].as<usize>() && mem[item + 7].as<usize>() == parent) => break pick(ready, width)
-        const kind = mem[item + 3].as<usize>()
-        const size = stack.width(mem, kind)
+        early !(item < slab.mem[arena.ceiling].as<usize>() && slab.mem[item + 7].as<usize>() == parent) => break pick(ready, width)
+        const kind = slab.mem[item + 3].as<usize>()
+        const size = stack.width(slab.mem, kind)
         ready = ready && (kind == 0 || size > 0)
-        mem[item + 4] = slot(choice, count, width)
-        width = extend(mem, choice, width, size)
+        slab.mem[item + 4] = slot(choice, lens.Bounds { first: count, second: width })
+        width = extend(lens.Slab { mem: slab.mem }, choice, lens.Bounds { first: width, second: size })
         count += 1
         item += arena.stride
     }
 }
 
-fn extend(mem: &var [u64], choice: bool, width: usize, size: usize) -> usize {
-    const next = grow(choice, width, size)
-    early next < width || next < size => frame.fail(mem)
+fn extend(slab: lens.Slab, choice: bool, bounds: lens.Bounds) -> usize {
+    const next = grow(choice, bounds)
+    early next < bounds.first || next < bounds.second => frame.fail(slab.mem)
     next
 }
 
@@ -225,7 +221,7 @@ fn widths(mem: &var [u64]) -> bool {
         let item = mem[arena.symbols].as<usize>()
         loop {
             early !(item < mem[arena.ceiling].as<usize>() && arena.good(mem)) => break
-            const result = measure(mem, item)
+            const result = measure(lens.Slab { mem }, item)
             pending = pending || result == Measure.pending
             progress = progress || result == Measure.ready
             item += arena.stride
@@ -240,22 +236,22 @@ fn donewidth(mem: &var [u64], pending: bool) -> bool {
     false
 }
 
-fn measure(mem: &var [u64], item: usize) -> Measure {
-    early mem[item] == 37 && mem[item + 4] == 0 => measurearr(mem, item)
-    early !((mem[item] == 3 || mem[item] == 4) && mem[item + 4] == 0) => Measure.skip
-    const size = layout(mem, item)
-    mem[item + 4] = size.as<u64>()
+fn measure(slab: lens.Slab, item: usize) -> Measure {
+    early slab.mem[item] == 37 && slab.mem[item + 4] == 0 => measurearr(slab, item)
+    early !((slab.mem[item] == 3 || slab.mem[item] == 4) && slab.mem[item + 4] == 0) => Measure.skip
+    const size = layout(lens.Slab { mem: slab.mem }, item)
+    slab.mem[item + 4] = size.as<u64>()
     early size == 0 => Measure.pending
-    types.checkniche(mem, item)
+    types.checkniche(slab.mem, item)
     Measure.ready
 }
 
-fn measurearr(mem: &var [u64], item: usize) -> Measure {
-    let elem = arena.typeof(mem, item)
-    let count = arena.cell(mem, item + 5)
-    let size = array.wordsfor(mem, elem, count)
-    mem[item + 4] = size.as<u64>()
-    mem[item + 9] = array.copyflag(mem, elem)
+fn measurearr(slab: lens.Slab, item: usize) -> Measure {
+    let elem = arena.typeof(slab.mem, item)
+    let count = arena.cell(slab.mem, item + 5)
+    let size = array.wordsfor(slab.mem, lens.Bounds { first: elem, second: count })
+    slab.mem[item + 4] = size.as<u64>()
+    slab.mem[item + 9] = array.copyflag(lens.Words { mem: slab.mem }, elem)
     early size == 0 => Measure.pending
     Measure.ready
 }
@@ -264,29 +260,29 @@ fn number(mem: &var [u64]) {
     let item = mem[arena.symbols].as<usize>()
     loop {
         early !(item < mem[arena.ceiling].as<usize>() && arena.good(mem)) => break
-        finish(mem, item)
+        finish(lens.Slab { mem }, item)
         item += arena.stride
     }
     let iface = mem[arena.symbols].as<usize>()
     loop {
         early !(iface < mem[arena.ceiling].as<usize>() && arena.good(mem)) => break
-        finishiface(mem, iface)
+        finishiface(lens.Slab { mem }, iface)
         iface += arena.stride
     }
 }
 
-fn finish(mem: &var [u64], item: usize) {
-    early !(!intemplate(mem, item) && (mem[item] == 2 || mem[item] == 9))
-    layout(mem, item)
-    early !(mem[item] == 2 && mem[item + 3] > 0 && mem[item + 12] != 7)
-    index.setroutine(mem, item)
+fn finish(slab: lens.Slab, item: usize) {
+    early !(!intemplate(lens.Slab { mem: slab.mem }, item) && (slab.mem[item] == 2 || slab.mem[item] == 9))
+    layout(lens.Slab { mem: slab.mem }, item)
+    early !(slab.mem[item] == 2 && slab.mem[item + 3] > 0 && slab.mem[item + 12] != 7)
+    index.setroutine(slab.mem, item)
 }
 
-fn finishiface(mem: &var [u64], item: usize) {
-    early !(!intemplate(mem, item) && mem[item] == 13)
-    layout(mem, item)
-    early mem[item + 12] == 7
-    index.setroutine(mem, item)
+fn finishiface(slab: lens.Slab, item: usize) {
+    early !(!intemplate(lens.Slab { mem: slab.mem }, item) && slab.mem[item] == 13)
+    layout(lens.Slab { mem: slab.mem }, item)
+    early slab.mem[item + 12] == 7
+    index.setroutine(slab.mem, item)
 }
 
 pub fn complete(mem: &var [u64]) -> bool {

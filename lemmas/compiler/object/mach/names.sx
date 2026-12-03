@@ -1,6 +1,12 @@
 import commands
 import packing
 
+view Slice {
+    data: &[u8]
+}
+
+Slice : Copy {}
+
 enum Presence {
     present
     absent
@@ -11,71 +17,82 @@ bucket presence(ok: bool) -> Presence {
     _ => Presence.absent
 }
 
-fn n(left: &[u8], right: &[u8]) -> usize {
-    early left.len() < right.len() => left.len()
-    right.len()
+fn minlen(pair: packing.Pair) -> usize {
+    early pair.first < pair.second => pair.first
+    pair.second
 }
 
 fn samebytes(left: &[u8], right: &[u8]) -> bool {
     let ok = left.len() == right.len()
-    let n = n(left, right)
-    for idx in 0..n {
+    let limit = minlen(packing.Pair { first: left.len(), second: right.len() })
+    for idx in 0..limit {
         ok = ok && left[idx] == right[idx]
     }
     ok
 }
 
 pub fn lessbytes(left: &[u8], right: &[u8]) -> bool {
-    let count = n(left, right)
+    let count = minlen(packing.Pair { first: left.len(), second: right.len() })
     for idx in 0..count {
         early left[idx] != right[idx] => left[idx] < right[idx]
     }
     left.len() < right.len()
 }
 
-pub fn copybytes(dest: &var [u8], at: usize, src: &[u8]) -> usize {
-    for idx in 0..src.len() { dest[at + idx] = src[idx] }
-    at + src.len()
+pub fn copybytes(buf: packing.Buffer, src: &[u8]) -> usize {
+    const base = buf.at
+    const dest = buf.bytes
+    for idx in 0..src.len() { dest[base + idx] = src[idx] }
+    base + src.len()
 }
 
 fn endsdylib(name: &[u8]) -> bool {
     let n = name.len()
-    n >= 6 && &name[n - 6..n] == ".dylib"
+    n >= 6 && &name[n - 6..] == ".dylib"
 }
 
 fn islibsys(name: &[u8]) -> bool {
     name.len() == 0 || name == "libSystem.B.dylib" || name == "/usr/lib/libSystem.B.dylib"
 }
 
-fn p(prefixed: bool, dest: &var [u8], at: usize, raw: &[u8]) -> usize {
-    early prefixed => copybytes(dest, at, raw)
-    let q = commands.putexecprefix(dest, at)
-    copybytes(dest, q, raw)
+fn putprefixed(prefixed: bool, buf: packing.Buffer, raw: &[u8]) -> usize {
+    early prefixed => copybytes(buf, raw)
+    const base = buf.at
+    const dest = buf.bytes
+    let q = commands.putexecprefix(packing.Buffer { bytes: dest, at: base })
+    copybytes(packing.Buffer { bytes: dest, at: q }, raw)
 }
 
-fn normcustom(dest: &var [u8], at: usize, raw: &[u8]) -> usize {
+fn normcustom(buf: packing.Buffer, raw: &[u8]) -> usize {
+    const base = buf.at
+    const dest = buf.bytes
     let prefixed = raw[0] == 0x2f || raw[0] == 0x40
-    let p = p(prefixed, dest, at, raw)
+    let p = putprefixed(prefixed, packing.Buffer { bytes: dest, at: base }, raw)
     early prefixed || endsdylib(raw) => p
-    commands.putdylibext(dest, p)
+    commands.putdylibext(packing.Buffer { bytes: dest, at: p })
 }
 
-pub fn normpath(dest: &var [u8], at: usize, raw: &[u8], isid: bool) -> usize {
-    early !isid && islibsys(raw) => commands.putlibsys(dest, at)
-    early !(raw.len() == 0) => normcustom(dest, at, raw)
-    let p = commands.putexecprefix(dest, at)
-    commands.putmoddefault(dest, p)
+pub fn normpath(buf: packing.Buffer, raw: &[u8], isid: bool) -> usize {
+    early !isid && islibsys(raw) => commands.putlibsys(buf)
+    early !(raw.len() == 0) => normcustom(buf, raw)
+    const base = buf.at
+    const dest = buf.bytes
+    let p = commands.putexecprefix(packing.Buffer { bytes: dest, at: base })
+    commands.putmoddefault(packing.Buffer { bytes: dest, at: p })
 }
 
-fn copymsymchoice(raw: &[u8], at: usize, dest: &var [u8]) -> usize {
-    early raw.len() > 0 && raw[0] == 0x5f => at
-    dest[at] = 0x5f
-    at + 1
+fn copymsymchoice(buf: packing.Buffer, raw: &[u8]) -> usize {
+    const base = buf.at
+    early raw.len() > 0 && raw[0] == 0x5f => base
+    buf.bytes[base] = 0x5f
+    base + 1
 }
 
-pub fn copymsym(dest: &var [u8], at: usize, raw: &[u8]) -> usize {
-    let p = copymsymchoice(raw, at, dest)
-    copybytes(dest, p, raw)
+pub fn copymsym(buf: packing.Buffer, raw: &[u8]) -> usize {
+    const base = buf.at
+    const dest = buf.bytes
+    let p = copymsymchoice(packing.Buffer { bytes: dest, at: base }, raw)
+    copybytes(packing.Buffer { bytes: dest, at: p }, raw)
 }
 
 pub fn uleblen(value: u64) -> usize {
@@ -93,9 +110,10 @@ fn putulebchoice(v: u64, low: u8) -> u8 {
     low
 }
 
-pub fn putuleb(out: &var [u8], at: usize, value: u64) -> usize {
+pub fn putuleb(buf: packing.Buffer, value: u64) -> usize {
     let v = value
-    let pos = at
+    let pos = buf.at
+    const out = buf.bytes
     loop {
         let low = (v & 0x7f).as<u8>()
         v = v >> 7
@@ -105,27 +123,27 @@ pub fn putuleb(out: &var [u8], at: usize, value: u64) -> usize {
     }
 }
 
-fn findlib(lbuf: &[u8], lspans: &[u64], lcount: usize, cand: &[u8]) -> usize {
+fn findlib(lbuf: &[u8], lspans: packing.Words, lcount: usize, cand: Slice) -> usize {
     for idx in 0..lcount {
-        let s = lspans[idx * 2].as<usize>()
-        let e = lspans[idx * 2 + 1].as<usize>()
-        early samebytes(&lbuf[s..e], cand) => idx
+        let s = lspans.data[idx * 2].as<usize>()
+        let e = lspans.data[idx * 2 + 1].as<usize>()
+        early samebytes(&lbuf[s..e], cand.data) => idx
     }
     lcount
 }
 
-pub fn buildlibs(spec: &[u64], blob: &[u8], lbuf: &var [u8], lspans: &var [u64]) -> usize {
-    let nimp = spec[6].as<usize>()
-    let end0 = commands.putlibsys(lbuf, 0)
+pub fn buildlibs(s: packing.Spec, lbuf: &var [u8], lspans: &var [u64]) -> usize {
+    let nimp = s.spec[6].as<usize>()
+    let end0 = commands.putlibsys(packing.Buffer { bytes: lbuf, at: 0 })
     lspans[0] = 0
     lspans[1] = end0.as<u64>()
     let lcount: usize = 1
     let cur = end0
     for i in 0..nimp {
-        let ls = spec[8 + i * 4].as<usize>()
-        let le = spec[8 + i * 4 + 1].as<usize>()
-        let next = normpath(lbuf, cur, &blob[ls..le], false)
-        let hit = findlib(&lbuf[..next], lspans, lcount, &lbuf[cur..next])
+        let ls = s.spec[8 + i * 4].as<usize>()
+        let le = s.spec[8 + i * 4 + 1].as<usize>()
+        let next = normpath(packing.Buffer { bytes: lbuf, at: cur }, &s.blob[ls..le], false)
+        let hit = findlib(&lbuf[..next], packing.Words { data: lspans }, lcount, Slice { data: &lbuf[cur..next] })
         lspans[32 + i] = (hit + 1).as<u64>()
         early hit < lcount => continue
         lspans[lcount * 2] = cur.as<u64>()
@@ -137,7 +155,7 @@ pub fn buildlibs(spec: &[u64], blob: &[u8], lbuf: &var [u8], lspans: &var [u64])
 }
 
 pub fn dylibcmdlen(pathlen: usize) -> usize {
-    packing.align(24 + pathlen + 1, 8)
+    packing.align(packing.Pair { first: 24 + pathlen + 1, second: 8 })
 }
 
 pub fn bcount(ok: bool) -> usize {
@@ -162,26 +180,26 @@ fn choose(shared: bool, idlen: usize) -> usize {
     32 + 24
 }
 
-pub fn measurecmds(spec: &[u64], blob: &[u8], lspans: &[u64], lcount: usize) -> usize {
-    let shared = spec[0] == 1
-    let datalen = spec[3].as<usize>()
-    let nimp = spec[6].as<usize>()
+pub fn measurecmds(s: packing.Spec, lspans: packing.Words, lcount: usize) -> usize {
+    let shared = s.spec[0] == 1
+    let datalen = s.spec[3].as<usize>()
+    let nimp = s.spec[6].as<usize>()
     let dcount = bcount(nimp > 0) + bcount(datalen > 0)
-    let total: usize = total(shared)
-    total += 72 + (1 + bcount(nimp > 0)) * 80
-    total += measurecmdschoice(dcount)
-    total += 72
+    let sum: usize = total(shared)
+    sum += 72 + (1 + bcount(nimp > 0)) * 80
+    sum += measurecmdschoice(dcount)
+    sum += 72
     let tmp: [u8; 256] = [packing.bytezero; 256]
-    let ms = spec[4].as<usize>()
-    let me = spec[5].as<usize>()
-    let idlen = normpath(&var tmp[..256], 0, &blob[ms..me], true)
-    total += choose(shared, idlen)
-    total += 24 + 24 + 16 + 16 + 24 + 80 + 16
+    let ms = s.spec[4].as<usize>()
+    let me = s.spec[5].as<usize>()
+    let idlen = normpath(packing.Buffer { bytes: &var tmp[..256], at: 0 }, &s.blob[ms..me], true)
+    sum += choose(shared, idlen)
+    sum += 24 + 24 + 16 + 16 + 24 + 80 + 16
     for k in 0..lcount {
-        let plen = (lspans[k * 2 + 1] - lspans[k * 2]).as<usize>()
-        total += dylibcmdlen(plen)
+        let plen = (lspans.data[k * 2 + 1] - lspans.data[k * 2]).as<usize>()
+        sum += dylibcmdlen(plen)
     }
-    total
+    sum
 }
 
 fn opbase(cur: usize) -> usize {
@@ -189,18 +207,22 @@ fn opbase(cur: usize) -> usize {
     cur & 0xfc000000
 }
 
-fn patchbranch(code: &var [u8], off: usize, place: u64, target: u64) {
-    let delta = target - place
+fn patchbranch(buf: packing.Buffer, span: packing.Span) {
+    const off = buf.at
+    const code = buf.bytes
+    let delta = span.second - span.first
     let cur = code[off].as<usize>() | (code[off + 1].as<usize>() << 8) |
         (code[off + 2].as<usize>() << 16) | (code[off + 3].as<usize>() << 24)
-    let opbase = opbase(cur)
+    let base = opbase(cur)
     let imm = ((delta >> 2).as<usize>()) & 0x03ffffff
-    packing.word(code, off, opbase | imm)
+    packing.word(code, off, base | imm)
 }
 
-fn patchpage(code: &var [u8], off: usize, place: u64, target: u64) {
-    let orig = place & 0xfffffffffffff000
-    let dest = target & 0xfffffffffffff000
+fn patchpage(buf: packing.Buffer, span: packing.Span) {
+    const off = buf.at
+    const code = buf.bytes
+    let orig = span.first & 0xfffffffffffff000
+    let dest = span.second & 0xfffffffffffff000
     let pages = (dest - orig) >> 12
     let cur = code[off].as<usize>() | (code[off + 1].as<usize>() << 8) |
         (code[off + 2].as<usize>() << 16) | (code[off + 3].as<usize>() << 24)
@@ -209,7 +231,9 @@ fn patchpage(code: &var [u8], off: usize, place: u64, target: u64) {
     packing.word(code, off, (cur & 0x9f00001f) | low | high)
 }
 
-fn patchlow(code: &var [u8], off: usize, scale: usize, target: u64) {
+fn patchlow(buf: packing.Buffer, scale: usize, target: u64) {
+    const off = buf.at
+    const code = buf.bytes
     let rem = (target & 0xfff).as<usize>()
     let cur = code[off].as<usize>() | (code[off + 1].as<usize>() << 8) |
         (code[off + 2].as<usize>() << 16) | (code[off + 3].as<usize>() << 24)
@@ -217,7 +241,9 @@ fn patchlow(code: &var [u8], off: usize, scale: usize, target: u64) {
     packing.word(code, off, (cur & 0xffc003ff) | imm)
 }
 
-pub fn emitstubs(out: &var [u8], jumps: usize, segment: usize, info: u64) {
+pub fn emitstubs(out: &var [u8], pair: packing.Pair, info: u64) {
+    const jumps = pair.first
+    const segment = pair.second
     let nimp = (info & 0xffffffff).as<usize>()
     let base = info >> 32
     for idx in 0..nimp {
@@ -227,8 +253,8 @@ pub fn emitstubs(out: &var [u8], jumps: usize, segment: usize, info: u64) {
         packing.word(out, at, 0x90000010)
         packing.word(out, at + 4, 0xf9400210)
         packing.word(out, at + 8, 0xd61f0200)
-        patchpage(&var out[at..at + 12], 0, place, slot)
-        patchlow(&var out[at..at + 12], 4, 3, slot)
+        patchpage(packing.Buffer { bytes: &var out[at..at + 12], at: 0 }, packing.Span { first: place, second: slot })
+        patchlow(packing.Buffer { bytes: &var out[at..at + 12], at: 4 }, 3, slot)
     }
 }
 
@@ -248,18 +274,19 @@ bucket machrelkind(k: u64) -> Machrel on k {
     _ => Machrel.none
 }
 
-pub fn applycoderel(code: &var [u8], geom: &[u64], item: &[u64]) {
-    let base = geom[0]
-    let start = geom[1]
-    let jumps = geom[2]
-    let payload = geom[4]
-    let off = item[1].as<usize>()
-    let arg = item[2]
-    let place = base + start + item[1]
-    switch machrelkind(item[0]) {
-        Machrel.stub => patchbranch(code, off, place, base + jumps + arg * 12)
-        Machrel.page => patchpage(code, off, place, base + payload + arg)
-        Machrel.low => patchlow(code, off, 0, base + payload + arg)
+pub fn applycoderel(code: &var [u8], geom: packing.Words, item: packing.Words) {
+    let base = geom.data[0]
+    let start = geom.data[1]
+    let jumps = geom.data[2]
+    let payload = geom.data[4]
+    let off = item.data[1].as<usize>()
+    let arg = item.data[2]
+    let place = base + start + item.data[1]
+    const buf = packing.Buffer { bytes: code, at: off }
+    switch machrelkind(item.data[0]) {
+        Machrel.stub => patchbranch(buf, packing.Span { first: place, second: base + jumps + arg * 12 })
+        Machrel.page => patchpage(buf, packing.Span { first: place, second: base + payload + arg })
+        Machrel.low => patchlow(buf, 0, base + payload + arg)
         Machrel.rebase => { early true }
         Machrel.none => { early true }
     }

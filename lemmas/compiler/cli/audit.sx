@@ -15,18 +15,18 @@ struct Table {
 
 Table : Copy {}
 
-struct Span {
-    start: usize
-    end: usize
+view Symbols {
+    syms: &var [u8]
+    spans: &var [usize]
 }
 
-Span : Copy {}
+view Marks {
+    seen: &var [u64]
+}
 
 fn hash(path: &[u8]) -> u64 {
     let h: u64 = 14695981039346656037
-    for i in 0..path.len() {
-        h = (h ^ path[i].as<u64>()) * 1099511628211
-    }
+    for i in 0..path.len() { h = (h ^ path[i].as<u64>()) * 1099511628211 }
     h
 }
 
@@ -67,9 +67,9 @@ fn probe(path: &[u8]) -> usize {
     0
 }
 
-fn probesmall(dir: &[u8], name: &[u8]) -> usize {
+fn probesmall(pair: store.Pair) -> usize {
     let path: [u8; 512] = [blank; 512]
-    const n = manifest.joinpath(dir, name, &var path)
+    const n = manifest.joinpath(pair, &var path)
     early n == 0 => 0
     probe(&path[..n])
 }
@@ -78,10 +78,11 @@ fn manifestkind(dir: &[u8]) -> usize {
     let name: [u8; 12] = [blank; 12]
     "simplex.toml".write(&var name, 0)
     const cap = dir.len() + 16
-    early cap <= 512 => probesmall(dir, &name)
+    const pair = store.Pair { left: dir, right: &name }
+    early cap <= 512 => probesmall(pair)
     let path = List.filled(cap, blank)
     early path.len() != cap => 0
-    const n = manifest.joinpath(dir, &name, &var path[..cap])
+    const n = manifest.joinpath(pair, &var path[..cap])
     early n == 0 => 0
     probe(&path[..n])
 }
@@ -98,30 +99,30 @@ fn rootof(path: &[u8]) -> usize {
     }
 }
 
-fn copyinto(src: &[u8], dest: &var [u8], at: usize) -> usize {
-    early at + src.len() > dest.len() => 0
-    for i in 0..src.len() { dest[at + i] = src[i] }
-    at + src.len()
+fn copyinto(src: &[u8], buf: store.Buffer) -> usize {
+    early buf.at + src.len() > buf.dest.len() => 0
+    for i in 0..src.len() { buf.dest[buf.at + i] = src[i] }
+    buf.at + src.len()
 }
 
-fn exists(syms: &[u8], spans: &[usize], count: usize, sym: &[u8]) -> bool {
+fn exists(cur: store.Cursor, spans: &[usize], sym: &[u8]) -> bool {
     let i: usize = 0
     loop {
-        early i >= count => break false
+        early i >= cur.index => break false
         const s = spans[i * 2]
         const n = spans[i * 2 + 1]
-        early paths.same(&syms[s..s + n], sym) => break true
+        early paths.same(&cur.text[s..s + n], sym) => break true
         i += 1
     }
 }
 
-fn record(syms: &var [u8], spans: &var [usize], state: &var Table, sym: &[u8]) -> i64 {
-    early exists(&syms, &spans, state.count, sym) => 83
-    early state.count * 2 + 1 >= spans.len() - 2 => 80
-    const next = copyinto(sym, syms, state.used)
+fn record(tab: &var Symbols, state: &var Table, sym: &[u8]) -> i64 {
+    early exists(store.Cursor { text: &tab.syms, index: state.count }, &tab.spans, sym) => 83
+    early state.count * 2 + 1 >= tab.spans.len() - 2 => 80
+    const next = copyinto(sym, store.Buffer { dest: tab.syms, at: state.used })
     early next == 0 => 80
-    spans[state.count * 2] = state.used
-    spans[state.count * 2 + 1] = sym.len()
+    tab.spans[state.count * 2] = state.used
+    tab.spans[state.count * 2 + 1] = sym.len()
     state.used = next
     state.count += 1
     0
@@ -149,24 +150,25 @@ fn nexttok(src: &[u8], pos: usize) -> Tok {
     }
 }
 
-fn fault(path: &[u8], src: &[u8], code: usize, at: usize) -> i64 {
-    notice.report(path, src, code, at)
+fn fault(pair: store.Pair, span: store.Span) -> i64 {
+    notice.report(pair.left, pair.right, span.first, span.second)
     7
 }
 
-fn checkname(src: &[u8], sym: Tok, syms: &var [u8], spans: &var [usize]) -> i64 {
+fn checkname(src: &[u8], sym: Tok, tab: &var Symbols) -> i64 {
     early sym.kind != 6 || sym.end <= sym.start + 2 => 0
     const name = &src[sym.start + 1..sym.end - 1]
     early name.len() >= 3 && name[0] == 0x73 && name[1] == 0x78 && name[2] == 0x24 => 82
-    const tail = spans.len() - 2
-    let state = Table { used: spans[tail], count: spans[tail + 1] }
-    const dup = record(syms, spans, &var state, name)
-    spans[tail] = state.used
-    spans[tail + 1] = state.count
+    const tail = tab.spans.len() - 2
+    let state = Table { used: tab.spans[tail], count: tab.spans[tail + 1] }
+    const dup = record(tab, &var state, name)
+    tab.spans[tail] = state.used
+    tab.spans[tail + 1] = state.count
     dup
 }
 
-fn scanfile(path: &[u8], src: &[u8], syms: &var [u8], spans: &var [usize]) -> i64 {
+fn scanfile(pair: store.Pair, tab: &var Symbols) -> i64 {
+    const src = pair.right
     early !haskeyword(src) => 0
     let at: usize = 0
     loop {
@@ -177,20 +179,20 @@ fn scanfile(path: &[u8], src: &[u8], syms: &var [u8], spans: &var [usize]) -> i6
         const abi = nexttok(src, at)
         early abi.kind != 6 => continue
         const sym = nexttok(src, abi.end)
-        const code = checkname(src, sym, syms, spans)
-        early code != 0 => break fault(path, src, code.as<usize>(), sym.start)
+        const code = checkname(src, sym, tab)
+        early code != 0 => break fault(pair, store.Span { first: code.as<usize>(), second: sym.start })
         at = sym.end
     }
 }
 
-fn checkone(path: &[u8], syms: &var [u8], spans: &var [usize]) -> i64 {
+fn checkone(path: &[u8], tab: &var Symbols) -> i64 {
     let cap: usize = 65536
     let buf = List.filled(cap, blank)
     early buf.len() != cap => 8
     const got = manifest.load(path, &var buf[..cap])
-    early got < 0 => fault(path, &path[..0], 80, 0)
+    early got < 0 => fault(store.Pair { left: path, right: &path[..0] }, store.Span { first: 80, second: 0 })
     early got == 0 => 0
-    scanfile(path, &buf[..got.as<usize>()], syms, spans)
+    scanfile(store.Pair { left: path, right: &buf[..got.as<usize>()] }, tab)
 }
 
 pub fn auditlemma(dir: &[u8]) -> i64 {
@@ -200,39 +202,40 @@ pub fn auditlemma(dir: &[u8]) -> i64 {
     let fspans = List.filled(scap, 0)
     early out.len() != ocap || fspans.len() != scap => 8
     const count = query.collect(dir, false, &var out[..ocap], &var fspans[..scap])
-    early count == store.overflow => fault(dir, &dir[..0], 80, 0)
+    early count == store.overflow => fault(store.Pair { left: dir, right: &dir[..0] }, store.Span { first: 80, second: 0 })
     let syms = List.filled(4096, blank)
     let spans = List.filled(512, 0)
     early syms.len() != 4096 || spans.len() != 512 => 8
+    let tab = Symbols { syms: &var syms[..4096], spans: &var spans[..512] }
     let i: usize = 0
     loop {
         early i >= count => break 0
         const s = fspans[i * 2]
         const n = fspans[i * 2 + 1]
-        const code = checkone(&out[s..s + n], &var syms[..4096], &var spans[..512])
+        const code = checkone(&out[s..s + n], &var tab)
         early code != 0 => break code
         i += 1
     }
 }
 
-fn auditdir(dir: &[u8], marks: &var [u64]) -> i64 {
+fn auditdir(dir: &[u8], m: &var Marks) -> i64 {
     const h = hash(dir)
-    early seen(&marks, h) => 0
-    remember(marks, h)
+    early seen(&m.seen, h) => 0
+    remember(m.seen, h)
     auditlemma(dir)
 }
 
-fn putdotdot(buf: &var [u8], at: usize) -> usize {
-    buf[at] = 0x2e
-    buf[at + 1] = 0x2e
-    at + 2
+fn putdotdot(buf: store.Buffer) -> usize {
+    buf.dest[buf.at] = 0x2e
+    buf.dest[buf.at + 1] = 0x2e
+    buf.at + 2
 }
 
 fn stepup(buf: &var [u8], len: usize) -> usize {
-    early len == 0 => putdotdot(buf, 0)
+    early len == 0 => putdotdot(store.Buffer { dest: buf, at: 0 })
     early len + 3 > buf.len() => 0
     buf[len] = 0x2f
-    putdotdot(buf, len + 1)
+    putdotdot(store.Buffer { dest: buf, at: len + 1 })
 }
 
 fn leadup(path: &[u8], buf: &var [u8]) -> usize {
@@ -246,28 +249,22 @@ fn leadup(path: &[u8], buf: &var [u8]) -> usize {
     }
 }
 
-fn checkrel(path: &[u8], marks: &var [u64]) -> i64 {
+fn checkrel(path: &[u8], m: &var Marks) -> i64 {
     const cap: usize = 4096
     let up = List.filled(cap, blank)
     early up.len() != cap => 8
     let len = leadup(path, &var up[..cap])
     let dot: [u8; 1] = [0x2e]
-    const here = heremanifest(len, &dot)
-    early here == 1 => auditdir(&dot, marks)
-    early here == 2 => 0
+    early len == 0 && manifestkind(&dot) == 1 => auditdir(&dot, m)
+    early len == 0 && manifestkind(&dot) == 2 => 0
     loop {
         len = stepup(&var up[..cap], len)
         early len == 0 => break 0
         const dir = &up[..len]
         const kind = manifestkind(dir)
-        early kind == 1 => break auditdir(dir, marks)
+        early kind == 1 => break auditdir(dir, m)
         early kind == 2 || !store.folder(dir) => break 0
     }
-}
-
-fn heremanifest(len: usize, dot: &[u8]) -> usize {
-    early len == 0 => manifestkind(dot)
-    0
 }
 
 fn filestart(file: modules.File, rooted: bool) -> usize {
@@ -275,22 +272,23 @@ fn filestart(file: modules.File, rooted: bool) -> usize {
     file.path
 }
 
-fn stepfile(data: &[u8], file: modules.File, rooted: bool, marks: &var [u64]) -> i64 {
+fn stepfile(data: &[u8], file: modules.File, rooted: bool, m: &var Marks) -> i64 {
     const start = filestart(file, rooted)
     early start >= file.start => 0
     const p = &data[start..file.start]
     const cut = rootof(p)
-    early cut > 0 => auditdir(&p[..cut], marks)
-    early p[0] != 0x2f => checkrel(p, marks)
+    early cut > 0 => auditdir(&p[..cut], m)
+    early p[0] != 0x2f => checkrel(p, m)
     0
 }
 
 pub fn lemmaexterns(data: &[u8], files: &[modules.File], rooted: bool) -> i64 {
     let marks: [u64; 64] = [0; 64]
+    let m = Marks { seen: &var marks }
     let i: usize = 0
     loop {
         early i >= files.len() => break 0
-        const code = stepfile(data, files[i], rooted, &var marks)
+        const code = stepfile(data, files[i], rooted, &var m)
         early code != 0 => break code
         i += 1
     }

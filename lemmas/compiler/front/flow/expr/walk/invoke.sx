@@ -13,6 +13,7 @@ import front.model.frame.arena
 import front.model.frame.builtin
 import front.model.frame.frame
 import front.model.frame.kinds
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.model.generic
@@ -24,186 +25,195 @@ import ir.instruction
 import view
 
 pub fn global(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
-    const item = table.lookup(data, mem, token)
-    early item == 0 => builtinenum(eval, data, mem, token)
-    early !(item > 0 && arena.cell(mem, item) == 1) => construct(eval, data, mem, item)
-    table.need(data, mem, ".")
-    let domain = arena.Domain { module: arena.valueof(mem, item), parent: 0 }
-    let target = stack.name(mem)
-    const symbol = stack.resolve(data, mem, domain, target)
-    early symbol > 0 && arena.cell(mem, symbol + 8) > 0 => construct(eval, data, mem, symbol)
-    frame.fail(mem)
+    const item = table.lookup(lens.Analysis { data, mem }, token)
+    let ctx = lens.Analysis { data, mem }
+    early item == 0 => builtinenum(eval, &var ctx, token)
+    early !(item > 0 && arena.cell(ctx.mem, item) == 1) => construct(eval, &var ctx, item)
+    table.need(ctx.data, ctx.mem, ".")
+    let domain = arena.Domain { module: arena.valueof(ctx.mem, item), parent: 0 }
+    let target = stack.name(ctx.mem)
+    const symbol = stack.resolve(lens.Analysis { data: ctx.data, mem: ctx.mem }, domain, target)
+    early symbol > 0 && arena.cell(ctx.mem, symbol + 8) > 0 => construct(eval, &var ctx, symbol)
+    frame.fail(ctx.mem)
 }
 
-fn builtinenum(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
-    let concrete = coerce.resolvebuiltin(data, mem, token)
-    early concrete > 0 => enumeration(eval, data, mem, concrete)
+fn builtinenum(eval: &var driver.Eval, ctx: &var lens.Analysis, token: usize) -> usize {
+    let concrete = coerce.resolvebuiltin(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    early concrete > 0 => enumeration(eval, ctx, concrete)
     0
 }
 
-fn genericenum(eval: &var driver.Eval, data: &[u8], mem: &var [u64], tmpl: usize) -> usize {
-    let concrete = coerce.resolvegeneric(data, mem, tmpl)
-    early concrete > 0 => enumeration(eval, data, mem, concrete)
-    frame.fail(mem)
+fn genericenum(eval: &var driver.Eval, ctx: &var lens.Analysis, tmpl: usize) -> usize {
+    let concrete = coerce.resolvegeneric(lens.Analysis { data: ctx.data, mem: ctx.mem }, tmpl)
+    early concrete > 0 => enumeration(eval, ctx, concrete)
+    frame.fail(ctx.mem)
 }
 
-fn genericstruct(eval: &var driver.Eval, data: &[u8], mem: &var [u64], tmpl: usize) -> usize {
-    let concrete = coerce.resolvegeneric(data, mem, tmpl)
-    early concrete > 0 => record.build(eval, data, mem, concrete)
-    frame.fail(mem)
+fn genericstruct(eval: &var driver.Eval, ctx: &var lens.Analysis, tmpl: usize) -> usize {
+    let concrete = coerce.resolvegeneric(lens.Analysis { data: ctx.data, mem: ctx.mem }, tmpl)
+    early concrete > 0 => record.build(eval, ctx.data, ctx.mem, concrete)
+    frame.fail(ctx.mem)
 }
 
-fn construct(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
-    let real = frame.follow(mem, item)
-    const form = arena.cell(mem, real)
-    early real == 0 => frame.fail(mem)
-    early form == 19 => specialize(eval, data, mem, real)
-    early form == 32 => genericenum(eval, data, mem, real)
-    early form == 33 => genericstruct(eval, data, mem, real)
-    early form == 2 || form == 9 => arguments(eval, data, mem, real, 0)
-    early form == 3 => enumeration(eval, data, mem, real)
-    early form == 4 => record.build(eval, data, mem, real)
-    early form == 8 && mem[real + 6] == 1 => view.staticref(eval, data, mem, real)
-    early form == 8 && mem[real + 6] == 2 => lower.literal(mem, arena.valueof(mem, real))
-    early form == 8 => coerce.steady(mem, real)
-    frame.fail(mem)
+fn construct(eval: &var driver.Eval, ctx: &var lens.Analysis, item: usize) -> usize {
+    let real = frame.follow(lens.Slab { mem: ctx.mem }, item)
+    const form = arena.cell(ctx.mem, real)
+    early real == 0 => frame.fail(ctx.mem)
+    early form == 19 => specialize(eval, ctx, real)
+    early form == 32 => genericenum(eval, ctx, real)
+    early form == 33 => genericstruct(eval, ctx, real)
+    early form == 2 || form == 9 => arguments(eval, lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: real, second: 0 })
+    early form == 3 => enumeration(eval, ctx, real)
+    early form == 4 => record.build(eval, ctx.data, ctx.mem, real)
+    early form == 8 && ctx.mem[real + 6] == 1 => view.staticref(eval, ctx, real)
+    early form == 8 && ctx.mem[real + 6] == 2 => lower.literal(ctx.mem, arena.valueof(ctx.mem, real))
+    early form == 8 => coerce.steady(lens.Slab { mem: ctx.mem }, real)
+    frame.fail(ctx.mem)
 }
 
-fn specialize(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
-    let args = parameters(data, mem)
-    let start = arena.pos(mem)
-    let checkpoint = arena.here(mem)
-    let depth = arena.scope(mem)
-    table.need(data, mem, "(")
-    let row = mold.firstparam(mem, item)
+fn specialize(eval: &var driver.Eval, ctx: &var lens.Analysis, item: usize) -> usize {
+    let args = parameters(ctx)
+    let start = arena.pos(ctx.mem)
+    let checkpoint = arena.here(ctx.mem)
+    let depth = arena.scope(ctx.mem)
+    table.need(ctx.data, ctx.mem, "(")
+    let row = mold.firstparam(ctx.mem, item)
     loop {
-        early !arena.good(mem) || stack.at(data, mem, ")") || mem[row] != 6 || mem[row + 7] != item.as<u64>() => break
-        let code = mold.argslot(data, mem, item, row)
-        let got = eval.value(mem)
-        args = mold.inferargs(mem, code, got, args)
+        early !arena.good(ctx.mem) || stack.at(ctx.data, ctx.mem, ")") || ctx.mem[row] != 6 || ctx.mem[row + 7] != item.as<u64>() => break
+        let code = mold.argslot(ctx.data, ctx.mem, item, row)
+        let got = eval.value(ctx.mem)
+        args = mold.inferargs(ctx.mem, code, got, args)
         row += arena.stride
-        early !table.take(data, mem, ",") => break
+        early !table.take(ctx.data, ctx.mem, ",") => break
     }
-    table.need(data, mem, ")")
-    let concrete = generic.instargs(data, mem, item, args)
-    table.restore(mem, depth)
-    mem[arena.used] = checkpoint.as<u64>()
-    arena.seek(mem, start)
-    early arena.good(mem) => arguments(eval, data, mem, concrete, 0)
+    table.need(ctx.data, ctx.mem, ")")
+    let concrete = generic.instargs(ctx.data, ctx.mem, item, args)
+    table.restore(ctx.mem, depth)
+    ctx.mem[arena.used] = checkpoint.as<u64>()
+    arena.seek(lens.Slab { mem: ctx.mem }, start)
+    early arena.good(ctx.mem) => arguments(eval, lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: concrete, second: 0 })
     0
 }
 
-fn argument(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, offset: usize) -> usize {
-    const param = frame.member(mem, item, offset)
-    let formal = arena.typeof(mem, param)
-    let prior = mem[arena.hint]
-    mem[arena.hint] = formal.as<u64>()
-    const kind = insert.coerce(mem, formal, actual(eval, data, mem, param), arena.pos(mem) - 1)
-    mem[arena.hint] = prior
-    let actual = dispatch.coerce(mem, kind, formal)
-    early param > 0 && arena.compatible(formal, actual) => atom.placed(mem, param, offset, actual)
-    frame.fail(mem)
+fn argument(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    const param = frame.member(ctx.mem, bounds)
+    let formal = arena.typeof(ctx.mem, param)
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = formal.as<u64>()
+    let got = actual(eval, ctx, param)
+    const kind = insert.coerce(ctx.mem, lens.Triple { first: formal, second: got, third: arena.pos(ctx.mem) - 1 })
+    ctx.mem[arena.hint] = prior
+    let coerced = dispatch.coerce(ctx.mem, lens.Bounds { first: kind, second: formal })
+    early param > 0 && arena.compatible(formal, coerced) => atom.placed(ctx.mem, lens.Triple { first: param, second: bounds.second, third: coerced })
+    frame.fail(ctx.mem)
 }
 
-pub fn arguments(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, start: usize) -> usize {
-    table.need(data, mem, "(")
+pub fn arguments(eval: &var driver.Eval, ctx: lens.Analysis, bounds: lens.Bounds) -> usize {
+    let mutctx = ctx
+    let item = bounds.first
+    let start = bounds.second
+    table.need(mutctx.data, mutctx.mem, "(")
     let offset = start
-    let begin = arena.pos(mem)
-    let first = frame.member(mem, item, start)
-    let level = arena.scope(mem)
-    let delayed = arena.cell(mem, arena.asyncbase) > 0 || builtin.istrappable(mem, arena.cell(mem, arena.returns))
-    let total = atom.demand(mem, item)
-    let argsbase = arena.cell(mem, arena.slots)
-    reserve(mem, argsbase, start, total)
+    let begin = arena.pos(mutctx.mem)
+    let first = frame.member(mutctx.mem, bounds)
+    let level = arena.scope(mutctx.mem)
+    let ret = arena.cell(mutctx.mem, arena.returns)
+    let delayed = arena.cell(mutctx.mem, arena.asyncbase) > 0 || builtin.istrappable(lens.Words { mem: mutctx.mem }, ret)
+    let total = atom.demand(mutctx.mem, item)
+    let argsbase = arena.cell(mutctx.mem, arena.slots)
+    reserve(lens.Slab { mem: mutctx.mem }, lens.Triple { first: argsbase, second: start, third: total })
     let more: bool = true
     loop {
-        early !(more && arena.good(mem) && !stack.at(data, mem, ")")) => break
-        infer.argument(data, mem, borrow.Argument { begin, actual: arena.pos(mem), param: frame.member(mem, item, offset), first })
+        early !(more && arena.good(mutctx.mem) && !stack.at(mutctx.data, mutctx.mem, ")")) => break
+        let curparam = frame.member(mutctx.mem, lens.Bounds { first: item, second: offset })
+        infer.argument(mutctx.data, mutctx.mem, borrow.Argument { begin, actual: arena.pos(mutctx.mem), param: curparam, first })
         let prior = offset
-        offset = argument(eval, data, mem, item, offset)
-        coerce.maybe(mem, delayed, argsbase, prior, offset)
-        more = table.take(data, mem, ",")
+        offset = argument(eval, &var mutctx, lens.Bounds { first: item, second: offset })
+        coerce.maybe(mutctx.mem, delayed, lens.Triple { first: argsbase, second: prior, third: offset })
+        more = table.take(mutctx.data, mutctx.mem, ",")
     }
-    table.need(data, mem, ")")
-    coordinates(delayed, offset, mem, argsbase)
-    table.restore(mem, level)
-    marshal(mem, item, data, begin)
-    early frame.member(mem, item, offset) == 0 => lookup.invoke(mem, item)
-    frame.fail(mem)
+    table.need(mutctx.data, mutctx.mem, ")")
+    coordinates(delayed, lens.Slab { mem: mutctx.mem }, lens.Bounds { first: argsbase, second: offset })
+    table.restore(mutctx.mem, level)
+    marshal(&var mutctx, lens.Bounds { first: item, second: begin })
+    early frame.member(mutctx.mem, lens.Bounds { first: item, second: offset }) == 0 => lookup.invoke(mutctx.mem, item)
+    frame.fail(mutctx.mem)
 }
 
-fn enumeration(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
-    table.need(data, mem, ".")
-    let token = stack.name(mem)
-    const member = table.variant(data, mem, item + 32, token)
-    early !(member > 0) => frame.fail(mem)
-    let tag = arena.valueof(mem, member).as<u64>()
-    let payload = arena.typeof(mem, member)
-    populate(eval, data, mem, item, payload, tag)
+fn enumeration(eval: &var driver.Eval, ctx: &var lens.Analysis, item: usize) -> usize {
+    table.need(ctx.data, ctx.mem, ".")
+    let token = stack.name(ctx.mem)
+    const member = table.variant(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: item + 32, second: token })
+    early !(member > 0) => frame.fail(ctx.mem)
+    let tag = arena.valueof(ctx.mem, member).as<u64>()
+    let payload = arena.typeof(ctx.mem, member)
+    populate(eval, ctx, item, Variant { payload, tag })
 }
 
-fn populate(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, payload: usize, tag: u64) -> usize {
-    early types.isenum(mem, item + 32) && insert.nichebuild(eval, data, mem, payload) => item + 32
-    tagged(eval, data, mem, Variant { payload, tag })
-    let used = 1 + stack.width(mem, payload)
-    for index in used..arena.valueof(mem, item) { frame.emit(mem, instruction.literal, 0) }
+fn populate(eval: &var driver.Eval, ctx: &var lens.Analysis, item: usize, variant: Variant) -> usize {
+    early types.isenum(lens.Words { mem: ctx.mem }, item + 32) && insert.nichebuild(eval, lens.Analysis { data: ctx.data, mem: ctx.mem }, variant.payload) => item + 32
+    tagged(eval, ctx, variant)
+    let used = 1 + stack.width(ctx.mem, variant.payload)
+    for index in used..arena.valueof(ctx.mem, item) { frame.emit(ctx.mem, instruction.literal, 0) }
     item + 32
 }
 
-fn marshal(mem: &var [u64], item: usize, data: &[u8], begin: usize) {
-    early !(mem[item + 12] == 1)
-    atom.coordinates(data, mem, begin - 2)
+fn marshal(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early !(ctx.mem[bounds.first + 12] == 1)
+    atom.coordinates(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.second - 2)
 }
 
-fn coordinates(delayed: bool, offset: usize, mem: &var [u64], argsbase: usize) {
-    early !(delayed && offset > 0)
-    atom.loadwords(mem, argsbase, offset)
+fn coordinates(delayed: bool, slab: lens.Slab, bounds: lens.Bounds) {
+    early !(delayed && bounds.second > 0)
+    atom.loadwords(slab.mem, bounds)
 }
 
-fn parameters(data: &[u8], mem: &var [u64]) -> arena.Args {
-    early table.take(data, mem, "<") => kinds.parseargs(data, mem)
+fn parameters(ctx: &var lens.Analysis) -> arena.Args {
+    early table.take(ctx.data, ctx.mem, "<") => kinds.parseargs(ctx.data, ctx.mem)
     arena.Args { a: 0, b: 0, c: 0, d: 0, count: 0 }
 }
 
-fn actual(eval: &var driver.Eval, data: &[u8], mem: &var [u64], param: usize) -> usize {
-    let formal = arena.typeof(mem, param)
-    early lambda.begins(data, mem, formal) => closure.literal(data, mem, param)
-    early lookup.reborrows(data, mem, param) => lookup.reborrow(data, mem, param)
-    eval.value(mem)
+fn actual(eval: &var driver.Eval, ctx: &var lens.Analysis, param: usize) -> usize {
+    let formal = arena.typeof(ctx.mem, param)
+    early lambda.begins(ctx.data, ctx.mem, formal) => closure.literal(ctx.data, ctx.mem, param)
+    early lookup.reborrows(lens.Analysis { data: ctx.data, mem: ctx.mem }, param) => lookup.reborrow(lens.Analysis { data: ctx.data, mem: ctx.mem }, param)
+    eval.value(ctx.mem)
 }
 
-fn reserve(mem: &var [u64], argsbase: usize, start: usize, total: usize) {
-    let delayed = arena.cell(mem, arena.asyncbase) > 0 || builtin.istrappable(mem, arena.cell(mem, arena.returns))
-    early !delayed || total == 0
-    for lane in 0..total { stack.local(mem, 0, 3) }
-    atom.spillwords(mem, argsbase, start)
+fn reserve(slab: lens.Slab, triple: lens.Triple) {
+    let ret = arena.cell(slab.mem, arena.returns)
+    let delayed = arena.cell(slab.mem, arena.asyncbase) > 0 || builtin.istrappable(lens.Words { mem: slab.mem }, ret)
+    early !delayed || triple.third == 0
+    for lane in 0..triple.third { stack.local(slab.mem, lens.Bounds { first: 0, second: 3 }) }
+    atom.spillwords(slab.mem, lens.Bounds { first: triple.first, second: triple.second })
 }
 
-fn tagged(eval: &var driver.Eval, data: &[u8], mem: &var [u64], variant: Variant) {
+fn tagged(eval: &var driver.Eval, ctx: &var lens.Analysis, variant: Variant) {
     let payload = variant.payload
     let tag = variant.tag
     const plain = payload == 0
-    literal(mem, tag, plain)
+    literal(lens.Slab { mem: ctx.mem }, tag, plain)
     early plain
-    table.need(data, mem, "(")
-    let prior = mem[arena.hint]
-    mem[arena.hint] = payload.as<u64>()
-    let kind = insert.coerce(mem, payload, eval.value(mem), arena.pos(mem) - 1)
-    mem[arena.hint] = prior
-    rules.require(mem, arena.compatible(kind, payload))
-    stack.clip(mem, payload)
-    table.need(data, mem, ")")
-    let level = arena.scope(mem)
-    let saved = stack.local(mem, 0, payload)
-    stack.store(mem, saved, payload)
-    frame.emit(mem, instruction.literal, tag)
-    stack.load(mem, saved, payload)
-    table.restore(mem, level)
+    table.need(ctx.data, ctx.mem, "(")
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = payload.as<u64>()
+    let got = eval.value(ctx.mem)
+    let kind = insert.coerce(ctx.mem, lens.Triple { first: payload, second: got, third: arena.pos(ctx.mem) - 1 })
+    ctx.mem[arena.hint] = prior
+    rules.require(ctx.mem, arena.compatible(kind, payload))
+    stack.clip(ctx.mem, payload)
+    table.need(ctx.data, ctx.mem, ")")
+    let level = arena.scope(ctx.mem)
+    let saved = stack.local(ctx.mem, lens.Bounds { first: 0, second: payload })
+    stack.store(ctx.mem, lens.Bounds { first: saved, second: payload })
+    frame.emit(ctx.mem, instruction.literal, tag)
+    stack.load(ctx.mem, lens.Bounds { first: saved, second: payload })
+    table.restore(ctx.mem, level)
 }
 
-fn literal(mem: &var [u64], tag: u64, plain: bool) {
+fn literal(slab: lens.Slab, tag: u64, plain: bool) {
     early !plain
-    frame.emit(mem, instruction.literal, tag)
+    frame.emit(slab.mem, instruction.literal, tag)
 }
 
 struct Variant {

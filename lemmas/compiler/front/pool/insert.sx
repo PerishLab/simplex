@@ -5,6 +5,7 @@ import front.flow.expr.walk.driver
 import front.model.frame.arena
 import front.model.frame.array
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.model.projection
@@ -43,7 +44,7 @@ pub fn anchored(data: &[u8], mem: &var [u64]) -> bool {
 }
 
 fn loadindirect(mem: &var [u64], f: Field) -> bool {
-    stack.load(mem, f.slot, 3)
+    stack.load(mem, lens.Bounds { first: f.slot, second: 3 })
     frame.emit(mem, instruction.literal, stack.width(mem, f.base).as<u64>())
     frame.emit(mem, instruction.literal, f.offset.as<u64>())
     frame.emit(mem, instruction.address, 8)
@@ -52,120 +53,128 @@ fn loadindirect(mem: &var [u64], f: Field) -> bool {
 
 fn loadfieldaddr(mem: &var [u64], f: Field) {
     early f.indirect && loadindirect(mem, f)
-    stack.localaddr(mem, f.slot + f.offset, 3)
+    stack.localaddr(mem, lens.Bounds { first: f.slot + f.offset, second: 3 })
 }
 
-fn baseof(mem: &var [u64], kind: usize, isref: bool) -> usize {
-    early isref => arena.valueof(mem, kind - 32) + 32
+fn baseof(words: lens.Words, kind: usize, isref: bool) -> usize {
+    early isref => arena.valueof(words.mem, kind - 32) + 32
     kind
 }
 
-fn resolvefield(data: &[u8], mem: &var [u64], row: usize, start: usize) -> Target {
-    let kind = arena.kind(mem, row)
-    let slot = arena.slot(mem, row)
-    let isref = rules.reference(mem, kind)
-    let base = baseof(mem, kind, isref)
-    let proj = projection.path(data, mem, base)
-    let pkind = types.poolref(mem, proj.kind)
+fn resolvefield(ctx: &var lens.Analysis, bounds: lens.Bounds) -> Target {
+    const row = bounds.first
+    const start = bounds.second
+    let kind = arena.kind(lens.Words { mem: ctx.mem }, row)
+    let slot = arena.slot(lens.Words { mem: ctx.mem }, row)
+    let isref = rules.reference(ctx.mem, kind)
+    let base = baseof(lens.Words { mem: ctx.mem }, kind, isref)
+    let proj = projection.path(ctx.data, ctx.mem, base)
+    let pkind = types.poolref(lens.Words { mem: ctx.mem }, proj.kind)
     early proj.member == 0 || pkind == 0 => Target { row: 0, paddr: 0, elem: 0, tok: start, hinted: 0 }
-    let paddr = stack.local(mem, 0, 3)
-    loadfieldaddr(mem, Field { slot, base, offset: proj.offset, indirect: isref })
-    stack.store(mem, paddr, 3)
-    Target { row, paddr, elem: types.elemof(mem, pkind), tok: start, hinted: 0 }
+    let paddr = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    loadfieldaddr(ctx.mem, Field { slot, base, offset: proj.offset, indirect: isref })
+    stack.store(ctx.mem, lens.Bounds { first: paddr, second: 3 })
+    Target { row, paddr, elem: types.elemof(lens.Words { mem: ctx.mem }, pkind), tok: start, hinted: 0 }
 }
 
-fn resolvetarget(data: &[u8], mem: &var [u64], start: usize) -> Target {
-    let name = stack.name(mem)
-    let row = stack.find(data, mem, name)
+fn resolvetarget(ctx: &var lens.Analysis, start: usize) -> Target {
+    let name = stack.name(ctx.mem)
+    let row = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, name)
     early row == 0 => Target { row: 0, paddr: 0, elem: 0, tok: start, hinted: 0 }
-    early stack.at(data, mem, ".") => resolvefield(data, mem, row, start)
-    let kind = arena.kind(mem, row)
-    let pkind = types.poolref(mem, kind)
+    early stack.at(ctx.data, ctx.mem, ".") => resolvefield(ctx, lens.Bounds { first: row, second: start })
+    let kind = arena.kind(lens.Words { mem: ctx.mem }, row)
+    let pkind = types.poolref(lens.Words { mem: ctx.mem }, kind)
     early pkind == 0 => Target { row: 0, paddr: 0, elem: 0, tok: start, hinted: 0 }
-    let paddr = stack.local(mem, 0, 3)
-    ops.pushaddr(mem, arena.slot(mem, row), kind)
-    stack.store(mem, paddr, 3)
-    Target { row, paddr, elem: types.elemof(mem, pkind), tok: start, hinted: 0 }
+    let paddr = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    ops.pushaddr(ctx.mem, lens.Bounds { first: arena.slot(lens.Words { mem: ctx.mem }, row), second: kind })
+    stack.store(ctx.mem, lens.Bounds { first: paddr, second: 3 })
+    Target { row, paddr, elem: types.elemof(lens.Words { mem: ctx.mem }, pkind), tok: start, hinted: 0 }
 }
 
-fn failrestore(mem: &var [u64], level: usize) -> usize {
-    table.restore(mem, level)
-    frame.fail(mem)
+fn failrestore(slab: lens.Slab, level: usize) -> usize {
+    table.restore(slab.mem, level)
+    frame.fail(slab.mem)
 }
 
 pub fn apply(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
     let start = arena.pos(mem)
     let level = arena.scope(mem)
-    let t = resolvetarget(data, mem, start)
-    table.need(data, mem, "<-")
-    early t.row == 0 || t.elem == 0 => failrestore(mem, level)
-    borrow.require(data, mem, t.row, start)
-    borrow.access(data, mem, t.row, start, true)
-    let oldslot = mem[arena.poolslot]
-    let oldelem = mem[arena.poolelem]
-    let oldhint = mem[arena.hint]
-    mem[arena.poolslot] = (t.paddr + 1).as<u64>()
-    mem[arena.poolelem] = t.elem.as<u64>()
+    let ctx = lens.Analysis { data, mem }
+    let t = resolvetarget(&var ctx, start)
+    table.need(ctx.data, ctx.mem, "<-")
+    early t.row == 0 || t.elem == 0 => failrestore(lens.Slab { mem: ctx.mem }, level)
+    borrow.require(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: t.row, second: start })
+    borrow.access(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: t.row, second: start }, true)
+    let oldslot = ctx.mem[arena.poolslot]
+    let oldelem = ctx.mem[arena.poolelem]
+    let oldhint = ctx.mem[arena.hint]
+    ctx.mem[arena.poolslot] = (t.paddr + 1).as<u64>()
+    ctx.mem[arena.poolelem] = t.elem.as<u64>()
     t.hinted = oldhint.as<usize>()
-    let out = evalbody(eval, data, mem, t)
-    mem[arena.poolslot] = oldslot
-    mem[arena.poolelem] = oldelem
-    mem[arena.hint] = oldhint
-    table.restore(mem, level)
+    let out = evalbody(eval, &var ctx, t)
+    ctx.mem[arena.poolslot] = oldslot
+    ctx.mem[arena.poolelem] = oldelem
+    ctx.mem[arena.hint] = oldhint
+    table.restore(ctx.mem, level)
     out
 }
 
-fn badpush(mem: &var [u64], got: usize, tok: usize) -> usize {
-    rules.shed(mem, got)
-    frame.diagnose(mem, tok, 91)
+fn badpush(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    rules.shed(mem, bounds.first)
+    frame.diagnose(mem, bounds.second, 91)
 }
 
-fn evalbody(eval: &var driver.Eval, data: &[u8], mem: &var [u64], t: Target) -> usize {
-    let wantspan = !array.isarray(mem, t.elem) || types.isspan(mem, t.hinted)
-    early wantspan && table.take(data, mem, "[") => spanlit(eval, data, mem, types.makespan(mem, t.elem, t.tok))
-    mem[arena.hint] = t.elem.as<u64>()
-    let got = eval.value(mem)
-    early !arena.good(mem) => 0
-    early !arena.compatible(t.elem, got) => badpush(mem, got, t.tok)
-    ops.pushone(mem, t.paddr, t.elem)
-    types.makeid(mem, t.elem, t.tok)
+fn evalbody(eval: &var driver.Eval, ctx: &var lens.Analysis, t: Target) -> usize {
+    let wantspan = !array.isarray(ctx.mem, t.elem) || types.isspan(lens.Words { mem: ctx.mem }, t.hinted)
+    let spank = types.makespan(ctx.mem, lens.Bounds { first: t.elem, second: t.tok })
+    early wantspan && table.take(ctx.data, ctx.mem, "[") => spanlit(eval, lens.Analysis { data: ctx.data, mem: ctx.mem }, spank)
+    ctx.mem[arena.hint] = t.elem.as<u64>()
+    let got = eval.value(ctx.mem)
+    early !arena.good(ctx.mem) => 0
+    early !arena.compatible(t.elem, got) => badpush(ctx.mem, lens.Bounds { first: got, second: t.tok })
+    ops.pushone(ctx.mem, lens.Bounds { first: t.paddr, second: t.elem })
+    types.makeid(ctx.mem, lens.Bounds { first: t.elem, second: t.tok })
 }
 
-fn mismatch(mem: &var [u64], want: usize, got: usize, tok: usize) -> usize {
-    early !arena.compatible(want, got) => got
-    rules.shed(mem, got)
-    frame.diagnose(mem, tok, 91)
+fn mismatch(mem: &var [u64], triple: lens.Triple) -> usize {
+    early !arena.compatible(triple.first, triple.second) => triple.second
+    badpush(mem, lens.Bounds { first: triple.second, second: triple.third })
 }
 
-pub fn coerce(mem: &var [u64], formal: usize, got: usize, tok: usize) -> usize {
+pub fn coerce(mem: &var [u64], triple: lens.Triple) -> usize {
+    const formal = triple.first
+    const got = triple.second
+    const tok = triple.third
     let raw = arena.cell(mem, arena.poolslot)
     early raw == 0 || !types.isid(mem, formal) || got == formal => got
-    let want = types.elemof(mem, formal)
+    let want = types.elemof(lens.Words { mem }, formal)
     let active = arena.cell(mem, arena.poolelem)
-    early want != active => mismatch(mem, want, got, tok)
+    early want != active => mismatch(mem, lens.Triple { first: want, second: got, third: tok })
     early !arena.compatible(want, got) => got
-    ops.pushone(mem, raw - 1, want)
+    ops.pushone(mem, lens.Bounds { first: raw - 1, second: want })
     formal
 }
 
-fn bumpdepth(data: &[u8], mem: &var [u64], tok: usize, depth: usize) -> usize {
-    early frame.spells(data, mem, tok, "[") || frame.spells(data, mem, tok, "(") || frame.spells(data, mem, tok, "{") => depth + 1
-    early depth > 0 && (frame.spells(data, mem, tok, "]") || frame.spells(data, mem, tok, ")") || frame.spells(data, mem, tok, "}")) => depth - 1
+fn bumpdepth(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    const tok = bounds.first
+    const depth = bounds.second
+    early frame.spells(ctx.data, ctx.mem, tok, "[") || frame.spells(ctx.data, ctx.mem, tok, "(") || frame.spells(ctx.data, ctx.mem, tok, "{") => depth + 1
+    early depth > 0 && (frame.spells(ctx.data, ctx.mem, tok, "]") || frame.spells(ctx.data, ctx.mem, tok, ")") || frame.spells(ctx.data, ctx.mem, tok, "}")) => depth - 1
     depth
 }
 
-fn isrepeat(data: &[u8], mem: &var [u64]) -> bool {
-    let saved = arena.pos(mem)
+fn isrepeat(ctx: &var lens.Analysis) -> bool {
+    let saved = arena.pos(ctx.mem)
     let depth: usize = 0
     let hit = loop {
-        let tok = arena.pos(mem)
-        early arena.tag(mem, tok) == 0 || !arena.good(mem) => break false
-        early depth == 0 && frame.spells(data, mem, tok, ";") => break true
-        early depth == 0 && frame.spells(data, mem, tok, "]") => break false
-        depth = bumpdepth(data, mem, tok, depth)
-        frame.next(mem)
+        let tok = arena.pos(ctx.mem)
+        early arena.tag(ctx.mem, tok) == 0 || !arena.good(ctx.mem) => break false
+        early depth == 0 && frame.spells(ctx.data, ctx.mem, tok, ";") => break true
+        early depth == 0 && frame.spells(ctx.data, ctx.mem, tok, "]") => break false
+        depth = bumpdepth(ctx, lens.Bounds { first: tok, second: depth })
+        frame.next(ctx.mem)
     }
-    arena.seek(mem, saved)
+    arena.seek(lens.Slab { mem: ctx.mem }, saved)
     hit
 }
 
@@ -179,75 +188,76 @@ fn emitrepeatcount(mem: &var [u64], r: ops.Run) {
     ops.writerepeat(mem, r)
 }
 
-fn spanrepeat(eval: &var driver.Eval, data: &[u8], mem: &var [u64], formal: usize) -> usize {
-    let elem = types.elemof(mem, formal)
-    let paddr = arena.cell(mem, arena.poolslot) - 1
-    let prior = mem[arena.hint]
-    mem[arena.hint] = elem.as<u64>()
-    let got = eval.value(mem)
-    mem[arena.hint] = prior
-    table.need(data, mem, ";")
-    let count = array.constlen(data, mem)
-    table.need(data, mem, "]")
-    early !arena.good(mem) => 0
-    early !rules.sameish(mem, elem, got) => badpush(mem, got, arena.pos(mem) - 1)
-    let level = arena.scope(mem)
-    let vslot = stack.local(mem, 0, elem)
-    stack.store(mem, vslot, elem)
-    emitrepeatcount(mem, ops.Run { paddr, base: vslot, elem, count })
-    table.restore(mem, level)
+fn spanrepeat(eval: &var driver.Eval, ctx: &var lens.Analysis, formal: usize) -> usize {
+    let elem = types.elemof(lens.Words { mem: ctx.mem }, formal)
+    let paddr = arena.cell(ctx.mem, arena.poolslot) - 1
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = elem.as<u64>()
+    let got = eval.value(ctx.mem)
+    ctx.mem[arena.hint] = prior
+    table.need(ctx.data, ctx.mem, ";")
+    let count = array.constlen(ctx.data, ctx.mem)
+    table.need(ctx.data, ctx.mem, "]")
+    early !arena.good(ctx.mem) => 0
+    early !rules.sameish(ctx.mem, lens.Bounds { first: elem, second: got }) => badpush(ctx.mem, lens.Bounds { first: got, second: arena.pos(ctx.mem) - 1 })
+    let level = arena.scope(ctx.mem)
+    let vslot = stack.local(ctx.mem, lens.Bounds { first: 0, second: elem })
+    stack.store(ctx.mem, lens.Bounds { first: vslot, second: elem })
+    emitrepeatcount(ctx.mem, ops.Run { paddr, base: vslot, elem, count })
+    table.restore(ctx.mem, level)
     formal
 }
 
-fn emptyspan(mem: &var [u64], formal: usize) -> usize {
-    frame.emit(mem, instruction.literal, 0)
+fn emptyspan(slab: lens.Slab, formal: usize) -> usize {
+    frame.emit(slab.mem, instruction.literal, 0)
     formal
 }
 
-fn storeok(mem: &var [u64], slot: usize, elem: usize) -> bool {
-    stack.store(mem, slot, elem)
+fn storeok(mem: &var [u64], bounds: lens.Bounds) -> bool {
+    stack.store(mem, bounds)
     true
 }
 
-fn storeone(mem: &var [u64], slot: usize, elem: usize, got: usize) {
-    early rules.sameish(mem, elem, got) && storeok(mem, slot, elem)
-    rules.shed(mem, got)
+fn storeone(mem: &var [u64], triple: lens.Triple) {
+    early rules.sameish(mem, lens.Bounds { first: triple.second, second: triple.third }) && storeok(mem, lens.Bounds { first: triple.first, second: triple.second })
+    rules.shed(mem, triple.third)
     frame.fail(mem)
 }
 
-fn spanlist(eval: &var driver.Eval, data: &[u8], mem: &var [u64], formal: usize) -> usize {
-    let start = arena.pos(mem)
-    let count = lookup.census(data, mem).count
-    early count == 0 => emptyspan(mem, formal)
-    let elem = types.elemof(mem, formal)
-    let ew = stack.width(mem, elem)
-    let paddr = arena.cell(mem, arena.poolslot) - 1
-    let level = arena.scope(mem)
-    let base = arena.cell(mem, arena.slots)
-    for idx in 0..count { stack.local(mem, 0, elem) }
-    arena.seek(mem, start)
-    let prior = mem[arena.hint]
+fn spanlist(eval: &var driver.Eval, ctx: &var lens.Analysis, formal: usize) -> usize {
+    let start = arena.pos(ctx.mem)
+    let count = lookup.census(ctx.data, ctx.mem).count
+    early count == 0 => emptyspan(lens.Slab { mem: ctx.mem }, formal)
+    let elem = types.elemof(lens.Words { mem: ctx.mem }, formal)
+    let ew = stack.width(ctx.mem, elem)
+    let paddr = arena.cell(ctx.mem, arena.poolslot) - 1
+    let level = arena.scope(ctx.mem)
+    let base = arena.cell(ctx.mem, arena.slots)
+    for idx in 0..count { stack.local(ctx.mem, lens.Bounds { first: 0, second: elem }) }
+    arena.seek(lens.Slab { mem: ctx.mem }, start)
+    let prior = ctx.mem[arena.hint]
     for idx in 0..count {
-        mem[arena.hint] = elem.as<u64>()
-        let got = eval.value(mem)
-        mem[arena.hint] = prior
-        storeone(mem, base + idx * ew, elem, got)
-        table.take(data, mem, ",")
+        ctx.mem[arena.hint] = elem.as<u64>()
+        let got = eval.value(ctx.mem)
+        ctx.mem[arena.hint] = prior
+        storeone(ctx.mem, lens.Triple { first: base + idx * ew, second: elem, third: got })
+        table.take(ctx.data, ctx.mem, ",")
     }
-    mem[arena.hint] = prior
-    table.need(data, mem, "]")
-    ops.writerun(mem, ops.Run { paddr, base, elem, count })
-    table.restore(mem, level)
+    ctx.mem[arena.hint] = prior
+    table.need(ctx.data, ctx.mem, "]")
+    ops.writerun(ctx.mem, ops.Run { paddr, base, elem, count })
+    table.restore(ctx.mem, level)
     formal
 }
 
-pub fn spanlit(eval: &var driver.Eval, data: &[u8], mem: &var [u64], formal: usize) -> usize {
-    let tok = arena.pos(mem) - 1
-    let want = types.elemof(mem, formal)
-    let active = arena.cell(mem, arena.poolelem)
-    early want != active => frame.diagnose(mem, tok, 91)
-    early isrepeat(data, mem) => spanrepeat(eval, data, mem, formal)
-    spanlist(eval, data, mem, formal)
+pub fn spanlit(eval: &var driver.Eval, ctx: lens.Analysis, formal: usize) -> usize {
+    let mutctx = ctx
+    let tok = arena.pos(mutctx.mem) - 1
+    let want = types.elemof(lens.Words { mem: mutctx.mem }, formal)
+    let active = arena.cell(mutctx.mem, arena.poolelem)
+    early want != active => frame.diagnose(mutctx.mem, tok, 91)
+    early isrepeat(&var mutctx) => spanrepeat(eval, &var mutctx, formal)
+    spanlist(eval, &var mutctx, formal)
 }
 
 fn emitnone(mem: &var [u64]) -> bool {
@@ -255,15 +265,16 @@ fn emitnone(mem: &var [u64]) -> bool {
     true
 }
 
-pub fn nichebuild(eval: &var driver.Eval, data: &[u8], mem: &var [u64], payload: usize) -> bool {
-    early payload == 0 => emitnone(mem)
-    table.need(data, mem, "(")
-    let prior = mem[arena.hint]
-    mem[arena.hint] = payload.as<u64>()
-    let got = eval.value(mem)
-    mem[arena.hint] = prior
-    let coerced = coerce(mem, payload, got, arena.pos(mem) - 1)
-    rules.require(mem, arena.compatible(coerced, payload))
-    table.need(data, mem, ")")
+pub fn nichebuild(eval: &var driver.Eval, ctx: lens.Analysis, payload: usize) -> bool {
+    let mutctx = ctx
+    early payload == 0 => emitnone(mutctx.mem)
+    table.need(mutctx.data, mutctx.mem, "(")
+    let prior = mutctx.mem[arena.hint]
+    mutctx.mem[arena.hint] = payload.as<u64>()
+    let got = eval.value(mutctx.mem)
+    mutctx.mem[arena.hint] = prior
+    let coerced = coerce(mutctx.mem, lens.Triple { first: payload, second: got, third: arena.pos(mutctx.mem) - 1 })
+    rules.require(mutctx.mem, arena.compatible(coerced, payload))
+    table.need(mutctx.data, mutctx.mem, ")")
     true
 }

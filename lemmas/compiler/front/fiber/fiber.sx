@@ -2,6 +2,7 @@ import abi
 import drive
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.pool.drop
@@ -10,211 +11,219 @@ import front.pool.types
 import ir.instruction
 import layout
 
-pub fn ensureasync(mem: &var [u64], item: usize) {
-    for kind in 1..10 { drive.addhelper(mem, kind, 0) }
-    early !(mem[item + 14] == 0)
-    layout.ensurepair(mem, item)
+pub struct Drop {
+    pub row: usize
+    pub item: usize
+    pub base: usize
+    pub minslot: usize
+    pub want: usize
+}
+
+Drop : Copy {}
+
+pub fn ensureasync(slab: lens.Slab, item: usize) {
+    for kind in 1..10 { drive.addhelper(lens.Slab { mem: slab.mem }, lens.Bounds { first: kind, second: 0 }) }
+    early !(slab.mem[item + 14] == 0)
+    layout.ensurepair(slab, item)
 }
 
 pub fn emityield(mem: &var [u64]) {
     let entry = drive.suspend(mem)
     abi.parkpending(mem)
-    abi.markresume(mem, entry)
+    abi.markresume(lens.Slab { mem }, entry)
 }
 
 pub fn emitawait(mem: &var [u64], kind: usize) -> usize {
-    let out = abi.inner(mem, kind)
+    let out = abi.inner(lens.Slab { mem }, kind)
     let words = stack.width(mem, out)
     abi.framewrite(mem, 3)
     let entry = drive.suspend(mem)
-    abi.markresume(mem, entry)
+    abi.markresume(lens.Slab { mem }, entry)
     abi.frameread(mem, 3)
-    frame.emit(mem, instruction.call, layout.helperord(mem, abi.rttick))
+    let tickord = layout.helperord(mem, abi.rttick)
+    frame.emit(mem, instruction.call, tickord)
     frame.emit(mem, instruction.literal, 0)
     frame.emit(mem, instruction.equal, 0)
     let ready = frame.emit(mem, instruction.zero, 0)
     abi.parkpending(mem)
     frame.patch(mem, ready, arena.here(mem))
     let level = arena.scope(mem)
-    let child = stack.local(mem, 0, 3)
+    let child = stack.local(mem, lens.Bounds { first: 0, second: 3 })
     abi.frameread(mem, 3)
-    stack.store(mem, child, 3)
-    layout.frameput(mem, 3, 0)
-    let saved = reserve(words, mem, out)
+    stack.store(mem, lens.Bounds { first: child, second: 3 })
+    layout.frameput(lens.Slab { mem }, 3, 0)
+    let saved = reserve(lens.Slab { mem }, lens.Bounds { first: words, second: out })
     for lane in 0..words {
-        stack.load(mem, child, 3)
+        stack.load(mem, lens.Bounds { first: child, second: 3 })
         frame.emit(mem, instruction.literal, (abi.headerwords + words).as<u64>())
         frame.emit(mem, instruction.literal, (abi.headerwords + lane).as<u64>())
         frame.emit(mem, instruction.read, 8)
     }
-    store(words, mem, saved, out)
-    stack.load(mem, child, 3)
-    frame.emit(mem, instruction.invoke, layout.helperord(mem, abi.rtdrop))
-    load(words, mem, saved, out)
+    store(lens.Slab { mem }, lens.Triple { first: words, second: saved, third: out })
+    stack.load(mem, lens.Bounds { first: child, second: 3 })
+    let dropord = layout.helperord(mem, abi.rtdrop)
+    frame.emit(mem, instruction.invoke, dropord)
+    load(lens.Slab { mem }, lens.Triple { first: words, second: saved, third: out })
     table.restore(mem, level)
     out
 }
 
-pub fn emitall(mem: &var [u64], kind: usize) -> usize {
-    let elem = abi.inner(mem, kind)
-    let words = stack.width(mem, elem)
-    let list = abi.listkind(mem, elem)
-    abi.framewrite(mem, 5)
-    abi.framewrite(mem, 4)
-    let entry = drive.suspend(mem)
-    abi.markresume(mem, entry)
-    abi.frameread(mem, 4)
-    abi.frameread(mem, 5)
-    frame.emit(mem, instruction.call, layout.helperord(mem, abi.rtround))
-    frame.emit(mem, instruction.literal, 0)
-    frame.emit(mem, instruction.equal, 0)
-    let ready = frame.emit(mem, instruction.zero, 0)
-    abi.parkpending(mem)
-    frame.patch(mem, ready, arena.here(mem))
-    let level = arena.scope(mem)
-    let batch = stack.local(mem, 0, 3)
-    let count = stack.local(mem, 0, 3)
-    let idx = stack.local(mem, 0, 3)
-    let item = stack.local(mem, 0, 3)
-    abi.frameread(mem, 4)
-    stack.store(mem, batch, 3)
-    abi.frameread(mem, 5)
-    stack.store(mem, count, 3)
-    layout.frameput(mem, 4, 0)
-    layout.frameput(mem, 5, 0)
-    let dest = layout.alloclist(mem, count, list, words)
-    frame.emit(mem, instruction.literal, 0)
-    stack.store(mem, idx, 3)
-    let head = arena.here(mem)
-    stack.load(mem, idx, 3)
-    stack.load(mem, count, 3)
-    frame.emit(mem, instruction.less, 0)
-    let done = frame.emit(mem, instruction.zero, 0)
-    stack.load(mem, batch, 3)
-    stack.load(mem, count, 3)
-    stack.load(mem, idx, 3)
-    frame.emit(mem, instruction.read, 8)
-    stack.store(mem, item, 3)
-    stack.load(mem, batch, 3)
-    stack.load(mem, count, 3)
-    stack.load(mem, idx, 3)
-    frame.emit(mem, instruction.literal, 0)
-    frame.emit(mem, instruction.write, 8)
-    drive.copyitem(mem, dest, idx, item, list, words)
-    stack.load(mem, item, 3)
-    frame.emit(mem, instruction.invoke, layout.helperord(mem, abi.rtdrop))
-    stack.load(mem, idx, 3)
-    frame.emit(mem, instruction.literal, 1)
-    frame.emit(mem, instruction.add, 0)
-    stack.store(mem, idx, 3)
-    frame.emit(mem, instruction.jump, head.as<u64>())
-    frame.patch(mem, done, arena.here(mem))
-    abi.freebatch(mem, batch, count)
-    stack.load(mem, dest, list)
-    table.restore(mem, level)
+pub fn emitall(slab: lens.Slab, kind: usize) -> usize {
+    let elem = abi.inner(lens.Slab { mem: slab.mem }, kind)
+    let words = stack.width(slab.mem, elem)
+    let list = abi.listkind(lens.Slab { mem: slab.mem }, elem)
+    abi.framewrite(slab.mem, 5)
+    abi.framewrite(slab.mem, 4)
+    let entry = drive.suspend(slab.mem)
+    abi.markresume(lens.Slab { mem: slab.mem }, entry)
+    abi.frameread(slab.mem, 4)
+    abi.frameread(slab.mem, 5)
+    let roundord = layout.helperord(slab.mem, abi.rtround)
+    frame.emit(slab.mem, instruction.call, roundord)
+    frame.emit(slab.mem, instruction.literal, 0)
+    frame.emit(slab.mem, instruction.equal, 0)
+    let ready = frame.emit(slab.mem, instruction.zero, 0)
+    abi.parkpending(slab.mem)
+    frame.patch(slab.mem, ready, arena.here(slab.mem))
+    let level = arena.scope(slab.mem)
+    let batch = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    let count = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    let idx = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    let item = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    abi.frameread(slab.mem, 4)
+    stack.store(slab.mem, lens.Bounds { first: batch, second: 3 })
+    abi.frameread(slab.mem, 5)
+    stack.store(slab.mem, lens.Bounds { first: count, second: 3 })
+    layout.frameput(lens.Slab { mem: slab.mem }, 4, 0)
+    layout.frameput(lens.Slab { mem: slab.mem }, 5, 0)
+    let dest = layout.alloclist(lens.Slab { mem: slab.mem }, lens.Triple { first: count, second: list, third: words })
+    frame.emit(slab.mem, instruction.literal, 0)
+    stack.store(slab.mem, lens.Bounds { first: idx, second: 3 })
+    let head = arena.here(slab.mem)
+    stack.load(slab.mem, lens.Bounds { first: idx, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: count, second: 3 })
+    frame.emit(slab.mem, instruction.less, 0)
+    let done = frame.emit(slab.mem, instruction.zero, 0)
+    stack.load(slab.mem, lens.Bounds { first: batch, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: count, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(slab.mem, instruction.read, 8)
+    stack.store(slab.mem, lens.Bounds { first: item, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: batch, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: count, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(slab.mem, instruction.literal, 0)
+    frame.emit(slab.mem, instruction.write, 8)
+    drive.copyitem(lens.Slab { mem: slab.mem }, drive.Copy { dest, idx, item, list, words })
+    stack.load(slab.mem, lens.Bounds { first: item, second: 3 })
+    let dropord = layout.helperord(slab.mem, abi.rtdrop)
+    frame.emit(slab.mem, instruction.invoke, dropord)
+    stack.load(slab.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(slab.mem, instruction.literal, 1)
+    frame.emit(slab.mem, instruction.add, 0)
+    stack.store(slab.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(slab.mem, instruction.jump, head.as<u64>())
+    frame.patch(slab.mem, done, arena.here(slab.mem))
+    abi.freebatch(lens.Slab { mem: slab.mem }, lens.Bounds { first: batch, second: count })
+    stack.load(slab.mem, lens.Bounds { first: dest, second: list })
+    table.restore(slab.mem, level)
     list
 }
 
-pub fn emitrace(mem: &var [u64], kind: usize) -> usize {
-    let elem = abi.inner(mem, kind)
-    let words = stack.width(mem, elem)
-    abi.framewrite(mem, 5)
-    abi.framewrite(mem, 4)
-    let entry = drive.suspend(mem)
-    abi.markresume(mem, entry)
-    let level = arena.scope(mem)
-    let winner = stack.local(mem, 0, 3)
-    abi.frameread(mem, 4)
-    abi.frameread(mem, 5)
-    frame.emit(mem, instruction.call, layout.helperord(mem, abi.rtcontest))
-    stack.store(mem, winner, 3)
-    stack.load(mem, winner, 3)
-    frame.emit(mem, instruction.literal, abi.completed)
-    frame.emit(mem, instruction.equal, 0)
-    let ready = frame.emit(mem, instruction.zero, 0)
-    abi.parkpending(mem)
-    frame.patch(mem, ready, arena.here(mem))
-    let batch = stack.local(mem, 0, 3)
-    let count = stack.local(mem, 0, 3)
-    let won = stack.local(mem, 0, 3)
-    abi.frameread(mem, 4)
-    stack.store(mem, batch, 3)
-    abi.frameread(mem, 5)
-    stack.store(mem, count, 3)
-    layout.frameput(mem, 4, 0)
-    layout.frameput(mem, 5, 0)
-    let saved = reserve(words, mem, elem)
-    stack.load(mem, batch, 3)
-    stack.load(mem, count, 3)
-    stack.load(mem, winner, 3)
-    frame.emit(mem, instruction.read, 8)
-    stack.store(mem, won, 3)
+pub fn emitrace(slab: lens.Slab, kind: usize) -> usize {
+    let elem = abi.inner(lens.Slab { mem: slab.mem }, kind)
+    let words = stack.width(slab.mem, elem)
+    abi.framewrite(slab.mem, 5)
+    abi.framewrite(slab.mem, 4)
+    let entry = drive.suspend(slab.mem)
+    abi.markresume(lens.Slab { mem: slab.mem }, entry)
+    let level = arena.scope(slab.mem)
+    let winner = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    abi.frameread(slab.mem, 4)
+    abi.frameread(slab.mem, 5)
+    let contord = layout.helperord(slab.mem, abi.rtcontest)
+    frame.emit(slab.mem, instruction.call, contord)
+    stack.store(slab.mem, lens.Bounds { first: winner, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: winner, second: 3 })
+    frame.emit(slab.mem, instruction.literal, abi.completed)
+    frame.emit(slab.mem, instruction.equal, 0)
+    let ready = frame.emit(slab.mem, instruction.zero, 0)
+    abi.parkpending(slab.mem)
+    frame.patch(slab.mem, ready, arena.here(slab.mem))
+    let batch = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    let count = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    let won = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    abi.frameread(slab.mem, 4)
+    stack.store(slab.mem, lens.Bounds { first: batch, second: 3 })
+    abi.frameread(slab.mem, 5)
+    stack.store(slab.mem, lens.Bounds { first: count, second: 3 })
+    layout.frameput(lens.Slab { mem: slab.mem }, 4, 0)
+    layout.frameput(lens.Slab { mem: slab.mem }, 5, 0)
+    let saved = reserve(lens.Slab { mem: slab.mem }, lens.Bounds { first: words, second: elem })
+    stack.load(slab.mem, lens.Bounds { first: batch, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: count, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: winner, second: 3 })
+    frame.emit(slab.mem, instruction.read, 8)
+    stack.store(slab.mem, lens.Bounds { first: won, second: 3 })
     for lane in 0..words {
-        stack.load(mem, won, 3)
-        frame.emit(mem, instruction.literal, (abi.headerwords + words).as<u64>())
-        frame.emit(mem, instruction.literal, (abi.headerwords + lane).as<u64>())
-        frame.emit(mem, instruction.read, 8)
+        stack.load(slab.mem, lens.Bounds { first: won, second: 3 })
+        frame.emit(slab.mem, instruction.literal, (abi.headerwords + words).as<u64>())
+        frame.emit(slab.mem, instruction.literal, (abi.headerwords + lane).as<u64>())
+        frame.emit(slab.mem, instruction.read, 8)
     }
-    store(words, mem, saved, elem)
-    stack.load(mem, batch, 3)
-    stack.load(mem, count, 3)
-    frame.emit(mem, instruction.invoke, layout.helperord(mem, abi.rtsweep))
-    abi.freebatch(mem, batch, count)
-    load(words, mem, saved, elem)
-    table.restore(mem, level)
+    store(lens.Slab { mem: slab.mem }, lens.Triple { first: words, second: saved, third: elem })
+    stack.load(slab.mem, lens.Bounds { first: batch, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: count, second: 3 })
+    let sweepord = layout.helperord(slab.mem, abi.rtsweep)
+    frame.emit(slab.mem, instruction.invoke, sweepord)
+    abi.freebatch(lens.Slab { mem: slab.mem }, lens.Bounds { first: batch, second: count })
+    load(lens.Slab { mem: slab.mem }, lens.Triple { first: words, second: saved, third: elem })
+    table.restore(slab.mem, level)
     elem
 }
 
-pub fn dropmethod(data: &[u8], mem: &var [u64], kind: usize) -> usize {
-    early kind >= 32 && (mem[kind - 32] == 3 || mem[kind - 32] == 4) => layout.lookupdrop(data, mem, kind)
-    0
-}
-
-pub fn adddrop(mem: &var [u64], item: usize, slot: usize, method: usize) {
-    let bit = layout.nextdropbit(mem, item)
-    let entry = abi.spawnrow(mem, 27, item)
+fn adddrop(slab: lens.Slab, triple: lens.Triple) {
+    let bit = layout.nextdropbit(lens.Slab { mem: slab.mem }, triple.first)
+    let entry = abi.spawnrow(lens.Slab { mem: slab.mem }, lens.Bounds { first: 27, second: triple.first })
     early !(entry > 0 && bit < 63)
-    mem[entry + 3] = slot.as<u64>()
-    mem[entry + 4] = mem[method + 4]
-    mem[entry + 5] = bit.as<u64>()
-    abi.frameread(mem, 6)
-    frame.emit(mem, instruction.literal, 1 << bit.as<u64>())
-    frame.emit(mem, instruction.or, 0)
-    abi.framewrite(mem, 6)
+    slab.mem[entry + 3] = triple.second.as<u64>()
+    slab.mem[entry + 4] = slab.mem[triple.third + 4]
+    slab.mem[entry + 5] = bit.as<u64>()
+    abi.frameread(slab.mem, 6)
+    frame.emit(slab.mem, instruction.literal, 1 << bit.as<u64>())
+    frame.emit(slab.mem, instruction.or, 0)
+    abi.framewrite(slab.mem, 6)
 }
 
-pub fn registerdrop(data: &[u8], mem: &var [u64], slot: usize, kind: usize) {
-    let item = arena.cell(mem, arena.asyncitem)
+pub fn registerdrop(ctx: lens.Analysis, bounds: lens.Bounds) {
+    let item = arena.cell(ctx.mem, arena.asyncitem)
     early item == 0
-    early types.ispool(mem, kind) && drop.register(mem, item, slot, kind)
-    let method = destructor(item, data, mem, kind)
+    early types.ispool(ctx.mem, bounds.second) && drop.register(lens.Slab { mem: ctx.mem }, lens.Triple { first: item, second: bounds.first, third: bounds.second })
+    let mutctx = ctx
+    let method = layout.lookupdrop(&var mutctx, bounds.second)
     early !(method > 0)
-    adddrop(mem, item, slot, method)
+    adddrop(lens.Slab { mem: mutctx.mem }, lens.Triple { first: item, second: bounds.first, third: method })
 }
 
-pub fn clearloop(mem: &var [u64], item: usize, slot: usize) {
-    let row = arena.cell(mem, arena.symbols)
+pub fn cleardrop(slab: lens.Slab, slot: usize) {
+    let item = arena.cell(slab.mem, arena.asyncitem)
+    early !(item > 0)
+    let row = arena.cell(slab.mem, arena.symbols)
     loop {
-        early !(row < arena.cell(mem, arena.ceiling)) => break
-        layout.clearrow(mem, row, item, slot)
+        early !(row < arena.cell(slab.mem, arena.ceiling)) => break
+        layout.clearrow(lens.Slab { mem: slab.mem }, lens.Triple { first: row, second: item, third: slot })
         row += arena.stride
     }
 }
 
-pub fn cleardrop(mem: &var [u64], slot: usize) {
-    let item = arena.cell(mem, arena.asyncitem)
-    early !(item > 0)
-    clearloop(mem, item, slot)
-}
-
-pub fn dropmatch(mem: &var [u64], row: usize, item: usize, base: usize, minslot: usize, want: usize) {
-    early !(mem[row] == 27 && mem[row + 7] == item.as<u64>() &&
-        mem[row + 5] == want.as<u64>() && arena.cell(mem, row + 3) >= minslot)
-    layout.emitdroprow(mem, row, base)
+pub fn dropmatch(slab: lens.Slab, req: Drop) {
+    early !(slab.mem[req.row] == 27 && slab.mem[req.row + 7] == req.item.as<u64>() &&
+        slab.mem[req.row + 5] == req.want.as<u64>() && arena.cell(slab.mem, req.row + 3) >= req.minslot)
+    layout.emitdroprow(slab, lens.Bounds { first: req.row, second: req.base })
 }
 
 pub fn stepenter(mem: &var [u64], item: usize) -> usize {
-    layout.clearmarks(mem, item)
+    layout.clearmarks(lens.Slab { mem }, item)
     mem[arena.pending] = 0
     abi.frameread(mem, 2)
     frame.emit(mem, instruction.store, 0)
@@ -253,40 +262,35 @@ bucket helperkind(kind: usize) -> Helper on kind {
     _ => Helper.bad
 }
 
-pub fn runtimebody(mem: &var [u64], row: usize) {
-    switch helperkind(arena.cell(mem, row + 5)) {
-        Helper.stepdisp => layout.emitstepdisp(mem)
-        Helper.canceldisp => layout.emitcanceldisp(mem)
-        Helper.tick => drive.emittick(mem)
-        Helper.drop => layout.emitdrop(mem)
-        Helper.abort => drive.emitabort(mem)
-        Helper.sweep => drive.emitsweep(mem)
-        Helper.round => drive.emitround(mem)
-        Helper.contest => drive.emitcontest(mem)
-        Helper.drive => drive.emitdrive(mem)
-        Helper.entry => drive.emitentry(mem, arena.cell(mem, row + 7))
-        Helper.poolgrow => runtime.emitgrow(mem)
-        Helper.pooldrop => runtime.emitdrop(mem)
-        Helper.bad => { frame.fail(mem) }
+pub fn runtimebody(slab: lens.Slab, row: usize) {
+    switch helperkind(arena.cell(slab.mem, row + 5)) {
+        Helper.stepdisp => layout.emitstepdisp(slab.mem)
+        Helper.canceldisp => layout.emitcanceldisp(slab.mem)
+        Helper.tick => drive.emittick(slab.mem)
+        Helper.drop => layout.emitdrop(slab.mem)
+        Helper.abort => drive.emitabort(slab.mem)
+        Helper.sweep => drive.emitsweep(slab.mem)
+        Helper.round => drive.emitround(slab.mem)
+        Helper.contest => drive.emitcontest(slab.mem)
+        Helper.drive => drive.emitdrive(slab.mem)
+        Helper.entry => drive.emitentry(slab, arena.cell(slab.mem, row + 7))
+        Helper.poolgrow => runtime.emitgrow(slab.mem)
+        Helper.pooldrop => runtime.emitdrop(slab.mem)
+        Helper.bad => { frame.fail(slab.mem) }
     }
 }
 
-fn destructor(item: usize, data: &[u8], mem: &var [u64], kind: usize) -> usize {
-    early item > 0 => dropmethod(data, mem, kind)
-    0
+fn store(slab: lens.Slab, triple: lens.Triple) {
+    early !(triple.first > 0)
+    stack.store(slab.mem, lens.Bounds { first: triple.second, second: triple.third })
 }
 
-fn store(words: usize, mem: &var [u64], saved: usize, elem: usize) {
-    early !(words > 0)
-    stack.store(mem, saved, elem)
+fn load(slab: lens.Slab, triple: lens.Triple) {
+    early !(triple.first > 0)
+    stack.load(slab.mem, lens.Bounds { first: triple.second, second: triple.third })
 }
 
-fn load(words: usize, mem: &var [u64], saved: usize, out: usize) {
-    early !(words > 0)
-    stack.load(mem, saved, out)
-}
-
-fn reserve(words: usize, mem: &var [u64], out: usize) -> usize {
-    early words > 0 => stack.local(mem, 0, out)
+fn reserve(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    early bounds.first > 0 => stack.local(slab.mem, lens.Bounds { first: 0, second: bounds.second })
     0
 }

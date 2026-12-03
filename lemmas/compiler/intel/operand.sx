@@ -50,7 +50,9 @@ bucket address(op: u64) -> Address on op {
     _ => Address.raw
 }
 
-pub fn operand(op: u64, arg: u64, cursor: Cursor, offsets: &[usize]) -> u64 {
+pub fn operand(inst: encoding.Inst, cursor: Cursor, offsets: &[usize]) -> u64 {
+    const op = inst.op
+    const arg = inst.arg
     early op == 2 => arg
     early op == 17 || op == 16 || op == 18 || op == 63 => ((arg & 4294967295) - cursor.slots) * 8
     early op == 3 => 16 + (cursor.arity - arg - 1) * 8
@@ -84,39 +86,14 @@ fn select(count: usize) -> u8 {
     0x90
 }
 
-pub fn hostcall(bytes: &var [u8], pos: usize, symbol: u64, distance: u64) {
-    const count = memory.hostarity(symbol)
-    bytes[pos] = hostcallchoice(count)
-    bytes[pos + 1] = choose(count)
-    bytes[pos + 2] = select(count)
-    bytes[pos + 3] = 0xe8
-    encoding.little(bytes, pos + 4, 4, 0 - distance - (pos + 8).into<u64>())
-    bytes[pos + 8] = 0x50
-}
-
-struct Input {
-    cursor: Cursor
-    arg: u64
-    pair: usize
-}
-
-Input : Copy {}
-
-fn widestep(needed: bool, words: &[u64], context: Input) -> Cursor {
-    let cursor = context.cursor
-    let arg = context.arg
-    let pair = context.pair
-    early !needed => cursor
-    cursor.arity = arg
-    cursor.slots = slots(words, pair * 2)
-    cursor
-}
-
-fn cursor(needed: bool, cursor: Cursor, arg: u64) -> Cursor {
-    early !needed => cursor
-    let cursor = cursor
-    cursor.rets = arg
-    cursor
+pub fn hostcall(buf: encoding.Buffer, inst: encoding.Inst) {
+    const count = memory.hostarity(inst.op)
+    buf.bytes[buf.pos] = hostcallchoice(count)
+    buf.bytes[buf.pos + 1] = choose(count)
+    buf.bytes[buf.pos + 2] = select(count)
+    buf.bytes[buf.pos + 3] = 0xe8
+    encoding.little(buf.bytes, buf.pos + 4, 4, 0 - inst.arg - (buf.pos + 8).into<u64>())
+    buf.bytes[buf.pos + 8] = 0x50
 }
 
 enum Dispatch {
@@ -131,15 +108,15 @@ bucket dispatch(op: u64) -> Dispatch {
     _ => Dispatch.instruction
 }
 
-fn stepcursor(words: &[u64], pair: usize, op: u64, arg: u64, cursor: &var Cursor) {
-    early op == instruction.frame && setframe(cursor, arg, slots(words, pair * 2))
-    early op != instruction.results
-    cursor.rets = arg
+fn stepcursor(words: &[u64], pair: usize, inst: encoding.Inst, cursor: &var Cursor) {
+    early inst.op == instruction.frame && setframe(cursor, encoding.Inst { op: inst.arg, arg: slots(words, pair * 2) })
+    early inst.op != instruction.results
+    cursor.rets = inst.arg
 }
 
-fn setframe(cursor: &var Cursor, arity: u64, count: u64) -> bool {
-    cursor.arity = arity
-    cursor.slots = count
+fn setframe(cursor: &var Cursor, frame: encoding.Inst) -> bool {
+    cursor.arity = frame.op
+    cursor.slots = frame.arg
     true
 }
 
@@ -151,13 +128,15 @@ pub fn wide(words: &[u64], bytes: &var [u8], offsets: &[usize], hosts: &[u64]) {
     for pair in 0..half {
         const op = words[pair * 2]
         const arg = words[pair * 2 + 1]
-        stepcursor(words, pair, op, arg, &var cursor)
+        const inst = encoding.Inst { op, arg }
+        stepcursor(words, pair, inst, &var cursor)
         early op == instruction.results || op == instruction.slots || op == instruction.abi => continue
         const pos = offsets[pair]
+        const buf = encoding.Buffer { bytes, pos }
         switch dispatch(op) {
-            Dispatch.text => encode.textop(bytes, pos, arg, room)
-            Dispatch.host => hostcall(bytes, pos, arg, hosts[arg.as<usize>() - 1] + 5)
-            Dispatch.instruction => operation.plant(bytes, pos, op, operand(op, arg, cursor, offsets))
+            Dispatch.text => encode.textop(buf, arg, room)
+            Dispatch.host => hostcall(buf, encoding.Inst { op: arg, arg: hosts[arg.as<usize>() - 1] + 5 })
+            Dispatch.instruction => operation.plant(buf, encoding.Inst { op, arg: operand(inst, cursor, offsets) })
         }
         early !(op == instruction.exit) => continue
         bytes[pos + 1] = 0xc9

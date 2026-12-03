@@ -1,132 +1,137 @@
 import front.model.frame.arena
 import front.model.frame.array
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.pool.drop
 import front.pool.types
 import ir.instruction
 
-fn anyfield(mem: &var [u64], item: usize, depth: usize) -> bool {
-    early depth == 0 => false
-    const ceil = arena.cell(mem, arena.ceiling)
-    let row = item + arena.stride
+fn anyfield(slab: lens.Slab, bounds: lens.Bounds) -> bool {
+    early bounds.second == 0 => false
+    const ceil = arena.cell(slab.mem, arena.ceiling)
+    let row = bounds.first + arena.stride
     loop {
-        early row >= ceil || arena.cell(mem, row + 7) != item => break false
-        const form = arena.cell(mem, row)
-        const kind = arena.typeof(mem, row)
-        early form == 5 && kind > 0 && needsat(mem, kind, depth - 1) => break true
+        early row >= ceil || arena.cell(slab.mem, row + 7) != bounds.first => break false
+        const form = arena.cell(slab.mem, row)
+        const kind = arena.typeof(slab.mem, row)
+        early form == 5 && kind > 0 && needsat(lens.Slab { mem: slab.mem }, lens.Bounds { first: kind, second: bounds.second - 1 }) => break true
         row += arena.stride
     }
 }
 
-fn needsat(mem: &var [u64], kind: usize, depth: usize) -> bool {
-    early kind < 32 || depth == 0 => false
+fn needsat(slab: lens.Slab, bounds: lens.Bounds) -> bool {
+    const kind = bounds.first
+    early kind < 32 || bounds.second == 0 => false
     const item = kind - 32
-    const form = arena.cell(mem, item)
+    const form = arena.cell(slab.mem, item)
     early form == array.listform || form == types.poolform => true
-    early form == array.arrayform => array.lenof(mem, kind) > 0 && needsat(mem, array.elemof(mem, kind), depth - 1)
-    early form == 4 || form == 3 => anyfield(mem, item, depth)
+    early form == array.arrayform => array.lenof(lens.Words { mem: slab.mem }, kind) > 0 && needsat(lens.Slab { mem: slab.mem }, lens.Bounds { first: array.elemof(lens.Words { mem: slab.mem }, kind), second: bounds.second - 1 })
+    early form == 4 || form == 3 => anyfield(slab, lens.Bounds { first: item, second: bounds.second })
     false
 }
 
 pub fn needsdrop(mem: &var [u64], kind: usize) -> bool {
-    needsat(mem, kind, 16)
+    needsat(lens.Slab { mem }, lens.Bounds { first: kind, second: 16 })
 }
 
-pub fn hasflag(mem: &var [u64], row: usize) -> bool {
-    (mem[row + 4] >> 16) > 0
+pub fn hasflag(words: lens.Words, row: usize) -> bool {
+    ((words.mem[row + 4] >> 16) & 65535) > 0
 }
 
-fn bindflag(mem: &var [u64], row: usize, init: u64) {
-    early !needsdrop(mem, arena.kind(mem, row))
-    const flag = stack.local(mem, 0, 1)
-    frame.emit(mem, instruction.literal, init)
-    stack.store(mem, flag, 1)
-    mem[row + 4] = (mem[row + 4] & 65535) | ((flag + 1).as<u64>() << 16)
+fn bindflag(slab: lens.Slab, row: usize, init: u64) {
+    let rkind = arena.kind(lens.Words { mem: slab.mem }, row)
+    early !needsdrop(slab.mem, rkind)
+    const flag = stack.local(slab.mem, lens.Bounds { first: 0, second: 1 })
+    frame.emit(slab.mem, instruction.literal, init)
+    stack.store(slab.mem, lens.Bounds { first: flag, second: 1 })
+    slab.mem[row + 4] = (slab.mem[row + 4] & 65535) | ((flag + 1).as<u64>() << 16)
 }
 
-pub fn attach(mem: &var [u64], row: usize) {
-    bindflag(mem, row, 1)
+pub fn attach(slab: lens.Slab, row: usize) {
+    bindflag(slab, row, 1)
 }
 
-pub fn attachzero(mem: &var [u64], row: usize) {
-    bindflag(mem, row, 0)
+pub fn attachzero(slab: lens.Slab, row: usize) {
+    bindflag(slab, row, 0)
 }
 
-pub fn setflag(mem: &var [u64], row: usize, bit: u64) {
-    const raw = (mem[row + 4] >> 16).as<usize>()
+pub fn setflag(slab: lens.Slab, row: usize, bit: u64) {
+    const raw = ((slab.mem[row + 4] >> 16) & 65535).as<usize>()
     early raw == 0
-    frame.emit(mem, instruction.literal, bit)
-    stack.store(mem, raw - 1, 1)
+    frame.emit(slab.mem, instruction.literal, bit)
+    stack.store(slab.mem, lens.Bounds { first: raw - 1, second: 1 })
 }
 
-pub fn disarm(mem: &var [u64], row: usize) {
-    setflag(mem, row, 0)
+pub fn disarm(slab: lens.Slab, row: usize) {
+    setflag(slab, row, 0)
 }
 
-fn scalebytes(mem: &var [u64], elem: usize) {
+fn scalebytes(slab: lens.Slab, elem: usize) {
     early elem == 2
-    const bytes = stack.width(mem, elem) * 8
-    frame.emit(mem, instruction.literal, bytes.as<u64>())
-    frame.emit(mem, instruction.multiply, 0)
+    const bytes = stack.width(slab.mem, elem) * 8
+    frame.emit(slab.mem, instruction.literal, bytes.as<u64>())
+    frame.emit(slab.mem, instruction.multiply, 0)
 }
 
-fn dropelems(mem: &var [u64], slot: usize, elem: usize) {
-    early !needsdrop(mem, elem)
-    const level = arena.scope(mem)
-    const idx = stack.local(mem, 0, 3)
-    const held = stack.local(mem, 0, elem)
-    frame.emit(mem, instruction.literal, 0)
-    stack.store(mem, idx, 3)
-    const head = arena.here(mem)
-    stack.load(mem, idx, 3)
-    stack.load(mem, slot + 1, 3)
-    frame.emit(mem, instruction.ge, 0)
-    const done = frame.emit(mem, instruction.nonzero, 0)
-    stack.load(mem, slot, 3)
-    stack.load(mem, slot + 1, 3)
-    stack.load(mem, idx, 3)
-    frame.emit(mem, instruction.record, stack.width(mem, elem).as<u64>())
-    stack.store(mem, held, elem)
-    emitvalue(mem, held, elem)
-    bumpidx(mem, idx, head)
-    frame.patch(mem, done, arena.here(mem))
-    table.restore(mem, level)
+fn dropelems(slab: lens.Slab, bounds: lens.Bounds) {
+    const slot = bounds.first
+    const elem = bounds.second
+    early !needsdrop(slab.mem, elem)
+    const level = arena.scope(slab.mem)
+    const idx = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    const held = stack.local(slab.mem, lens.Bounds { first: 0, second: elem })
+    frame.emit(slab.mem, instruction.literal, 0)
+    stack.store(slab.mem, lens.Bounds { first: idx, second: 3 })
+    const head = arena.here(slab.mem)
+    stack.load(slab.mem, lens.Bounds { first: idx, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: slot + 1, second: 3 })
+    frame.emit(slab.mem, instruction.ge, 0)
+    const done = frame.emit(slab.mem, instruction.nonzero, 0)
+    stack.load(slab.mem, lens.Bounds { first: slot, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: slot + 1, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(slab.mem, instruction.record, stack.width(slab.mem, elem).as<u64>())
+    stack.store(slab.mem, lens.Bounds { first: held, second: elem })
+    emitvalue(slab.mem, lens.Bounds { first: held, second: elem })
+    bumpidx(lens.Slab { mem: slab.mem }, lens.Bounds { first: idx, second: head })
+    frame.patch(slab.mem, done, arena.here(slab.mem))
+    table.restore(slab.mem, level)
 }
 
-fn bumpidx(mem: &var [u64], idx: usize, head: usize) {
-    stack.load(mem, idx, 3)
-    frame.emit(mem, instruction.literal, 1)
-    frame.emit(mem, instruction.add, 0)
-    stack.store(mem, idx, 3)
-    frame.emit(mem, instruction.jump, head.as<u64>())
+fn bumpidx(slab: lens.Slab, bounds: lens.Bounds) {
+    stack.load(slab.mem, lens.Bounds { first: bounds.first, second: 3 })
+    frame.emit(slab.mem, instruction.literal, 1)
+    frame.emit(slab.mem, instruction.add, 0)
+    stack.store(slab.mem, lens.Bounds { first: bounds.first, second: 3 })
+    frame.emit(slab.mem, instruction.jump, bounds.second.as<u64>())
 }
 
-fn droplist(mem: &var [u64], slot: usize, kind: usize) -> bool {
-    stack.load(mem, slot, 3)
-    frame.emit(mem, instruction.literal, 0)
-    frame.emit(mem, instruction.equal, 0)
-    const skip = frame.emit(mem, instruction.nonzero, 0)
-    const elem = array.elemof(mem, kind)
-    dropelems(mem, slot, elem)
-    stack.load(mem, slot, 3)
-    stack.load(mem, slot + 1, 3)
-    scalebytes(mem, elem)
-    frame.emit(mem, instruction.free, 0)
-    frame.patch(mem, skip, arena.here(mem))
+fn droplist(slab: lens.Slab, bounds: lens.Bounds) -> bool {
+    stack.load(slab.mem, lens.Bounds { first: bounds.first, second: 3 })
+    frame.emit(slab.mem, instruction.literal, 0)
+    frame.emit(slab.mem, instruction.equal, 0)
+    const skip = frame.emit(slab.mem, instruction.nonzero, 0)
+    const elem = array.elemof(lens.Words { mem: slab.mem }, bounds.second)
+    dropelems(lens.Slab { mem: slab.mem }, lens.Bounds { first: bounds.first, second: elem })
+    stack.load(slab.mem, lens.Bounds { first: bounds.first, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: bounds.first + 1, second: 3 })
+    scalebytes(lens.Slab { mem: slab.mem }, elem)
+    frame.emit(slab.mem, instruction.free, 0)
+    frame.patch(slab.mem, skip, arena.here(slab.mem))
     true
 }
 
-fn dropstruct(mem: &var [u64], slot: usize, item: usize) -> bool {
-    const ceil = arena.cell(mem, arena.ceiling)
+fn dropstruct(slab: lens.Slab, bounds: lens.Bounds) -> bool {
+    const ceil = arena.cell(slab.mem, arena.ceiling)
     let rows: [usize; 6] = [0; 6]
     let count: usize = 0
-    let row = item + arena.stride
+    let row = bounds.second + arena.stride
     loop {
-        early row >= ceil || arena.cell(mem, row + 7) != item || count >= 6 => break
-        const ok = arena.cell(mem, row) == 5 && needsdrop(mem, arena.typeof(mem, row))
-        rows[count] = pickrow(ok, row, rows[count])
+        early row >= ceil || arena.cell(slab.mem, row + 7) != bounds.second || count >= 6 => break
+        const ok = arena.cell(slab.mem, row) == 5 && needsdrop(slab.mem, arena.typeof(slab.mem, row))
+        rows[count] = pickrow(ok, lens.Bounds { first: row, second: rows[count] })
         count += bump(ok)
         row += arena.stride
     }
@@ -135,7 +140,9 @@ fn dropstruct(mem: &var [u64], slot: usize, item: usize) -> bool {
         early idx == 0 => break true
         idx -= 1
         const f = rows[idx]
-        emitvalue(mem, slot + arena.valueof(mem, f), arena.typeof(mem, f))
+        const foff = arena.valueof(slab.mem, f)
+        const fkind = arena.typeof(slab.mem, f)
+        emitvalue(slab.mem, lens.Bounds { first: bounds.first + foff, second: fkind })
     }
 }
 
@@ -144,153 +151,147 @@ fn bump(ok: bool) -> usize {
     0
 }
 
-fn pickrow(ok: bool, row: usize, cur: usize) -> usize {
-    early ok => row
-    cur
+fn pickrow(ok: bool, bounds: lens.Bounds) -> usize {
+    early ok => bounds.first
+    bounds.second
 }
 
-fn dropenum(mem: &var [u64], slot: usize, item: usize) -> bool {
-    const ceil = arena.cell(mem, arena.ceiling)
-    let row = item + arena.stride
+fn dropenum(slab: lens.Slab, bounds: lens.Bounds) -> bool {
+    const ceil = arena.cell(slab.mem, arena.ceiling)
+    let row = bounds.second + arena.stride
     loop {
-        early row >= ceil || arena.cell(mem, row + 7) != item => break true
-        dropvariant(mem, slot, row)
+        early row >= ceil || arena.cell(slab.mem, row + 7) != bounds.second => break true
+        dropvariant(lens.Slab { mem: slab.mem }, lens.Bounds { first: bounds.first, second: row })
         row += arena.stride
     }
 }
 
-fn dropvariant(mem: &var [u64], slot: usize, row: usize) {
-    const payload = arena.typeof(mem, row)
-    early !(arena.cell(mem, row) == 5 && needsdrop(mem, payload))
-    stack.load(mem, slot, 3)
-    frame.emit(mem, instruction.literal, arena.valueof(mem, row).as<u64>())
-    frame.emit(mem, instruction.equal, 0)
-    const miss = frame.emit(mem, instruction.zero, 0)
-    emitvalue(mem, slot + 1, payload)
-    frame.patch(mem, miss, arena.here(mem))
+fn dropvariant(slab: lens.Slab, bounds: lens.Bounds) {
+    const payload = arena.typeof(slab.mem, bounds.second)
+    early !(arena.cell(slab.mem, bounds.second) == 5 && needsdrop(slab.mem, payload))
+    stack.load(slab.mem, lens.Bounds { first: bounds.first, second: 3 })
+    frame.emit(slab.mem, instruction.literal, arena.valueof(slab.mem, bounds.second).as<u64>())
+    frame.emit(slab.mem, instruction.equal, 0)
+    const miss = frame.emit(slab.mem, instruction.zero, 0)
+    emitvalue(slab.mem, lens.Bounds { first: bounds.first + 1, second: payload })
+    frame.patch(slab.mem, miss, arena.here(slab.mem))
 }
 
-fn droparray(mem: &var [u64], slot: usize, kind: usize) {
-    const elem = array.elemof(mem, kind)
-    const count = array.lenof(mem, kind)
-    early count == 0 || !needsdrop(mem, elem)
-    const level = arena.scope(mem)
-    const idx = stack.local(mem, 0, 3)
-    const held = stack.local(mem, 0, elem)
-    frame.emit(mem, instruction.literal, 0)
-    stack.store(mem, idx, 3)
-    const head = arena.here(mem)
-    stack.load(mem, idx, 3)
-    frame.emit(mem, instruction.literal, count.as<u64>())
-    frame.emit(mem, instruction.ge, 0)
-    const done = frame.emit(mem, instruction.nonzero, 0)
-    stack.localaddr(mem, slot, stack.width(mem, kind))
-    frame.emit(mem, instruction.literal, count.as<u64>())
-    stack.load(mem, idx, 3)
-    frame.emit(mem, instruction.record, stack.width(mem, elem).as<u64>())
-    stack.store(mem, held, elem)
-    emitvalue(mem, held, elem)
-    bumpidx(mem, idx, head)
-    frame.patch(mem, done, arena.here(mem))
-    table.restore(mem, level)
+fn droparray(slab: lens.Slab, bounds: lens.Bounds) {
+    const elem = array.elemof(lens.Words { mem: slab.mem }, bounds.second)
+    const count = array.lenof(lens.Words { mem: slab.mem }, bounds.second)
+    early count == 0 || !needsdrop(slab.mem, elem)
+    const level = arena.scope(slab.mem)
+    const idx = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    const held = stack.local(slab.mem, lens.Bounds { first: 0, second: elem })
+    frame.emit(slab.mem, instruction.literal, 0)
+    stack.store(slab.mem, lens.Bounds { first: idx, second: 3 })
+    const head = arena.here(slab.mem)
+    stack.load(slab.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(slab.mem, instruction.literal, count.as<u64>())
+    frame.emit(slab.mem, instruction.ge, 0)
+    const done = frame.emit(slab.mem, instruction.nonzero, 0)
+    const kwords = stack.width(slab.mem, bounds.second)
+    stack.localaddr(slab.mem, lens.Bounds { first: bounds.first, second: kwords })
+    frame.emit(slab.mem, instruction.literal, count.as<u64>())
+    stack.load(slab.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(slab.mem, instruction.record, stack.width(slab.mem, elem).as<u64>())
+    stack.store(slab.mem, lens.Bounds { first: held, second: elem })
+    emitvalue(slab.mem, lens.Bounds { first: held, second: elem })
+    bumpidx(lens.Slab { mem: slab.mem }, lens.Bounds { first: idx, second: head })
+    frame.patch(slab.mem, done, arena.here(slab.mem))
+    table.restore(slab.mem, level)
 }
 
-fn dropbyform(mem: &var [u64], slot: usize, kind: usize, item: usize, form: usize) {
-    early form == 39 && droplist(mem, slot, kind)
-    early form == types.poolform && drop.dropone(mem, slot, kind)
-    early form == 4 && dropstruct(mem, slot, item)
-    early form == 3 && dropenum(mem, slot, item)
+pub fn emitvalue(mem: &var [u64], bounds: lens.Bounds) {
+    early !needsdrop(mem, bounds.second)
+    const item = bounds.second - 32
+    const form = arena.cell(mem, item)
+    early form == 39 && droplist(lens.Slab { mem }, bounds)
+    early form == types.poolform && drop.dropone(mem, bounds)
+    early form == 4 && dropstruct(lens.Slab { mem }, lens.Bounds { first: bounds.first, second: item })
+    early form == 3 && dropenum(lens.Slab { mem }, lens.Bounds { first: bounds.first, second: item })
     early form != 37
-    droparray(mem, slot, kind)
+    droparray(lens.Slab { mem }, bounds)
 }
 
-pub fn emitvalue(mem: &var [u64], slot: usize, kind: usize) {
-    early !needsdrop(mem, kind)
-    const item = kind - 32
-    dropbyform(mem, slot, kind, item, arena.cell(mem, item))
-}
-
-fn dropguarded(mem: &var [u64], row: usize, flag: usize) -> bool {
-    stack.load(mem, flag, 1)
-    const skip = frame.emit(mem, instruction.zero, 0)
-    frame.emit(mem, instruction.literal, 0)
-    stack.store(mem, flag, 1)
-    emitvalue(mem, arena.slot(mem, row), arena.kind(mem, row))
-    frame.patch(mem, skip, arena.here(mem))
+fn dropguarded(slab: lens.Slab, bounds: lens.Bounds) -> bool {
+    stack.load(slab.mem, lens.Bounds { first: bounds.second, second: 1 })
+    const skip = frame.emit(slab.mem, instruction.zero, 0)
+    frame.emit(slab.mem, instruction.literal, 0)
+    stack.store(slab.mem, lens.Bounds { first: bounds.second, second: 1 })
+    emitvalue(slab.mem, lens.Bounds { first: slab.mem[bounds.first + 2].as<usize>(), second: slab.mem[bounds.first + 1].as<usize>() })
+    frame.patch(slab.mem, skip, arena.here(slab.mem))
     true
 }
 
-pub fn droprow(mem: &var [u64], row: usize) {
-    const raw = (mem[row + 4] >> 16).as<usize>()
-    early raw != 0 && dropguarded(mem, row, raw - 1)
-    emitvalue(mem, arena.slot(mem, row), arena.kind(mem, row))
+pub fn droprow(slab: lens.Slab, row: usize) {
+    const raw = ((slab.mem[row + 4] >> 16) & 65535).as<usize>()
+    early raw != 0 && dropguarded(lens.Slab { mem: slab.mem }, lens.Bounds { first: row, second: raw - 1 })
+    emitvalue(slab.mem, lens.Bounds { first: slab.mem[row + 2].as<usize>(), second: slab.mem[row + 1].as<usize>() })
 }
 
-pub fn hasdrops(mem: &var [u64], floor: usize) -> bool {
-    let depth = arena.scope(mem)
+pub fn hasdrops(words: lens.Words, floor: usize) -> bool {
+    let depth = arena.scope(words.mem)
+    const total = lens.wordslen(words)
     loop {
         early depth <= floor => break false
-        const row = mem.len() - depth * arena.binding
-        early hasflag(mem, row) => break true
+        const row = total - depth * arena.binding
+        early hasflag(words, row) => break true
         depth -= 1
     }
 }
 
-pub fn dropscope(mem: &var [u64], floor: usize, top: usize) {
-    let depth = top
+pub fn dropscope(mem: &var [u64], bounds: lens.Bounds) {
+    let depth = bounds.second
     loop {
-        early depth <= floor => break
+        early depth <= bounds.first => break
         const row = mem.len() - depth * arena.binding
-        dropflagged(mem, row)
+        dropflagged(lens.Slab { mem }, row)
         depth -= 1
     }
 }
 
-fn dropflagged(mem: &var [u64], row: usize) {
-    early !hasflag(mem, row)
-    droprow(mem, row)
+fn dropflagged(slab: lens.Slab, row: usize) {
+    early !hasflag(lens.Words { mem: slab.mem }, row)
+    droprow(slab, row)
 }
 
-fn unwindkept(mem: &var [u64], floor: usize, top: usize, kind: usize) -> bool {
-    const saved = stack.local(mem, 0, kind)
-    stack.store(mem, saved, kind)
-    dropscope(mem, floor, top)
-    stack.load(mem, saved, kind)
-    table.restore(mem, top)
+fn unwindkept(slab: lens.Slab, triple: lens.Triple) -> bool {
+    const saved = stack.local(slab.mem, lens.Bounds { first: 0, second: triple.third })
+    stack.store(slab.mem, lens.Bounds { first: saved, second: triple.third })
+    dropscope(slab.mem, lens.Bounds { first: triple.first, second: triple.second })
+    stack.load(slab.mem, lens.Bounds { first: saved, second: triple.third })
+    table.restore(slab.mem, triple.second)
     true
 }
 
-pub fn unwind(mem: &var [u64], floor: usize, kind: usize) {
-    early !hasdrops(mem, floor)
+pub fn unwind(mem: &var [u64], bounds: lens.Bounds) {
+    early !hasdrops(lens.Words { mem }, bounds.first)
     const top = arena.scope(mem)
-    early stack.width(mem, kind) != 0 && unwindkept(mem, floor, top, kind)
-    dropscope(mem, floor, top)
+    early stack.width(mem, bounds.second) != 0 && unwindkept(lens.Slab { mem }, lens.Triple { first: bounds.first, second: top, third: bounds.second })
+    dropscope(mem, lens.Bounds { first: bounds.first, second: top })
 }
 
-fn dropplain(mem: &var [u64], kind: usize) {
-    const count = stack.width(mem, kind)
-    for index in 0..count { frame.emit(mem, instruction.drop, 0) }
-}
-
-fn dropowned(mem: &var [u64], kind: usize) -> bool {
-    const level = arena.scope(mem)
-    const saved = stack.local(mem, 0, kind)
-    stack.store(mem, saved, kind)
-    emitvalue(mem, saved, kind)
-    table.restore(mem, level)
+fn dropowned(slab: lens.Slab, kind: usize) -> bool {
+    const level = arena.scope(slab.mem)
+    const saved = stack.local(slab.mem, lens.Bounds { first: 0, second: kind })
+    stack.store(slab.mem, lens.Bounds { first: saved, second: kind })
+    emitvalue(slab.mem, lens.Bounds { first: saved, second: kind })
+    table.restore(slab.mem, level)
     true
 }
 
 pub fn discard(mem: &var [u64], kind: usize) {
-    early needsdrop(mem, kind) && dropowned(mem, kind)
-    dropplain(mem, kind)
+    early needsdrop(mem, kind) && dropowned(lens.Slab { mem }, kind)
+    for index in 0..stack.width(mem, kind) { frame.emit(mem, instruction.drop, 0) }
 }
 
-pub fn zerofield(mem: &var [u64], slot: usize, kind: usize) {
-    early !(slot < arena.argument && needsdrop(mem, kind))
-    const words = stack.width(mem, kind)
+pub fn zerofield(mem: &var [u64], bounds: lens.Bounds) {
+    early !(bounds.first < arena.argument && needsdrop(mem, bounds.second))
+    const words = stack.width(mem, bounds.second)
     for lane in 0..words {
         frame.emit(mem, instruction.literal, 0)
-        stack.store(mem, slot + lane, 3)
+        stack.store(mem, lens.Bounds { first: bounds.first + lane, second: 3 })
     }
 }

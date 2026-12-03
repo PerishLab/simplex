@@ -1,13 +1,24 @@
 import abi
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import ir.instruction
 import layout
 
-pub fn addhelper(mem: &var [u64], kind: usize, parent: usize) -> usize {
-    let found = abi.helper(mem, kind)
+pub struct Copy {
+    pub dest: usize
+    pub idx: usize
+    pub item: usize
+    pub list: usize
+    pub words: usize
+}
+
+Copy : Copy {}
+
+pub fn addhelper(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    let found = abi.helper(lens.Slab { mem: slab.mem }, bounds.first)
     early found > 0 => found
-    layout.createhelper(mem, kind, parent)
+    layout.createhelper(slab, bounds)
 }
 
 pub fn entryordinal(mem: &var [u64]) -> u64 {
@@ -22,20 +33,20 @@ pub fn suspend(mem: &var [u64]) -> usize {
     let row = arena.cell(mem, arena.symbols)
     loop {
         early !(row < arena.cell(mem, arena.ceiling)) => break
-        count += abi.countstep(mem, row, item)
+        count += abi.countstep(lens.Words { mem }, lens.Bounds { first: row, second: item })
         row += arena.stride
     }
     let state = count + 1
-    let entry = abi.spawnrow(mem, 30, item)
-    remember(entry, mem, state)
-    layout.frameput(mem, 1, state.as<u64>())
+    let entry = abi.spawnrow(lens.Slab { mem }, lens.Bounds { first: 30, second: item })
+    remember(lens.Slab { mem }, lens.Bounds { first: entry, second: state })
+    layout.frameput(lens.Slab { mem }, 1, state.as<u64>())
     entry
 }
 
-pub fn copyitem(mem: &var [u64], dest: usize, idx: usize, item: usize, list: usize, words: usize) {
-    record(mem, Destination { slot: dest, index: idx }, item, words)
-    early words != 1
-    layout.copyone(mem, dest, idx, item, list)
+pub fn copyitem(slab: lens.Slab, req: Copy) {
+    record(lens.Slab { mem: slab.mem }, req)
+    early req.words != 1
+    layout.copyone(slab, lens.Triple { first: req.dest, second: req.idx, third: req.item }, req.list)
 }
 
 pub fn emittick(mem: &var [u64]) {
@@ -48,7 +59,8 @@ pub fn emittick(mem: &var [u64]) {
     frame.emit(mem, instruction.ge, 0)
     let done2 = frame.emit(mem, instruction.nonzero, 0)
     frame.emit(mem, instruction.argument, 0)
-    frame.emit(mem, instruction.call, layout.helperord(mem, abi.rtstep))
+    let stepord = layout.helperord(mem, abi.rtstep)
+    frame.emit(mem, instruction.call, stepord)
     let exit = frame.emit(mem, instruction.jump, 0)
     let ready = arena.here(mem)
     frame.patch(mem, done1, ready)
@@ -70,7 +82,8 @@ pub fn emitabort(mem: &var [u64]) {
     frame.emit(mem, instruction.equal, 0)
     let notcomp = frame.emit(mem, instruction.zero, 0)
     frame.emit(mem, instruction.argument, 0)
-    frame.emit(mem, instruction.invoke, layout.helperord(mem, abi.rtdrop))
+    let dropord = layout.helperord(mem, abi.rtdrop)
+    frame.emit(mem, instruction.invoke, dropord)
     let done2 = frame.emit(mem, instruction.jump, 0)
     frame.patch(mem, notcomp, arena.here(mem))
     frame.emit(mem, instruction.load, 0)
@@ -78,7 +91,8 @@ pub fn emitabort(mem: &var [u64]) {
     frame.emit(mem, instruction.equal, 0)
     let done3 = frame.emit(mem, instruction.nonzero, 0)
     frame.emit(mem, instruction.argument, 0)
-    frame.emit(mem, instruction.invoke, layout.helperord(mem, abi.rtcancel))
+    let cancord = layout.helperord(mem, abi.rtcancel)
+    frame.emit(mem, instruction.invoke, cancord)
     let end = arena.here(mem)
     frame.patch(mem, done1, end)
     frame.patch(mem, done2, end)
@@ -113,7 +127,8 @@ pub fn emitsweep(mem: &var [u64]) {
     frame.emit(mem, instruction.literal, 0)
     frame.emit(mem, instruction.write, 8)
     frame.emit(mem, instruction.load, 1)
-    frame.emit(mem, instruction.invoke, layout.helperord(mem, abi.rtabort))
+    let abortord = layout.helperord(mem, abi.rtabort)
+    frame.emit(mem, instruction.invoke, abortord)
     frame.patch(mem, skip, arena.here(mem))
     frame.emit(mem, instruction.jump, head.as<u64>())
     frame.patch(mem, done, arena.here(mem))
@@ -140,7 +155,8 @@ pub fn emitround(mem: &var [u64]) {
     frame.emit(mem, instruction.equal, 0)
     let skip = frame.emit(mem, instruction.nonzero, 0)
     frame.emit(mem, instruction.load, 2)
-    frame.emit(mem, instruction.call, layout.helperord(mem, abi.rttick))
+    let tickord = layout.helperord(mem, abi.rttick)
+    frame.emit(mem, instruction.call, tickord)
     frame.emit(mem, instruction.literal, 0)
     frame.emit(mem, instruction.equal, 0)
     let ready = frame.emit(mem, instruction.zero, 0)
@@ -196,7 +212,8 @@ pub fn emitcontest(mem: &var [u64]) {
     frame.emit(mem, instruction.equal, 0)
     let skip2 = frame.emit(mem, instruction.nonzero, 0)
     frame.emit(mem, instruction.load, 2)
-    frame.emit(mem, instruction.call, layout.helperord(mem, abi.rttick))
+    let tickord = layout.helperord(mem, abi.rttick)
+    frame.emit(mem, instruction.call, tickord)
     frame.emit(mem, instruction.literal, 0)
     frame.emit(mem, instruction.unequal, 0)
     let won2 = frame.emit(mem, instruction.nonzero, 0)
@@ -235,42 +252,38 @@ pub fn emitcontest(mem: &var [u64]) {
 pub fn emitdrive(mem: &var [u64]) {
     let head = arena.here(mem)
     frame.emit(mem, instruction.argument, 0)
-    frame.emit(mem, instruction.call, layout.helperord(mem, abi.rttick))
+    let tickord = layout.helperord(mem, abi.rttick)
+    frame.emit(mem, instruction.call, tickord)
     frame.emit(mem, instruction.literal, 0)
     frame.emit(mem, instruction.equal, 0)
     frame.emit(mem, instruction.nonzero, head.as<u64>())
     frame.emit(mem, instruction.many, 0)
 }
 
-pub fn emitentry(mem: &var [u64], main: usize) {
-    frame.emit(mem, instruction.call, mem[main + 4])
-    frame.emit(mem, instruction.store, 0)
-    frame.emit(mem, instruction.load, 0)
-    frame.emit(mem, instruction.invoke, layout.helperord(mem, abi.rtdrive))
-    frame.emit(mem, instruction.load, 0)
-    frame.emit(mem, instruction.literal, (abi.headerwords + 1).as<u64>())
-    frame.emit(mem, instruction.literal, abi.headerwords.as<u64>())
-    frame.emit(mem, instruction.read, 8)
-    frame.emit(mem, instruction.store, 1)
-    frame.emit(mem, instruction.load, 0)
-    frame.emit(mem, instruction.invoke, layout.helperord(mem, abi.rtdrop))
-    frame.emit(mem, instruction.load, 1)
-    frame.emit(mem, instruction.exit, 0)
+pub fn emitentry(slab: lens.Slab, main: usize) {
+    frame.emit(slab.mem, instruction.call, slab.mem[main + 4])
+    frame.emit(slab.mem, instruction.store, 0)
+    frame.emit(slab.mem, instruction.load, 0)
+    let driveord = layout.helperord(slab.mem, abi.rtdrive)
+    frame.emit(slab.mem, instruction.invoke, driveord)
+    frame.emit(slab.mem, instruction.load, 0)
+    frame.emit(slab.mem, instruction.literal, (abi.headerwords + 1).as<u64>())
+    frame.emit(slab.mem, instruction.literal, abi.headerwords.as<u64>())
+    frame.emit(slab.mem, instruction.read, 8)
+    frame.emit(slab.mem, instruction.store, 1)
+    frame.emit(slab.mem, instruction.load, 0)
+    let dropord = layout.helperord(slab.mem, abi.rtdrop)
+    frame.emit(slab.mem, instruction.invoke, dropord)
+    frame.emit(slab.mem, instruction.load, 1)
+    frame.emit(slab.mem, instruction.exit, 0)
 }
 
-fn remember(entry: usize, mem: &var [u64], state: usize) {
-    early !(entry > 0)
-    mem[entry + 3] = state.as<u64>()
+fn remember(slab: lens.Slab, bounds: lens.Bounds) {
+    early !(bounds.first > 0)
+    slab.mem[bounds.first + 3] = bounds.second.as<u64>()
 }
 
-fn record(mem: &var [u64], dest: Destination, item: usize, words: usize) {
-    early words <= 1
-    layout.copymany(mem, dest.slot, dest.index, item, words)
+fn record(slab: lens.Slab, req: Copy) {
+    early req.words <= 1
+    layout.copymany(slab, lens.Triple { first: req.dest, second: req.idx, third: req.item }, req.words)
 }
-
-struct Destination {
-    slot: usize
-    index: usize
-}
-
-Destination : Copy {}

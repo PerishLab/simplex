@@ -1,0 +1,121 @@
+import borrow
+import front.flow.lambda
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.lens
+import front.model.frame.stack
+import front.model.frame.table
+import front.model.projection
+import provenance
+
+pub struct Exit {
+    pub boundary: usize
+    pub fnexit: bool
+}
+
+Exit : Copy {}
+
+fn rowdies(ctx: &var lens.Analysis, row: usize, exit: Exit) -> bool {
+    early row == 0 => false
+    early exit.fnexit => !provenance.issource(lens.Analysis { data: ctx.data, mem: ctx.mem }, row)
+    row < exit.boundary
+}
+
+fn findorig(ctx: &var lens.Analysis, hit: bool, tok: usize) -> usize {
+    early hit => stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, tok)
+    0
+}
+
+pub fn loansdie(ctx: &var lens.Analysis, root: usize, exit: Exit) -> bool {
+    early (ctx.mem[root + 4] & 8) != 0 && exit.fnexit => true
+    let want = ctx.mem[root]
+    const total = lens.wordslen(lens.Words { mem: ctx.mem })
+    let h = total - arena.scope(ctx.mem) * arena.binding
+    loop {
+        early h >= total => break false
+        let hit = provenance.holderowner(ctx.mem, h) == want && ctx.mem[h + 3] > 0
+        let orig = findorig(ctx, hit, arena.cell(ctx.mem, h + 3))
+        early hit && rowdies(ctx, orig, exit) => break true
+        h += arena.binding
+    }
+}
+
+fn ptrdies(ctx: &var lens.Analysis, root: usize, exit: Exit) -> bool {
+    early arena.slot(lens.Words { mem: ctx.mem }, root) >= arena.argument => !provenance.issource(lens.Analysis { data: ctx.data, mem: ctx.mem }, root)
+    loansdie(ctx, root, exit)
+}
+
+fn viewfielddies(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    const root = bounds.first
+    let rkind = arena.kind(lens.Words { mem: ctx.mem }, root)
+    let member = table.variant(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: rkind, second: bounds.second + 2 })
+    early !provenance.isreffield(lens.Analysis { data: ctx.data, mem: ctx.mem }, member) => !provenance.issource(lens.Analysis { data: ctx.data, mem: ctx.mem }, root)
+    early arena.slot(lens.Words { mem: ctx.mem }, root) >= arena.argument => false
+    loansdie(ctx, root, Exit { boundary: 0, fnexit: true })
+}
+
+fn viewscopedies(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    let rkind = arena.kind(lens.Words { mem: ctx.mem }, bounds.first)
+    let member = table.variant(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: rkind, second: bounds.second + 2 })
+    !provenance.isreffield(lens.Analysis { data: ctx.data, mem: ctx.mem }, member)
+}
+
+fn ampdies(ctx: &var lens.Analysis, tok: usize, exit: Exit) -> bool {
+    let next = borrow.unamp(lens.Analysis { data: ctx.data, mem: ctx.mem }, tok)
+    early frame.spells(ctx.data, ctx.mem, next, "[") => true
+    let root = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, next)
+    early root == 0 => false
+    let kind = arena.kind(lens.Words { mem: ctx.mem }, root)
+    early kind >= 32 && (ctx.mem[kind - 32] == 10 || ctx.mem[kind - 32] == 40) && frame.spells(ctx.data, ctx.mem, next + 1, ".") => ptrdies(ctx, root, exit)
+    early arena.isview(lens.Words { mem: ctx.mem }, kind) && frame.spells(ctx.data, ctx.mem, next + 1, ".") && exit.fnexit => viewfielddies(ctx, lens.Bounds { first: root, second: next })
+    early arena.isview(lens.Words { mem: ctx.mem }, kind) && frame.spells(ctx.data, ctx.mem, next + 1, ".") => loansdie(ctx, root, exit) || (viewscopedies(ctx, lens.Bounds { first: root, second: next }) && rowdies(ctx, root, exit))
+    early arena.slot(lens.Words { mem: ctx.mem }, root) >= arena.argument => !borrow.declared(lens.Analysis { data: ctx.data, mem: ctx.mem }, arena.cell(ctx.mem, root))
+    let rslice = (kind == 4 || kind == 8 || kind == 10 || (kind >= 32 && (ctx.mem[kind - 32] == 11 || ctx.mem[kind - 32] == 38))) &&
+        frame.spells(ctx.data, ctx.mem, next + 1, "[")
+    early rslice && ctx.mem[root + 3] > 0 => loansdie(ctx, root, exit)
+    rowdies(ctx, root, exit)
+}
+
+fn dotborrow(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    let saved = arena.pos(ctx.mem)
+    arena.seek(lens.Slab { mem: ctx.mem }, bounds.second + 1)
+    let rkind = arena.kind(lens.Words { mem: ctx.mem }, bounds.first)
+    let base = provenance.targetbase(ctx.mem, rkind)
+    let proj = projection.path(ctx.data, ctx.mem, base)
+    arena.seek(lens.Slab { mem: ctx.mem }, saved)
+    early proj.member == 0 && (frame.spells(ctx.data, ctx.mem, bounds.second + 2, "len") || frame.spells(ctx.data, ctx.mem, bounds.second + 2, "as")) => false
+    early proj.member > 0 => provenance.isborrow(lens.Words { mem: ctx.mem }, proj.kind)
+    true
+}
+
+fn bareword(ctx: &var lens.Analysis, bare: bool, tok: usize) -> usize {
+    early bare => stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, tok)
+    0
+}
+
+fn nexttok(ctx: &var lens.Analysis, span: provenance.Span, tok: usize) -> usize {
+    early frame.spells(ctx.data, ctx.mem, tok, "[") => provenance.skipbracket(lens.Analysis { data: ctx.data, mem: ctx.mem }, provenance.Span { start: tok, stop: span.stop })
+    early frame.spells(ctx.data, ctx.mem, tok, "&") && frame.spells(ctx.data, ctx.mem, tok + 1, "var") => tok + 3
+    early frame.spells(ctx.data, ctx.mem, tok, "&") => tok + 2
+    tok + 1
+}
+
+pub fn spandies(ctx: lens.Analysis, span: provenance.Span, exit: Exit) -> bool {
+    let mutctx = ctx
+    early span.start < span.stop && frame.spells(mutctx.data, mutctx.mem, span.start, "List") &&
+        frame.spells(mutctx.data, mutctx.mem, span.start + 1, ".") => false
+    let tok = span.start
+    loop {
+        early tok >= span.stop => break false
+        let brk = frame.spells(mutctx.data, mutctx.mem, tok, "[")
+        let amp = !brk && frame.spells(mutctx.data, mutctx.mem, tok, "&")
+        early amp && ampdies(&var mutctx, tok, exit) => break true
+        early !brk && !amp && exit.fnexit && tok == span.start && lambda.parameters(mutctx.data, mutctx.mem, tok) => break true
+        let bare = !brk && !amp && provenance.isbarevar(lens.Analysis { data: mutctx.data, mem: mutctx.mem }, lens.Bounds { first: tok, second: span.start })
+        let root = bareword(&var mutctx, bare, tok)
+        let checkroot = root > 0 && provenance.isborrow(lens.Words { mem: mutctx.mem }, arena.kind(lens.Words { mem: mutctx.mem }, root)) &&
+            (!frame.spells(mutctx.data, mutctx.mem, tok + 1, ".") || dotborrow(&var mutctx, lens.Bounds { first: root, second: tok }))
+        early checkroot && loansdie(&var mutctx, root, exit) => break true
+        tok = nexttok(&var mutctx, span, tok)
+    }
+}

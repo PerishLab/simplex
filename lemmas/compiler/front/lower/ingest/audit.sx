@@ -2,28 +2,29 @@ import cli.site.modules
 import cli.site.paths
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 
-struct Span {
-    start: usize
-    end: usize
+struct Marker {
+    tag: Text
+    width: usize
 }
 
-Span : Copy {}
+Marker : Copy {}
 
-fn findmarker(path: &[u8], tag: Text, width: usize) -> usize {
+fn findmarker(path: &[u8], m: Marker) -> usize {
     let at: usize = 0
     let hit: usize = 0
     loop {
-        early at + width > path.len() => break hit
-        const match = (at == 0 || path[at - 1] == 0x2f) && &path[at..at + width] == tag
-        hit = pick(match, at + width, hit)
+        early at + m.width > path.len() => break hit
+        const match = (at == 0 || path[at - 1] == 0x2f) && &path[at..at + m.width] == m.tag
+        hit = pick(match, lens.Bounds { first: at + m.width, second: hit })
         at += 1
     }
 }
 
-fn pick(ok: bool, next: usize, cur: usize) -> usize {
-    early ok => next
-    cur
+fn pick(ok: bool, bounds: lens.Bounds) -> usize {
+    early ok => bounds.first
+    bounds.second
 }
 
 fn slashafter(path: &[u8], from: usize) -> usize {
@@ -35,58 +36,59 @@ fn slashafter(path: &[u8], from: usize) -> usize {
     }
 }
 
-fn unitroot(path: &[u8], tag: Text, width: usize) -> usize {
-    const start = findmarker(path, tag, width)
+fn unitroot(path: &[u8], m: Marker) -> usize {
+    const start = findmarker(path, m)
     early start == 0 => 0
     slashafter(path, start)
 }
 
-fn lemmaroot(path: &[u8]) -> Span {
-    const lem = unitroot(path, "lemmas/", 7)
-    early lem > 0 => Span { start: 0, end: lem }
-    const app = unitroot(path, "apps/", 5)
-    early app > 0 => Span { start: 0, end: app }
-    early findmarker(path, "tools/", 6) > 0 => Span { start: 0, end: 0 }
+fn lemmaroot(path: &[u8]) -> lens.Span {
+    const lem = unitroot(path, Marker { tag: "lemmas/", width: 7 })
+    early lem > 0 => lens.Span { start: 0, stop: lem }
+    const app = unitroot(path, Marker { tag: "apps/", width: 5 })
+    early app > 0 => lens.Span { start: 0, stop: app }
+    early findmarker(path, Marker { tag: "tools/", width: 6 }) > 0 => lens.Span { start: 0, stop: 0 }
     const dir = paths.directory(path)
-    Span { start: 0, end: dir }
+    lens.Span { start: 0, stop: dir }
 }
 
-fn samelemma(data: &[u8], files: &[modules.File], left: usize, right: usize) -> bool {
-    early left == right => true
-    early left >= files.len() || right >= files.len() => false
-    const pa = &data[files[left].path..files[left].start]
-    const pb = &data[files[right].path..files[right].start]
+fn samelemma(g: modules.Graph, bounds: lens.Bounds) -> bool {
+    early bounds.first == bounds.second => true
+    early bounds.first >= g.files.len() || bounds.second >= g.files.len() => false
+    const pa = &g.data[g.files[bounds.first].path..g.files[bounds.first].start]
+    const pb = &g.data[g.files[bounds.second].path..g.files[bounds.second].start]
     const ra = lemmaroot(pa)
     const rb = lemmaroot(pb)
-    early ra.end == 0 || rb.end == 0 => false
-    paths.same(&pa[ra.start..ra.end], &pb[rb.start..rb.end])
+    early ra.stop == 0 || rb.stop == 0 => false
+    paths.same(&pa[ra.start..ra.stop], &pb[rb.start..rb.stop])
 }
 
-fn clash(data: &[u8], files: &[modules.File], mem: &var [u64], row: usize) -> bool {
-    const sym = arena.cell(mem, row + 5)
-    const owner = arena.cell(mem, row + 1)
-    let prev = arena.cell(mem, arena.symbols)
+fn clash(g: modules.Graph, slab: lens.Slab, row: usize) -> bool {
+    const sym = arena.cell(slab.mem, row + 5)
+    const owner = arena.cell(slab.mem, row + 1)
+    let prev = arena.cell(slab.mem, arena.symbols)
     loop {
         early prev >= row => break false
-        const hit = mem[prev] == 9 && samelemma(data, files, arena.cell(mem, prev + 1), owner) &&
-            frame.equal(data, mem, arena.cell(mem, prev + 5), sym)
+        const hit = slab.mem[prev] == 9 &&
+            samelemma(g, lens.Bounds { first: arena.cell(slab.mem, prev + 1), second: owner }) &&
+            frame.equal(lens.Reader { data: g.data, words: slab.mem }, lens.Bounds { first: arena.cell(slab.mem, prev + 5), second: sym })
         early hit => break true
         prev += arena.stride
     }
 }
 
-fn blame(mem: &var [u64], row: usize) -> bool {
-    mem[arena.owner] = mem[row + 1]
-    frame.diagnose(mem, arena.cell(mem, row + 5), 83)
+fn blame(slab: lens.Slab, row: usize) -> bool {
+    slab.mem[arena.owner] = slab.mem[row + 1]
+    frame.diagnose(slab.mem, arena.cell(slab.mem, row + 5), 83)
     false
 }
 
-pub fn foreigns(data: &[u8], files: &[modules.File], mem: &var [u64]) -> bool {
+pub fn foreigns(g: modules.Graph, mem: &var [u64]) -> bool {
     let row = arena.cell(mem, arena.symbols)
     const ceil = arena.cell(mem, arena.ceiling)
     loop {
         early row >= ceil => break true
-        early mem[row] == 9 && clash(data, files, mem, row) => break blame(mem, row)
+        early mem[row] == 9 && clash(g, lens.Slab { mem }, row) => break blame(lens.Slab { mem }, row)
         row += arena.stride
     }
 }

@@ -1,3 +1,4 @@
+import intel.encoding
 import signature
 import system
 
@@ -27,41 +28,41 @@ bucket winslot(slot: usize) -> Winslot on slot {
     _ => Winslot.stack
 }
 
-fn storeslot(bytes: &var [u8], pos: usize, slot: usize) -> usize {
+fn storeslot(buf: encoding.Buffer, slot: usize) -> usize {
     switch winslot(slot) {
-        Winslot.rcx => signature.put(bytes, pos, &[0x48, 0x89, 0xc1])
-        Winslot.rdx => signature.put(bytes, pos, &[0x48, 0x89, 0xc2])
-        Winslot.r8 => signature.put(bytes, pos, &[0x49, 0x89, 0xc0])
-        Winslot.r9 => signature.put(bytes, pos, &[0x49, 0x89, 0xc1])
+        Winslot.rcx => signature.put(buf, &[0x48, 0x89, 0xc1])
+        Winslot.rdx => signature.put(buf, &[0x48, 0x89, 0xc2])
+        Winslot.r8 => signature.put(buf, &[0x49, 0x89, 0xc0])
+        Winslot.r9 => signature.put(buf, &[0x49, 0x89, 0xc1])
         Winslot.stack => {
-            let at = signature.put(bytes, pos, &[0x48, 0x89, 0x84, 0x24])
-            signature.putnum(bytes, at, 4, (slot * 8).as<u64>())
+            let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x48, 0x89, 0x84, 0x24])
+            signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, (slot * 8).as<u64>())
         }
     }
 }
 
-fn winloadarg(bytes: &var [u8], pos: usize, spec: signature.Spec, packed: u64) -> usize {
+fn winloadarg(buf: encoding.Buffer, spec: signature.Spec, packed: u64) -> usize {
     let off = (packed & 0xffff).as<usize>()
     let w = ((packed >> 16) & 0xffff).as<usize>()
     let copytop = (packed >> 32).as<usize>()
     switch width(w) {
         Width.single => {
             let disp = 16 + (spec.arity - 1 - off) * 8
-            let at = signature.put(bytes, pos, &[0x48, 0x8b, 0x85])
-            signature.putnum(bytes, at, 4, disp.as<u64>())
+            let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x48, 0x8b, 0x85])
+            signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, disp.as<u64>())
         }
         Width.aggregate => {
             let base = 0 - copytop.as<u64>() + (off * 8).as<u64>()
-            let at = pos
+            let at = buf.pos
             for lane in 0..w {
                 let disp = 16 + (spec.arity - 1 - (off + lane)) * 8
-                at = signature.put(bytes, at, &[0x48, 0x8b, 0x85])
-                at = signature.putnum(bytes, at, 4, disp.as<u64>())
-                at = signature.put(bytes, at, &[0x48, 0x89, 0x85])
-                at = signature.putnum(bytes, at, 4, base + (lane * 8).as<u64>())
+                at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x8b, 0x85])
+                at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, disp.as<u64>())
+                at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x89, 0x85])
+                at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, base + (lane * 8).as<u64>())
             }
-            at = signature.put(bytes, at, &[0x48, 0x8d, 0x85])
-            signature.putnum(bytes, at, 4, base)
+            at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x8d, 0x85])
+            signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, base)
         }
     }
 }
@@ -71,33 +72,33 @@ fn slot(spec: signature.Spec) -> usize {
     0
 }
 
-fn winimportargs(bytes: &var [u8], pos: usize, spec: signature.Spec, copytop: usize) -> usize {
-    let at = pos
-    let slot: usize = slot(spec)
+fn winimportargs(buf: encoding.Buffer, spec: signature.Spec, copytop: usize) -> usize {
+    let at = buf.pos
+    let sl: usize = slot(spec)
     let off: usize = 0
     for p in 0..8 {
         let w = ((spec.shapes >> (p * 8).as<u64>()) & 127).as<usize>()
         early w == 0 => continue
         let packed = off.as<u64>() | (w.as<u64>() << 16) | (copytop.as<u64>() << 32)
-        at = winloadarg(bytes, at, spec, packed)
-        at = storeslot(bytes, at, slot)
+        at = winloadarg(encoding.Buffer { bytes: buf.bytes, pos: at }, spec, packed)
+        at = storeslot(encoding.Buffer { bytes: buf.bytes, pos: at }, sl)
         off += w
-        slot += 1
+        sl += 1
     }
     early !(off == 0 && spec.arity > 0) => at
     for idx in 0..spec.arity {
         let packed = idx.as<u64>() | (1 << 16) | (copytop.as<u64>() << 32)
-        at = winloadarg(bytes, at, spec, packed)
-        at = storeslot(bytes, at, slot + idx)
+        at = winloadarg(encoding.Buffer { bytes: buf.bytes, pos: at }, spec, packed)
+        at = storeslot(encoding.Buffer { bytes: buf.bytes, pos: at }, sl + idx)
     }
     at
 }
 
-fn winpairload(bytes: &var [u8], pos: usize, sretbytes: usize) -> usize {
-    let at = signature.put(bytes, pos, &[0x48, 0x8b, 0x85])
-    at = signature.putnum(bytes, at, 4, 0 - sretbytes.as<u64>())
-    at = signature.put(bytes, at, &[0x48, 0x8b, 0x95])
-    signature.putnum(bytes, at, 4, 0 - sretbytes.as<u64>() + 8)
+fn winpairload(buf: encoding.Buffer, sret: usize) -> usize {
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x48, 0x8b, 0x85])
+    at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, 0 - sret.as<u64>())
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x8b, 0x95])
+    signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, 0 - sret.as<u64>() + 8)
 }
 
 fn sretbytes(spec: signature.Spec) -> usize {
@@ -105,34 +106,32 @@ fn sretbytes(spec: signature.Spec) -> usize {
     0
 }
 
-fn at(sretbytes: usize, bytes: &var [u8], at: usize) -> usize {
-    early !(sretbytes > 0) => at
-    let at = at
-    at = signature.put(bytes, at, &[0x48, 0x8d, 0x8d])
-    at = signature.putnum(bytes, at, 4, 0 - sretbytes.as<u64>())
-    at
+fn loadsret(buf: encoding.Buffer, sret: usize) -> usize {
+    early !(sret > 0) => buf.pos
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x48, 0x8d, 0x8d])
+    signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, 0 - sret.as<u64>())
 }
 
-fn inboundchoice(spec: signature.Spec, bytes: &var [u8], at: usize, sretbytes: usize) -> usize {
-    early spec.rets == 2 => winpairload(bytes, at, sretbytes)
-    at
+fn inboundchoice(buf: encoding.Buffer, spec: signature.Spec, sret: usize) -> usize {
+    early spec.rets == 2 => winpairload(buf, sret)
+    buf.pos
 }
 
-pub fn inbound(bytes: &var [u8], pos: usize, spec: signature.Spec, callsite: &var [u64]) -> usize {
-    let sretbytes: usize = sretbytes(spec)
+pub fn inbound(buf: encoding.Buffer, spec: signature.Spec, callsite: &var [u64]) -> usize {
+    let sret: usize = sretbytes(spec)
     let copybytes = ((spec.arity + 1) / 2) * 16
     let callarea = ((spec.arity + 9) / 2) * 16
-    let totalsub = sretbytes + copybytes + callarea
-    let at = signature.put(bytes, pos, &[0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec])
-    at = signature.putnum(bytes, at, 4, totalsub.as<u64>())
-    at = signature.put(bytes, at, &[0x48, 0x83, 0xe4, 0xf0])
-    at = at(sretbytes, bytes, at)
-    at = winimportargs(bytes, at, spec, sretbytes + copybytes)
-    at = signature.put(bytes, at, &[0xe8])
+    let totalsub = sret + copybytes + callarea
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec])
+    at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, totalsub.as<u64>())
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x83, 0xe4, 0xf0])
+    at = loadsret(encoding.Buffer { bytes: buf.bytes, pos: at }, sret)
+    at = winimportargs(encoding.Buffer { bytes: buf.bytes, pos: at }, spec, sret + copybytes)
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0xe8])
     callsite[0] = at.as<u64>()
-    at = signature.putnum(bytes, at, 4, 0)
-    early spec.rets > 2 => system.manyreturn(bytes, at, spec, sretbytes)
-    at = inboundchoice(spec, bytes, at, sretbytes)
-    at = signature.put(bytes, at, &[0xc9, 0xc2])
-    signature.putnum(bytes, at, 2, (spec.arity * 8).as<u64>())
+    at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, 0)
+    early spec.rets > 2 => system.manyreturn(encoding.Buffer { bytes: buf.bytes, pos: at }, spec, sret)
+    at = inboundchoice(encoding.Buffer { bytes: buf.bytes, pos: at }, spec, sret)
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0xc9, 0xc2])
+    signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 2, (spec.arity * 8).as<u64>())
 }

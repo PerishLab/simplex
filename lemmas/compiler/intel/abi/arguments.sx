@@ -1,4 +1,5 @@
 import intel.binary
+import intel.encoding
 import intel.startup
 import signature
 
@@ -7,45 +8,51 @@ enum Placement {
     stack
 }
 
-bucket placement(reg: usize, count: usize) -> Placement {
-    count <= 2 && reg + count <= 6 => Placement.registers
+bucket placement(pair: encoding.Pair) -> Placement {
+    pair.second <= 2 && pair.first + pair.second <= 6 => Placement.registers
     _ => Placement.stack
 }
 
-fn sysvargstep(bytes: &var [u8], pos: usize, w: usize, state: &var [usize]) -> usize {
-    let at = pos
-    let gp = state[0]
-    let soff = state[1]
-    switch placement(gp, w) {
+view State {
+    bytes: &var [u8]
+    state: &var [usize]
+}
+
+fn sysvargstep(st: &var State, pair: encoding.Pair) -> usize {
+    let at = pair.first
+    let w = pair.second
+    let gp = st.state[0]
+    let soff = st.state[1]
+    switch placement(encoding.Pair { first: gp, second: w }) {
         Placement.registers => {
-            for lane in 0..w { at = startup.pushsysvreg(bytes, at, gp + lane) }
-            state[0] = gp + w
+            for lane in 0..w { at = startup.pushsysvreg(encoding.Buffer { bytes: st.bytes, pos: at }, gp + lane) }
+            st.state[0] = gp + w
         }
         Placement.stack => {
             for lane in 0..w {
-                at = signature.put(bytes, at, &[0xff, 0xb5])
-                at = signature.putnum(bytes, at, 4, (soff + lane * 8).as<u64>())
+                at = signature.put(encoding.Buffer { bytes: st.bytes, pos: at }, &[0xff, 0xb5])
+                at = signature.putnum(encoding.Buffer { bytes: st.bytes, pos: at }, 4, (soff + lane * 8).as<u64>())
             }
-            state[1] = soff + w * 8
+            st.state[1] = soff + w * 8
         }
     }
-    state[2] += w
+    st.state[2] += w
     at
 }
 
-fn sysvfallback(bytes: &var [u8], pos: usize, arity: usize, startgp: usize) -> usize {
-    let at = pos
-    let gp = startgp
+fn sysvfallback(buf: encoding.Buffer, pair: encoding.Pair) -> usize {
+    let at = buf.pos
+    let gp = pair.second
     let soff: u64 = 16
-    for idx in 0..arity {
-        switch placement(gp, 1) {
+    for idx in 0..pair.first {
+        switch placement(encoding.Pair { first: gp, second: 1 }) {
             Placement.registers => {
-                at = startup.pushsysvreg(bytes, at, gp)
+                at = startup.pushsysvreg(encoding.Buffer { bytes: buf.bytes, pos: at }, gp)
                 gp += 1
             }
             Placement.stack => {
-                at = signature.put(bytes, at, &[0xff, 0xb5])
-                at = signature.putnum(bytes, at, 4, soff)
+                at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0xff, 0xb5])
+                at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, soff)
                 soff += 8
             }
         }
@@ -58,63 +65,60 @@ fn startgp(spec: signature.Spec) -> usize {
     0
 }
 
-fn sysvargs(bytes: &var [u8], pos: usize, spec: signature.Spec) -> usize {
-    let at = pos
-    let startgp: usize = startgp(spec)
+fn sysvargs(buf: encoding.Buffer, spec: signature.Spec) -> usize {
+    let at = buf.pos
+    let gp0: usize = startgp(spec)
     let state: [usize; 3] = [binary.sizezero; 3]
-    state[0] = startgp
+    state[0] = gp0
     state[1] = 16
+    let st = State { bytes: buf.bytes, state: &var state[..3] }
     for p in 0..8 {
         let w = ((spec.shapes >> (p * 8).as<u64>()) & 127).as<usize>()
         early !(w > 0) => continue
-        at = sysvargstep(bytes, at, w, &var state[..3])
+        at = sysvargstep(&var st, encoding.Pair { first: at, second: w })
     }
-    let pushed = state[2]
-    early pushed == 0 && spec.arity > 0 => sysvfallback(bytes, at, spec.arity, startgp)
+    let pushed = st.state[2]
+    early pushed == 0 && spec.arity > 0 => sysvfallback(encoding.Buffer { bytes: st.bytes, pos: at }, encoding.Pair { first: spec.arity, second: gp0 })
     at
 }
 
-fn outboundchoice(spec: signature.Spec, bytes: &var [u8], at: usize) -> usize {
-    early spec.rets > 2 => signature.put(bytes, at, &[0x57])
-    signature.put(bytes, at, &[0x48, 0x83, 0xec, 0x08])
+fn outboundchoice(buf: encoding.Buffer, spec: signature.Spec) -> usize {
+    early spec.rets > 2 => signature.put(buf, &[0x57])
+    signature.put(buf, &[0x48, 0x83, 0xec, 0x08])
 }
 
-fn choose(spec: signature.Spec, bytes: &var [u8], at: usize) -> usize {
-    early spec.arity % 2 == 1 => signature.put(bytes, at, &[0x48, 0x83, 0xec, 0x08])
-    at
+fn choose(buf: encoding.Buffer, spec: signature.Spec) -> usize {
+    early spec.arity % 2 == 1 => signature.put(buf, &[0x48, 0x83, 0xec, 0x08])
+    buf.pos
 }
 
-fn at(spec: signature.Spec, bytes: &var [u8], at: usize) -> usize {
-    early !(spec.rets > 2) => at
-    let at = at
-    at = signature.put(bytes, at, &[0x48, 0x8b, 0x7d, 0xf0])
+fn spillrets(buf: encoding.Buffer, spec: signature.Spec) -> usize {
+    early !(spec.rets > 2) => buf.pos
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x48, 0x8b, 0x7d, 0xf0])
     for k in 0..spec.rets {
-        at = signature.put(bytes, at, &[0x58, 0x48, 0x89, 0x87])
-        at = signature.putnum(bytes, at, 4, ((spec.rets - 1 - k) * 8).as<u64>())
+        at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x58, 0x48, 0x89, 0x87])
+        at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, ((spec.rets - 1 - k) * 8).as<u64>())
     }
-    at = signature.put(bytes, at, &[0x48, 0x89, 0xf8])
-    at
+    signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x89, 0xf8])
 }
 
-fn outboundstep(heap: bool, bytes: &var [u8], at: usize) -> usize {
-    early !heap => at
-    let at = at
-    at = signature.put(bytes, at, &[0x50, 0x52, 0x4d, 0x85, 0xff, 0x74, 0x13, 0x4c, 0x89, 0xff])
-    at = signature.put(bytes, at, &[0x48, 0x8b, 0x77, 0x08, 0x4c, 0x8b, 0x3f, 0xb8, 0x0b, 0x00, 0x00, 0x00])
-    at = signature.put(bytes, at, &[0x0f, 0x05, 0xeb, 0xe8, 0x5a, 0x58])
-    at
+fn outboundstep(buf: encoding.Buffer, heap: bool) -> usize {
+    early !heap => buf.pos
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x50, 0x52, 0x4d, 0x85, 0xff, 0x74, 0x13, 0x4c, 0x89, 0xff])
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x8b, 0x77, 0x08, 0x4c, 0x8b, 0x3f, 0xb8, 0x0b, 0x00, 0x00, 0x00])
+    signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x0f, 0x05, 0xeb, 0xe8, 0x5a, 0x58])
 }
 
-pub fn outbound(bytes: &var [u8], pos: usize, spec: signature.Spec, info: u64) -> usize {
+pub fn outbound(buf: encoding.Buffer, spec: signature.Spec, info: u64) -> usize {
     let target = (info & 0xffffffff).as<usize>()
     let heap = (info >> 32) != 0
-    let at = signature.put(bytes, pos, &[0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x45, 0x31, 0xff])
-    at = outboundchoice(spec, bytes, at)
-    at = choose(spec, bytes, at)
-    at = sysvargs(bytes, at, spec)
-    at = signature.put(bytes, at, &[0xe8])
-    at = signature.putnum(bytes, at, 4, target.as<u64>() - (at + 4).as<u64>())
-    at = at(spec, bytes, at)
-    at = outboundstep(heap, bytes, at)
-    signature.put(bytes, at, &[0x4c, 0x8b, 0x7d, 0xf8, 0xc9, 0xc3])
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x45, 0x31, 0xff])
+    at = outboundchoice(encoding.Buffer { bytes: buf.bytes, pos: at }, spec)
+    at = choose(encoding.Buffer { bytes: buf.bytes, pos: at }, spec)
+    at = sysvargs(encoding.Buffer { bytes: buf.bytes, pos: at }, spec)
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0xe8])
+    at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, target.as<u64>() - (at + 4).as<u64>())
+    at = spillrets(encoding.Buffer { bytes: buf.bytes, pos: at }, spec)
+    at = outboundstep(encoding.Buffer { bytes: buf.bytes, pos: at }, heap)
+    signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x4c, 0x8b, 0x7d, 0xf8, 0xc9, 0xc3])
 }

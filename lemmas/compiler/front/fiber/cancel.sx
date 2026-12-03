@@ -1,16 +1,26 @@
 import abi
 import drive
 import fiber
-import front.model.dispatch
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import ir.instruction
 import layout
 
+pub struct Step {
+    pub step: usize
+    pub item: usize
+    pub djmp: usize
+    pub state: usize
+    pub output: usize
+}
+
+Step : Copy {}
+
 pub fn ensure(mem: &var [u64], item: usize) {
     early !(abi.isasync(mem, item) && (mem[item] == 2 || mem[item] == 16 || mem[item] == 20))
-    fiber.ensureasync(mem, item)
+    fiber.ensureasync(lens.Slab { mem }, item)
 }
 
 pub fn prepare(mem: &var [u64]) {
@@ -22,63 +32,70 @@ pub fn prepare(mem: &var [u64]) {
     }
     let main = arena.cell(mem, arena.exported)
     early !(main > 0 && abi.isasync(mem, main))
-    drive.addhelper(mem, abi.rtentry, main)
+    drive.addhelper(lens.Slab { mem }, lens.Bounds { first: abi.rtentry, second: main })
 }
 
-pub fn dropatbit(mem: &var [u64], item: usize, base: usize, minslot: usize, want: usize) {
-    let row = arena.cell(mem, arena.symbols)
+pub fn dropatbit(slab: lens.Slab, triple: lens.Triple, want: usize) {
+    let row = arena.cell(slab.mem, arena.symbols)
     loop {
-        early !(row < arena.cell(mem, arena.ceiling)) => break
-        fiber.dropmatch(mem, row, item, base, minslot, want)
+        early !(row < arena.cell(slab.mem, arena.ceiling)) => break
+        fiber.dropmatch(lens.Slab { mem: slab.mem }, fiber.Drop {
+            row,
+            item: triple.first,
+            base: triple.second,
+            minslot: triple.third,
+            want,
+        })
         row += arena.stride
     }
 }
 
-pub fn emitdrops(mem: &var [u64], item: usize, base: usize, minslot: usize) {
-    let want = layout.nextdropbit(mem, item)
+pub fn emitdrops(slab: lens.Slab, triple: lens.Triple) {
+    let want = layout.nextdropbit(lens.Slab { mem: slab.mem }, triple.first)
     loop {
         early !(want > 0) => break
         want -= 1
-        dropatbit(mem, item, base, minslot, want)
+        dropatbit(lens.Slab { mem: slab.mem }, triple, want)
     }
 }
 
-pub fn stepexit(mem: &var [u64], step: usize, item: usize, dispatchjmp: usize, state0: usize, reskind: usize) {
-    abi.mend(mem, arena.cell(mem, arena.tryexit))
-    let resw = stack.width(mem, reskind)
+pub fn stepexit(slab: lens.Slab, exit: Step) {
+    let tryhead = arena.cell(slab.mem, arena.tryexit)
+    abi.mend(lens.Slab { mem: slab.mem }, tryhead)
+    let resw = stack.width(slab.mem, exit.output)
     let base = abi.headerwords + resw
-    let peak = arena.cell(mem, arena.peak)
-    mem[step + 5] = (base + peak + 1).as<u64>()
+    let peak = arena.cell(slab.mem, arena.peak)
+    slab.mem[exit.step + 5] = (base + peak + 1).as<u64>()
     for index in 0..resw {
         let slot = abi.headerwords + resw - index - 1
-        frame.emit(mem, instruction.store, 1)
-        frame.emit(mem, instruction.argument, 0)
-        frame.emit(mem, instruction.load, 0)
-        frame.emit(mem, instruction.literal, slot.as<u64>())
-        frame.emit(mem, instruction.load, 1)
-        frame.emit(mem, instruction.write, 8)
+        frame.emit(slab.mem, instruction.store, 1)
+        frame.emit(slab.mem, instruction.argument, 0)
+        frame.emit(slab.mem, instruction.load, 0)
+        frame.emit(slab.mem, instruction.literal, slot.as<u64>())
+        frame.emit(slab.mem, instruction.load, 1)
+        frame.emit(slab.mem, instruction.write, 8)
     }
-    emitdrops(mem, item, base, 0)
-    layout.frameput(mem, 1, abi.completed)
-    frame.emit(mem, instruction.literal, 1)
-    let readyexit = frame.emit(mem, instruction.jump, 0)
-    frame.patch(mem, dispatchjmp, arena.here(mem))
-    abi.frameread(mem, 1)
-    frame.emit(mem, instruction.literal, 0)
-    frame.emit(mem, instruction.equal, 0)
-    frame.emit(mem, instruction.nonzero, state0.as<u64>())
-    let row = arena.cell(mem, arena.symbols)
+    emitdrops(lens.Slab { mem: slab.mem }, lens.Triple { first: exit.item, second: base, third: 0 })
+    layout.frameput(lens.Slab { mem: slab.mem }, 1, abi.completed)
+    frame.emit(slab.mem, instruction.literal, 1)
+    let readyexit = frame.emit(slab.mem, instruction.jump, 0)
+    frame.patch(slab.mem, exit.djmp, arena.here(slab.mem))
+    abi.frameread(slab.mem, 1)
+    frame.emit(slab.mem, instruction.literal, 0)
+    frame.emit(slab.mem, instruction.equal, 0)
+    frame.emit(slab.mem, instruction.nonzero, exit.state.as<u64>())
+    let row = arena.cell(slab.mem, arena.symbols)
     loop {
-        early !(row < arena.cell(mem, arena.ceiling)) => break
-        layout.dispatchcase(mem, row, item)
+        early !(row < arena.cell(slab.mem, arena.ceiling)) => break
+        layout.dispatchcase(lens.Slab { mem: slab.mem }, lens.Bounds { first: row, second: exit.item })
         row += arena.stride
     }
-    let pend = arena.cell(mem, arena.pending)
-    let fallbackexit = resume(mem, pend)
-    let end = arena.here(mem)
-    frame.patch(mem, readyexit, end)
-    fallback(fallbackexit, mem, end)
-    frame.emit(mem, instruction.exit, 0)
+    let pend = arena.cell(slab.mem, arena.pending)
+    let fallbackexit = resume(lens.Slab { mem: slab.mem }, pend)
+    let end = arena.here(slab.mem)
+    frame.patch(slab.mem, readyexit, end)
+    fallback(lens.Slab { mem: slab.mem }, lens.Bounds { first: fallbackexit, second: end })
+    frame.emit(slab.mem, instruction.exit, 0)
 }
 
 pub fn cancelbody(mem: &var [u64], item: usize) {
@@ -92,7 +109,7 @@ pub fn cancelbody(mem: &var [u64], item: usize) {
     frame.emit(mem, instruction.literal, abi.cancelled)
     frame.emit(mem, instruction.ge, 0)
     let done2 = frame.emit(mem, instruction.nonzero, 0)
-    layout.frameput(mem, 1, abi.cancelled)
+    layout.frameput(lens.Slab { mem }, 1, abi.cancelled)
     abi.frameread(mem, 2)
     frame.emit(mem, instruction.store, 0)
     abi.frameread(mem, 3)
@@ -101,9 +118,10 @@ pub fn cancelbody(mem: &var [u64], item: usize) {
     frame.emit(mem, instruction.literal, 0)
     frame.emit(mem, instruction.equal, 0)
     let nochild = frame.emit(mem, instruction.nonzero, 0)
-    layout.frameput(mem, 3, 0)
+    layout.frameput(lens.Slab { mem }, 3, 0)
     frame.emit(mem, instruction.load, 2)
-    frame.emit(mem, instruction.invoke, layout.helperord(mem, abi.rtabort))
+    let abortord = layout.helperord(mem, abi.rtabort)
+    frame.emit(mem, instruction.invoke, abortord)
     frame.patch(mem, nochild, arena.here(mem))
     abi.frameread(mem, 4)
     frame.emit(mem, instruction.store, 2)
@@ -113,18 +131,19 @@ pub fn cancelbody(mem: &var [u64], item: usize) {
     frame.emit(mem, instruction.literal, 0)
     frame.emit(mem, instruction.equal, 0)
     let nobatch = frame.emit(mem, instruction.nonzero, 0)
-    layout.frameput(mem, 4, 0)
-    layout.frameput(mem, 5, 0)
+    layout.frameput(lens.Slab { mem }, 4, 0)
+    layout.frameput(lens.Slab { mem }, 5, 0)
     frame.emit(mem, instruction.load, 2)
     frame.emit(mem, instruction.load, 3)
-    frame.emit(mem, instruction.invoke, layout.helperord(mem, abi.rtsweep))
+    let sweepord = layout.helperord(mem, abi.rtsweep)
+    frame.emit(mem, instruction.invoke, sweepord)
     frame.emit(mem, instruction.load, 2)
     frame.emit(mem, instruction.load, 3)
     frame.emit(mem, instruction.literal, 8)
     frame.emit(mem, instruction.multiply, 0)
     frame.emit(mem, instruction.free, 0)
     frame.patch(mem, nobatch, arena.here(mem))
-    emitdrops(mem, item, base, 0)
+    emitdrops(lens.Slab { mem }, lens.Triple { first: item, second: base, third: 0 })
     frame.emit(mem, instruction.argument, 0)
     frame.emit(mem, instruction.load, 0)
     frame.emit(mem, instruction.literal, 8)
@@ -136,16 +155,16 @@ pub fn cancelbody(mem: &var [u64], item: usize) {
     frame.emit(mem, instruction.many, 0)
 }
 
-fn fallback(fallbackexit: usize, mem: &var [u64], end: usize) {
-    early !(fallbackexit > 0)
-    frame.patch(mem, fallbackexit, end)
+fn fallback(slab: lens.Slab, bounds: lens.Bounds) {
+    early !(bounds.first > 0)
+    frame.patch(slab.mem, bounds.first, bounds.second)
 }
 
-fn resume(mem: &var [u64], pend: usize) -> usize {
-    frame.emit(mem, instruction.literal, 1)
+fn resume(slab: lens.Slab, pend: usize) -> usize {
+    frame.emit(slab.mem, instruction.literal, 1)
     early pend == 0 => 0
-    let hop = frame.emit(mem, instruction.jump, 0)
-    abi.mend(mem, pend)
-    frame.emit(mem, instruction.literal, 0)
+    let hop = frame.emit(slab.mem, instruction.jump, 0)
+    abi.mend(lens.Slab { mem: slab.mem }, pend)
+    frame.emit(slab.mem, instruction.literal, 0)
     hop
 }

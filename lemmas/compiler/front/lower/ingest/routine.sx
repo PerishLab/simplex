@@ -1,14 +1,15 @@
 import front.flow.policy
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.model.generic
 import symbol
 
-fn genericif(data: &[u8], mem: &var [u64], item: usize) {
-    early !(table.take(data, mem, "<"))
-    generic.template(data, mem, item)
+fn genericif(ctx: &var lens.Analysis, item: usize) {
+    early !(table.take(ctx.data, ctx.mem, "<"))
+    generic.template(ctx.data, ctx.mem, item)
 }
 
 pub fn refuseasync(mem: &var [u64], delayed: bool) {
@@ -16,69 +17,77 @@ pub fn refuseasync(mem: &var [u64], delayed: bool) {
     frame.fail(mem)
 }
 
-fn diagif(mem: &var [u64], cond: bool, at: usize, code: usize) -> bool {
+fn diagif(slab: lens.Slab, cond: bool, bounds: lens.Bounds) -> bool {
     early !cond => false
-    frame.diagnose(mem, at, code)
+    frame.diagnose(slab.mem, bounds.first, bounds.second)
     true
 }
 
-pub fn bucketdelay(mem: &var [u64], item: usize, delayed: bool, mode: usize) {
-    early diagif(mem, mode == 2 && delayed, arena.cell(mem, item + 2) - 1, 87)
+pub fn bucketdelay(slab: lens.Slab, bounds: lens.Bounds, delayed: bool) {
+    const item = bounds.first
+    const mode = bounds.second
+    const name = arena.cell(slab.mem, item + 2)
+    early diagif(lens.Slab { mem: slab.mem }, mode == 2 && delayed, lens.Bounds { first: name - 1, second: 87 })
     early !(mode == 2 || delayed)
-    early mode == 2 && setflag(mem, item, 2)
-    setflag(mem, item, 1)
+    early mode == 2 && setflag(lens.Slab { mem: slab.mem }, item, 2)
+    setflag(slab, item, 1)
 }
 
-fn setflag(mem: &var [u64], item: usize, flag: u64) -> bool {
-    mem[item + 13] = flag
+fn setflag(slab: lens.Slab, item: usize, flag: u64) -> bool {
+    slab.mem[item + 13] = flag
     true
 }
 
-fn markinline(mem: &var [u64], at: usize) -> usize {
-    diagif(mem, policy.bucketstrict, at, 86)
+fn markinline(slab: lens.Slab, at: usize) -> usize {
+    diagif(slab, policy.bucketstrict, lens.Bounds { first: at, second: 86 })
     1
 }
 
-pub fn headmode(data: &[u8], mem: &var [u64]) -> usize {
-    let at = arena.pos(mem)
-    early table.take(data, mem, "inline") => markinline(mem, at)
-    early table.take(data, mem, "bucket") => 2
+pub fn headmode(ctx: &var lens.Analysis) -> usize {
+    let at = arena.pos(ctx.mem)
+    early table.take(ctx.data, ctx.mem, "inline") => markinline(lens.Slab { mem: ctx.mem }, at)
+    early table.take(ctx.data, ctx.mem, "bucket") => 2
     0
 }
 
-fn nomut(data: &[u8], mem: &var [u64], from: usize, stop: usize) {
-    let tok = from
+fn nomut(ctx: &var lens.Analysis, span: lens.Span) {
+    let tok = span.start
     loop {
-        early !arena.good(mem) || tok + 1 >= stop => break
-        diagif(mem, frame.spells(data, mem, tok, "&") && frame.spells(data, mem, tok + 1, "var"), tok, 87)
+        early !arena.good(ctx.mem) || tok + 1 >= span.stop => break
+        let hit = frame.spells(ctx.data, ctx.mem, tok, "&") && frame.spells(ctx.data, ctx.mem, tok + 1, "var")
+        diagif(lens.Slab { mem: ctx.mem }, hit, lens.Bounds { first: tok, second: 87 })
         tok += 1
     }
 }
 
-fn skimon(data: &[u8], mem: &var [u64]) {
-    early diagif(mem, stack.at(data, mem, "{"), arena.pos(mem), 87)
+fn skimon(ctx: &var lens.Analysis) {
+    let at = arena.pos(ctx.mem)
+    let hit = stack.at(ctx.data, ctx.mem, "{")
+    early diagif(lens.Slab { mem: ctx.mem }, hit, lens.Bounds { first: at, second: 87 })
     loop {
-        early !(symbol.current(mem) > 0 && arena.good(mem) && !stack.at(data, mem, "{")) => break
-        frame.next(mem)
+        early !(symbol.current(ctx.mem) > 0 && arena.good(ctx.mem) && !stack.at(ctx.data, ctx.mem, "{")) => break
+        frame.next(ctx.mem)
     }
 }
 
-fn checknotsubject(data: &[u8], mem: &var [u64]) -> bool {
-    diagif(mem, !stack.at(data, mem, "{"), arena.pos(mem), 87)
+fn checknotsubject(ctx: &var lens.Analysis) -> bool {
+    let at = arena.pos(ctx.mem)
+    let bad = !stack.at(ctx.data, ctx.mem, "{")
+    diagif(lens.Slab { mem: ctx.mem }, bad, lens.Bounds { first: at, second: 87 })
     true
 }
 
-fn bucketsubject(data: &[u8], mem: &var [u64]) -> bool {
-    let has = table.take(data, mem, "on")
-    early !has => checknotsubject(data, mem)
-    skimon(data, mem)
+fn bucketsubject(ctx: &var lens.Analysis) -> bool {
+    let has = table.take(ctx.data, ctx.mem, "on")
+    early !has => checknotsubject(ctx)
+    skimon(ctx)
     true
 }
 
-fn subjectif(data: &[u8], mem: &var [u64], mode: usize) {
+fn subjectif(ctx: &var lens.Analysis, mode: usize) {
     early mode == 0
-    early mode == 2 && bucketsubject(data, mem)
-    subject(data, mem)
+    early mode == 2 && bucketsubject(ctx)
+    subject(ctx)
 }
 
 struct Mark {
@@ -89,83 +98,76 @@ struct Mark {
 
 Mark : Copy {}
 
-fn copyif(data: &[u8], mem: &var [u64], mark: Mark) {
+fn copyif(ctx: &var lens.Analysis, mark: Mark) {
     early !mark.ok
-    mem[mark.item + 9] = mark.tok.as<u64>()
-    table.need(data, mem, "{")
-    table.need(data, mem, "}")
+    ctx.mem[mark.item + 9] = mark.tok.as<u64>()
+    table.need(ctx.data, ctx.mem, "{")
+    table.need(ctx.data, ctx.mem, "}")
 }
 
-struct Pair {
-    tok: usize
-    contract: usize
-}
-
-Pair : Copy {}
-
-fn implif(data: &[u8], mem: &var [u64], pair: Pair, skip: bool) {
+fn implif(ctx: &var lens.Analysis, bounds: lens.Bounds, skip: bool) {
     early skip
-    implementation(data, mem, pair.tok, pair.contract)
+    implementation(ctx, bounds)
 }
 
-fn delay(mem: &var [u64], row: usize, delayed: bool) {
-    early !(delayed && row > 0)
-    mem[row + 13] = 1
-}
-
-fn block(data: &[u8], mem: &var [u64]) {
-    table.need(data, mem, "{")
+fn block(ctx: &var lens.Analysis) {
+    table.need(ctx.data, ctx.mem, "{")
     let depth: usize = 1
     loop {
-        early !(depth > 0 && arena.good(mem)) => break
-        let at = frame.next(mem)
-        depth = nesting(data, mem, at, depth)
+        early !(depth > 0 && arena.good(ctx.mem)) => break
+        let at = frame.next(ctx.mem)
+        depth = nesting(ctx, lens.Bounds { first: at, second: depth })
     }
 }
 
-fn nesting(data: &[u8], mem: &var [u64], at: usize, depth: usize) -> usize {
-    early arena.tag(mem, at) == 0 => frame.fail(mem)
-    early frame.spells(data, mem, at, "{") => depth + 1
-    early frame.spells(data, mem, at, "}") => depth - 1
-    depth
+fn nesting(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early arena.tag(ctx.mem, bounds.first) == 0 => frame.fail(ctx.mem)
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "{") => bounds.second + 1
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "}") => bounds.second - 1
+    bounds.second
 }
 
-fn checkbucketsig(data: &[u8], mem: &var [u64], item: usize, from: usize, stop: usize) {
-    nomut(data, mem, from, stop)
-    diagif(mem, mem[item + 3] == 0, arena.cell(mem, item + 2) - 1, 87)
+fn checkbucketsig(ctx: &var lens.Analysis, item: usize, span: lens.Span) {
+    nomut(ctx, span)
+    const name = arena.cell(ctx.mem, item + 2)
+    diagif(lens.Slab { mem: ctx.mem }, ctx.mem[item + 3] == 0, lens.Bounds { first: name - 1, second: 87 })
 }
 
-pub fn routine(data: &[u8], mem: &var [u64], item: usize, mode: usize) {
-    genericif(data, mem, item)
-    let pstart = arena.pos(mem)
-    signature(data, mem, item)
-    let pend = arena.pos(mem)
-    early mode != 2 && restroutine(data, mem, item, mode)
-    checkbucketsig(data, mem, item, pstart, pend)
-    restroutine(data, mem, item, mode)
-    nomut(data, mem, arena.cell(mem, item + 5), arena.cell(mem, item + 6))
+pub fn routine(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    const item = bounds.first
+    const mode = bounds.second
+    genericif(ctx, item)
+    let pstart = arena.pos(ctx.mem)
+    signature(ctx, item)
+    let pend = arena.pos(ctx.mem)
+    early mode != 2 && restroutine(ctx, bounds)
+    checkbucketsig(ctx, item, lens.Span { start: pstart, stop: pend })
+    restroutine(ctx, bounds)
+    let bstart = arena.cell(ctx.mem, item + 5)
+    let bstop = arena.cell(ctx.mem, item + 6)
+    nomut(ctx, lens.Span { start: bstart, stop: bstop })
 }
 
-fn restroutine(data: &[u8], mem: &var [u64], item: usize, mode: usize) -> bool {
-    mem[item + 5] = mem[arena.position]
-    subjectif(data, mem, mode)
-    block(data, mem)
-    mem[item + 6] = mem[arena.position]
+fn restroutine(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    ctx.mem[bounds.first + 5] = ctx.mem[arena.position]
+    subjectif(ctx, bounds.second)
+    block(ctx)
+    ctx.mem[bounds.first + 6] = ctx.mem[arena.position]
     true
 }
 
-fn arrow(data: &[u8], mem: &var [u64], item: usize) {
-    early !(table.take(data, mem, "->"))
-    symbol.spec(data, mem, item)
+fn arrow(ctx: &var lens.Analysis, item: usize) {
+    early !(table.take(ctx.data, ctx.mem, "->"))
+    symbol.spec(ctx, item)
 }
 
-fn subject(data: &[u8], mem: &var [u64]) {
-    let ok = table.take(data, mem, "bucket") || table.take(data, mem, "switch")
-    missed(ok, mem)
+fn subject(ctx: &var lens.Analysis) {
+    let ok = table.take(ctx.data, ctx.mem, "bucket") || table.take(ctx.data, ctx.mem, "switch")
+    missed(ok, ctx.mem)
     early !ok
     loop {
-        early !(symbol.current(mem) > 0 && arena.good(mem) && !stack.at(data, mem, "{")) => break
-        frame.next(mem)
+        early !(symbol.current(ctx.mem) > 0 && arena.good(ctx.mem) && !stack.at(ctx.data, ctx.mem, "{")) => break
+        frame.next(ctx.mem)
     }
 }
 
@@ -174,94 +176,111 @@ fn missed(ok: bool, mem: &var [u64]) {
     frame.fail(mem)
 }
 
-pub fn aggregate(data: &[u8], mem: &var [u64], item: usize, form: usize) {
-    mem[item + 5] = mem[arena.position]
-    table.need(data, mem, "{")
+pub fn aggregate(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    ctx.mem[bounds.first + 5] = ctx.mem[arena.position]
+    table.need(ctx.data, ctx.mem, "{")
     loop {
-        early !(arena.good(mem) && !table.take(data, mem, "}")) => break
-        symbol.part(data, mem, item, form)
+        early !(arena.good(ctx.mem) && !table.take(ctx.data, ctx.mem, "}")) => break
+        symbol.part(ctx, bounds)
     }
-    mem[item + 6] = mem[arena.position]
+    ctx.mem[bounds.first + 6] = ctx.mem[arena.position]
 }
 
-pub fn form(data: &[u8], mem: &var [u64]) -> usize {
-    early table.take(data, mem, "interface") => 12
-    early table.take(data, mem, "fn") => 2
-    early table.take(data, mem, "enum") => 3
-    early table.take(data, mem, "struct") => 4
-    early table.take(data, mem, "type") => 7
-    frame.fail(mem)
+pub fn form(ctx: &var lens.Analysis) -> usize {
+    early table.take(ctx.data, ctx.mem, "interface") => 12
+    early table.take(ctx.data, ctx.mem, "fn") => 2
+    early table.take(ctx.data, ctx.mem, "enum") => 3
+    early table.take(ctx.data, ctx.mem, "struct") => 4
+    early table.take(ctx.data, ctx.mem, "view") => 104
+    early table.take(ctx.data, ctx.mem, "type") => 7
+    frame.fail(ctx.mem)
 }
 
-pub fn alias(data: &[u8], mem: &var [u64], item: usize) {
-    table.need(data, mem, "=")
-    mem[item + 3] = arena.pos(mem).as<u64>()
-    symbol.skim(data, mem)
+pub fn normclass(raw: usize, slab: lens.Slab, dynamic: bool) -> usize {
+    early raw != 104 => raw
+    early dynamic => frame.fail(slab.mem)
+    4
 }
 
-pub fn conform(data: &[u8], mem: &var [u64]) -> bool {
-    let tok = arena.pos(mem)
-    arena.tag(mem, tok) == 3 &&
-        frame.spells(data, mem, tok + 1, ":")
+pub fn markview(slab: lens.Slab, item: usize, ok: bool) {
+    early !ok
+    slab.mem[item + 13] = 1
 }
 
-pub fn adopt(data: &[u8], mem: &var [u64]) {
-    let tok = stack.name(mem)
-    let item = table.lookup(data, mem, tok)
-    table.need(data, mem, ":")
-    let contract = stack.name(mem)
-    symbol.angles(data, mem)
-    let copy = item > 0 && frame.spells(data, mem, contract, "Copy")
-    copyif(data, mem, Mark { item, tok, ok: copy })
-    implif(data, mem, Pair { tok, contract }, copy)
+pub fn alias(ctx: &var lens.Analysis, item: usize) {
+    table.need(ctx.data, ctx.mem, "=")
+    let pos = arena.pos(ctx.mem).as<u64>()
+    ctx.mem[item + 3] = pos
+    ctx.mem[item + 10] = pos
+    symbol.skim(ctx)
 }
 
-fn onemethod(data: &[u8], mem: &var [u64], parent: usize, class: usize) {
-    let delayed = table.take(data, mem, "async")
-    diagif(mem, stack.at(data, mem, "bucket"), arena.pos(mem), 87)
-    diagif(mem, policy.bucketstrict && stack.at(data, mem, "inline"), arena.pos(mem), 86)
-    table.need(data, mem, "fn")
-    let tok = stack.name(mem)
-    let row = symbol.insert(data, mem, symbol.symbol(class, tok, parent, false))
-    delay(mem, row, delayed)
-    method(data, mem, row, class)
+pub fn conform(ctx: &var lens.Analysis) -> bool {
+    let tok = arena.pos(ctx.mem)
+    arena.tag(ctx.mem, tok) == 3 &&
+        frame.spells(ctx.data, ctx.mem, tok + 1, ":")
 }
 
-pub fn methods(data: &[u8], mem: &var [u64], parent: usize, class: usize) {
-    table.need(data, mem, "{")
+pub fn adopt(ctx: &var lens.Analysis) {
+    let tok = stack.name(ctx.mem)
+    let item = table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, tok)
+    table.need(ctx.data, ctx.mem, ":")
+    let contract = stack.name(ctx.mem)
+    symbol.angles(ctx)
+    let copy = item > 0 && frame.spells(ctx.data, ctx.mem, contract, "Copy")
+    copyif(ctx, Mark { item, tok, ok: copy })
+    implif(ctx, lens.Bounds { first: tok, second: contract }, copy)
+}
+
+fn onemethod(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    let delayed = table.take(ctx.data, ctx.mem, "async")
+    let at = arena.pos(ctx.mem)
+    let hitb = stack.at(ctx.data, ctx.mem, "bucket")
+    diagif(lens.Slab { mem: ctx.mem }, hitb, lens.Bounds { first: at, second: 87 })
+    let hiti = policy.bucketstrict && stack.at(ctx.data, ctx.mem, "inline")
+    diagif(lens.Slab { mem: ctx.mem }, hiti, lens.Bounds { first: at, second: 86 })
+    table.need(ctx.data, ctx.mem, "fn")
+    let tok = stack.name(ctx.mem)
+    let row = symbol.insert(ctx, symbol.Symbol { form: bounds.second, name: tok, parent: bounds.first, exposed: false })
+    markview(lens.Slab { mem: ctx.mem }, row, delayed && row > 0)
+    method(ctx, lens.Bounds { first: row, second: bounds.second })
+}
+
+pub fn methods(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    table.need(ctx.data, ctx.mem, "{")
     loop {
-        early !(arena.good(mem) && !table.take(data, mem, "}")) => break
-        onemethod(data, mem, parent, class)
+        early !(arena.good(ctx.mem) && !table.take(ctx.data, ctx.mem, "}")) => break
+        onemethod(ctx, bounds)
     }
 }
 
-fn sigonly(data: &[u8], mem: &var [u64], row: usize) -> bool {
-    signature(data, mem, row)
+fn sigonly(ctx: &var lens.Analysis, row: usize) -> bool {
+    signature(ctx, row)
     true
 }
 
-fn method(data: &[u8], mem: &var [u64], row: usize, class: usize) {
-    early !(row > 0 && arena.good(mem))
-    early (class == 13 || class == 36) && sigonly(data, mem, row)
-    routine(data, mem, row, 0)
+fn method(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early !(bounds.first > 0 && arena.good(ctx.mem))
+    early (bounds.second == 13 || bounds.second == 36) && sigonly(ctx, bounds.first)
+    routine(ctx, lens.Bounds { first: bounds.first, second: 0 })
 }
 
-fn implementation(data: &[u8], mem: &var [u64], subject: usize, contract: usize) {
-    let parent = arena.cell(mem, arena.ceiling)
-    let row = symbol.insert(data, mem, symbol.symbol(14, subject, parent, false))
+fn implementation(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    let parent = arena.cell(ctx.mem, arena.ceiling)
+    let row = symbol.insert(ctx, symbol.Symbol { form: 14, name: bounds.first, parent, exposed: false })
     early row <= 0
-    mem[row + 5] = contract.as<u64>()
-    methods(data, mem, row, 2)
+    ctx.mem[row + 5] = bounds.second.as<u64>()
+    methods(ctx, lens.Bounds { first: row, second: 2 })
 }
 
-pub fn signature(data: &[u8], mem: &var [u64], item: usize) {
-    table.need(data, mem, "(")
+pub fn signature(ctx: &var lens.Analysis, item: usize) {
+    table.need(ctx.data, ctx.mem, "(")
     let more: bool = true
     loop {
-        early !(more && arena.good(mem) && !stack.at(data, mem, ")")) => break
-        symbol.part(data, mem, item, 2)
-        more = table.take(data, mem, ",")
+        early !(more && arena.good(ctx.mem) && !stack.at(ctx.data, ctx.mem, ")")) => break
+        symbol.part(ctx, lens.Bounds { first: item, second: 2 })
+        more = table.take(ctx.data, ctx.mem, ",")
     }
-    table.need(data, mem, ")")
-    arrow(data, mem, item)
+    table.need(ctx.data, ctx.mem, ")")
+    arrow(ctx, item)
 }

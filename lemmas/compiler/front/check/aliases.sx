@@ -1,0 +1,220 @@
+import front.model.frame.arena
+import front.model.frame.array
+import front.model.frame.frame
+import front.model.frame.lens
+import front.model.frame.stack
+import front.model.frame.table
+
+pub struct Site {
+    pub owner: usize
+    pub fnitem: usize
+    pub at: usize
+    pub depth: usize
+}
+
+Site : Copy {}
+
+pub struct Scope {
+    pub owner: usize
+    pub fnitem: usize
+}
+
+Scope : Copy {}
+
+pub fn scalarid(ctx: &var lens.Analysis, tok: usize) -> u64 {
+    let s = ctx.mem[arena.header + 3 * tok].as<usize>()
+    let c = ctx.data[s]
+    early c != 0x62 && c != 0x75 && c != 0x69 && c != 0x66 => 0
+    early c == 0x62 && frame.spells(ctx.data, ctx.mem, tok, "bool") => 1
+    early c == 0x75 && frame.spells(ctx.data, ctx.mem, tok, "u8") => 2
+    early c == 0x75 && frame.spells(ctx.data, ctx.mem, tok, "u16") => 3
+    early c == 0x75 && frame.spells(ctx.data, ctx.mem, tok, "u32") => 4
+    early c == 0x75 && frame.spells(ctx.data, ctx.mem, tok, "u64") => 5
+    early c == 0x75 && frame.spells(ctx.data, ctx.mem, tok, "usize") => 6
+    early c == 0x69 && frame.spells(ctx.data, ctx.mem, tok, "i8") => 7
+    early c == 0x69 && frame.spells(ctx.data, ctx.mem, tok, "i16") => 8
+    early c == 0x69 && frame.spells(ctx.data, ctx.mem, tok, "i32") => 9
+    early c == 0x69 && frame.spells(ctx.data, ctx.mem, tok, "i64") => 10
+    early c == 0x69 && frame.spells(ctx.data, ctx.mem, tok, "isize") => 11
+    early c == 0x66 && frame.spells(ctx.data, ctx.mem, tok, "f32") => 12
+    early c == 0x66 && frame.spells(ctx.data, ctx.mem, tok, "f64") => 13
+    0
+}
+
+fn istparam(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    const item = bounds.first
+    early item == 0 => false
+    let row = item + arena.stride
+    let ceil = arena.cell(ctx.mem, arena.ceiling)
+    loop {
+        early !(row < ceil && ctx.mem[row + 7] == item.as<u64>()) => break false
+        let name = ctx.mem[row + 2].as<usize>()
+        early ctx.mem[row] == 31 && frame.equal(lens.Reader { data: ctx.data, words: ctx.mem }, lens.Bounds { first: name, second: bounds.second }) => break true
+        row += arena.stride
+    }
+}
+
+pub fn anytparam(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    let parent = arena.cell(ctx.mem, bounds.first + 7)
+    istparam(ctx, bounds) || istparam(ctx, lens.Bounds { first: parent, second: bounds.second })
+}
+
+pub fn excludedword(ctx: &var lens.Analysis, tok: usize) -> bool {
+    let c = ctx.data[ctx.mem[arena.header + 3 * tok].as<usize>()]
+    early c > 0x5a && c != 0x73 && c != 0x66 && c != 0x61 => false
+    frame.spells(ctx.data, ctx.mem, tok, "Text") || frame.spells(ctx.data, ctx.mem, tok, "str") ||
+        frame.spells(ctx.data, ctx.mem, tok, "Regexp") || frame.spells(ctx.data, ctx.mem, tok, "List") ||
+        frame.spells(ctx.data, ctx.mem, tok, "Fiber") || frame.spells(ctx.data, ctx.mem, tok, "Option") ||
+        frame.spells(ctx.data, ctx.mem, tok, "Result") || frame.spells(ctx.data, ctx.mem, tok, "Pool") ||
+        frame.spells(ctx.data, ctx.mem, tok, "Id") || frame.spells(ctx.data, ctx.mem, tok, "Span") ||
+        frame.spells(ctx.data, ctx.mem, tok, "Self") || frame.spells(ctx.data, ctx.mem, tok, "fn") ||
+        frame.spells(ctx.data, ctx.mem, tok, "async")
+}
+
+pub fn lookupsym(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let first = stack.resolve(lens.Analysis { data: ctx.data, mem: ctx.mem }, arena.Domain { module: bounds.first, parent: 0 }, bounds.second)
+    early !(first > 0 && ctx.mem[first] == 1 && frame.spells(ctx.data, ctx.mem, bounds.second + 1, ".")) => first
+    let home = arena.valueof(ctx.mem, first)
+    stack.resolve(lens.Analysis { data: ctx.data, mem: ctx.mem }, arena.Domain { module: home, parent: 0 }, bounds.second + 2)
+}
+
+pub fn chase(ctx: &var lens.Analysis, site: Site) -> Site {
+    let cur = site
+    loop {
+        early cur.depth >= 8 || arena.tag(ctx.mem, cur.at) != 3 => break cur
+        let dotted = frame.spells(ctx.data, ctx.mem, cur.at + 1, ".")
+        let c = ctx.data[ctx.mem[arena.header + 3 * cur.at].as<usize>()]
+        early !dotted && c >= 0x61 && c <= 0x7a => break cur
+        early !dotted && (anytparam(ctx, lens.Bounds { first: cur.fnitem, second: cur.at }) || excludedword(ctx, cur.at)) => break cur
+        let sym = lookupsym(ctx, lens.Bounds { first: cur.owner, second: cur.at })
+        early !(sym > 0 && ctx.mem[sym] == 7 && ctx.mem[sym + 10] > 0) => break cur
+        cur = Site { owner: arena.cell(ctx.mem, sym + 1), fnitem: cur.fnitem, at: arena.cell(ctx.mem, sym + 10), depth: cur.depth + 1 }
+    }
+}
+
+fn anglestep(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early arena.tag(ctx.mem, bounds.first) == 0 => 0
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "<") => bounds.second + 1
+    early frame.spells(ctx.data, ctx.mem, bounds.first, ">") => bounds.second - 1
+    bounds.second
+}
+
+fn skipangles(ctx: &var lens.Analysis) {
+    early !table.take(ctx.data, ctx.mem, "<")
+    let depth: usize = 1
+    loop {
+        early !(depth > 0 && arena.good(ctx.mem)) => break
+        let tok = frame.next(ctx.mem)
+        depth = anglestep(ctx, lens.Bounds { first: tok, second: depth })
+    }
+}
+
+pub fn mix(a: u64, b: u64) -> u64 {
+    ((a * 2654435761) ^ (b * 1315423911 + 97)) & 72057594037927935
+}
+
+fn dotkey(ctx: &var lens.Analysis, sym: usize) -> u64 {
+    frame.next(ctx.mem)
+    skipangles(ctx)
+    mix(900, sym.as<u64>())
+}
+
+fn abortangles(ctx: &var lens.Analysis) -> u64 {
+    let depth: usize = 1
+    loop {
+        early !(depth > 0 && arena.good(ctx.mem)) => break 0
+        let tok = frame.next(ctx.mem)
+        depth = anglestep(ctx, lens.Bounds { first: tok, second: depth })
+    }
+}
+
+fn genargskey(ctx: &var lens.Analysis, scope: Scope, base: u64) -> u64 {
+    early !table.take(ctx.data, ctx.mem, "<") => base
+    let acc = base
+    let more = true
+    loop {
+        early !(more && arena.good(ctx.mem) && !stack.at(ctx.data, ctx.mem, ">")) => break acc
+        let arg = elemkey(ctx, scope)
+        early arg == 0 => break abortangles(ctx)
+        acc = mix(acc, arg)
+        more = table.take(ctx.data, ctx.mem, ",")
+    }
+}
+
+fn finishargs(ctx: &var lens.Analysis, scope: Scope, head: u64) -> u64 {
+    early !stack.at(ctx.data, ctx.mem, "<") => head
+    let out = genargskey(ctx, scope, head)
+    early out == 0 => 0
+    table.need(ctx.data, ctx.mem, ">")
+    out
+}
+
+pub fn elemkey(ctx: &var lens.Analysis, scope: Scope) -> u64 {
+    let start = arena.pos(ctx.mem)
+    let chased = chase(ctx, Site { owner: scope.owner, fnitem: scope.fnitem, at: start, depth: 0 })
+    early chased.owner != scope.owner || chased.at != start => elemkeyat(ctx, chased)
+    early table.take(ctx.data, ctx.mem, "&") => refelemkey(ctx, scope)
+    early table.take(ctx.data, ctx.mem, "[") => arrelemkey(ctx, scope)
+    let tok = frame.next(ctx.mem)
+    early !frame.spells(ctx.data, ctx.mem, tok + 1, ".") && anytparam(ctx, lens.Bounds { first: scope.fnitem, second: tok }) => 0
+    let sc = scalarid(ctx, tok)
+    early sc > 0 && !table.take(ctx.data, ctx.mem, ".") => sc
+    let sym = lookupsym(ctx, lens.Bounds { first: scope.owner, second: tok })
+    early table.take(ctx.data, ctx.mem, ".") => dotkey(ctx, sym)
+    let head = symbase(lens.Words { mem: ctx.mem }, lens.Bounds { first: sym, second: tok })
+    finishargs(ctx, scope, head)
+}
+
+fn symbase(words: lens.Words, bounds: lens.Bounds) -> u64 {
+    early bounds.first > 0 => mix(900, bounds.first.as<u64>())
+    mix(950, words.mem[arena.header + 3 * bounds.second + 2] >> 8)
+}
+
+fn skipdotname(ctx: &var lens.Analysis, key: u64) -> u64 {
+    early !table.take(ctx.data, ctx.mem, ".") => key
+    frame.next(ctx.mem)
+    key
+}
+
+fn elemkeyat(ctx: &var lens.Analysis, chased: Site) -> u64 {
+    let savedpos = arena.pos(ctx.mem)
+    let savedown = ctx.mem[arena.owner]
+    ctx.mem[arena.owner] = chased.owner.as<u64>()
+    arena.seek(lens.Slab { mem: ctx.mem }, chased.at)
+    let key = elemkey(ctx, Scope { owner: chased.owner, fnitem: chased.fnitem })
+    ctx.mem[arena.owner] = savedown
+    arena.seek(lens.Slab { mem: ctx.mem }, savedpos)
+    frame.next(ctx.mem)
+    skipdotname(ctx, key)
+}
+
+fn refmut(ctx: &var lens.Analysis) -> u64 {
+    early table.take(ctx.data, ctx.mem, "var") => 200
+    100
+}
+
+fn refelemkey(ctx: &var lens.Analysis, scope: Scope) -> u64 {
+    let mutf = refmut(ctx)
+    early table.take(ctx.data, ctx.mem, "[") => mix(mutf + 50, arrelemkey(ctx, scope))
+    let inner = elemkey(ctx, scope)
+    early inner == 0 => 0
+    mix(mutf, inner)
+}
+
+fn fixedelemkey(ctx: &var lens.Analysis, owner: usize, inner: u64) -> u64 {
+    let savedown = ctx.mem[arena.owner]
+    ctx.mem[arena.owner] = owner.as<u64>()
+    let n = array.constlen(ctx.data, ctx.mem)
+    ctx.mem[arena.owner] = savedown
+    table.need(ctx.data, ctx.mem, "]")
+    early inner == 0 => 0
+    mix(inner, n.as<u64>() + 4096)
+}
+
+fn arrelemkey(ctx: &var lens.Analysis, scope: Scope) -> u64 {
+    let inner = elemkey(ctx, scope)
+    early table.take(ctx.data, ctx.mem, ";") => fixedelemkey(ctx, scope.owner, inner)
+    table.need(ctx.data, ctx.mem, "]")
+    early inner == 0 => 0
+    mix(inner, 1)
+}

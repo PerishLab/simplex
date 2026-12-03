@@ -1,0 +1,190 @@
+import aliases
+import front.flow.policy
+import front.model.frame.arena
+import front.model.frame.array
+import front.model.frame.frame
+import front.model.frame.lens
+import front.model.frame.table
+
+const sigrule: usize = 90
+const zero: u64 = 0
+const bytezero: u8 = 0
+
+struct Pair {
+    low: u64
+    high: u64
+}
+
+Pair : Copy {}
+
+view Table {
+    pairs: &var [u64]
+    counts: &var [u8]
+    used: usize
+}
+
+fn fixedlen(ctx: &var lens.Analysis, isfixed: bool) -> usize {
+    early isfixed => array.constlen(ctx.data, ctx.mem)
+    0
+}
+
+fn bracketkey(ctx: &var lens.Analysis, site: aliases.Site, tagbase: u64) -> u64 {
+    let savedpos = arena.pos(ctx.mem)
+    let savedown = ctx.mem[arena.owner]
+    ctx.mem[arena.owner] = site.owner.as<u64>()
+    arena.seek(lens.Slab { mem: ctx.mem }, site.at + 1)
+    let inner = aliases.elemkey(ctx, aliases.Scope { owner: site.owner, fnitem: site.fnitem })
+    let isfixed = table.take(ctx.data, ctx.mem, ";")
+    let count = fixedlen(ctx, isfixed)
+    ctx.mem[arena.owner] = savedown
+    arena.seek(lens.Slab { mem: ctx.mem }, savedpos)
+    early inner == 0 => 0
+    early isfixed => ((tagbase + 2) << 56) | aliases.mix(inner, count.as<u64>() + 1)
+    (tagbase << 56) | inner
+}
+
+fn skipvar(at: usize, write: bool) -> usize {
+    early write => at + 2
+    at + 1
+}
+
+fn muttag(write: bool) -> u64 {
+    early write => 1
+    0
+}
+
+fn refkey(ctx: &var lens.Analysis, site: aliases.Site) -> u64 {
+    let write = frame.spells(ctx.data, ctx.mem, site.at + 1, "var")
+    let next = skipvar(site.at, write)
+    let mutf = muttag(write)
+    let target = aliases.chase(ctx, aliases.Site { at: next, depth: site.depth + 1, ..site })
+    early frame.spells(ctx.data, ctx.mem, target.at, "[") => bracketkey(ctx, target, 4 + mutf)
+    early arena.tag(ctx.mem, target.at) != 3 || frame.spells(ctx.data, ctx.mem, target.at + 1, ".") => 0
+    early aliases.anytparam(ctx, lens.Bounds { first: target.fnitem, second: target.at }) => 0
+    let sc = aliases.scalarid(ctx, target.at)
+    early sc > 0 => ((2 + mutf) << 56) | sc
+    0
+}
+
+fn basickey(ctx: &var lens.Analysis, site: aliases.Site) -> u64 {
+    let cur = aliases.chase(ctx, site)
+    early frame.spells(ctx.data, ctx.mem, cur.at, "&") => refkey(ctx, cur)
+    early frame.spells(ctx.data, ctx.mem, cur.at, "[") => bracketkey(ctx, cur, 6)
+    early arena.tag(ctx.mem, cur.at) != 3 || frame.spells(ctx.data, ctx.mem, cur.at + 1, ".") => 0
+    early aliases.anytparam(ctx, lens.Bounds { first: cur.fnitem, second: cur.at }) || aliases.excludedword(ctx, cur.at) => 0
+    let sc = aliases.scalarid(ctx, cur.at)
+    early sc > 0 => (1 << 56) | sc
+    0
+}
+
+fn checkedfn(mem: &[u64], item: usize) -> bool {
+    let form = mem[item]
+    early form == 13 => mem[item + 12] != 7
+    early form == 36 => true
+    early form != 2 && form != 19 => false
+    let parent = mem[item + 7].as<usize>()
+    mem[item + 12] != 2 && !(parent > 0 && mem[parent] == 14)
+}
+
+fn insertpair(t: &var Table, idx: usize, pair: Pair) -> u8 {
+    t.pairs[idx * 2] = pair.low
+    t.pairs[idx * 2 + 1] = pair.high
+    t.counts[idx] = 1
+    t.used = idx + 1
+    1
+}
+
+fn bumppair(counts: &var [u8], idx: usize) -> u8 {
+    counts[idx] += 1
+    counts[idx]
+}
+
+fn addpair(t: &var Table, pair: Pair) -> u8 {
+    let idx: usize = 0
+    loop {
+        early idx >= 256 => break 0
+        early idx == t.used => break insertpair(t, idx, pair)
+        early t.pairs[idx * 2] == pair.low && t.pairs[idx * 2 + 1] == pair.high => break bumppair(t.counts, idx)
+        idx += 1
+    }
+}
+
+fn orderpair(a: u64, b: u64) -> Pair {
+    early a <= b => Pair { low: a, high: b }
+    Pair { low: b, high: a }
+}
+
+fn seenlocal(seen: &[u64], used: usize, pair: Pair) -> bool {
+    let i: usize = 0
+    loop {
+        early i >= used => break false
+        early seen[i * 2] == pair.low && seen[i * 2 + 1] == pair.high => break true
+        i += 1
+    }
+}
+
+fn recordfn(slab: lens.Slab, item: usize, keys: lens.Words, t: &var Table) {
+    let owner = arena.cell(slab.mem, item + 1)
+    let kcnt = lens.wordslen(keys)
+    let seen: [u64; 12] = [zero; 12]
+    let used: usize = 0
+    for i in 0..kcnt {
+        for j in i + 1..kcnt {
+            let pair = orderpair(keys.mem[i], keys.mem[j])
+            early used >= 6 || seenlocal(&seen, used, pair) => continue
+            seen[used * 2] = pair.low
+            seen[used * 2 + 1] = pair.high
+            used += 1
+            early addpair(t, pair) <= 2 => continue
+            slab.mem[arena.owner] = owner.as<u64>()
+            frame.diagnose(slab.mem, arena.cell(slab.mem, item + 2), sigrule)
+        }
+    }
+}
+
+fn paramkey(ctx: &var lens.Analysis, bounds: lens.Bounds) -> u64 {
+    early !(ctx.mem[bounds.second] == 6 && ctx.mem[bounds.second + 10] > 0) => 0
+    basickey(ctx, aliases.Site { owner: arena.cell(ctx.mem, bounds.first + 1), fnitem: bounds.first, at: arena.cell(ctx.mem, bounds.second + 10), depth: 0 })
+}
+
+fn checkfn(ctx: &var lens.Analysis, item: usize, t: &var Table) {
+    let keys: [u64; 8] = [zero; 8]
+    let kcnt: usize = 0
+    let row = item + arena.stride
+    let ceil = arena.cell(ctx.mem, arena.ceiling)
+    loop {
+        early !(row < ceil && ctx.mem[row + 7] == item.as<u64>() && kcnt < 8) => break
+        let k = paramkey(ctx, lens.Bounds { first: item, second: row })
+        row += arena.stride
+        early k == 0 => continue
+        keys[kcnt] = k
+        kcnt += 1
+    }
+    recordfn(lens.Slab { mem: ctx.mem }, item, lens.Words { mem: &keys[..kcnt] }, t)
+}
+
+fn cleartable(t: &var Table, bounds: lens.Bounds) -> usize {
+    early bounds.first == bounds.second => bounds.second
+    t.used = 0
+    bounds.first
+}
+
+pub fn verify(data: &[u8], mem: &var [u64]) {
+    early !policy.pairstrict || !arena.good(mem)
+    let pairs: [u64; 512] = [zero; 512]
+    let counts: [u8; 256] = [bytezero; 256]
+    let t = Table { pairs: &var pairs, counts: &var counts, used: 0 }
+    let ctx = lens.Analysis { data, mem }
+    let curmod: usize = 999999
+    let item = arena.cell(ctx.mem, arena.symbols)
+    let ceil = arena.cell(ctx.mem, arena.ceiling)
+    loop {
+        early !(arena.good(ctx.mem) && item < ceil) => break
+        let cur = item
+        item += arena.stride
+        early !checkedfn(ctx.mem, cur) => continue
+        let owner = arena.cell(ctx.mem, cur + 1)
+        curmod = cleartable(&var t, lens.Bounds { first: owner, second: curmod })
+        checkfn(&var ctx, cur, &var t)
+    }
+}

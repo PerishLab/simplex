@@ -4,6 +4,7 @@ import front.flow.step.plan
 import front.model.frame.arena
 import front.model.frame.builtin
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import ir.instruction
@@ -23,157 +24,158 @@ Cursor : Copy {}
 pub fn anchored(data: &[u8], mem: &var [u64]) -> bool {
     let tok = arena.pos(mem)
     early !(arena.tag(mem, tok) == 3 && frame.spells(data, mem, tok + 1, "[")) => false
-    let row = stack.find(data, mem, tok)
+    let row = stack.find(lens.Analysis { data, mem }, tok)
     early row == 0 => false
-    types.poolref(mem, arena.kind(mem, row)) > 0
+    types.poolref(lens.Words { mem }, arena.kind(lens.Words { mem }, row)) > 0
 }
 
 pub fn prepare(data: &[u8], mem: &var [u64], form: plan.Form, open: usize) -> plan.Ready {
     let tok = stack.name(mem)
-    let row = stack.find(data, mem, tok)
-    let pkind = arena.kind(mem, row)
-    let elem = types.elemof(mem, types.poolref(mem, pkind))
-    borrow.access(data, mem, row, tok, false)
-    let paddr = stack.local(mem, 0, 3)
-    ops.pushaddr(mem, arena.slot(mem, row), pkind)
-    stack.store(mem, paddr, 3)
+    let row = stack.find(lens.Analysis { data, mem }, tok)
+    let pkind = arena.kind(lens.Words { mem }, row)
+    let pbase = types.poolref(lens.Words { mem }, pkind)
+    let elem = types.elemof(lens.Words { mem }, pbase)
+    borrow.access(lens.Analysis { data, mem }, lens.Bounds { first: row, second: tok }, false)
+    let paddr = stack.local(mem, lens.Bounds { first: 0, second: 3 })
+    ops.pushaddr(mem, lens.Bounds { first: arena.slot(lens.Words { mem }, row), second: pkind })
+    stack.store(mem, lens.Bounds { first: paddr, second: 3 })
     table.need(data, mem, "[")
     let key = expr.value(data, mem)
     table.need(data, mem, "]")
-    early !(types.isid(mem, key) && types.elemof(mem, key) == elem) => badheader(mem, form, open, key, tok)
-    let kslot = stack.local(mem, 0, 3)
-    stack.store(mem, kslot, 3)
-    let slot = stack.local(mem, 0, elem)
-    ops.readone(mem, paddr, kslot, elem)
-    stack.store(mem, slot, elem)
-    let temp = stack.local(mem, 0, elem)
+    early !(types.isid(mem, key) && types.elemof(lens.Words { mem }, key) == elem) => badheader(mem, form, lens.Triple { first: open, second: key, third: tok })
+    let kslot = stack.local(mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(mem, lens.Bounds { first: kslot, second: 3 })
+    let slot = stack.local(mem, lens.Bounds { first: 0, second: elem })
+    ops.readone(mem, lens.Triple { first: paddr, second: kslot, third: elem })
+    stack.store(mem, lens.Bounds { first: slot, second: elem })
+    let temp = stack.local(mem, lens.Bounds { first: 0, second: elem })
     plan.Ready {
         sub: plan.Subject { slot, kind: elem, temp, live: 1, open, pool: paddr + 1 },
         place: form,
     }
 }
 
-fn badheader(mem: &var [u64], form: plan.Form, open: usize, key: usize, tok: usize) -> plan.Ready {
-    plan.forget(mem, key)
-    frame.diagnose(mem, tok, 91)
+fn badheader(mem: &var [u64], form: plan.Form, triple: lens.Triple) -> plan.Ready {
+    plan.forget(mem, triple.second)
+    frame.diagnose(mem, triple.third, 91)
     plan.Ready {
-        sub: plan.Subject { slot: 0, kind: 0, temp: 0, live: 0, open, pool: 0 },
+        sub: plan.Subject { slot: 0, kind: 0, temp: 0, live: 0, open: triple.first, pool: 0 },
         place: form,
     }
 }
 
-fn isstructured(data: &[u8], mem: &var [u64]) -> bool {
-    let tok = arena.pos(mem)
-    let tag = arena.tag(mem, tok)
+fn isstructured(ctx: &var lens.Analysis) -> bool {
+    let tok = arena.pos(ctx.mem)
+    let tag = arena.tag(ctx.mem, tok)
     early tag == 4 || tag == 7 => true
-    early frame.spells(data, mem, tok, "-") => true
-    early frame.spells(data, mem, tok, "true") || frame.spells(data, mem, tok, "false") => true
+    early frame.spells(ctx.data, ctx.mem, tok, "-") => true
+    early frame.spells(ctx.data, ctx.mem, tok, "true") || frame.spells(ctx.data, ctx.mem, tok, "false") => true
     early tag != 3 => false
-    frame.spells(data, mem, tok + 1, ".") || frame.spells(data, mem, tok + 1, "{")
+    frame.spells(ctx.data, ctx.mem, tok + 1, ".") || frame.spells(ctx.data, ctx.mem, tok + 1, "{")
 }
 
-fn deref(data: &[u8], mem: &var [u64], c: Cursor) -> usize {
-    let child = stack.local(mem, 0, c.pelem)
-    ops.readone(mem, c.pool, c.slot, c.pelem)
-    stack.store(mem, child, c.pelem)
-    matchpat(data, mem, Cursor { slot: child, kind: c.pelem, ..c })
+fn deref(ctx: &var lens.Analysis, c: Cursor) -> usize {
+    let child = stack.local(ctx.mem, lens.Bounds { first: 0, second: c.pelem })
+    ops.readone(ctx.mem, lens.Triple { first: c.pool, second: c.slot, third: c.pelem })
+    stack.store(ctx.mem, lens.Bounds { first: child, second: c.pelem })
+    matchpat(ctx, Cursor { slot: child, kind: c.pelem, ..c })
 }
 
-fn checkeq(mem: &var [u64], slot: usize, val: u64, holes: usize) -> usize {
-    stack.load(mem, slot, 3)
-    frame.emit(mem, instruction.literal, val)
-    frame.emit(mem, instruction.equal, 0)
-    frame.emit(mem, instruction.zero, holes.as<u64>())
+fn checkeq(slab: lens.Slab, bounds: lens.Bounds, val: u64) -> usize {
+    stack.load(slab.mem, lens.Bounds { first: bounds.first, second: 3 })
+    frame.emit(slab.mem, instruction.literal, val)
+    frame.emit(slab.mem, instruction.equal, 0)
+    frame.emit(slab.mem, instruction.zero, bounds.second.as<u64>())
 }
 
-fn checkne(mem: &var [u64], slot: usize, val: u64, holes: usize) -> usize {
-    stack.load(mem, slot, 3)
-    frame.emit(mem, instruction.literal, val)
-    frame.emit(mem, instruction.unequal, 0)
-    frame.emit(mem, instruction.zero, holes.as<u64>())
+fn checkne(slab: lens.Slab, bounds: lens.Bounds, val: u64) -> usize {
+    stack.load(slab.mem, lens.Bounds { first: bounds.first, second: 3 })
+    frame.emit(slab.mem, instruction.literal, val)
+    frame.emit(slab.mem, instruction.unequal, 0)
+    frame.emit(slab.mem, instruction.zero, bounds.second.as<u64>())
 }
 
-fn matchpay(data: &[u8], mem: &var [u64], c: Cursor, pay: usize) -> usize {
-    table.need(data, mem, "(")
-    let out = matchpat(data, mem, Cursor { kind: pay, ..c })
-    table.need(data, mem, ")")
+fn matchpay(ctx: &var lens.Analysis, c: Cursor, pay: usize) -> usize {
+    table.need(ctx.data, ctx.mem, "(")
+    let out = matchpat(ctx, Cursor { kind: pay, ..c })
+    table.need(ctx.data, ctx.mem, ")")
     out
 }
 
-fn matchnichepay(data: &[u8], mem: &var [u64], c: Cursor, pay: usize) -> usize {
-    let h = checkne(mem, c.slot, types.nonebits, c.holes)
-    matchpay(data, mem, Cursor { holes: h, ..c }, pay)
+fn matchnichepay(ctx: &var lens.Analysis, c: Cursor, pay: usize) -> usize {
+    let h = checkne(lens.Slab { mem: ctx.mem }, lens.Bounds { first: c.slot, second: c.holes }, types.nonebits)
+    matchpay(ctx, Cursor { holes: h, ..c }, pay)
 }
 
-fn matchtagpay(data: &[u8], mem: &var [u64], c: Cursor, tag: usize, pay: usize) -> usize {
-    let h = checkeq(mem, c.slot, tag.as<u64>(), c.holes)
-    matchpay(data, mem, Cursor { slot: c.slot + 1, holes: h, ..c }, pay)
+fn matchtagpay(ctx: &var lens.Analysis, c: Cursor, bounds: lens.Bounds) -> usize {
+    let h = checkeq(lens.Slab { mem: ctx.mem }, lens.Bounds { first: c.slot, second: c.holes }, bounds.first.as<u64>())
+    matchpay(ctx, Cursor { slot: c.slot + 1, holes: h, ..c }, bounds.second)
 }
 
-fn matchvariant(data: &[u8], mem: &var [u64], c: Cursor, found: usize) -> usize {
-    let pay = arena.typeof(mem, found)
-    let tag = arena.valueof(mem, found)
-    let niche = types.isenum(mem, c.kind)
-    early niche && pay == 0 => checkeq(mem, c.slot, types.nonebits, c.holes)
-    early niche => matchnichepay(data, mem, c, pay)
-    early pay == 0 => checkeq(mem, c.slot, tag.as<u64>(), c.holes)
-    matchtagpay(data, mem, c, tag, pay)
+fn matchvariant(ctx: &var lens.Analysis, c: Cursor, found: usize) -> usize {
+    let pay = arena.typeof(ctx.mem, found)
+    let tag = arena.valueof(ctx.mem, found)
+    let niche = types.isenum(lens.Words { mem: ctx.mem }, c.kind)
+    early niche && pay == 0 => checkeq(lens.Slab { mem: ctx.mem }, lens.Bounds { first: c.slot, second: c.holes }, types.nonebits)
+    early niche => matchnichepay(ctx, c, pay)
+    early pay == 0 => checkeq(lens.Slab { mem: ctx.mem }, lens.Bounds { first: c.slot, second: c.holes }, tag.as<u64>())
+    matchtagpay(ctx, c, lens.Bounds { first: tag, second: pay })
 }
 
-fn matchbuiltin(data: &[u8], mem: &var [u64], tok: usize, kind: usize) -> bool {
-    let btag = builtin.tagof(data, mem, tok)
-    btag > 0 && kind >= 32 && arena.cell(mem, kind - 32) == 3 && arena.cell(mem, kind - 32 + 12) == btag
+fn matchbuiltin(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    let btag = builtin.tagof(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.first)
+    btag > 0 && bounds.second >= 32 && arena.cell(ctx.mem, bounds.second - 32) == 3 && arena.cell(ctx.mem, bounds.second - 32 + 12) == btag
 }
 
-fn matchenum(data: &[u8], mem: &var [u64], c: Cursor) -> usize {
-    let tok = stack.name(mem)
-    table.need(data, mem, ".")
-    let var = stack.name(mem)
-    let item = table.lookup(data, mem, tok)
-    let ok = item + 32 == c.kind || (item > 0 && c.kind >= 32 && arena.cell(mem, c.kind - 32 + 12) == item) ||
-        (item == 0 && matchbuiltin(data, mem, tok, c.kind))
-    let found = table.variant(data, mem, c.kind, var)
-    early ok && found > 0 => matchvariant(data, mem, c, found)
-    frame.fail(mem)
+fn matchenum(ctx: &var lens.Analysis, c: Cursor) -> usize {
+    let tok = stack.name(ctx.mem)
+    table.need(ctx.data, ctx.mem, ".")
+    let var = stack.name(ctx.mem)
+    let item = table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, tok)
+    let ok = item + 32 == c.kind || (item > 0 && c.kind >= 32 && arena.cell(ctx.mem, c.kind - 32 + 12) == item) ||
+        (item == 0 && matchbuiltin(ctx, lens.Bounds { first: tok, second: c.kind }))
+    let found = table.variant(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: c.kind, second: var })
+    early ok && found > 0 => matchvariant(ctx, c, found)
+    frame.fail(ctx.mem)
 }
 
-fn bindtok(data: &[u8], mem: &var [u64], c: Cursor, tok: usize) -> usize {
-    early frame.spells(data, mem, tok, "_") => frame.diagnose(mem, tok, 65)
-    let local = stack.local(mem, tok, c.kind)
-    stack.load(mem, c.slot, c.kind)
-    stack.store(mem, local, c.kind)
+fn bindtok(ctx: &var lens.Analysis, c: Cursor, tok: usize) -> usize {
+    early frame.spells(ctx.data, ctx.mem, tok, "_") => frame.diagnose(ctx.mem, tok, 65)
+    let local = stack.local(ctx.mem, lens.Bounds { first: tok, second: c.kind })
+    stack.load(ctx.mem, lens.Bounds { first: c.slot, second: c.kind })
+    stack.store(ctx.mem, lens.Bounds { first: local, second: c.kind })
     c.holes
 }
 
-fn matchfieldpat(data: &[u8], mem: &var [u64], c: Cursor, fname: usize) -> usize {
-    early table.take(data, mem, ":") => matchpat(data, mem, c)
-    bindtok(data, mem, c, fname)
+fn matchfieldpat(ctx: &var lens.Analysis, c: Cursor, fname: usize) -> usize {
+    early table.take(ctx.data, ctx.mem, ":") => matchpat(ctx, c)
+    bindtok(ctx, c, fname)
 }
 
-fn matchfield(data: &[u8], mem: &var [u64], c: Cursor) -> usize {
-    let fname = stack.name(mem)
-    let member = table.variant(data, mem, c.kind, fname)
-    early member == 0 => frame.fail(mem)
-    let foff = arena.valueof(mem, member)
-    let fkind = arena.typeof(mem, member)
-    let h = matchfieldpat(data, mem, Cursor { slot: c.slot + foff, kind: fkind, ..c }, fname)
-    table.take(data, mem, ",")
+fn matchfield(ctx: &var lens.Analysis, c: Cursor) -> usize {
+    let fname = stack.name(ctx.mem)
+    let member = table.variant(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: c.kind, second: fname })
+    early member == 0 => frame.fail(ctx.mem)
+    let foff = arena.valueof(ctx.mem, member)
+    let fkind = arena.typeof(ctx.mem, member)
+    let h = matchfieldpat(ctx, Cursor { slot: c.slot + foff, kind: fkind, ..c }, fname)
+    table.take(ctx.data, ctx.mem, ",")
     h
 }
 
-fn matchstruct(data: &[u8], mem: &var [u64], c: Cursor) -> usize {
-    let tok = stack.name(mem)
-    let item = table.lookup(data, mem, tok)
-    let ok = item + 32 == c.kind || (item > 0 && c.kind >= 32 && arena.cell(mem, c.kind - 32 + 12) == item)
-    table.need(data, mem, "{")
+fn matchstruct(ctx: &var lens.Analysis, c: Cursor) -> usize {
+    let tok = stack.name(ctx.mem)
+    let item = table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, tok)
+    let ok = item + 32 == c.kind || (item > 0 && c.kind >= 32 && arena.cell(ctx.mem, c.kind - 32 + 12) == item)
+    table.need(ctx.data, ctx.mem, "{")
     let h = c.holes
     loop {
-        early !arena.good(mem) || stack.at(data, mem, "}") => break
-        h = matchfield(data, mem, Cursor { holes: h, ..c })
+        early !arena.good(ctx.mem) || stack.at(ctx.data, ctx.mem, "}") => break
+        h = matchfield(ctx, Cursor { holes: h, ..c })
     }
-    table.need(data, mem, "}")
+    table.need(ctx.data, ctx.mem, "}")
     early ok => h
-    frame.fail(mem)
+    frame.fail(ctx.mem)
 }
 
 fn numval(raw: u64, neg: bool) -> u64 {
@@ -181,44 +183,46 @@ fn numval(raw: u64, neg: bool) -> u64 {
     raw
 }
 
-fn matchnum(data: &[u8], mem: &var [u64], c: Cursor, neg: bool) -> usize {
-    let tok = frame.next(mem)
-    let raw = stack.number(data, mem, tok)
-    checkeq(mem, c.slot, numval(raw, neg), c.holes)
+fn matchnum(ctx: &var lens.Analysis, c: Cursor, neg: bool) -> usize {
+    let tok = frame.next(ctx.mem)
+    let raw = stack.number(lens.Analysis { data: ctx.data, mem: ctx.mem }, tok)
+    checkeq(lens.Slab { mem: ctx.mem }, lens.Bounds { first: c.slot, second: c.holes }, numval(raw, neg))
 }
 
-fn matchneg(data: &[u8], mem: &var [u64], c: Cursor) -> usize {
-    frame.next(mem)
-    matchnum(data, mem, c, true)
+fn matchneg(ctx: &var lens.Analysis, c: Cursor) -> usize {
+    frame.next(ctx.mem)
+    matchnum(ctx, c, true)
 }
 
-fn matchbool(mem: &var [u64], c: Cursor, bit: u64) -> usize {
-    frame.next(mem)
-    checkeq(mem, c.slot, bit, c.holes)
+fn matchbool(slab: lens.Slab, c: Cursor, bit: u64) -> usize {
+    frame.next(slab.mem)
+    checkeq(slab, lens.Bounds { first: c.slot, second: c.holes }, bit)
 }
 
-fn bindvar(data: &[u8], mem: &var [u64], c: Cursor) -> usize {
-    bindtok(data, mem, c, stack.name(mem))
+fn bindvar(ctx: &var lens.Analysis, c: Cursor) -> usize {
+    let tok = stack.name(ctx.mem)
+    bindtok(ctx, c, tok)
 }
 
-fn matchpat(data: &[u8], mem: &var [u64], c: Cursor) -> usize {
-    let tok = arena.pos(mem)
-    let tag = arena.tag(mem, tok)
-    let canref = types.isid(mem, c.kind) && types.elemof(mem, c.kind) == c.pelem && isstructured(data, mem)
-    early canref => deref(data, mem, c)
-    early c.kind >= 32 && arena.cell(mem, c.kind - 32) == 3 && tag == 3 && frame.spells(data, mem, tok + 1, ".") => matchenum(data, mem, c)
-    early c.kind >= 32 && arena.cell(mem, c.kind - 32) == 4 && tag == 3 && frame.spells(data, mem, tok + 1, "{") => matchstruct(data, mem, c)
-    early frame.spells(data, mem, tok, "-") => matchneg(data, mem, c)
-    early tag == 4 => matchnum(data, mem, c, false)
-    early frame.spells(data, mem, tok, "true") => matchbool(mem, c, 1)
-    early frame.spells(data, mem, tok, "false") => matchbool(mem, c, 0)
-    early tag == 3 => bindvar(data, mem, c)
-    frame.fail(mem)
+fn matchpat(ctx: &var lens.Analysis, c: Cursor) -> usize {
+    let tok = arena.pos(ctx.mem)
+    let tag = arena.tag(ctx.mem, tok)
+    let canref = types.isid(ctx.mem, c.kind) && types.elemof(lens.Words { mem: ctx.mem }, c.kind) == c.pelem && isstructured(ctx)
+    early canref => deref(ctx, c)
+    early c.kind >= 32 && arena.cell(ctx.mem, c.kind - 32) == 3 && tag == 3 && frame.spells(ctx.data, ctx.mem, tok + 1, ".") => matchenum(ctx, c)
+    early c.kind >= 32 && arena.cell(ctx.mem, c.kind - 32) == 4 && tag == 3 && frame.spells(ctx.data, ctx.mem, tok + 1, "{") => matchstruct(ctx, c)
+    early frame.spells(ctx.data, ctx.mem, tok, "-") => matchneg(ctx, c)
+    early tag == 4 => matchnum(ctx, c, false)
+    early frame.spells(ctx.data, ctx.mem, tok, "true") => matchbool(lens.Slab { mem: ctx.mem }, c, 1)
+    early frame.spells(ctx.data, ctx.mem, tok, "false") => matchbool(lens.Slab { mem: ctx.mem }, c, 0)
+    early tag == 3 => bindvar(ctx, c)
+    frame.fail(ctx.mem)
 }
 
-pub fn arm(data: &[u8], mem: &var [u64], sub: plan.Subject) -> plan.Test {
-    let h = matchpat(data, mem, Cursor { slot: sub.slot, kind: sub.kind, pool: sub.pool - 1, pelem: sub.kind, holes: 0 })
+pub fn arm(ctx: lens.Analysis, sub: plan.Subject) -> plan.Test {
+    let mutctx = ctx
+    let h = matchpat(&var mutctx, Cursor { slot: sub.slot, kind: sub.kind, pool: sub.pool - 1, pelem: sub.kind, holes: 0 })
     early h > 0 => plan.tested(false, h, 0)
-    frame.emit(mem, instruction.literal, 1)
+    frame.emit(mutctx.mem, instruction.literal, 1)
     plan.tested(false, 0, 0)
 }

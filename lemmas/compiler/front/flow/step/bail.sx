@@ -1,9 +1,10 @@
-import front.check.borrow
 import front.check.cleanup
 import front.check.infer
+import front.check.provenance
 import front.fiber.layout
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import ir.instruction
@@ -19,8 +20,8 @@ struct State {
 
 State : Copy {}
 
-fn fault(mem: &var [u64], form: plan.Form, token: usize) -> plan.Yield {
-    frame.diagnose(mem, token, 74)
+fn fault(slab: lens.Slab, form: plan.Form, token: usize) -> plan.Yield {
+    frame.diagnose(slab.mem, token, 74)
     plan.halt(form)
 }
 
@@ -30,204 +31,192 @@ fn finished(place: plan.Form, ended: bool) -> plan.Yield {
     out
 }
 
-fn snapshot(mem: &var [u64]) -> u64 {
-    let depth = arena.scope(mem)
+fn snapshot(slab: lens.Slab) -> u64 {
+    let depth = arena.scope(slab.mem)
     let limit = ceiling(depth)
     let mask: u64 = 0
     let one: u64 = 1
     for step in 0..limit {
-        let row = mem.len() - (step + 1) * arena.binding
-        early (mem[row + 4] & 2) == 0 => continue
+        let row = slab.mem.len() - (step + 1) * arena.binding
+        early (slab.mem[row + 4] & 2) == 0 => continue
         mask = mask | (one << step.as<u64>())
     }
     mask
 }
 
-fn restore(mem: &var [u64], depth: usize, mask: u64) {
+fn restore(slab: lens.Slab, depth: usize, mask: u64) {
     let limit = ceiling(depth)
     for step in 0..limit {
-        let row = mem.len() - (step + 1) * arena.binding
+        let row = slab.mem.len() - (step + 1) * arena.binding
         let bit = (mask >> step.as<u64>()) & 1
-        let had = (mem[row + 4] & 2) != 0
+        let had = (slab.mem[row + 4] & 2) != 0
         early !had || bit != 0 => continue
-        mem[row + 4] = mem[row + 4] - 2
+        slab.mem[row + 4] = slab.mem[row + 4] - 2
     }
 }
 
-fn unsettled(mem: &var [u64]) {
-    let depth = arena.scope(mem)
+fn unsettled(slab: lens.Slab) {
+    let depth = arena.scope(slab.mem)
     for step in 0..depth {
-        let row = mem.len() - (step + 1) * arena.binding
-        let kind = arena.kind(mem, row)
-        check(mem, row, kind)
+        let row = slab.mem.len() - (step + 1) * arena.binding
+        let kind = arena.kind(lens.Words { mem: slab.mem }, row)
+        check(lens.Slab { mem: slab.mem }, lens.Bounds { first: row, second: kind })
     }
 }
 
-fn jumpexit(mem: &var [u64]) {
-    let prior = arena.cell(mem, arena.tryexit)
-    let jump = frame.emit(mem, instruction.jump, prior.as<u64>())
-    arena.set(mem, arena.tryexit, jump)
+fn jumpexit(slab: lens.Slab) {
+    let prior = arena.cell(slab.mem, arena.tryexit)
+    let jump = frame.emit(slab.mem, instruction.jump, prior.as<u64>())
+    arena.set(slab.mem, lens.Bounds { first: arena.tryexit, second: jump })
 }
 
-fn checkescape(data: &[u8], mem: &var [u64], start: usize) {
-    let row = borrow.alias(data, mem, start)
-    early !(row > 0 && !infer.source(data, mem, row))
-    frame.diagnose(mem, start, 52)
-}
-
-fn borrowedlocal(data: &[u8], mem: &var [u64], start: usize) -> bool {
-    early !(start + 1 == arena.pos(mem) && arena.tag(mem, start) == 3) => false
-    let row = stack.find(data, mem, start)
-    row > 0 && mem[row + 3] > 0
-}
-
-fn escaped(data: &[u8], mem: &var [u64], ret: usize, start: usize) {
-    let ref = infer.borrowret(mem, ret)
-    early !(ref && (frame.spells(data, mem, start, "&") || borrowedlocal(data, mem, start)))
-    checkescape(data, mem, start)
-}
-
-fn bare(mem: &var [u64], state: State) -> plan.Yield {
-    early arena.cell(mem, arena.returns) != 0 => discard(mem, state)
-    let skip = frame.emit(mem, instruction.zero, 0)
-    unsettled(mem)
-    cleanup.dropscope(mem, arena.cell(mem, arena.paramfloor), arena.scope(mem))
-    jumpexit(mem)
-    frame.patch(mem, skip, arena.here(mem))
+fn bare(slab: lens.Slab, state: State) -> plan.Yield {
+    early arena.cell(slab.mem, arena.returns) != 0 => discard(slab, state)
+    let skip = frame.emit(slab.mem, instruction.zero, 0)
+    unsettled(lens.Slab { mem: slab.mem })
+    let floor = arena.cell(slab.mem, arena.paramfloor)
+    let scope = arena.scope(slab.mem)
+    cleanup.dropscope(slab.mem, lens.Bounds { first: floor, second: scope })
+    jumpexit(lens.Slab { mem: slab.mem })
+    frame.patch(slab.mem, skip, arena.here(slab.mem))
     finished(state.form, state.always)
 }
 
-fn depart(mem: &var [u64], place: plan.Form, kind: usize) -> plan.Form {
+fn depart(slab: lens.Slab, place: plan.Form, kind: usize) -> plan.Form {
     let next = place
-    next.kind = result(next, mem, kind)
-    cleanup.unwind(mem, plan.breakfloor(next.cycle), kind)
-    const change = frame.emit(mem, instruction.jump, next.cycle.breaks.as<u64>())
+    next.kind = result(next, lens.Slab { mem: slab.mem }, kind)
+    cleanup.unwind(slab.mem, lens.Bounds { first: plan.breakfloor(next.cycle), second: kind })
+    const change = frame.emit(slab.mem, instruction.jump, next.cycle.breaks.as<u64>())
     plan.breaking(&var next.cycle, change)
     next
 }
 
-fn breakempty(mem: &var [u64], state: State) -> plan.Yield {
-    let skip = frame.emit(mem, instruction.zero, 0)
-    let place = depart(mem, state.form, 0)
-    frame.patch(mem, skip, arena.here(mem))
+fn breakempty(slab: lens.Slab, state: State) -> plan.Yield {
+    let skip = frame.emit(slab.mem, instruction.zero, 0)
+    let place = depart(lens.Slab { mem: slab.mem }, state.form, 0)
+    frame.patch(slab.mem, skip, arena.here(slab.mem))
     finished(place, state.always)
 }
 
-fn breakexpr(driver: &var plan.Driver, mem: &var [u64], state: State) -> plan.Yield {
-    let skip = frame.emit(mem, instruction.zero, 0)
-    let depth = arena.scope(mem)
-    let mask = snapshot(mem)
-    let got = plan.evalvalue(driver, mem, state.form)
-    restore(mem, depth, mask)
-    early got.stop || got.kind == 0 => forget(mem, got, state, skip)
-    let place = depart(mem, got.place, got.kind)
-    frame.patch(mem, skip, arena.here(mem))
+fn breakexpr(driver: &var plan.Driver, slab: lens.Slab, state: State) -> plan.Yield {
+    let skip = frame.emit(slab.mem, instruction.zero, 0)
+    let depth = arena.scope(slab.mem)
+    let mask = snapshot(lens.Slab { mem: slab.mem })
+    let got = plan.evalvalue(driver, slab.mem, state.form)
+    restore(lens.Slab { mem: slab.mem }, depth, mask)
+    early got.stop || got.kind == 0 => forget(slab, got, state, skip)
+    let place = depart(lens.Slab { mem: slab.mem }, got.place, got.kind)
+    frame.patch(slab.mem, skip, arena.here(slab.mem))
     finished(place, state.always)
 }
 
-fn breakvalued(driver: &var plan.Driver, mem: &var [u64], state: State) -> plan.Yield {
+fn breakvalued(driver: &var plan.Driver, slab: lens.Slab, state: State) -> plan.Yield {
     const cycle = state.form.cycle
-    early !cycle.ranged => breakexpr(driver, mem, state)
-    frame.emit(mem, instruction.drop, 0)
-    fault(mem, state.form, state.start)
+    early !cycle.ranged => breakexpr(driver, slab, state)
+    frame.emit(slab.mem, instruction.drop, 0)
+    fault(slab, state.form, state.start)
 }
 
-fn breakstep(driver: &var plan.Driver, data: &[u8], mem: &var [u64], state: State) -> plan.Yield {
+fn breakstep(driver: &var plan.Driver, ctx: &var lens.Analysis, state: State) -> plan.Yield {
     const cycle = state.form.cycle
-    early cycle.head == 0 => discard(mem, state)
-    early stack.at(data, mem, "}") || stack.at(data, mem, ",") || outcome.gapline(data, mem) => breakempty(mem, state)
-    breakvalued(driver, mem, state)
+    early cycle.head == 0 => discard(lens.Slab { mem: ctx.mem }, state)
+    early stack.at(ctx.data, ctx.mem, "}") || stack.at(ctx.data, ctx.mem, ",") || outcome.gapline(ctx) => breakempty(lens.Slab { mem: ctx.mem }, state)
+    breakvalued(driver, lens.Slab { mem: ctx.mem }, state)
 }
 
-fn loopnext(mem: &var [u64], state: State) -> plan.Yield {
-    let skip = frame.emit(mem, instruction.zero, 0)
-    let place = jump(mem, state)
-    frame.patch(mem, skip, arena.here(mem))
+fn loopnext(slab: lens.Slab, state: State) -> plan.Yield {
+    let skip = frame.emit(slab.mem, instruction.zero, 0)
+    let place = jump(lens.Slab { mem: slab.mem }, state)
+    frame.patch(slab.mem, skip, arena.here(slab.mem))
     finished(place, false)
 }
 
-fn again(mem: &var [u64], state: State) -> plan.Yield {
+fn again(slab: lens.Slab, state: State) -> plan.Yield {
     const cycle = state.form.cycle
-    early cycle.head == 0 => discard(mem, state)
-    loopnext(mem, state)
+    early cycle.head == 0 => discard(slab, state)
+    loopnext(slab, state)
 }
 
-fn returnval(driver: &var plan.Driver, data: &[u8], mem: &var [u64], state: State) -> plan.Yield {
-    let ret = arena.cell(mem, arena.returns)
-    let skip = frame.emit(mem, instruction.zero, 0)
-    let depth = arena.scope(mem)
-    let mask = snapshot(mem)
-    let exprstart = arena.pos(mem)
-    let prior = mem[arena.hint]
-    mem[arena.hint] = ret.as<u64>()
-    let got = plan.evalvalue(driver, mem, state.form)
-    mem[arena.hint] = prior
-    early got.stop || !arena.compatible(ret, got.kind) => incompatible(mem, got, state.start, Return { depth, mask, skip })
-    escaped(data, mem, ret, exprstart)
-    unsettled(mem)
-    restore(mem, depth, mask)
-    cleanup.unwind(mem, arena.cell(mem, arena.paramfloor), got.kind)
-    jumpexit(mem)
-    frame.patch(mem, skip, arena.here(mem))
+fn returnval(driver: &var plan.Driver, ctx: &var lens.Analysis, state: State) -> plan.Yield {
+    let ret = arena.cell(ctx.mem, arena.returns)
+    let skip = frame.emit(ctx.mem, instruction.zero, 0)
+    let depth = arena.scope(ctx.mem)
+    let mask = snapshot(lens.Slab { mem: ctx.mem })
+    let exprstart = arena.pos(ctx.mem)
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = ret.as<u64>()
+    let got = plan.evalvalue(driver, ctx.mem, state.form)
+    ctx.mem[arena.hint] = prior
+    early got.stop || !arena.compatible(ret, got.kind) => incompatible(lens.Slab { mem: ctx.mem }, got, state.start, Return { depth, mask, skip })
+    let stop = arena.pos(ctx.mem)
+    infer.escaped(lens.Analysis { data: ctx.data, mem: ctx.mem }, ret, provenance.Span { start: exprstart, stop })
+    unsettled(lens.Slab { mem: ctx.mem })
+    restore(lens.Slab { mem: ctx.mem }, depth, mask)
+    let floor = arena.cell(ctx.mem, arena.paramfloor)
+    cleanup.unwind(ctx.mem, lens.Bounds { first: floor, second: got.kind })
+    jumpexit(lens.Slab { mem: ctx.mem })
+    frame.patch(ctx.mem, skip, arena.here(ctx.mem))
     finished(got.place, state.always)
 }
 
-fn returning(driver: &var plan.Driver, data: &[u8], mem: &var [u64], state: State) -> plan.Yield {
-    early !(arena.cell(mem, arena.returns) == 0) => returnval(driver, data, mem, state)
-    frame.emit(mem, instruction.drop, 0)
-    fault(mem, state.form, state.start)
+fn returning(driver: &var plan.Driver, ctx: &var lens.Analysis, state: State) -> plan.Yield {
+    early !(arena.cell(ctx.mem, arena.returns) == 0) => returnval(driver, ctx, state)
+    frame.emit(ctx.mem, instruction.drop, 0)
+    fault(lens.Slab { mem: ctx.mem }, state.form, state.start)
 }
 
-fn badbrace(mem: &var [u64], state: State) -> plan.Yield {
-    frame.emit(mem, instruction.drop, 0)
-    fault(mem, state.form, arena.pos(mem))
+fn badbrace(slab: lens.Slab, state: State) -> plan.Yield {
+    frame.emit(slab.mem, instruction.drop, 0)
+    let pos = arena.pos(slab.mem)
+    fault(slab, state.form, pos)
 }
 
-fn arrow(driver: &var plan.Driver, data: &[u8], mem: &var [u64], state: State) -> plan.Yield {
-    early stack.at(data, mem, "{") => badbrace(mem, state)
-    early table.take(data, mem, "break") => breakstep(driver, data, mem, state)
-    early table.take(data, mem, "continue") => again(mem, state)
-    returning(driver, data, mem, state)
+fn arrow(driver: &var plan.Driver, ctx: &var lens.Analysis, state: State) -> plan.Yield {
+    early stack.at(ctx.data, ctx.mem, "{") => badbrace(lens.Slab { mem: ctx.mem }, state)
+    early table.take(ctx.data, ctx.mem, "break") => breakstep(driver, ctx, state)
+    early table.take(ctx.data, ctx.mem, "continue") => again(lens.Slab { mem: ctx.mem }, state)
+    returning(driver, ctx, state)
 }
 
-pub fn guard(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    let start = arena.pos(mem) - 1
-    let condstart = arena.pos(mem)
-    let cond = plan.evalvalue(driver, mem, form)
-    let condend = arena.pos(mem)
-    let always = condstart + 1 == condend && frame.spells(data, mem, condstart, "true")
-    let never = condstart + 1 == condend && frame.spells(data, mem, condstart, "false")
-    early !arena.good(mem) || cond.stop || cond.kind != 1 => reject(mem, cond, start)
+pub fn guard(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    let start = arena.pos(ctx.mem) - 1
+    let condstart = arena.pos(ctx.mem)
+    let cond = plan.evalvalue(driver, ctx.mem, form)
+    let condend = arena.pos(ctx.mem)
+    let always = condstart + 1 == condend && frame.spells(ctx.data, ctx.mem, condstart, "true")
+    let never = condstart + 1 == condend && frame.spells(ctx.data, ctx.mem, condstart, "false")
+    early !arena.good(ctx.mem) || cond.stop || cond.kind != 1 => reject(lens.Slab { mem: ctx.mem }, cond, start)
     let state = State { form: cond.place, start, always, never }
-    early table.take(data, mem, "=>") => arrow(driver, data, mem, state)
-    bare(mem, state)
+    early table.take(ctx.data, ctx.mem, "=>") => arrow(driver, ctx, state)
+    bare(lens.Slab { mem: ctx.mem }, state)
 }
 
-fn reject(mem: &var [u64], cond: plan.Yield, start: usize) -> plan.Yield {
-    plan.forget(mem, cond.kind)
-    fault(mem, cond.place, start)
+fn reject(slab: lens.Slab, cond: plan.Yield, start: usize) -> plan.Yield {
+    plan.forget(slab.mem, cond.kind)
+    fault(slab, cond.place, start)
 }
 
-fn forget(mem: &var [u64], got: plan.Yield, state: State, skip: usize) -> plan.Yield {
-    plan.forget(mem, got.kind)
-    frame.diagnose(mem, state.start, 74)
-    frame.patch(mem, skip, arena.here(mem))
+fn forget(slab: lens.Slab, got: plan.Yield, state: State, skip: usize) -> plan.Yield {
+    plan.forget(slab.mem, got.kind)
+    frame.diagnose(slab.mem, state.start, 74)
+    frame.patch(slab.mem, skip, arena.here(slab.mem))
     plan.halt(got.place)
 }
 
-fn result(next: plan.Form, mem: &var [u64], kind: usize) -> usize {
+fn result(next: plan.Form, slab: lens.Slab, kind: usize) -> usize {
     early next.cycle.breaks == 0 => kind
-    plan.unite(mem, next.kind, kind)
+    plan.unite(slab, lens.Bounds { first: next.kind, second: kind })
 }
 
-fn discard(mem: &var [u64], state: State) -> plan.Yield {
-    frame.emit(mem, instruction.drop, 0)
-    fault(mem, state.form, state.start)
+fn discard(slab: lens.Slab, state: State) -> plan.Yield {
+    frame.emit(slab.mem, instruction.drop, 0)
+    fault(slab, state.form, state.start)
 }
 
-fn check(mem: &var [u64], row: usize, kind: usize) {
-    early !(arena.cell(mem, row) > 0 && layout.ishandle(mem, kind) && (mem[row + 4] & 2) == 0)
-    frame.diagnose(mem, arena.cell(mem, row), 58)
+fn check(slab: lens.Slab, bounds: lens.Bounds) {
+    let tok = arena.cell(slab.mem, bounds.first)
+    early !(tok > 0 && layout.ishandle(slab.mem, bounds.second) && (slab.mem[bounds.first + 4] & 2) == 0)
+    frame.diagnose(slab.mem, tok, 58)
 }
 
 fn ceiling(depth: usize) -> usize {
@@ -243,27 +232,28 @@ struct Return {
 
 Return : Copy {}
 
-fn jump(mem: &var [u64], state: State) -> plan.Form {
+fn jump(slab: lens.Slab, state: State) -> plan.Form {
     let place = state.form
-    cleanup.dropscope(mem, plan.contfloor(place.cycle), arena.scope(mem))
-    early !place.cycle.ranged => head(mem, place, state.never)
-    const change = frame.emit(mem, instruction.jump, place.cycle.conts.as<u64>())
+    let scope = arena.scope(slab.mem)
+    cleanup.dropscope(slab.mem, lens.Bounds { first: plan.contfloor(place.cycle), second: scope })
+    early !place.cycle.ranged => head(slab, place, state.never)
+    const change = frame.emit(slab.mem, instruction.jump, place.cycle.conts.as<u64>())
     plan.continuing(&var place.cycle, change)
     place
 }
 
-fn head(mem: &var [u64], place: plan.Form, never: bool) -> plan.Form {
+fn head(slab: lens.Slab, place: plan.Form, never: bool) -> plan.Form {
     let next = place
-    frame.emit(mem, instruction.jump, next.cycle.head.as<u64>())
+    frame.emit(slab.mem, instruction.jump, next.cycle.head.as<u64>())
     const change = next.cycle.back || !never
     plan.backward(&var next.cycle, change)
     next
 }
 
-fn incompatible(mem: &var [u64], got: plan.Yield, start: usize, saved: Return) -> plan.Yield {
-    plan.forget(mem, got.kind)
-    frame.diagnose(mem, start, 74)
-    restore(mem, saved.depth, saved.mask)
-    frame.patch(mem, saved.skip, arena.here(mem))
+fn incompatible(slab: lens.Slab, got: plan.Yield, start: usize, saved: Return) -> plan.Yield {
+    plan.forget(slab.mem, got.kind)
+    frame.diagnose(slab.mem, start, 74)
+    restore(lens.Slab { mem: slab.mem }, saved.depth, saved.mask)
+    frame.patch(slab.mem, saved.skip, arena.here(slab.mem))
     plan.halt(got.place)
 }

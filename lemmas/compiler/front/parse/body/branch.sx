@@ -5,141 +5,148 @@ import front.lex.stream
 import front.parse.shape
 import plan
 
-fn breaking(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> bool {
-    early !stream.take(data, words, slots, "break") => false
-    early stream.kind(words, slots[0]) <= 2 || stream.same(data, words, slots[0], "}") || stream.same(data, words, slots[0], ",") => true
-    expr.expression(driver, data, words, slots, depth)
+fn breaking(driver: &var plan.Driver, p: &var stream.Parser, depth: usize) -> bool {
+    early !stream.take(p, "break") => false
+    const t = stream.Tokens { data: p.data, words: p.words }
+    early stream.kind(p.words, p.state[0]) <= 2 || stream.same(t, p.state[0], "}") || stream.same(t, p.state[0], ",") => true
+    expr.expression(driver, p, depth)
     true
 }
 
 fn callblk(driver: &var plan.Driver, slots: &var [usize], depth: usize) -> bool {
-    plan.call(driver, slots, plan.taskblk, depth, 0)
+    plan.call(driver, slots, plan.Call { task: plan.taskblk, depth, extra: 0 })
     true
 }
 
-fn outcome(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Dispatch) {
-    let bad = part.pure && (stream.same(data, words, slots[0], "{") || stream.same(data, words, slots[0], "break") ||
-        stream.same(data, words, slots[0], "continue"))
-    early shape.currentif(bad, slots, operators.surfacebucket)
-    early !part.pure && (breaking(driver, data, words, slots, part.depth) || stream.take(data, words, slots, "continue"))
-    early stream.same(data, words, slots[0], "{") && callblk(driver, slots, part.depth + 1)
-    expr.expression(driver, data, words, slots, part.depth)
+fn tok(p: &stream.Parser) -> stream.Tokens {
+    stream.Tokens { data: p.data, words: p.words }
 }
 
-fn pattern(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], arm: Pattern) -> bool {
-    early arm.wild => wildcard(slots)
+fn outcome(driver: &var plan.Driver, p: &var stream.Parser, part: plan.Dispatch) {
+    let bad = part.pure && (stream.same(tok(p), p.state[0], "{") || stream.same(tok(p), p.state[0], "break") ||
+        stream.same(tok(p), p.state[0], "continue"))
+    early shape.currentif(bad, p.state, operators.surfacebucket)
+    early !part.pure && (breaking(driver, p, part.depth) || stream.take(p, "continue"))
+    early stream.same(tok(p), p.state[0], "{") && callblk(driver, p.state, part.depth + 1)
+    expr.expression(driver, p, part.depth)
+}
+
+fn pattern(driver: &var plan.Driver, p: &var stream.Parser, arm: Pattern) -> bool {
+    early arm.wild => wildcard(p.state)
     let part = arm.dispatch
     let minimum: usize = record(part)
-    expr.binary(driver, data, words, slots, plan.Binary { depth: part.depth, minimum })
-    early stream.take(data, words, slots, "..") => minimum(driver, data, words, slots, part, minimum)
+    expr.binary(driver, p, plan.Binary { depth: part.depth, minimum })
+    early stream.take(p, "..") => minexpr(driver, p, plan.Binary { depth: part.depth, minimum })
     loop {
-        early !(slots[1] == 0 && !part.predicate && stream.take(data, words, slots, "|")) => break
-        expr.binary(driver, data, words, slots, plan.Binary { depth: part.depth, minimum })
+        early !(p.state[1] == 0 && !part.predicate && stream.take(p, "|")) => break
+        expr.binary(driver, p, plan.Binary { depth: part.depth, minimum })
     }
     false
 }
 
-fn branch(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Dispatch) -> bool {
-    let start = slots[0]
-    let earlier = slots[3]
-    let wild = stream.same(data, words, slots[0], "_") && stream.same(data, words, start + 1, "=>")
-    let range = pattern(driver, data, words, slots, Pattern { dispatch: part, wild })
-    check(!part.partition && wild && earlier == 0, slots, start)
-    prepare(!wild && slots[0] >= start + 4 && stream.same(data, words, slots[0] - 2, "_") &&
-        stream.same(data, words, slots[0] - 1, ")") && earlier == 0, slots)
-    prefer(!part.partition && range && earlier == 0, slots, start)
-    stream.need(data, words, slots, "=>")
-    outcome(driver, data, words, slots, part)
-    handle(data, words, slots)
-    let breaks = stream.lines(words, slots)
-    current(data, words, slots, breaks)
-    branchcode(wild && earlier == 0 && !stream.same(data, words, slots[0], "}"), slots, start)
+fn branch(driver: &var plan.Driver, p: &var stream.Parser, part: plan.Dispatch) -> bool {
+    let start = p.state[0]
+    let earlier = p.state[3]
+    let wild = stream.same(tok(p), p.state[0], "_") && stream.same(tok(p), start + 1, "=>")
+    let range = pattern(driver, p, Pattern { dispatch: part, wild })
+    preferif(!part.partition && wild && earlier == 0, p, stream.Pair { first: 65, second: start })
+    prepare(!wild && p.state[0] >= start + 4 && stream.same(tok(p), p.state[0] - 2, "_") &&
+        stream.same(tok(p), p.state[0] - 1, ")") && earlier == 0, p)
+    preferif(!part.partition && range && earlier == 0, p, stream.Pair { first: operators.dispatch, second: start })
+    stream.need(p, "=>")
+    outcome(driver, p, part)
+    handle(p)
+    let breaks = stream.lines(p)
+    current(p, breaks)
+    preferif(wild && earlier == 0 && !stream.same(tok(p), p.state[0], "}"), p, stream.Pair { first: operators.arm, second: start })
     wild
 }
 
-fn arms(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Dispatch) {
-    let open = slots[0]
-    stream.need(data, words, slots, "{")
-    fault(words, slots, open)
+fn arms(driver: &var plan.Driver, p: &var stream.Parser, part: plan.Dispatch) {
+    let open = p.state[0]
+    stream.need(p, "{")
+    fault(p, open)
     let count: usize = 0
     let wild: bool = false
     loop {
-        early !(slots[1] == 0 && stream.kind(words, slots[0]) != 0 && !stream.same(data, words, slots[0], "}")) => break
-        wild = branch(driver, data, words, slots, part)
+        const t = stream.Tokens { data: p.data, words: p.words }
+        early !(p.state[1] == 0 && stream.kind(p.words, p.state[0]) != 0 && !stream.same(t, p.state[0], "}")) => break
+        wild = branch(driver, p, part)
         count += 1
     }
-    stream.need(data, words, slots, "}")
-    let rule: usize = apply(part)
-    rule(count, slots, rule, open)
+    stream.need(p, "}")
+    let code: usize = apply(part)
+    rule(count, p.state, stream.Pair { first: code, second: open })
     early !(part.partition && !wild)
-    stream.defer(slots, rule, part.start)
+    stream.defer(p.state, stream.Pair { first: code, second: part.start })
 }
 
-pub fn dispatch(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
-    let start = slots[0]
-    let partition = stream.same(data, words, slots[0], "bucket")
-    plan.nested(slots, depth + 1, start)
-    slots[0] += 1
-    let predicate = stream.same(data, words, slots[0], "{")
+pub fn dispatch(driver: &var plan.Driver, p: &var stream.Parser, depth: usize) {
+    let start = p.state[0]
+    let partition = stream.same(stream.Tokens { data: p.data, words: p.words }, p.state[0], "bucket")
+    plan.nested(p.state, stream.Pair { first: depth + 1, second: start })
+    p.state[0] += 1
+    let predicate = stream.same(stream.Tokens { data: p.data, words: p.words }, p.state[0], "{")
     let part = plan.Dispatch { depth: depth + 1, start, predicate, partition, pure: false }
-    subject(driver, data, words, slots, depth, part)
-    arms(driver, data, words, slots, part)
+    subject(driver, p, depth, part)
+    arms(driver, p, part)
 }
 
-fn onsubject(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], start: usize) -> bool {
-    early shape.currentif(stream.same(data, words, slots[0], "{"), slots, operators.surfacebucket) => true
-    early expr.binary(driver, data, words, slots, plan.Binary { depth: 1, minimum: 1 }) != plan.record => true
-    stream.fault(slots, operators.surfacebucket, start)
+fn onsubject(driver: &var plan.Driver, p: &var stream.Parser, start: usize) -> bool {
+    early shape.currentif(stream.same(stream.Tokens { data: p.data, words: p.words }, p.state[0], "{"), p.state, operators.surfacebucket) => true
+    early expr.binary(driver, p, plan.Binary { depth: 1, minimum: 1 }) != plan.record => true
+    stream.fault(p.state, stream.Pair { first: operators.surfacebucket, second: start })
     true
 }
 
-fn checktophead(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], start: usize, has: bool) {
-    early has && onsubject(driver, data, words, slots, start)
-    shape.currentif(!stream.same(data, words, slots[0], "{"), slots, operators.surfacebucket)
+fn checktophead(driver: &var plan.Driver, p: &var stream.Parser, start: usize, has: bool) {
+    early has && onsubject(driver, p, start)
+    shape.currentif(!stream.same(stream.Tokens { data: p.data, words: p.words }, p.state[0], "{"), p.state, operators.surfacebucket)
 }
 
-fn topbucket(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], start: usize) {
-    let from = slots[0]
-    let has = stream.take(data, words, slots, "on")
-    checktophead(driver, data, words, slots, start, has)
-    early slots[1] != 0
+fn topbucket(driver: &var plan.Driver, p: &var stream.Parser, start: usize) {
+    let from = p.state[0]
+    let has = stream.take(p, "on")
+    checktophead(driver, p, start, has)
+    early p.state[1] != 0
     let part = plan.Dispatch { depth: 1, start, predicate: !has, partition: true, pure: true }
-    arms(driver, data, words, slots, part)
-    shape.nomutborrow(data, words, slots, from, slots[0])
+    arms(driver, p, part)
+    let stop = p.state[0]
+    shape.nomutborrow(p, stream.Pair { first: from, second: stop })
 }
 
-fn dispbody(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> bool {
-    dispatch(driver, data, words, slots, depth)
+fn dispbody(driver: &var plan.Driver, p: &var stream.Parser, depth: usize) -> bool {
+    dispatch(driver, p, depth)
     true
 }
 
-fn repbody(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) -> bool {
-    repeat(driver, data, words, slots, depth)
+fn repbody(driver: &var plan.Driver, p: &var stream.Parser, depth: usize) -> bool {
+    repeat(driver, p, depth)
     true
 }
 
-fn topbody(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], start: usize) -> bool {
-    topbucket(driver, data, words, slots, start)
+fn topbody(driver: &var plan.Driver, p: &var stream.Parser, start: usize) -> bool {
+    topbucket(driver, p, start)
     true
 }
 
-pub fn repeat(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize) {
-    let start = slots[0]
-    slots[0] += 1
-    early shape.faultif(policy.strict && stream.same(data, words, slots[0], "switch"), slots, operators.dispatch, slots[0])
-    early shape.faultif(policy.bucketstrict && stream.same(data, words, slots[0], "bucket"), slots, operators.surfacebucket, slots[0])
-    early operators.branch(data, words, slots[0]) && dispbody(driver, data, words, slots, depth)
-    early stream.same(data, words, slots[0], "{") && callblk(driver, slots, depth + 1)
-    stream.fault(slots, operators.syntax, start)
+pub fn repeat(driver: &var plan.Driver, p: &var stream.Parser, depth: usize) {
+    let start = p.state[0]
+    p.state[0] += 1
+    early shape.faultif(policy.strict && stream.same(tok(p), p.state[0], "switch"), p.state, stream.Pair { first: operators.dispatch, second: p.state[0] })
+    early shape.faultif(policy.bucketstrict && stream.same(tok(p), p.state[0], "bucket"), p.state, stream.Pair { first: operators.surfacebucket, second: p.state[0] })
+    early operators.branch(tok(p), p.state[0]) && dispbody(driver, p, depth)
+    early stream.same(tok(p), p.state[0], "{") && callblk(driver, p.state, depth + 1)
+    stream.fault(p.state, stream.Pair { first: operators.syntax, second: start })
 }
 
-pub fn routine(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Form) {
-    early shape.currentif(part.mode != 3 && policy.bucketstrict && stream.same(data, words, slots[0], "bucket"), slots, operators.surfacebucket)
-    early part.mode == 3 && topbody(driver, data, words, slots, part.depth)
-    early part.mode != 1 && stream.same(data, words, slots[0], "{") && callblk(driver, slots, part.depth + 1)
-    early part.mode != 0 && operators.branch(data, words, slots[0]) && dispbody(driver, data, words, slots, part.depth)
-    early part.mode != 0 && stream.same(data, words, slots[0], "loop") && repbody(driver, data, words, slots, part.depth)
-    stream.current(slots, operators.inlining)
+pub fn routine(driver: &var plan.Driver, p: &var stream.Parser, part: plan.Form) {
+    early shape.currentif(part.mode != 3 && policy.bucketstrict && stream.same(tok(p), p.state[0], "bucket"), p.state, operators.surfacebucket)
+    early part.mode == 3 && topbody(driver, p, part.depth)
+    early part.mode != 1 && stream.same(tok(p), p.state[0], "{") && callblk(driver, p.state, part.depth + 1)
+    early part.mode != 0 && operators.branch(tok(p), p.state[0]) && dispbody(driver, p, part.depth)
+    early part.mode != 0 && stream.same(tok(p), p.state[0], "loop") && repbody(driver, p, part.depth)
+    stream.current(p.state, operators.inlining)
 }
 
 fn route(partition: bool) -> usize {
@@ -147,9 +154,9 @@ fn route(partition: bool) -> usize {
     operators.dispatch
 }
 
-fn rule(count: usize, slots: &var [usize], rule: usize, open: usize) {
+fn rule(count: usize, slots: &var [usize], pair: stream.Pair) {
     early !(count == 0)
-    stream.fault(slots, rule, open)
+    stream.fault(slots, pair)
 }
 
 fn apply(part: plan.Dispatch) -> usize {
@@ -158,43 +165,34 @@ fn apply(part: plan.Dispatch) -> usize {
     operators.dispatch
 }
 
-fn fault(words: &[u64], slots: &var [usize], open: usize) {
-    early !(stream.lines(words, slots) == 0)
-    stream.fault(slots, operators.formatting, open)
+fn fault(p: &var stream.Parser, open: usize) {
+    early !(stream.lines(p) == 0)
+    stream.fault(p.state, stream.Pair { first: operators.formatting, second: open })
 }
 
-fn branchcode(ready: bool, slots: &var [usize], start: usize) {
+fn preferif(ready: bool, p: &var stream.Parser, pair: stream.Pair) {
     early !ready
-    stream.prefer(slots, operators.arm, start)
+    stream.prefer(p.state, pair)
 }
 
-fn current(data: &[u8], words: &[u64], slots: &var [usize], breaks: usize) {
-    early !(!stream.same(data, words, slots[0], "}") && breaks == 0)
-    stream.current(slots, operators.arm)
+fn current(p: &var stream.Parser, breaks: usize) {
+    early !(!stream.same(tok(p), p.state[0], "}") && breaks == 0)
+    stream.current(p.state, operators.arm)
 }
 
-fn handle(data: &[u8], words: &[u64], slots: &var [usize]) {
-    early !(stream.same(data, words, slots[0], ","))
-    stream.current(slots, operators.arm)
+fn handle(p: &var stream.Parser) {
+    early !stream.same(tok(p), p.state[0], ",")
+    stream.current(p.state, operators.arm)
 }
 
-fn prefer(ready: bool, slots: &var [usize], start: usize) {
+fn prepare(ready: bool, p: &var stream.Parser) {
     early !ready
-    stream.prefer(slots, operators.dispatch, start)
+    let at = p.state[0] - 2
+    stream.prefer(p.state, stream.Pair { first: 65, second: at })
 }
 
-fn prepare(ready: bool, slots: &var [usize]) {
-    early !ready
-    stream.prefer(slots, 65, slots[0] - 2)
-}
-
-fn check(ready: bool, slots: &var [usize], start: usize) {
-    early !ready
-    stream.prefer(slots, 65, start)
-}
-
-fn minimum(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], part: plan.Dispatch, minimum: usize) -> bool {
-    expr.binary(driver, data, words, slots, plan.Binary { depth: part.depth, minimum })
+fn minexpr(driver: &var plan.Driver, p: &var stream.Parser, bin: plan.Binary) -> bool {
+    expr.binary(driver, p, bin)
     true
 }
 
@@ -203,16 +201,16 @@ fn record(part: plan.Dispatch) -> usize {
     6
 }
 
-fn subject(driver: &var plan.Driver, data: &[u8], words: &[u64], slots: &var [usize], depth: usize, part: plan.Dispatch) {
-    missing(slots, part)
+fn subject(driver: &var plan.Driver, p: &var stream.Parser, depth: usize, part: plan.Dispatch) {
+    missing(p.state, part)
     early part.predicate
-    early expr.binary(driver, data, words, slots, plan.Binary { depth, minimum: 1 }) != plan.record
-    stream.fault(slots, route(part.partition), part.start)
+    early expr.binary(driver, p, plan.Binary { depth, minimum: 1 }) != plan.record
+    stream.fault(p.state, stream.Pair { first: route(part.partition), second: part.start })
 }
 
 fn missing(slots: &var [usize], part: plan.Dispatch) {
     early !part.predicate || part.partition
-    stream.fault(slots, operators.dispatch, part.start)
+    stream.fault(slots, stream.Pair { first: operators.dispatch, second: part.start })
 }
 
 struct Pattern {

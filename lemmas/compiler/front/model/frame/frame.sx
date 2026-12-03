@@ -1,6 +1,7 @@
 import arena
 import front.lex.cursor
 import index
+import lens
 
 fn markfault(mem: &var [u64]) {
     early !(arena.good(mem))
@@ -12,60 +13,62 @@ pub fn fail(mem: &var [u64]) -> usize {
     0
 }
 
-fn notice(mem: &var [u64], token: usize, code: usize) {
-    early !(arena.good(mem) && mem[arena.notice] == 0)
-    mem[arena.notice] = mem[arena.owner] * 256 + code.as<u64>()
-    mem[arena.locus] = arena.absolute + arena.start(mem, token).as<u64>()
+fn notice(slab: lens.Slab, bounds: lens.Bounds) {
+    early !(arena.good(slab.mem) && slab.mem[arena.notice] == 0)
+    slab.mem[arena.notice] = slab.mem[arena.owner] * 256 + bounds.second.as<u64>()
+    slab.mem[arena.locus] = arena.absolute + arena.start(lens.Words { mem: slab.mem }, bounds.first).as<u64>()
 }
 
 pub fn diagnose(mem: &var [u64], token: usize, code: usize) -> usize {
-    notice(mem, token, code)
+    notice(lens.Slab { mem }, lens.Bounds { first: token, second: code })
     fail(mem)
 }
 
-fn advance(mem: &var [u64], token: usize) {
-    early !(token < arena.cell(mem, arena.tokens))
-    mem[arena.position] += 1
+fn advance(slab: lens.Slab, token: usize) {
+    early !(token < arena.cell(slab.mem, arena.tokens))
+    slab.mem[arena.position] += 1
 }
 
-fn miss(mem: &var [u64], token: usize) {
-    early token < arena.cell(mem, arena.tokens)
-    fail(mem)
+fn miss(slab: lens.Slab, token: usize) {
+    early token < arena.cell(slab.mem, arena.tokens)
+    fail(slab.mem)
 }
 
 pub fn next(mem: &var [u64]) -> usize {
     const token = mem[arena.position].as<usize>()
-    advance(mem, token)
-    miss(mem, token)
+    advance(lens.Slab { mem }, token)
+    miss(lens.Slab { mem }, token)
     token
 }
 
-fn marktag(mem: &[u64], token: usize, base: usize) -> u8 {
-    early token < mem[arena.tokens].as<usize>() => (mem[base + 2] & 255).as<u8>()
+fn marktag(words: lens.Words, bounds: lens.Bounds) -> u8 {
+    early bounds.first < words.mem[arena.tokens].as<usize>() => (words.mem[bounds.second + 2] & 255).as<u8>()
     0
 }
 
-pub fn mark(mem: &var [u64], token: usize) -> cursor.Mark {
+pub fn mark(words: lens.Words, token: usize) -> cursor.Mark {
     let base = arena.header + 3 * token
-    let tag = marktag(mem, token, base)
+    let tag = marktag(words, lens.Bounds { first: token, second: base })
     cursor.Mark {
-        start: mem[base].as<usize>(),
-        end: mem[base + 1].as<usize>(),
+        start: words.mem[base].as<usize>(),
+        end: words.mem[base + 1].as<usize>(),
         tag,
         spaced: false,
     }
 }
 
-pub fn spells(data: &[u8], mem: &var [u64], token: usize, spelling: Text) -> bool {
+pub fn spells(data: &[u8], mem: &[u64], token: usize, spelling: Text) -> bool {
     early token >= mem[arena.tokens].as<usize>() => false
     let base = arena.header + 3 * token
     &data[mem[base].as<usize>()..mem[base + 1].as<usize>()] == spelling
 }
 
-pub fn equal(data: &[u8], mem: &var [u64], left: usize, right: usize) -> bool {
-    early left == right => true
-    let lb = arena.header + 3 * left
-    let rb = arena.header + 3 * right
+pub fn equal(rd: lens.Reader, bounds: lens.Bounds) -> bool {
+    early bounds.first == bounds.second => true
+    const data = rd.data
+    const mem = rd.words
+    let lb = arena.header + 3 * bounds.first
+    let rb = arena.header + 3 * bounds.second
     early (mem[lb + 2] >> 8) != (mem[rb + 2] >> 8) => false
     const a = mem[lb].as<usize>()
     const b = mem[rb].as<usize>()
@@ -96,45 +99,40 @@ pub fn emit(mem: &var [u64], op: u64, arg: u64) -> usize {
     site
 }
 
-fn rewrite(mem: &var [u64], site: usize, target: usize) {
-    early !(site < arena.here(mem))
-    let at = arena.cell(mem, arena.origin) + site + 1
-    arena.set(mem, at, target)
+fn rewrite(slab: lens.Slab, bounds: lens.Bounds) {
+    early !(bounds.first < arena.here(slab.mem))
+    let at = arena.cell(slab.mem, arena.origin) + bounds.first + 1
+    arena.set(slab.mem, lens.Bounds { first: at, second: bounds.second })
 }
 
-fn unpatch(mem: &var [u64], site: usize) {
-    early site < arena.here(mem)
-    fail(mem)
+fn unpatch(slab: lens.Slab, site: usize) {
+    early site < arena.here(slab.mem)
+    fail(slab.mem)
 }
 
 pub fn patch(mem: &var [u64], site: usize, target: usize) {
-    rewrite(mem, site, target)
-    unpatch(mem, site)
+    rewrite(lens.Slab { mem }, lens.Bounds { first: site, second: target })
+    unpatch(lens.Slab { mem }, site)
 }
 
-pub fn matches(data: &[u8], mem: &var [u64], at: usize, token: usize) -> bool {
-    let other = arena.cell(mem, at)
-    equal(data, mem, other, token)
-}
-
-pub fn stored(mem: &var [u64], item: usize) -> usize {
-    let form = arena.cell(mem, item)
+pub fn stored(words: lens.Words, item: usize) -> usize {
+    let form = words.mem[item].as<usize>()
     early form == 10 || form == 12 || form == 21 || form == 40 => 1
     early form == 11 || form == 15 || form == 28 || form == 29 || form == 38 || form == 39 => 2
-    arena.valueof(mem, item)
+    words.mem[item + 4].as<usize>()
 }
 
-pub fn joined(left: usize, right: usize) -> usize {
-    early arena.loose(left) && arena.loose(right) => arena.broad(left, right)
-    arena.picked(left, right)
+pub fn joined(bounds: lens.Bounds) -> usize {
+    early arena.loose(bounds.first) && arena.loose(bounds.second) => arena.broad(bounds)
+    arena.picked(bounds)
 }
 
-pub fn follow(mem: &var [u64], item: usize) -> usize {
+pub fn follow(slab: lens.Slab, item: usize) -> usize {
     let found = item
     let guard: usize = 0
     loop {
-        early !(guard < 4 && found > 0 && arena.cell(mem, found) == 7 && arena.typeof(mem, found) >= 32) => break found
-        found = arena.typeof(mem, found) - 32
+        early !(guard < 4 && found > 0 && arena.cell(slab.mem, found) == 7 && arena.typeof(slab.mem, found) >= 32) => break found
+        found = arena.typeof(slab.mem, found) - 32
         guard += 1
     }
 }
@@ -144,29 +142,29 @@ fn missed(mem: &var [u64]) -> bool {
     false
 }
 
-fn enter(mem: &var [u64], token: usize, kind: usize, slot: usize) -> bool {
-    const depth = arena.scope(mem) + 1
-    const row = mem.len() - depth * arena.binding
-    arena.set(mem, row, token)
-    arena.set(mem, row + 1, kind)
-    arena.set(mem, row + 2, slot)
-    mem[row + 3] = 0
-    mem[row + 4] = 0
-    arena.set(mem, arena.names, depth)
+fn enter(slab: lens.Slab, triple: lens.Triple) -> bool {
+    const depth = arena.scope(slab.mem) + 1
+    const row = lens.wordslen(lens.Words { mem: slab.mem }) - depth * arena.binding
+    arena.set(slab.mem, lens.Bounds { first: row, second: triple.first })
+    arena.set(slab.mem, lens.Bounds { first: row + 1, second: triple.second })
+    arena.set(slab.mem, lens.Bounds { first: row + 2, second: triple.third })
+    slab.mem[row + 3] = 0
+    slab.mem[row + 4] = 0
+    arena.set(slab.mem, lens.Bounds { first: arena.names, second: depth })
     true
 }
 
-pub fn bind(mem: &var [u64], token: usize, kind: usize, slot: usize) -> bool {
+pub fn bind(mem: &var [u64], triple: lens.Triple) -> bool {
     const depth = arena.scope(mem) + 1
     early !(arena.cell(mem, arena.origin) + arena.here(mem) + arena.binding * depth <= mem.len()) => missed(mem)
-    enter(mem, token, kind, slot)
+    enter(lens.Slab { mem }, triple)
 }
 
-pub fn search(mem: &var [u64], form: usize, target: usize) -> usize {
-    let item = index.typehead(mem, form, target)
+pub fn search(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    let item = index.typehead(mem, bounds)
     loop {
         early item == 0 => break 0
-        early arena.cell(mem, item) == form && arena.valueof(mem, item) == target => break item
+        early arena.cell(mem, item) == bounds.first && arena.valueof(mem, item) == bounds.second => break item
         item = arena.cell(mem, item + index.link)
     }
 }
@@ -176,37 +174,38 @@ pub fn reserve(mem: &var [u64]) -> usize {
     let limit = arena.cell(mem, arena.origin)
     let end = item + arena.stride
     early !(arena.good(mem) && (limit == 0 || end <= limit) && end <= mem.len() - arena.scope(mem) * arena.binding) => fail(mem)
-    arena.set(mem, arena.ceiling, end)
+    arena.set(mem, lens.Bounds { first: arena.ceiling, second: end })
     item
 }
 
-pub fn bound(mem: &var [u64], slot: usize) -> usize {
-    let depth = arena.scope(mem)
-    let row = mem.len() - depth * arena.binding
+pub fn bound(slab: lens.Slab, slot: usize) -> usize {
+    const total = lens.wordslen(lens.Words { mem: slab.mem })
+    let depth = arena.scope(slab.mem)
+    let row = total - depth * arena.binding
     let found: usize = 0
     loop {
-        early !(row < mem.len() && found == 0) => break found
-        found = arena.matchslot(mem, row, slot, found)
+        early !(row < total && found == 0) => break found
+        found = arena.matchslot(slab.mem, lens.Triple { first: row, second: slot, third: found })
         row += arena.binding
     }
 }
 
-pub fn reveal(mem: &var [u64], item: usize) -> usize {
-    early item == 0 => fail(mem)
-    early arena.cell(mem, item) == 7 => arena.typeof(mem, item)
-    early arena.cell(mem, item) == 3 || arena.cell(mem, item) == 4 || arena.cell(mem, item) == 12 => item + 32
-    fail(mem)
+pub fn reveal(slab: lens.Slab, item: usize) -> usize {
+    early item == 0 => fail(slab.mem)
+    early arena.cell(slab.mem, item) == 7 => arena.typeof(slab.mem, item)
+    early arena.cell(slab.mem, item) == 3 || arena.cell(slab.mem, item) == 4 || arena.cell(slab.mem, item) == 12 => item + 32
+    fail(slab.mem)
 }
 
-pub fn tmaplookup(data: &[u8], mem: &var [u64], token: usize) -> usize {
-    let owner = arena.cell(mem, arena.tmap)
+pub fn tmaplookup(ctx: lens.Analysis, token: usize) -> usize {
+    let owner = arena.cell(ctx.mem, arena.tmap)
     early owner == 0 => 0
-    let row = index.tmaphead(mem, owner)
+    let row = index.tmaphead(lens.Words { mem: ctx.mem }, owner)
     loop {
         early row == 0 => break 0
-        early arena.cell(mem, row) == 35 && arena.cell(mem, row + 9) == owner &&
-            equal(data, mem, arena.cell(mem, row + 2), token) => break arena.typeof(mem, row)
-        row = arena.cell(mem, row + index.link)
+        early arena.cell(ctx.mem, row) == 35 && arena.cell(ctx.mem, row + 9) == owner &&
+            equal(lens.Reader { data: ctx.data, words: ctx.mem }, lens.Bounds { first: arena.cell(ctx.mem, row + 2), second: token }) => break arena.typeof(ctx.mem, row)
+        row = arena.cell(ctx.mem, row + index.link)
     }
 }
 
@@ -215,41 +214,28 @@ fn bit(ok: bool) -> usize {
     0
 }
 
-pub fn matchbind(mem: &var [u64], inst: usize, args: arena.Args) -> bool {
+pub fn matchbind(slab: lens.Slab, inst: usize, args: arena.Args) -> bool {
     let seen: usize = 0
     let ok = true
-    let row = index.tmaphead(mem, inst)
+    let row = index.tmaphead(lens.Words { mem: slab.mem }, inst)
     loop {
         early !ok || row == 0 => break ok && seen == args.count
-        let hit = arena.cell(mem, row) == 35 && arena.cell(mem, row + 9) == inst
-        let idx = arena.valueof(mem, row)
-        ok = ok && (!hit || (idx < args.count && arena.typeof(mem, row) == arena.argat(args, idx)))
+        let hit = arena.cell(slab.mem, row) == 35 && arena.cell(slab.mem, row + 9) == inst
+        let idx = arena.valueof(slab.mem, row)
+        ok = ok && (!hit || (idx < args.count && arena.typeof(slab.mem, row) == arena.argat(args, idx)))
         seen += bit(hit)
-        row = arena.cell(mem, row + index.link)
+        row = arena.cell(slab.mem, row + index.link)
     }
 }
 
-pub fn member(mem: &var [u64], parent: usize, offset: usize) -> usize {
-    let item = parent + arena.stride
+pub fn member(mem: &[u64], bounds: lens.Bounds) -> usize {
+    let item = bounds.first + arena.stride
     let ceil = mem[arena.ceiling].as<usize>()
     loop {
-        early !(item < ceil && mem[item + 7].as<usize>() == parent) => break 0
-        early mem[item + 4].as<usize>() == offset => break item
+        early !(item < ceil && mem[item + 7].as<usize>() == bounds.first) => break 0
+        early mem[item + 4].as<usize>() == bounds.second => break item
         item += arena.stride
     }
-}
-
-fn radixof(data: &[u8], from: usize, to: usize, base: usize) -> usize {
-    early to > from + 2 && data[from] == 0x30 => arena.code(data[from + 1])
-    base
-}
-
-pub fn radix(data: &[u8], mem: &var [u64], token: usize) -> usize {
-    let base: usize = 10
-    let from = arena.start(mem, token)
-    let to = arena.end(mem, token)
-    base = radixof(data, from, to, base)
-    base
 }
 
 fn hexpiece(raw: u8) -> u64 {
@@ -259,36 +245,36 @@ fn hexpiece(raw: u8) -> u64 {
     0
 }
 
-pub fn accumulate(data: &[u8], mem: &var [u64], token: usize, base: usize) -> u64 {
-    let tb = arena.header + 3 * token
-    let at = mem[tb].as<usize>() + 2
-    let stop = mem[tb + 1].as<usize>()
-    early at >= stop => fail(mem).as<u64>()
+pub fn accumulate(ctx: lens.Analysis, bounds: lens.Bounds) -> u64 {
+    let tb = arena.header + 3 * bounds.first
+    let at = ctx.mem[tb].as<usize>() + 2
+    let stop = ctx.mem[tb + 1].as<usize>()
+    early at >= stop => fail(ctx.mem).as<u64>()
     let value: u64 = 0
-    let limit = arena.capacity(base)
-    let b = base.as<u64>()
+    let limit = arena.capacity(bounds.second)
+    let b = bounds.second.as<u64>()
     loop {
         early at >= stop => break value
-        let piece = hexpiece(data[at])
-        early value > limit => break fail(mem).as<u64>()
+        let piece = hexpiece(ctx.data[at])
+        early value > limit => break fail(ctx.mem).as<u64>()
         value = value * b + piece
         at += 1
     }
 }
 
-fn push(mem: &var [u64], at: usize, word: u64) {
-    early !(arena.good(mem) && at < mem.len())
-    mem[at] = word
-    mem[arena.used] += 1
+fn push(slab: lens.Slab, at: usize, word: u64) {
+    early !(arena.good(slab.mem) && at < lens.wordslen(lens.Words { mem: slab.mem }))
+    slab.mem[at] = word
+    slab.mem[arena.used] += 1
 }
 
-fn spill(mem: &var [u64], at: usize) {
-    early arena.good(mem) && at < mem.len()
-    overflow(mem)
+fn spill(slab: lens.Slab, at: usize) {
+    early arena.good(slab.mem) && at < lens.wordslen(lens.Words { mem: slab.mem })
+    overflow(slab.mem)
 }
 
 pub fn raw(mem: &var [u64], word: u64) {
     const at = arena.cell(mem, arena.origin) + arena.here(mem)
-    push(mem, at, word)
-    spill(mem, at)
+    push(lens.Slab { mem }, at, word)
+    spill(lens.Slab { mem }, at)
 }

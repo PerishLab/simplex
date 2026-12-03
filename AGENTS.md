@@ -65,7 +65,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`08035c37355c4f5e7fc6edb9118e9332efa1d2214ad69c7bbf327d42c0ef164c`.
+`8a579d529b7f682304ec51bfa7b2a16ca1c98a23fd6829210376f732f9e401a2`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -223,6 +223,20 @@ or reads a data binding across a dylib, reports `module.storage`.
   interoperating with `early`, `#148` scope-exit auto-drop, and `async`
   (`.await?`) and refusing mismatched return or error types (`model.type`,
   exit 7).
+- **Lexical `view`, `param <= 4` and signature cohesion (`#143`, `#171`)**:
+  `[pub] view Name[<T>] { ... }` (`field <= 6`, `model.field`) bundles lexical
+  borrows (`&T`, `&var T`, `&[T]`, `&var [T]`), scalars and nested `view`s
+  without `'a` lifetime annotations, supports `{ field }` shorthand and `..base`
+  updates (`surface.record`), `View : Interface` and read-only `View : Copy {}`
+  (`borrow.copy` when containing `&var`), forbids storing a `view` in `struct`,
+  `enum`, `[V; N]`, `List<V>`, or `&[V]` (`borrow.storage`) or across
+  `pub dylib`, and enforces NLL provenance and local-escape bans
+  (`borrow.escape`) while permitting parameter-derived `view` returns. Every
+  function/routine admits at most 4 parameters (`module.arity`, `89`, exit 7),
+  and any single `.sx` file admits at most 2 function/`bucket` signatures
+  containing the same unordered bare basic-parameter pair `{T1, T2}` piercing
+  `type` aliases (`module.signature`, `90`, exit 7; `extern`,
+  `Type : Interface` methods and `@derive` exempt).
 - **Contiguous pools and compact handles (`#150`)**: `Pool<T>` (`T: Copy`,
   append-only, $O(1)$ auto-drop on scope exit / overwrite / `early` / `break` /
   `continue` / `?` / `Fiber` cancel), `Id<T>` (4-byte `u32`), `Span<T>` (8-byte

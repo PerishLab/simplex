@@ -12,6 +12,7 @@ import front.model.derive
 import front.model.dispatch
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.pool
 import ir.instruction
@@ -28,11 +29,11 @@ struct Gate {
 
 Gate : Copy {}
 
-fn seed(mem: &var [u64], target: usize, ok: bool) {
+fn seed(slab: lens.Slab, target: usize, ok: bool) {
     early !ok
-    mem[arena.generic] = mem[target + 12]
-    mem[arena.actual] = mem[target + 9]
-    mem[arena.tmap] = target.as<u64>()
+    slab.mem[arena.generic] = slab.mem[target + 12]
+    slab.mem[arena.actual] = slab.mem[target + 9]
+    slab.mem[arena.tmap] = target.as<u64>()
 }
 
 fn blame(mem: &var [u64], ready: bool) {
@@ -40,27 +41,33 @@ fn blame(mem: &var [u64], ready: bool) {
     frame.fail(mem)
 }
 
-fn leave(mem: &var [u64], gate: Gate, ready: bool) {
+fn leave(slab: lens.Slab, gate: Gate, ready: bool) {
     early !ready
-    cancel.stepexit(mem, gate.item, gate.target, gate.djmp, gate.state, gate.output)
-    ownership.finish(mem, gate.site)
+    cancel.stepexit(lens.Slab { mem: slab.mem }, cancel.Step {
+        step: gate.item,
+        item: gate.target,
+        djmp: gate.djmp,
+        state: gate.state,
+        output: gate.output,
+    })
+    ownership.finish(slab.mem, gate.site)
 }
 
-fn widen(mem: &var [u64], item: usize, count: usize, width: usize) -> usize {
-    early mem[item + 12] != 1 => width
-    mem[arena.caller] = (arena.argument + count).as<u64>()
-    width + 2
+fn widen(slab: lens.Slab, triple: lens.Triple) -> usize {
+    early slab.mem[triple.first + 12] != 1 => triple.third
+    slab.mem[arena.caller] = (arena.argument + triple.second).as<u64>()
+    triple.third + 2
 }
 
-fn coded(data: &[u8], mem: &var [u64], item: usize, count: usize) {
-    early !(count > 6 && item == mem[arena.exported].as<usize>())
-    let mask = prologue.registers(data, mem, item, count)
-    frame.emit(mem, instruction.abi, mask)
+fn coded(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early !(bounds.second > 6 && bounds.first == ctx.mem[arena.exported].as<usize>())
+    let mask = prologue.registers(ctx, bounds)
+    frame.emit(ctx.mem, instruction.abi, mask)
 }
 
-fn outkind(mem: &var [u64], item: usize) -> usize {
-    early abi.isasync(mem, item) => 3
-    arena.typeof(mem, item)
+fn outkind(slab: lens.Slab, item: usize) -> usize {
+    early abi.isasync(slab.mem, item) => 3
+    arena.typeof(slab.mem, item)
 }
 
 fn reject(mem: &var [u64], bad: bool) {
@@ -68,43 +75,44 @@ fn reject(mem: &var [u64], bad: bool) {
     frame.fail(mem)
 }
 
-fn seal(mem: &var [u64], site: usize, output: usize, ready: bool) {
+fn seal(slab: lens.Slab, bounds: lens.Bounds, ready: bool) {
     early !ready
-    prologue.finish(mem, site, output)
+    prologue.finish(slab, bounds)
 }
 
-pub fn stepfn(data: &[u8], mem: &var [u64], item: usize) {
-    let target = arena.cell(mem, item + 7)
-    mem[arena.owner] = mem[target + 1]
-    mem[arena.position] = mem[target + 5]
-    mem[arena.returns] = mem[target + 3]
-    mem[arena.source] = mem[target + 11]
-    mem[arena.stop] = mem[target + 6]
-    seed(mem, target, mem[target] == 20)
-    prologue.localparams(mem, target)
-    let resw = stack.width(mem, arena.typeof(mem, target))
-    mem[arena.asyncbase] = (abi.headerwords + resw).as<u64>()
-    mem[arena.asyncitem] = target.as<u64>()
-    let site = arena.here(mem)
-    prologue.begin(mem, 1)
-    frame.patch(mem, site + 2, 1)
-    frame.patch(mem, site + 4, 2)
-    let djmp = fiber.stepenter(mem, target)
-    let state0 = arena.here(mem)
-    prologue.armparams(mem)
-    infer.result(data, mem, target)
-    closure.captures(mem, target, false)
-    arena.set(mem, arena.paramfloor, arena.scope(mem))
-    let kind = control.body(data, mem)
-    let output = prologue.result(data, mem, target, kind)
-    prologue.mendtry(mem)
-    cleanup.unwind(mem, 0, output)
-    closure.captures(mem, target, true)
-    let ready = arena.good(mem) && arena.pos(mem) == arena.cell(mem, target + 6)
-    blame(mem, ready)
-    leave(mem, Gate { item, target, djmp, state: state0, output, site }, ready)
-    mem[arena.asyncbase] = 0
-    mem[arena.asyncitem] = 0
+fn stepfn(ctx: &var lens.Analysis, item: usize) {
+    let target = arena.cell(ctx.mem, item + 7)
+    ctx.mem[arena.owner] = ctx.mem[target + 1]
+    ctx.mem[arena.position] = ctx.mem[target + 5]
+    ctx.mem[arena.returns] = ctx.mem[target + 3]
+    ctx.mem[arena.source] = ctx.mem[target + 11]
+    ctx.mem[arena.stop] = ctx.mem[target + 6]
+    seed(lens.Slab { mem: ctx.mem }, target, ctx.mem[target] == 20)
+    prologue.localparams(lens.Slab { mem: ctx.mem }, target)
+    let resw = stack.width(ctx.mem, arena.typeof(ctx.mem, target))
+    ctx.mem[arena.asyncbase] = (abi.headerwords + resw).as<u64>()
+    ctx.mem[arena.asyncitem] = target.as<u64>()
+    let site = arena.here(ctx.mem)
+    prologue.begin(lens.Slab { mem: ctx.mem }, 1)
+    frame.patch(ctx.mem, site + 2, 1)
+    frame.patch(ctx.mem, site + 4, 2)
+    let djmp = fiber.stepenter(ctx.mem, target)
+    let state0 = arena.here(ctx.mem)
+    prologue.armparams(ctx.mem)
+    infer.result(lens.Analysis { data: ctx.data, mem: ctx.mem }, target)
+    closure.captures(ctx.mem, target, false)
+    let floor = arena.scope(ctx.mem)
+    arena.set(ctx.mem, lens.Bounds { first: arena.paramfloor, second: floor })
+    let kind = control.body(ctx.data, ctx.mem)
+    let output = prologue.result(ctx, lens.Bounds { first: target, second: kind })
+    prologue.mendtry(ctx.mem)
+    cleanup.unwind(ctx.mem, lens.Bounds { first: 0, second: output })
+    closure.captures(ctx.mem, target, true)
+    let ready = arena.good(ctx.mem) && arena.pos(ctx.mem) == arena.cell(ctx.mem, target + 6)
+    blame(ctx.mem, ready)
+    leave(lens.Slab { mem: ctx.mem }, Gate { item, target, djmp, state: state0, output, site }, ready)
+    ctx.mem[arena.asyncbase] = 0
+    ctx.mem[arena.asyncitem] = 0
 }
 
 enum Form {
@@ -121,152 +129,157 @@ bucket fnform(form: usize) -> Form on form {
     _ => Form.ordinary
 }
 
-pub fn function(data: &[u8], mem: &var [u64], item: usize) {
-    mem[arena.names] = 0
-    mem[arena.slots] = 0
-    mem[arena.peak] = 0
-    mem[arena.generic] = 0
-    mem[arena.tmap] = 0
-    mem[arena.tryexit] = 0
-    mem[arena.asyncbase] = 0
-    mem[arena.asyncitem] = 0
-    mem[arena.hint] = 0
-    mem[arena.pending] = 0
-    mem[arena.paramfloor] = 0
-    mem[arena.poolslot] = 0
-    mem[arena.poolelem] = 0
-    switch fnform(arena.cell(mem, item)) {
-        Form.helper => prologue.helperfn(mem, item)
-        Form.cancel => prologue.cancelfn(mem, item)
-        Form.step => stepfn(data, mem, item)
-        Form.ordinary => ordinaryfn(data, mem, item)
+fn function(ctx: &var lens.Analysis, item: usize) {
+    ctx.mem[arena.names] = 0
+    ctx.mem[arena.slots] = 0
+    ctx.mem[arena.peak] = 0
+    ctx.mem[arena.generic] = 0
+    ctx.mem[arena.tmap] = 0
+    ctx.mem[arena.tryexit] = 0
+    ctx.mem[arena.asyncbase] = 0
+    ctx.mem[arena.asyncitem] = 0
+    ctx.mem[arena.hint] = 0
+    ctx.mem[arena.pending] = 0
+    ctx.mem[arena.paramfloor] = 0
+    ctx.mem[arena.poolslot] = 0
+    ctx.mem[arena.poolelem] = 0
+    switch fnform(arena.cell(ctx.mem, item)) {
+        Form.helper => prologue.helperfn(lens.Slab { mem: ctx.mem }, item)
+        Form.cancel => prologue.cancelfn(lens.Slab { mem: ctx.mem }, item)
+        Form.step => stepfn(ctx, item)
+        Form.ordinary => ordinaryfn(ctx, item)
     }
 }
 
-pub fn ordinaryfn(data: &[u8], mem: &var [u64], item: usize) {
-    mem[arena.owner] = mem[item + 1]
-    mem[arena.position] = mem[item + 5]
-    mem[arena.returns] = mem[item + 3]
-    seed(mem, item, mem[item] == 20)
-    let count = prologue.parameters(mem, item)
-    let site = arena.here(mem)
-    mem[arena.source] = mem[item + 11]
-    mem[arena.caller] = 0
-    let width = count
-    width = widen(mem, item, count, width)
-    prologue.begin(mem, width)
-    coded(data, mem, item, count)
-    dispatchbody(data, mem, item, site, count)
+fn ordinaryfn(ctx: &var lens.Analysis, item: usize) {
+    ctx.mem[arena.owner] = ctx.mem[item + 1]
+    ctx.mem[arena.position] = ctx.mem[item + 5]
+    ctx.mem[arena.returns] = ctx.mem[item + 3]
+    seed(lens.Slab { mem: ctx.mem }, item, ctx.mem[item] == 20)
+    let count = prologue.parameters(lens.Slab { mem: ctx.mem }, item)
+    let site = arena.here(ctx.mem)
+    ctx.mem[arena.source] = ctx.mem[item + 11]
+    ctx.mem[arena.caller] = 0
+    let width = widen(lens.Slab { mem: ctx.mem }, lens.Triple { first: item, second: count, third: count })
+    prologue.begin(lens.Slab { mem: ctx.mem }, width)
+    coded(ctx, lens.Bounds { first: item, second: count })
+    dispatchbody(ctx, lens.Triple { first: item, second: site, third: count })
 }
 
-fn ifacebody(mem: &var [u64], item: usize, site: usize, count: usize) -> bool {
-    dispatch.wrapper(mem, item, count)
-    let out = outkind(mem, item)
-    prologue.finish(mem, site, out)
+fn ifacebody(slab: lens.Slab, triple: lens.Triple) -> bool {
+    dispatch.wrapper(slab.mem, lens.Bounds { first: triple.first, second: triple.third })
+    let out = outkind(lens.Slab { mem: slab.mem }, triple.first)
+    prologue.finish(slab, lens.Bounds { first: triple.second, second: out })
     true
 }
 
-fn asyncbody(mem: &var [u64], item: usize, site: usize, count: usize) -> bool {
-    layout.constructor(mem, item, count)
-    frame.patch(mem, site + 2, 1)
-    frame.patch(mem, site + 4, 1)
-    frame.emit(mem, instruction.exit, 0)
+fn asyncbody(slab: lens.Slab, triple: lens.Triple) -> bool {
+    layout.constructor(lens.Slab { mem: slab.mem }, lens.Bounds { first: triple.first, second: triple.third })
+    frame.patch(slab.mem, triple.second + 2, 1)
+    frame.patch(slab.mem, triple.second + 4, 1)
+    frame.emit(slab.mem, instruction.exit, 0)
     true
 }
 
-fn derivebody(mem: &var [u64], item: usize, site: usize, count: usize) -> bool {
-    derive.body(mem, item, count)
-    prologue.finish(mem, site, arena.typeof(mem, item))
+fn derivebody(slab: lens.Slab, triple: lens.Triple) -> bool {
+    derive.body(slab.mem, triple.first, triple.third)
+    let out = arena.typeof(slab.mem, triple.first)
+    prologue.finish(slab, lens.Bounds { first: triple.second, second: out })
     true
 }
 
-pub fn dispatchbody(data: &[u8], mem: &var [u64], item: usize, site: usize, count: usize) {
-    early mem[item] == 13 && ifacebody(mem, item, site, count)
-    early abi.isasync(mem, item) && asyncbody(mem, item, site, count)
-    early mem[item + 12] == 2 && derivebody(mem, item, site, count)
-    defined(data, mem, item, site, count)
+fn dispatchbody(ctx: &var lens.Analysis, triple: lens.Triple) {
+    early ctx.mem[triple.first] == 13 && ifacebody(lens.Slab { mem: ctx.mem }, triple)
+    early abi.isasync(ctx.mem, triple.first) && asyncbody(lens.Slab { mem: ctx.mem }, triple)
+    early ctx.mem[triple.first + 12] == 2 && derivebody(lens.Slab { mem: ctx.mem }, triple)
+    defined(ctx, triple)
 }
 
-fn evaldefined(data: &[u8], mem: &var [u64], item: usize) -> usize {
-    early (mem[item + 13] & 2) == 0 => control.body(data, mem)
-    let ret = arena.typeof(mem, item)
-    early !(ret >= 32 && mem[ret - 32] == 3) => frame.diagnose(mem, arena.cell(mem, item + 10), 87)
-    control.bucketbody(data, mem)
+fn evaldefined(ctx: &var lens.Analysis, item: usize) -> usize {
+    early (ctx.mem[item + 13] & 2) == 0 => control.body(ctx.data, ctx.mem)
+    let ret = arena.typeof(ctx.mem, item)
+    early !(ret >= 32 && ctx.mem[ret - 32] == 3) => frame.diagnose(ctx.mem, arena.cell(ctx.mem, item + 10), 87)
+    control.bucketbody(ctx.data, ctx.mem)
 }
 
-pub fn defined(data: &[u8], mem: &var [u64], item: usize, site: usize, count: usize) {
-    mem[arena.stop] = mem[item + 6]
-    infer.result(data, mem, item)
-    prologue.materialize(data, mem, item, count)
-    prologue.armparams(mem)
-    closure.captures(mem, item, false)
-    arena.set(mem, arena.paramfloor, arena.scope(mem))
-    let kind = evaldefined(data, mem, item)
-    let output = prologue.result(data, mem, item, kind)
-    prologue.mendtry(mem)
-    cleanup.unwind(mem, 0, output)
-    closure.captures(mem, item, true)
-    reject(mem, count > 6 && item == mem[arena.exported].as<usize>() && !prologue.external(mem, output))
-    let ready = arena.good(mem) && arena.pos(mem) == arena.cell(mem, item + 6)
-    blame(mem, ready)
-    seal(mem, site, output, ready)
+fn defined(ctx: &var lens.Analysis, triple: lens.Triple) {
+    const item = triple.first
+    const site = triple.second
+    const count = triple.third
+    ctx.mem[arena.stop] = ctx.mem[item + 6]
+    infer.result(lens.Analysis { data: ctx.data, mem: ctx.mem }, item)
+    prologue.materialize(ctx, lens.Bounds { first: item, second: count })
+    prologue.armparams(ctx.mem)
+    closure.captures(ctx.mem, item, false)
+    let floor = arena.scope(ctx.mem)
+    arena.set(ctx.mem, lens.Bounds { first: arena.paramfloor, second: floor })
+    let kind = evaldefined(ctx, item)
+    let output = prologue.result(ctx, lens.Bounds { first: item, second: kind })
+    prologue.mendtry(ctx.mem)
+    cleanup.unwind(ctx.mem, lens.Bounds { first: 0, second: output })
+    closure.captures(ctx.mem, item, true)
+    reject(ctx.mem, count > 6 && item == ctx.mem[arena.exported].as<usize>() && !prologue.external(lens.Slab { mem: ctx.mem }, output))
+    let ready = arena.good(ctx.mem) && arena.pos(ctx.mem) == arena.cell(ctx.mem, item + 6)
+    blame(ctx.mem, ready)
+    seal(lens.Slab { mem: ctx.mem }, lens.Bounds { first: site, second: output }, ready)
 }
 
-fn markiface(mem: &var [u64], item: usize, mark: usize) -> usize {
-    early mark == 0 && mem[item] == 13 => arena.cell(mem, arena.routines) + 1
-    mark
+fn markiface(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    early bounds.second == 0 && slab.mem[bounds.first] == 13 => arena.cell(slab.mem, arena.routines) + 1
+    bounds.second
 }
 
-fn hasclosure(mem: &var [u64], mark: usize) -> bool {
+fn hasclosure(slab: lens.Slab, mark: usize) -> bool {
     early mark == 0 => false
-    let total = arena.cell(mem, arena.routines)
+    let total = arena.cell(slab.mem, arena.routines)
     let ord = mark - 1
     loop {
         early ord >= total => break false
-        let item = prologue.routine(mem, ord)
-        early item > 0 && mem[item] == 16 => break true
+        let item = prologue.routine(slab.mem, ord)
+        early item > 0 && slab.mem[item] == 16 => break true
         ord += 1
     }
 }
 
-fn compiletracked(data: &[u8], mem: &var [u64]) -> usize {
+fn compiletracked(ctx: &var lens.Analysis) -> usize {
     let ordinal: usize = 0
     let mark: usize = 0
     loop {
-        early !(ordinal < arena.cell(mem, arena.routines) && arena.good(mem)) => break mark
-        let item = prologue.routine(mem, ordinal)
-        mark = markiface(mem, item, mark)
-        function(data, mem, item)
+        early !(ordinal < arena.cell(ctx.mem, arena.routines) && arena.good(ctx.mem)) => break mark
+        let item = prologue.routine(ctx.mem, ordinal)
+        mark = markiface(lens.Slab { mem: ctx.mem }, lens.Bounds { first: item, second: mark })
+        function(ctx, item)
         ordinal += 1
     }
 }
 
 pub fn routines(data: &[u8], mem: &var [u64]) -> bool {
     cancel.prepare(mem)
-    let mark = compiletracked(data, mem)
-    let ready = arena.good(mem)
-    early !(ready && (hasclosure(mem, mark) || layout.hasasync(mem))) => ready
-    mem[arena.used] = 0
-    compile(data, mem)
+    let ctx = lens.Analysis { data, mem }
+    let mark = compiletracked(&var ctx)
+    let ready = arena.good(ctx.mem)
+    early !(ready && (hasclosure(lens.Slab { mem: ctx.mem }, mark) || layout.hasasync(ctx.mem))) => ready
+    ctx.mem[arena.used] = 0
+    compile(&var ctx)
 }
 
-pub fn compile(data: &[u8], mem: &var [u64]) -> bool {
+fn compile(ctx: &var lens.Analysis) -> bool {
     let ordinal: usize = 0
     loop {
-        early !(ordinal < arena.cell(mem, arena.routines) && arena.good(mem)) => break arena.good(mem)
-        let item = prologue.routine(mem, ordinal)
-        function(data, mem, item)
+        early !(ordinal < arena.cell(ctx.mem, arena.routines) && arena.good(ctx.mem)) => break arena.good(ctx.mem)
+        let item = prologue.routine(ctx.mem, ordinal)
+        function(ctx, item)
         ordinal += 1
     }
 }
 
-pub fn entry(data: &[u8], mem: &var [u64]) -> bool {
-    mem[arena.names] = 0
-    let ordinal = drive.entryordinal(mem)
-    frame.emit(mem, instruction.end, ordinal)
-    arena.good(mem) && pool.finish(data, mem)
+pub fn entry(ctx: lens.Analysis) -> bool {
+    ctx.mem[arena.names] = 0
+    let ordinal = drive.entryordinal(ctx.mem)
+    frame.emit(ctx.mem, instruction.end, ordinal)
+    arena.good(ctx.mem) && pool.finish(ctx.data, ctx.mem)
 }
 
 pub fn program(data: &[u8], mem: &var [u64]) -> bool {
-    routines(data, mem) && entry(data, mem)
+    routines(data, mem) && entry(lens.Analysis { data, mem })
 }

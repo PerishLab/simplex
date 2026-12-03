@@ -1,85 +1,94 @@
 import imports
 import layout
 
-fn hintstep(spec: &[u64], groups: &[u64], strings: usize, pair: u64) -> usize {
-    let nimp = spec[6].as<usize>()
+view State {
+    groups: &var [u64]
+    out: &var [u8]
+}
+
+fn hintstep(s: layout.Spec, groups: layout.Words, strings: usize, pair: u64) -> usize {
+    let nimp = s.spec[6].as<usize>()
     let g = (pair >> 32).as<usize>()
     let idx = (pair & 0xffffffff).as<usize>()
-    early !(groups[nimp * 2 + idx].as<usize>() == g) => strings
-    let ss = spec[8 + idx * 4 + 2].as<usize>()
-    let se = spec[8 + idx * 4 + 3].as<usize>()
+    early !(groups.data[nimp * 2 + idx].as<usize>() == g) => strings
+    let ss = s.spec[8 + idx * 4 + 2].as<usize>()
+    let se = s.spec[8 + idx * 4 + 3].as<usize>()
     strings + (strings % 2) + 2 + (se - ss) + 1
 }
 
-pub fn measureidata(spec: &[u64], blob: &[u8], groups: &[u64], gcount: usize) -> usize {
-    let nimp = spec[6].as<usize>()
+pub fn measureidata(s: layout.Spec, groups: layout.Words, gcount: usize) -> usize {
+    let nimp = s.spec[6].as<usize>()
     let thunks = (nimp + gcount) * 8
     let descs = (gcount + 1) * 20
     let strings: usize = 0
     for g in 0..gcount {
         for idx in 0..nimp {
             let pair = (g.as<u64>() << 32) | idx.as<u64>()
-            strings = hintstep(spec, groups, strings, pair)
+            strings = hintstep(s, groups, strings, pair)
         }
     }
     for g in 0..gcount {
-        let first = groups[g * 2].as<usize>()
-        let ls = spec[8 + first * 4].as<usize>()
-        let le = spec[8 + first * 4 + 1].as<usize>()
-        strings += imports.dlllen(&blob[ls..le]) + 1
+        let first = groups.data[g * 2].as<usize>()
+        let ls = s.spec[8 + first * 4].as<usize>()
+        let le = s.spec[8 + first * 4 + 1].as<usize>()
+        strings += imports.dlllen(&s.blob[ls..le]) + 1
     }
     thunks * 2 + descs + strings
 }
 
-fn emitonehint(spec: &[u64], blob: &[u8], groups: &var [u64], out: &var [u8]) {
-    let nimp = spec[6].as<usize>()
+fn emitonehint(s: layout.Spec, st: State) {
+    let nimp = s.spec[6].as<usize>()
     let m = nimp * 5
-    let g = groups[m + 5].as<usize>()
-    let idx = groups[m + 6].as<usize>()
-    early !(groups[nimp * 2 + idx].as<usize>() == g)
-    let origin = groups[m + 1].as<usize>()
-    let off = groups[m + 2].as<usize>()
-    let pos = groups[m + 7].as<usize>()
+    let g = st.groups[m + 5].as<usize>()
+    let idx = st.groups[m + 6].as<usize>()
+    early !(st.groups[nimp * 2 + idx].as<usize>() == g)
+    let origin = st.groups[m + 1].as<usize>()
+    let off = st.groups[m + 2].as<usize>()
+    let pos = st.groups[m + 7].as<usize>()
     let aligned = pos + (pos % 2)
-    groups[nimp * 3 + idx] = (origin + aligned).as<u64>()
-    let ss = spec[8 + idx * 4 + 2].as<usize>()
-    let se = spec[8 + idx * 4 + 3].as<usize>()
-    let next = layout.copy(out, off + aligned + 2, &blob[ss..se]) - off
+    st.groups[nimp * 3 + idx] = (origin + aligned).as<u64>()
+    let ss = s.spec[8 + idx * 4 + 2].as<usize>()
+    let se = s.spec[8 + idx * 4 + 3].as<usize>()
+    const out = st.out
+    let next = layout.copy(layout.Buffer { bytes: out, at: off + aligned + 2 }, &s.blob[ss..se]) - off
     out[off + next] = 0
-    groups[m + 7] = (next + 1).as<u64>()
+    st.groups[m + 7] = (next + 1).as<u64>()
 }
 
-fn writehints(spec: &[u64], blob: &[u8], groups: &var [u64], out: &var [u8]) -> usize {
-    let nimp = spec[6].as<usize>()
+fn writehints(s: layout.Spec, st: State) -> usize {
+    let nimp = s.spec[6].as<usize>()
     let m = nimp * 5
-    let gcount = groups[m].as<usize>()
-    groups[m + 7] = 0
+    let gcount = st.groups[m].as<usize>()
+    st.groups[m + 7] = 0
     for g in 0..gcount {
-        groups[m + 5] = g.as<u64>()
+        st.groups[m + 5] = g.as<u64>()
         for idx in 0..nimp {
-            groups[m + 6] = idx.as<u64>()
-            emitonehint(spec, blob, groups, out)
+            st.groups[m + 6] = idx.as<u64>()
+            emitonehint(s, State { groups: st.groups, out: st.out })
         }
     }
-    groups[m + 7].as<usize>()
+    st.groups[m + 7].as<usize>()
 }
 
-fn emitonethunk(nimp: usize, span: usize, groups: &var [u64], out: &var [u8]) {
+fn emitonethunk(pair: layout.Pair, st: State) {
+    const nimp = pair.rva
+    const span = pair.span
     let m = nimp * 5
-    let g = groups[m + 5].as<usize>()
-    let idx = groups[m + 6].as<usize>()
-    early !(groups[nimp * 2 + idx].as<usize>() == g)
-    let base = groups[m + 3].as<usize>()
-    let cursor = groups[m + 7].as<usize>()
-    groups[nimp * 4 + idx] = (base + cursor).as<u64>()
-    let hint = groups[nimp * 3 + idx]
-    layout.quad(out, cursor, hint)
-    layout.quad(out, span + cursor, hint)
-    groups[m + 7] = (cursor + 8).as<u64>()
+    let g = st.groups[m + 5].as<usize>()
+    let idx = st.groups[m + 6].as<usize>()
+    early !(st.groups[nimp * 2 + idx].as<usize>() == g)
+    let base = st.groups[m + 3].as<usize>()
+    let cursor = st.groups[m + 7].as<usize>()
+    st.groups[nimp * 4 + idx] = (base + cursor).as<u64>()
+    let hint = st.groups[nimp * 3 + idx]
+    const out = st.out
+    layout.quad(layout.Buffer { bytes: out, at: cursor }, hint)
+    layout.quad(layout.Buffer { bytes: out, at: span + cursor }, hint)
+    st.groups[m + 7] = (cursor + 8).as<u64>()
 }
 
-pub fn writedescs(spec: &[u64], blob: &[u8], groups: &var [u64], out: &var [u8]) {
-    let nimp = spec[6].as<usize>()
+pub fn writedescs(s: layout.Spec, groups: &var [u64], out: &var [u8]) {
+    let nimp = s.spec[6].as<usize>()
     let m = nimp * 5
     let gcount = groups[m].as<usize>()
     let base = groups[m + 3].as<usize>()
@@ -88,19 +97,19 @@ pub fn writedescs(spec: &[u64], blob: &[u8], groups: &var [u64], out: &var [u8])
     let origin = base + span * 2 + descs
     groups[m + 1] = origin.as<u64>()
     groups[m + 2] = (span * 2 + descs).as<u64>()
-    let pos = writehints(spec, blob, groups, out)
+    let pos = writehints(s, State { groups, out })
     groups[m + 7] = 0
     for g in 0..gcount {
         let first = groups[g * 2].as<usize>()
-        let ls = spec[8 + first * 4].as<usize>()
-        let le = spec[8 + first * 4 + 1].as<usize>()
+        let ls = s.spec[8 + first * 4].as<usize>()
+        let le = s.spec[8 + first * 4 + 1].as<usize>()
         let name = origin + pos
-        pos = imports.putdll(out, span * 2 + descs + pos, &blob[ls..le]) - (span * 2 + descs)
+        pos = imports.putdll(layout.Buffer { bytes: out, at: span * 2 + descs + pos }, &s.blob[ls..le]) - (span * 2 + descs)
         let start = groups[m + 7].as<usize>()
         groups[m + 5] = g.as<u64>()
         for idx in 0..nimp {
             groups[m + 6] = idx.as<u64>()
-            emitonethunk(nimp, span, groups, out)
+            emitonethunk(layout.Pair { rva: nimp, span }, State { groups, out })
         }
         groups[m + 7] += 8
         let doff = span * 2 + g * 20

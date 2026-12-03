@@ -16,6 +16,7 @@ import front.model.frame.arena
 import front.model.frame.array
 import front.model.frame.frame
 import front.model.frame.kinds
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.pool.vault
@@ -23,203 +24,206 @@ import front.regex.lower
 import invoke
 import ir.instruction
 
-fn tail(eval: &var driver.Eval, data: &[u8], mem: &var [u64], sense: usize) -> usize {
-    early !(rules.sense(data, mem) + sense == 3) => frame.fail(mem)
-    table.need(data, mem, "=>")
-    eval.value(mem)
+fn tail(eval: &var driver.Eval, ctx: &var lens.Analysis, sense: usize) -> usize {
+    early !(rules.sense(ctx.data, ctx.mem) + sense == 3) => frame.fail(ctx.mem)
+    table.need(ctx.data, ctx.mem, "=>")
+    eval.value(ctx.mem)
 }
 
-fn arms(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
-    table.need(data, mem, "{")
-    let sense = rules.sense(data, mem)
-    table.need(data, mem, "=>")
-    let test = frame.emit(mem, rules.jumpof(sense), 0)
-    let left = eval.value(mem)
-    let hop = frame.emit(mem, instruction.jump, 0)
-    let site = arena.here(mem)
-    frame.patch(mem, test, site)
-    let right = tail(eval, data, mem, sense)
-    let end = arena.here(mem)
-    frame.patch(mem, hop, end)
-    table.need(data, mem, "}")
-    rules.agree(mem, left, right)
+fn arms(eval: &var driver.Eval, ctx: &var lens.Analysis) -> usize {
+    table.need(ctx.data, ctx.mem, "{")
+    let sense = rules.sense(ctx.data, ctx.mem)
+    table.need(ctx.data, ctx.mem, "=>")
+    let test = frame.emit(ctx.mem, rules.jumpof(sense), 0)
+    let left = eval.value(ctx.mem)
+    let hop = frame.emit(ctx.mem, instruction.jump, 0)
+    let site = arena.here(ctx.mem)
+    frame.patch(ctx.mem, test, site)
+    let right = tail(eval, ctx, sense)
+    let end = arena.here(ctx.mem)
+    frame.patch(ctx.mem, hop, end)
+    table.need(ctx.data, ctx.mem, "}")
+    rules.agree(ctx.mem, lens.Bounds { first: left, second: right })
 }
 
-fn decision(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
-    early policy.strict => frame.diagnose(mem, token, 67)
-    let cond = eval.value(mem)
-    early cond == 1 => arms(eval, data, mem)
-    frame.fail(mem)
+fn decision(eval: &var driver.Eval, ctx: &var lens.Analysis, token: usize) -> usize {
+    early policy.strict => frame.diagnose(ctx.mem, token, 67)
+    let cond = eval.value(ctx.mem)
+    early cond == 1 => arms(eval, ctx)
+    frame.fail(ctx.mem)
 }
 
-fn symone(data: &[u8], mem: &var [u64], token: usize, ch: u8) -> bool {
-    early token >= mem[arena.tokens].as<usize>() => false
+fn symone(rd: lens.Reader, token: usize, ch: u8) -> bool {
+    early token >= rd.words[arena.tokens].as<usize>() => false
     let base = arena.header + 3 * token
-    early (mem[base + 2] & 255) != 5 => false
-    let s = mem[base].as<usize>()
-    mem[base + 1].as<usize>() == s + 1 && data[s] == ch
+    early (rd.words[base + 2] & 255) != 5 => false
+    let s = rd.words[base].as<usize>()
+    rd.words[base + 1].as<usize>() == s + 1 && rd.data[s] == ch
 }
 
 pub fn operand(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
     const token = frame.next(mem)
     const tag = arena.tag(mem, token)
-    early tag == 3 => word(eval, data, mem, token)
-    early tag == 4 || tag == 7 => atom.scalar(data, mem, token, tag)
-    early tag == 6 => atom.string(data, mem, token)
-    early tag == lower.token => lower.literal(mem, token)
-    early symone(data, mem, token, 0x5b) => filled(eval, data, mem)
-    early symone(data, mem, token, 0x28) => grouped(eval, data, mem)
-    frame.fail(mem)
+    let ctx = lens.Analysis { data, mem }
+    early tag == 3 => word(eval, &var ctx, token)
+    early tag == 4 || tag == 7 => atom.scalar(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: token, second: tag })
+    early tag == 6 => atom.string(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    early tag == lower.token => lower.literal(ctx.mem, token)
+    early symone(lens.Reader { data: ctx.data, words: ctx.mem }, token, 0x5b) => filled(eval, &var ctx)
+    early symone(lens.Reader { data: ctx.data, words: ctx.mem }, token, 0x28) => grouped(eval, &var ctx)
+    frame.fail(ctx.mem)
 }
 
-fn listcall(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
-    table.need(data, mem, ".")
-    early table.take(data, mem, "empty") => listempty(data, mem)
-    table.need(data, mem, "filled")
-    table.need(data, mem, "(")
-    let count = eval.value(mem)
-    table.need(data, mem, ",")
-    let init = eval.value(mem)
-    table.need(data, mem, ")")
-    early arena.compatible(count, 3) && stack.width(mem, count) == 1 &&
-        rules.numeric(init) && stack.width(mem, init) == 1 => stock.stock(mem, init)
-    frame.fail(mem)
+fn listcall(eval: &var driver.Eval, ctx: &var lens.Analysis) -> usize {
+    table.need(ctx.data, ctx.mem, ".")
+    early table.take(ctx.data, ctx.mem, "empty") => listempty(ctx)
+    table.need(ctx.data, ctx.mem, "filled")
+    table.need(ctx.data, ctx.mem, "(")
+    let count = eval.value(ctx.mem)
+    table.need(ctx.data, ctx.mem, ",")
+    let init = eval.value(ctx.mem)
+    table.need(ctx.data, ctx.mem, ")")
+    early arena.compatible(count, 3) && stack.width(ctx.mem, count) == 1 &&
+        rules.numeric(init) && stack.width(ctx.mem, init) == 1 => stock.stock(ctx.mem, init)
+    frame.fail(ctx.mem)
 }
 
-fn listempty(data: &[u8], mem: &var [u64]) -> usize {
-    let kind = emptykind(data, mem)
-    table.need(data, mem, "(")
-    table.need(data, mem, ")")
-    early !array.islist(mem, kind) => frame.fail(mem)
-    frame.emit(mem, instruction.literal, 0)
-    frame.emit(mem, instruction.literal, 0)
+fn listempty(ctx: &var lens.Analysis) -> usize {
+    let kind = emptykind(ctx)
+    table.need(ctx.data, ctx.mem, "(")
+    table.need(ctx.data, ctx.mem, ")")
+    early !array.islist(lens.Words { mem: ctx.mem }, kind) => frame.fail(ctx.mem)
+    frame.emit(ctx.mem, instruction.literal, 0)
+    frame.emit(ctx.mem, instruction.literal, 0)
     kind
 }
 
-fn emptykind(data: &[u8], mem: &var [u64]) -> usize {
-    early table.take(data, mem, "<") => kinds.elements(data, mem)
-    arena.cell(mem, arena.hint)
+fn emptykind(ctx: &var lens.Analysis) -> usize {
+    early table.take(ctx.data, ctx.mem, "<") => kinds.elements(lens.Analysis { data: ctx.data, mem: ctx.mem })
+    arena.cell(ctx.mem, arena.hint)
 }
 
-fn probelist(eval: &var driver.Eval, data: &[u8], mem: &var [u64], start: usize) -> usize {
-    let hinted = arena.cell(mem, arena.hint)
-    early array.islist(mem, hinted) => hinted
-    let site = arena.here(mem)
-    let depth = arena.scope(mem)
-    let top = arena.cell(mem, arena.slots)
-    arena.seek(mem, start)
-    let first = eval.value(mem)
-    arena.set(mem, arena.used, site)
-    arena.set(mem, arena.names, depth)
-    arena.set(mem, arena.slots, top)
-    arena.seek(mem, start)
-    early first == 2 || first == 6 => array.listof(mem, 2)
-    early first == 7 || first == 9 => array.listof(mem, 7)
-    early first == 3 => array.listof(mem, 3)
-    early first > 0 => array.listof(mem, first)
-    array.listof(mem, 2)
+fn probelist(eval: &var driver.Eval, ctx: &var lens.Analysis, start: usize) -> usize {
+    let hinted = arena.cell(ctx.mem, arena.hint)
+    early array.islist(lens.Words { mem: ctx.mem }, hinted) => hinted
+    let site = arena.here(ctx.mem)
+    let depth = arena.scope(ctx.mem)
+    let top = arena.cell(ctx.mem, arena.slots)
+    arena.seek(lens.Slab { mem: ctx.mem }, start)
+    let first = eval.value(ctx.mem)
+    arena.set(ctx.mem, lens.Bounds { first: arena.used, second: site })
+    arena.set(ctx.mem, lens.Bounds { first: arena.names, second: depth })
+    arena.set(ctx.mem, lens.Bounds { first: arena.slots, second: top })
+    arena.seek(lens.Slab { mem: ctx.mem }, start)
+    early first == 2 || first == 6 => array.listof(ctx.mem, 2)
+    early first == 7 || first == 9 => array.listof(ctx.mem, 7)
+    early first == 3 => array.listof(ctx.mem, 3)
+    early first > 0 => array.listof(ctx.mem, first)
+    array.listof(ctx.mem, 2)
 }
 
-fn paintany(eval: &var driver.Eval, data: &[u8], mem: &var [u64], slot: usize, index: usize, list: usize) -> bool {
-    let elemstart = arena.pos(mem)
-    let got = eval.value(mem)
-    let elem = coerce.itemof(mem, list)
-    let dirty = paint(mem, got, data, elemstart)
-    let words = stack.width(mem, elem)
-    let fit = rules.sameish(mem, elem, got)
-    early !fit => reject(mem, got, dirty)
-    aggregate(mem, Position { slot, index, list }, elem, words)
+fn paintany(eval: &var driver.Eval, ctx: &var lens.Analysis, place: Position) -> bool {
+    let elemstart = arena.pos(ctx.mem)
+    let got = eval.value(ctx.mem)
+    let elem = coerce.itemof(ctx.mem, place.list)
+    let dirty = paint(ctx, lens.Bounds { first: got, second: elemstart })
+    let words = stack.width(ctx.mem, elem)
+    let fit = rules.sameish(ctx.mem, lens.Bounds { first: elem, second: got })
+    early !fit => reject(lens.Slab { mem: ctx.mem }, got, dirty)
+    aggregate(lens.Slab { mem: ctx.mem }, place, lens.Bounds { first: elem, second: words })
     dirty
 }
 
-fn supply(eval: &var driver.Eval, data: &[u8], mem: &var [u64], start: usize, count: usize) -> usize {
-    let list = probelist(eval, data, mem, start)
-    arena.seek(mem, start)
-    let level = arena.scope(mem)
-    let slot = stock.allocsupply(mem, count, list)
+fn supply(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let list = probelist(eval, ctx, bounds.first)
+    arena.seek(lens.Slab { mem: ctx.mem }, bounds.first)
+    let level = arena.scope(ctx.mem)
+    let slot = stock.allocsupply(ctx.mem, lens.Bounds { first: bounds.second, second: list })
     let index: usize = 0
     let dirty = false
     loop {
-        early !(index < count && arena.good(mem)) => break
-        dirty = paintany(eval, data, mem, slot, index, list) || dirty
+        early !(index < bounds.second && arena.good(ctx.mem)) => break
+        dirty = paintany(eval, ctx, Position { slot, index, list }) || dirty
         index += 1
-        table.take(data, mem, ",")
+        table.take(ctx.data, ctx.mem, ",")
     }
-    table.need(data, mem, "]")
-    let after = arena.pos(mem)
-    prepare(dirty && abi.isfiber(mem, coerce.itemof(mem, list)) &&
-        frame.spells(data, mem, after, ".") && frame.spells(data, mem, after + 1, "race"), mem, after)
-    stack.load(mem, slot, list)
-    table.restore(mem, level)
+    table.need(ctx.data, ctx.mem, "]")
+    let after = arena.pos(ctx.mem)
+    let item = coerce.itemof(ctx.mem, list)
+    prepare(dirty && abi.isfiber(ctx.mem, item) &&
+        frame.spells(ctx.data, ctx.mem, after, ".") && frame.spells(ctx.data, ctx.mem, after + 1, "race"), lens.Slab { mem: ctx.mem }, after)
+    stack.load(ctx.mem, lens.Bounds { first: slot, second: list })
+    table.restore(ctx.mem, level)
     list
 }
 
-fn filled(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
-    let start = arena.pos(mem)
-    let arr = fixed.literal(eval, data, mem, false)
-    early arr > 0 || !arena.good(mem) => arr
-    arena.seek(mem, start)
-    let found = lookup.census(data, mem)
-    early !found.plain => supply(eval, data, mem, start, found.count)
-    arena.seek(mem, start)
-    stock.zeroes(data, mem)
+fn filled(eval: &var driver.Eval, ctx: &var lens.Analysis) -> usize {
+    let start = arena.pos(ctx.mem)
+    let arr = fixed.literal(eval, ctx.data, ctx.mem, false)
+    early arr > 0 || !arena.good(ctx.mem) => arr
+    arena.seek(lens.Slab { mem: ctx.mem }, start)
+    let found = lookup.census(ctx.data, ctx.mem)
+    early !found.plain => supply(eval, ctx, lens.Bounds { first: start, second: found.count })
+    arena.seek(lens.Slab { mem: ctx.mem }, start)
+    stock.zeroes(ctx.data, ctx.mem)
 }
 
-fn grouped(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
-    check(data, mem)
-    let kind = eval.value(mem)
-    table.need(data, mem, ")")
+fn grouped(eval: &var driver.Eval, ctx: &var lens.Analysis) -> usize {
+    check(ctx)
+    let kind = eval.value(ctx.mem)
+    table.need(ctx.data, ctx.mem, ")")
     kind
 }
 
-fn evalmeta(data: &[u8], mem: &var [u64]) -> usize {
-    let result = evaluate.block(data, mem)
-    atom.folded(mem, result)
+fn evalmeta(ctx: &var lens.Analysis) -> usize {
+    let result = evaluate.block(ctx.data, ctx.mem)
+    atom.folded(ctx.mem, result)
 }
 
-fn word(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
+fn word(eval: &var driver.Eval, ctx: &var lens.Analysis, token: usize) -> usize {
     let base = arena.header + 3 * token
-    let s = mem[base].as<usize>()
-    let len = mem[base + 1].as<usize>() - s
-    let c = data[s]
-    early c == 0x65 && len == 5 && frame.spells(data, mem, token, "early") => frame.diagnose(mem, token, 74)
-    early c == 0x73 && len == 6 && frame.spells(data, mem, token, "switch") => decision(eval, data, mem, token)
-    early c == 0x63 && len == 8 && frame.spells(data, mem, token, "comptime") => evalmeta(data, mem)
-    ordinary(eval, data, mem, token)
+    let s = ctx.mem[base].as<usize>()
+    let len = ctx.mem[base + 1].as<usize>() - s
+    let c = ctx.data[s]
+    early c == 0x65 && len == 5 && frame.spells(ctx.data, ctx.mem, token, "early") => frame.diagnose(ctx.mem, token, 74)
+    early c == 0x73 && len == 6 && frame.spells(ctx.data, ctx.mem, token, "switch") => decision(eval, ctx, token)
+    early c == 0x63 && len == 8 && frame.spells(ctx.data, ctx.mem, token, "comptime") => evalmeta(ctx)
+    ordinary(eval, ctx, token)
 }
 
-fn ordinary(eval: &var driver.Eval, data: &[u8], mem: &var [u64], token: usize) -> usize {
+fn ordinary(eval: &var driver.Eval, ctx: &var lens.Analysis, token: usize) -> usize {
     let base = arena.header + 3 * token
-    let s = mem[base].as<usize>()
-    let len = mem[base + 1].as<usize>() - s
-    let c = data[s]
-    let next = mem[arena.position].as<usize>()
-    let iscall = symone(data, mem, next, 0x28)
-    early iscall && c == 0x79 && len == 5 && frame.spells(data, mem, token, "yield") => atom.yielded(data, mem, token)
-    early iscall && c == 0x63 && len == 6 && frame.spells(data, mem, token, "caller") => atom.location(data, mem, token)
-    early c == 0x74 && len == 4 && frame.spells(data, mem, token, "true") => rules.literal(mem, 1, 1)
-    early c == 0x66 && len == 5 && frame.spells(data, mem, token, "false") => rules.literal(mem, 0, 1)
-    early c == 0x48 && len == 4 && frame.spells(data, mem, token, "Host") && symone(data, mem, next, 0x2e) => native.call(eval, data, mem)
-    early c == 0x4c && len == 4 && frame.spells(data, mem, token, "List") && symone(data, mem, next, 0x2e) => listcall(eval, data, mem)
-    early c == 0x50 && len == 4 && frame.spells(data, mem, token, "Pool") && symone(data, mem, next, 0x2e) && table.lookup(data, mem, token) == 0 => vault.empty(data, mem, token)
-    early iscall => invoke.global(eval, data, mem, token)
-    const row = stack.find(data, mem, token)
-    early row > 0 => access.variable(eval, data, mem, row)
-    invoke.global(eval, data, mem, token)
+    let s = ctx.mem[base].as<usize>()
+    let len = ctx.mem[base + 1].as<usize>() - s
+    let c = ctx.data[s]
+    let next = ctx.mem[arena.position].as<usize>()
+    let iscall = symone(lens.Reader { data: ctx.data, words: ctx.mem }, next, 0x28)
+    early iscall && c == 0x79 && len == 5 && frame.spells(ctx.data, ctx.mem, token, "yield") => atom.yielded(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    early iscall && c == 0x63 && len == 6 && frame.spells(ctx.data, ctx.mem, token, "caller") => atom.location(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    early c == 0x74 && len == 4 && frame.spells(ctx.data, ctx.mem, token, "true") => rules.literal(lens.Slab { mem: ctx.mem }, 1, 1)
+    early c == 0x66 && len == 5 && frame.spells(ctx.data, ctx.mem, token, "false") => rules.literal(lens.Slab { mem: ctx.mem }, 0, 1)
+    early c == 0x48 && len == 4 && frame.spells(ctx.data, ctx.mem, token, "Host") && symone(lens.Reader { data: ctx.data, words: ctx.mem }, next, 0x2e) => native.call(eval, ctx.data, ctx.mem)
+    early c == 0x4c && len == 4 && frame.spells(ctx.data, ctx.mem, token, "List") && symone(lens.Reader { data: ctx.data, words: ctx.mem }, next, 0x2e) => listcall(eval, ctx)
+    early c == 0x50 && len == 4 && frame.spells(ctx.data, ctx.mem, token, "Pool") && symone(lens.Reader { data: ctx.data, words: ctx.mem }, next, 0x2e) && table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, token) == 0 => vault.empty(ctx.data, ctx.mem, token)
+    early iscall => invoke.global(eval, ctx.data, ctx.mem, token)
+    const row = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    early row > 0 => access.variable(eval, ctx.data, ctx.mem, row)
+    invoke.global(eval, ctx.data, ctx.mem, token)
 }
 
-fn check(data: &[u8], mem: &var [u64]) {
-    early !(lambda.parameters(data, mem, arena.pos(mem)))
-    frame.diagnose(mem, arena.pos(mem) - 1, 52)
+fn check(ctx: &var lens.Analysis) {
+    let at = arena.pos(ctx.mem)
+    early !(lambda.parameters(ctx.data, ctx.mem, at))
+    frame.diagnose(ctx.mem, arena.pos(ctx.mem) - 1, 52)
 }
 
-fn prepare(ready: bool, mem: &var [u64], after: usize) {
+fn prepare(ready: bool, slab: lens.Slab, after: usize) {
     early !ready
-    frame.diagnose(mem, after + 1, 61)
+    frame.diagnose(slab.mem, after + 1, 61)
 }
 
-fn paint(mem: &var [u64], got: usize, data: &[u8], elemstart: usize) -> bool {
-    early abi.isfiber(mem, got) => infer.pin(data, mem, elemstart, arena.pos(mem))
+fn paint(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    early abi.isfiber(ctx.mem, bounds.first) => infer.pin(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: bounds.second, second: arena.pos(ctx.mem) })
     false
 }
 
@@ -231,39 +235,38 @@ struct Position {
 
 Position : Copy {}
 
-fn reject(mem: &var [u64], got: usize, dirty: bool) -> bool {
-    rules.shed(mem, got)
-    frame.fail(mem)
+fn reject(slab: lens.Slab, got: usize, dirty: bool) -> bool {
+    rules.shed(slab.mem, got)
+    frame.fail(slab.mem)
     dirty
 }
 
-fn aggregate(mem: &var [u64], place: Position, elem: usize, words: usize) {
-    let wide = words > 1
-    scalar(mem, place, elem, !wide)
-    early !wide
+fn aggregate(slab: lens.Slab, place: Position, bounds: lens.Bounds) {
+    let elem = bounds.first
+    early bounds.second <= 1 && scalarok(slab, place, elem)
     let slot = place.slot
     let index = place.index
-    let inner = arena.scope(mem)
-    let saved = stack.local(mem, 0, elem)
-    let held = stack.local(mem, 0, 3)
-    stack.store(mem, saved, elem)
-    frame.emit(mem, instruction.literal, index.as<u64>())
-    stack.store(mem, held, 3)
-    coerce.bury(mem, rules.Place { base: slot, index: held }, saved, elem)
-    table.restore(mem, inner)
+    let inner = arena.scope(slab.mem)
+    let saved = stack.local(slab.mem, lens.Bounds { first: 0, second: elem })
+    let held = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(slab.mem, lens.Bounds { first: saved, second: elem })
+    frame.emit(slab.mem, instruction.literal, index.as<u64>())
+    stack.store(slab.mem, lens.Bounds { first: held, second: 3 })
+    coerce.bury(slab.mem, rules.Place { base: slot, index: held }, lens.Bounds { first: saved, second: elem })
+    table.restore(slab.mem, inner)
 }
 
-fn scalar(mem: &var [u64], place: Position, elem: usize, narrow: bool) {
-    early !narrow
+fn scalarok(slab: lens.Slab, place: Position, elem: usize) -> bool {
     let slot = place.slot
     let index = place.index
     let list = place.list
-    let inner = arena.scope(mem)
-    let saved = stack.local(mem, 0, 3)
-    stack.store(mem, saved, 3)
-    stack.load(mem, slot, list)
-    frame.emit(mem, instruction.literal, index.as<u64>())
-    stack.load(mem, saved, 3)
-    frame.emit(mem, instruction.write, rules.grain(elem))
-    table.restore(mem, inner)
+    let inner = arena.scope(slab.mem)
+    let saved = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(slab.mem, lens.Bounds { first: saved, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: slot, second: list })
+    frame.emit(slab.mem, instruction.literal, index.as<u64>())
+    stack.load(slab.mem, lens.Bounds { first: saved, second: 3 })
+    frame.emit(slab.mem, instruction.write, rules.grain(elem))
+    table.restore(slab.mem, inner)
+    true
 }

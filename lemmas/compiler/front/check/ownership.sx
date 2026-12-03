@@ -1,5 +1,6 @@
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.pool.types
 import ir.instruction
@@ -15,27 +16,40 @@ struct Walk {
     count: usize
 }
 
-pub fn owned(mem: &var [u64], kind: usize) -> bool {
+Walk : Copy {}
+
+view Graph {
+    code: &[u64]
+    work: &var [u64]
+}
+
+view Rewrite {
+    code: &var [u64]
+    work: &[u64]
+}
+
+pub fn owned(mem: &[u64], kind: usize) -> bool {
     early kind < 32 => false
     let item = kind - 32
-    mem[item] == 21 || mem[item] == 39 || mem[item] == types.poolform ||
+    mem[item] == 21 || mem[item] == 39 || mem[item] == types.poolform.as<u64>() ||
         ((mem[item] == 3 || mem[item] == 4 || mem[item] == 37) && mem[item + 9] == 0)
 }
 
-fn compare(data: &[u8], mem: &var [u64], token: usize) -> bool {
-    frame.spells(data, mem, token, "==") || frame.spells(data, mem, token, "!=")
+fn compare(ctx: &var lens.Analysis, token: usize) -> bool {
+    frame.spells(ctx.data, ctx.mem, token, "==") || frame.spells(ctx.data, ctx.mem, token, "!=")
 }
 
-pub fn transfer(data: &[u8], mem: &var [u64], token: usize) -> bool {
-    let awaited = stack.at(data, mem, ".") && frame.spells(data, mem, arena.pos(mem) + 1, "await")
-    awaited || (!stack.at(data, mem, ".") && !stack.at(data, mem, "[") && !compare(data, mem, token + 1) &&
-        !compare(data, mem, token - 1) && !frame.spells(data, mem, token - 1, "switch") &&
-        !frame.spells(data, mem, token - 1, "bucket") && !frame.spells(data, mem, token - 1, "on"))
+pub fn transfer(ctx: lens.Analysis, token: usize) -> bool {
+    let mutctx = ctx
+    let awaited = stack.at(mutctx.data, mutctx.mem, ".") && frame.spells(mutctx.data, mutctx.mem, arena.pos(mutctx.mem) + 1, "await")
+    awaited || (!stack.at(mutctx.data, mutctx.mem, ".") && !stack.at(mutctx.data, mutctx.mem, "[") && !compare(&var mutctx, token + 1) &&
+        !compare(&var mutctx, token - 1) && !frame.spells(mutctx.data, mutctx.mem, token - 1, "switch") &&
+        !frame.spells(mutctx.data, mutctx.mem, token - 1, "bucket") && !frame.spells(mutctx.data, mutctx.mem, token - 1, "on"))
 }
 
-fn mark(mem: &var [u64], row: usize, whole: bool) {
+fn mark(slab: lens.Slab, row: usize, whole: bool) {
     early !whole
-    mem[row + 4] = mem[row + 4] | 2
+    slab.mem[row + 4] = slab.mem[row + 4] | 2
 }
 
 fn opcode(whole: bool) -> u64 {
@@ -43,15 +57,15 @@ fn opcode(whole: bool) -> u64 {
     read
 }
 
-pub fn useat(mem: &var [u64], row: usize, token: usize, whole: bool) {
-    mark(mem, row, whole)
-    early !owned(mem, arena.kind(mem, row))
-    frame.emit(mem, opcode(whole), (mem[row] << 32) | token.as<u64>())
+pub fn useat(mem: &var [u64], bounds: lens.Bounds, whole: bool) {
+    mark(lens.Slab { mem }, bounds.first, whole)
+    early !owned(mem, arena.kind(lens.Words { mem }, bounds.first))
+    frame.emit(mem, opcode(whole), (mem[bounds.first] << 32) | bounds.second.as<u64>())
 }
 
-pub fn initialize(mem: &var [u64], name: usize, kind: usize) {
-    early !(name > 0 && owned(mem, kind))
-    frame.emit(mem, reset, name.as<u64>() << 32)
+pub fn initialize(mem: &var [u64], bounds: lens.Bounds) {
+    early !(bounds.first > 0 && owned(mem, bounds.second))
+    frame.emit(mem, reset, bounds.first.as<u64>() << 32)
 }
 
 fn branch(op: u64) -> bool {
@@ -62,62 +76,66 @@ fn terminal(op: u64) -> bool {
     op == instruction.exit || op == instruction.pair || op == instruction.many
 }
 
-fn enqueue(work: &var [u64], index: usize, count: usize, visit: u64) -> usize {
-    let half = work.len() >> 1
-    early !(index < half && work[index] != visit) => count
-    work[index] = visit
-    work[half + count] = index.as<u64>()
-    count + 1
+fn enqueue(slab: lens.Slab, bounds: lens.Bounds, visit: u64) -> usize {
+    let half = lens.wordslen(lens.Words { mem: slab.mem }) >> 1
+    early !(bounds.first < half && slab.mem[bounds.first] != visit) => bounds.second
+    slab.mem[bounds.first] = visit
+    slab.mem[half + bounds.second] = bounds.first.as<u64>()
+    bounds.second + 1
 }
 
-fn taken(code: &[u64], work: &var [u64], walk: Walk) -> usize {
-    let op = code[walk.index * 2]
+fn taken(g: &var Graph, walk: Walk) -> usize {
+    let op = g.code[walk.index * 2]
     early !branch(op) => walk.count
-    let dest = code[walk.index * 2 + 1].as<usize>()
-    enqueue(work, (dest - walk.begin) >> 1, walk.count, work[walk.index])
+    let dest = g.code[walk.index * 2 + 1].as<usize>()
+    let visit = g.work[walk.index]
+    enqueue(lens.Slab { mem: g.work }, lens.Bounds { first: (dest - walk.begin) >> 1, second: walk.count }, visit)
 }
 
-fn successors(code: &[u64], work: &var [u64], begin: usize, index: usize, count: usize) -> usize {
-    let op = code[index * 2]
-    let visit = work[index]
-    let walk = Walk { begin, index, count }
-    let next = taken(code, work, walk)
+fn successors(g: &var Graph, walk: Walk) -> usize {
+    let op = g.code[walk.index * 2]
+    let visit = g.work[walk.index]
+    let next = taken(g, walk)
     early op == instruction.jump || terminal(op) => next
-    enqueue(work, index + 1, next, visit)
+    enqueue(lens.Slab { mem: g.work }, lens.Bounds { first: walk.index + 1, second: next }, visit)
 }
 
-fn reachable(code: &[u64], work: &var [u64], begin: usize, site: usize) -> usize {
-    let binder = code[site * 2 + 1] >> 32
-    let count = enqueue(work, site + 1, 0, (site + 1).as<u64>())
+fn reachable(g: &var Graph, bounds: lens.Bounds) -> usize {
+    const begin = bounds.first
+    const site = bounds.second
+    let binder = g.code[site * 2 + 1] >> 32
+    let count = enqueue(lens.Slab { mem: g.work }, lens.Bounds { first: site + 1, second: 0 }, (site + 1).as<u64>())
     let head: usize = 0
+    const half = lens.wordslen(lens.Words { mem: g.work }) >> 1
     loop {
         early head >= count => break 0
-        let index = work[(work.len() >> 1) + head].as<usize>()
-        let op = code[index * 2]
-        let arg = code[index * 2 + 1]
+        let index = g.work[half + head].as<usize>()
+        let op = g.code[index * 2]
+        let arg = g.code[index * 2 + 1]
         let same = binder == (arg >> 32)
         early same && (op == read || op == move) => break (arg & 4294967295).as<usize>()
-        count = grown(code, work, Walk { begin, index, count }, same && op == reset)
+        count = grown(g, Walk { begin, index, count }, same && op == reset)
         head += 1
     }
 }
 
-fn grown(code: &[u64], work: &var [u64], walk: Walk, skip: bool) -> usize {
+fn grown(g: &var Graph, walk: Walk, skip: bool) -> usize {
     early skip => walk.count
-    successors(code, work, walk.begin, walk.index, walk.count)
+    successors(g, walk)
 }
 
-fn tokenof(code: &[u64], work: &var [u64], begin: usize, index: usize) -> usize {
-    early code[index * 2] != move => 0
-    reachable(code, work, begin, index)
+fn tokenof(g: &var Graph, bounds: lens.Bounds) -> usize {
+    early g.code[bounds.second * 2] != move => 0
+    reachable(g, bounds)
 }
 
-fn inspect(code: &[u64], work: &var [u64], begin: usize) -> usize {
+fn inspect(g: &var Graph, begin: usize) -> usize {
     let token: usize = 0
     let index: usize = 0
+    const limit = g.code.len() >> 1
     loop {
-        early token != 0 || index >= (code.len() >> 1) => break token
-        token = tokenof(code, work, begin, index)
+        early token != 0 || index >= limit => break token
+        token = tokenof(g, lens.Bounds { first: begin, second: index })
         index += 1
     }
 }
@@ -127,44 +145,51 @@ fn span(op: u64) -> usize {
     0
 }
 
-fn mapping(code: &[u64], work: &var [u64], begin: usize) {
+fn mapping(g: &var Graph, begin: usize) {
     let next = begin
-    for index in 0..(code.len() >> 1) {
-        work[index] = next.as<u64>()
-        next += span(code[index * 2])
+    const limit = g.code.len() >> 1
+    for index in 0..limit {
+        g.work[index] = next.as<u64>()
+        next += span(g.code[index * 2])
     }
-    work[code.len() >> 1] = next.as<u64>()
+    g.work[limit] = next.as<u64>()
 }
 
-fn operand(work: &[u64], begin: usize, op: u64, arg: u64) -> u64 {
-    early branch(op) => work[(arg.as<usize>() - begin) >> 1]
+fn operand(words: lens.Words, begin: usize, op: u64, arg: u64) -> u64 {
+    early branch(op) => words.mem[(arg.as<usize>() - begin) >> 1]
     arg
 }
 
-fn write(code: &var [u64], work: &[u64], begin: usize, index: usize) {
-    let op = code[index * 2]
+fn write(mg: &var Rewrite, bounds: lens.Bounds) {
+    const begin = bounds.first
+    const index = bounds.second
+    let op = mg.code[index * 2]
     early !(op < read)
-    let arg = code[index * 2 + 1]
-    let dest = work[index].as<usize>() - begin
-    code[dest] = op
-    code[dest + 1] = operand(work, begin, op, arg)
+    let arg = mg.code[index * 2 + 1]
+    let dest = mg.work[index].as<usize>() - begin
+    mg.code[dest] = op
+    mg.code[dest + 1] = operand(lens.Words { mem: mg.work }, begin, op, arg)
 }
 
-fn compact(code: &var [u64], work: &[u64], begin: usize) {
-    for index in 0..(code.len() >> 1) {
-        write(code, work, begin, index)
+fn compact(mg: &var Rewrite, begin: usize) {
+    const limit = lens.wordslen(lens.Words { mem: mg.code }) >> 1
+    for index in 0..limit {
+        write(mg, lens.Bounds { first: begin, second: index })
     }
 }
 
-fn ready(mem: &var [u64], begin: usize, work: &var [u64]) -> bool {
-    let size = arena.here(mem) - begin
+fn ready(slab: lens.Slab, begin: usize, work: &var [u64]) -> bool {
+    let size = arena.here(slab.mem) - begin
     early work.len() != size + 2 => false
-    let base = mem[arena.origin].as<usize>() + begin
-    let token = inspect(&mem[base..base + size], &var work[..size], begin)
-    mapping(&mem[base..base + size], &var work, begin)
-    compact(&var mem[base..base + size], &work, begin)
-    mem[arena.used] = work[size >> 1]
-    report(mem, token)
+    let base = slab.mem[arena.origin].as<usize>() + begin
+    let g1 = Graph { code: &slab.mem[base..base + size], work: &var work[..size] }
+    let token = inspect(&var g1, begin)
+    let g2 = Graph { code: &slab.mem[base..base + size], work }
+    mapping(&var g2, begin)
+    let mg = Rewrite { code: &var slab.mem[base..base + size], work }
+    compact(&var mg, begin)
+    slab.mem[arena.used] = work[size >> 1]
+    report(slab, token)
     true
 }
 
@@ -177,34 +202,37 @@ fn hasmark(code: &[u64]) -> bool {
     }
 }
 
-fn finishsmall(mem: &var [u64], begin: usize, size: usize) -> bool {
+fn finishsmall(slab: lens.Slab, bounds: lens.Bounds) -> bool {
+    const begin = bounds.first
+    const size = bounds.second
     let work: [u64; 256] = [zero; 256]
-    let base = mem[arena.origin].as<usize>() + begin
-    let token = inspect(&mem[base..base + size], &var work[..size], begin)
-    mapping(&mem[base..base + size], &var work[..size + 2], begin)
-    compact(&var mem[base..base + size], &work[..size + 2], begin)
-    mem[arena.used] = work[size >> 1]
-    report(mem, token)
+    let base = slab.mem[arena.origin].as<usize>() + begin
+    let g1 = Graph { code: &slab.mem[base..base + size], work: &var work[..size] }
+    let token = inspect(&var g1, begin)
+    let g2 = Graph { code: &slab.mem[base..base + size], work: &var work[..size + 2] }
+    mapping(&var g2, begin)
+    let mg = Rewrite { code: &var slab.mem[base..base + size], work: &work[..size + 2] }
+    compact(&var mg, begin)
+    slab.mem[arena.used] = work[size >> 1]
+    report(slab, token)
     true
 }
 
-fn finishlarge(mem: &var [u64], begin: usize, size: usize) {
-    let work = List.filled(size + 2, zero)
-    early ready(mem, begin, &var work)
-    frame.fail(mem)
+fn finishlarge(slab: lens.Slab, bounds: lens.Bounds) {
+    let work = List.filled(bounds.second + 2, zero)
+    early ready(lens.Slab { mem: slab.mem }, bounds.first, &var work)
+    frame.fail(slab.mem)
 }
 
 pub fn finish(mem: &var [u64], begin: usize) {
     let size = arena.here(mem) - begin
     let base = mem[arena.origin].as<usize>() + begin
     early !hasmark(&mem[base..base + size])
-    early size + 2 <= 256 && finishsmall(mem, begin, size)
-    finishlarge(mem, begin, size)
+    early size + 2 <= 256 && finishsmall(lens.Slab { mem }, lens.Bounds { first: begin, second: size })
+    finishlarge(lens.Slab { mem }, lens.Bounds { first: begin, second: size })
 }
 
-fn report(mem: &var [u64], token: usize) {
+fn report(slab: lens.Slab, token: usize) {
     early token == 0
-    frame.diagnose(mem, token, 53)
+    frame.diagnose(slab.mem, token, 53)
 }
-
-Walk : Copy {}

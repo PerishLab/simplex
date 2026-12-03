@@ -3,11 +3,12 @@ import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.index
 import front.model.frame.kinds
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 
-fn boundof(data: &[u8], mem: &var [u64]) -> usize {
-    early table.take(data, mem, ":") => stack.name(mem)
+fn boundof(ctx: lens.Analysis) -> usize {
+    early table.take(ctx.data, ctx.mem, ":") => stack.name(ctx.mem)
     0
 }
 
@@ -20,16 +21,16 @@ struct Head {
 
 Head : Copy {}
 
-fn first(mem: &var [u64], head: Head) {
+fn first(slab: lens.Slab, head: Head) {
     early head.idx != 0
-    mem[head.item + 12] = head.name.as<u64>()
-    mem[head.item + 9] = head.bound.as<u64>()
+    slab.mem[head.item + 12] = head.name.as<u64>()
+    slab.mem[head.item + 9] = head.bound.as<u64>()
 }
 
-fn inner(mem: &var [u64], mode: usize, kind: usize) -> usize {
-    early mode == 2 && kind >= 32 && mem[kind - 32] == 10 => arena.valueof(mem, kind - 32) + 32
-    early mode == 2 && kind >= 32 && mem[kind - 32] == 40 => arena.valueof(mem, kind - 32)
-    kind
+fn inner(words: lens.Words, bounds: lens.Bounds) -> usize {
+    early bounds.first == 2 && bounds.second >= 32 && words.mem[bounds.second - 32] == 10 => words.mem[bounds.second - 32 + 4].as<usize>() + 32
+    early bounds.first == 2 && bounds.second >= 32 && words.mem[bounds.second - 32] == 40 => words.mem[bounds.second - 32 + 4].as<usize>()
+    bounds.second
 }
 
 fn bit(ok: bool) -> usize {
@@ -46,203 +47,172 @@ struct Step {
 
 Step : Copy {}
 
-fn place(mem: &var [u64], step: Step) -> usize {
+fn place(slab: lens.Slab, step: Step) -> usize {
     early step.param == step.home => step.offset
-    mem[step.param + 4] = step.offset.as<u64>()
-    step.offset + stack.width(mem, step.got)
+    slab.mem[step.param + 4] = step.offset.as<u64>()
+    step.offset + stack.width(slab.mem, step.got)
 }
 
-pub fn addtparam(mem: &var [u64], parent: usize, name: usize, bound: usize, idx: usize) {
-    let row = frame.reserve(mem)
+fn addtparam(slab: lens.Slab, head: Head) {
+    let row = frame.reserve(slab.mem)
     early row <= 0
-    for lane in 0..arena.stride { mem[row + lane] = 0 }
-    mem[row] = 31
-    mem[row + 1] = mem[parent + 1]
-    mem[row + 2] = name.as<u64>()
-    mem[row + 4] = idx.as<u64>()
-    mem[row + 7] = parent.as<u64>()
-    mem[row + 9] = bound.as<u64>()
+    for lane in 0..arena.stride { slab.mem[row + lane] = 0 }
+    slab.mem[row] = 31
+    slab.mem[row + 1] = slab.mem[head.item + 1]
+    slab.mem[row + 2] = head.name.as<u64>()
+    slab.mem[row + 4] = head.idx.as<u64>()
+    slab.mem[row + 7] = head.item.as<u64>()
+    slab.mem[row + 9] = head.bound.as<u64>()
 }
 
-pub fn onetparam(data: &[u8], mem: &var [u64], item: usize, idx: usize) {
-    let name = stack.name(mem)
-    let bound = boundof(data, mem)
-    first(mem, Head { item, name, bound, idx })
-    addtparam(mem, item, name, bound, idx)
+pub fn onetparam(ctx: lens.Analysis, bounds: lens.Bounds) {
+    let name = stack.name(ctx.mem)
+    let bound = boundof(lens.Analysis { data: ctx.data, mem: ctx.mem })
+    const head = Head { item: bounds.first, name, bound, idx: bounds.second }
+    first(lens.Slab { mem: ctx.mem }, head)
+    addtparam(lens.Slab { mem: ctx.mem }, head)
 }
 
-pub fn firstparam(mem: &var [u64], item: usize) -> usize {
+pub fn firstparam(mem: &[u64], item: usize) -> usize {
     let row = item + arena.stride
+    let ceil = mem[arena.ceiling].as<usize>()
     loop {
-        early !(row < arena.cell(mem, arena.ceiling) && mem[row] == 31 && mem[row + 7] == item.as<u64>()) => break row
+        early !(row < ceil && mem[row] == 31 && mem[row + 7] == item.as<u64>()) => break row
         row += arena.stride
     }
 }
 
-pub fn matchtparam(data: &[u8], mem: &var [u64], name: usize, at: usize) -> usize {
-    early frame.equal(data, mem, name, at) => 1
-    early frame.spells(data, mem, at, "&") &&
-        (frame.equal(data, mem, name, at + 1) || (frame.spells(data, mem, at + 1, "var") &&
-            frame.equal(data, mem, name, at + 2))) => 2
+fn matchtparam(rd: lens.Reader, bounds: lens.Bounds) -> usize {
+    const name = bounds.first
+    const at = bounds.second
+    early frame.equal(rd, bounds) => 1
+    early frame.spells(rd.data, rd.words, at, "&") &&
+        (frame.equal(rd, lens.Bounds { first: name, second: at + 1 }) || (frame.spells(rd.data, rd.words, at + 1, "var") &&
+            frame.equal(rd, lens.Bounds { first: name, second: at + 2 }))) => 2
     0
 }
 
-pub fn argslot(data: &[u8], mem: &var [u64], item: usize, row: usize) -> usize {
-    let at = arena.cell(mem, row + 10)
+pub fn argslot(data: &[u8], mem: &[u64], item: usize, row: usize) -> usize {
+    let at = mem[row + 10].as<usize>()
     let tp = item + arena.stride
+    let ceil = mem[arena.ceiling].as<usize>()
+    const rd = lens.Reader { data, words: mem }
     loop {
-        early tp >= arena.cell(mem, arena.ceiling) || mem[tp] != 31 || mem[tp + 7] != item.as<u64>() => break 0
-        let hit = matchtparam(data, mem, arena.cell(mem, tp + 2), at)
-        early hit > 0 => break hit * 100 + arena.valueof(mem, tp)
+        early tp >= ceil || mem[tp] != 31 || mem[tp + 7] != item.as<u64>() => break 0
+        let hit = matchtparam(rd, lens.Bounds { first: mem[tp + 2].as<usize>(), second: at })
+        early hit > 0 => break hit * 100 + mem[tp + 4].as<usize>()
         tp += arena.stride
     }
 }
 
-pub fn inferbound(mem: &var [u64], code: usize, kind: usize, prior: arena.Args) -> arena.Args {
-    let mode = code / 100
-    let idx = code % 100
-    let actual = inner(mem, mode, kind)
+fn inferbound(slab: lens.Slab, bounds: lens.Bounds, prior: arena.Args) -> arena.Args {
+    let mode = bounds.first / 100
+    let idx = bounds.first % 100
+    let actual = inner(lens.Words { mem: slab.mem }, lens.Bounds { first: mode, second: bounds.second })
     let existing = arena.argat(prior, idx)
     early existing == 0 || arena.compatible(actual, existing) => arena.setarg(prior, idx, actual)
-    frame.diagnose(mem, arena.pos(mem) - 1, 54)
+    frame.diagnose(slab.mem, arena.pos(slab.mem) - 1, 54)
     prior
 }
 
 pub fn inferargs(mem: &var [u64], code: usize, kind: usize, prior: arena.Args) -> arena.Args {
     early code == 0 => prior
-    inferbound(mem, code, kind, prior)
+    inferbound(lens.Slab { mem }, lens.Bounds { first: code, second: kind }, prior)
 }
 
-pub fn matchfn(mem: &var [u64], inst: usize, args: arena.Args) -> bool {
+fn matchfn(slab: lens.Slab, inst: usize, args: arena.Args) -> bool {
     let seen: usize = 0
     let ok = true
-    let row = index.tmaphead(mem, inst)
+    let row = index.tmaphead(lens.Words { mem: slab.mem }, inst)
     loop {
         early !ok || row == 0 => break ok && seen == args.count
-        let hit = mem[row] == 35 && mem[row + 9] == inst.as<u64>()
-        let idx = arena.valueof(mem, row)
-        ok = ok && (!hit || (idx < args.count && arena.typeof(mem, row) == arena.argat(args, idx)))
+        let hit = slab.mem[row] == 35 && slab.mem[row + 9] == inst.as<u64>()
+        let idx = arena.valueof(slab.mem, row)
+        ok = ok && (!hit || (idx < args.count && arena.typeof(slab.mem, row) == arena.argat(args, idx)))
         seen += bit(hit)
-        row = arena.cell(mem, row + index.link)
+        row = arena.cell(slab.mem, row + index.link)
     }
 }
 
-pub fn cachedargs(mem: &var [u64], item: usize, args: arena.Args) -> usize {
-    let row = index.insthead(mem, item)
+pub fn cachedargs(slab: lens.Slab, item: usize, args: arena.Args) -> usize {
+    let row = index.insthead(lens.Words { mem: slab.mem }, item)
     loop {
         early row == 0 => break 0
-        early mem[row] == 20 && mem[row + 7] == item.as<u64>() && matchfn(mem, row, args) => break row
-        row = arena.cell(mem, row + index.link)
+        early slab.mem[row] == 20 && slab.mem[row + 7] == item.as<u64>() && matchfn(lens.Slab { mem: slab.mem }, row, args) => break row
+        row = arena.cell(slab.mem, row + index.link)
     }
 }
 
-pub fn validargs(data: &[u8], mem: &var [u64], item: usize, args: arena.Args) -> bool {
+fn checkbound(ctx: lens.Analysis, bounds: lens.Bounds) -> bool {
+    early bounds.second == 0 => true
+    early bounds.first < 32 => false
+    let iface = table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.second)
+    dispatch.claim(ctx.mem, lens.Bounds { first: bounds.first - 32, second: iface }) > 0
+}
+
+pub fn validargs(ctx: lens.Analysis, item: usize, args: arena.Args) -> bool {
     let ok = true
     let tp = item + arena.stride
     loop {
-        early !ok || tp >= arena.cell(mem, arena.ceiling) || mem[tp] != 31 || mem[tp + 7] != item.as<u64>() => break ok
-        let idx = arena.valueof(mem, tp)
+        early !ok || tp >= arena.cell(ctx.mem, arena.ceiling) || ctx.mem[tp] != 31 || ctx.mem[tp + 7] != item.as<u64>() => break ok
+        let idx = arena.valueof(ctx.mem, tp)
         let kind = arena.argat(args, idx)
-        let bound = arena.cell(mem, tp + 9)
-        ok = kind > 0 && (bound == 0 || (kind >= 32 && dispatch.claim(mem, kind - 32, table.lookup(data, mem, bound)) > 0))
+        let bound = arena.cell(ctx.mem, tp + 9)
+        ok = kind > 0 && checkbound(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: kind, second: bound })
         tp += arena.stride
     }
 }
 
-pub fn bindfnargs(mem: &var [u64], item: usize, row: usize, args: arena.Args) {
-    let tp = item + arena.stride
+pub fn bindfnargs(slab: lens.Slab, bounds: lens.Bounds, args: arena.Args) {
+    let tp = bounds.first + arena.stride
     loop {
-        early !(tp < arena.cell(mem, arena.ceiling) && mem[tp] == 31 && mem[tp + 7] == item.as<u64>() && arena.good(mem)) => break
-        let idx = arena.valueof(mem, tp)
-        let entry = copy(mem, tp)
-        mem[entry] = 35
-        mem[entry + 7] = 0
-        mem[entry + 9] = row.as<u64>()
-        mem[entry + 3] = arena.argat(args, idx).as<u64>()
-        mem[entry + 4] = idx.as<u64>()
-        index.addtmap(mem, entry, row)
+        early !(tp < arena.cell(slab.mem, arena.ceiling) && slab.mem[tp] == 31 && slab.mem[tp + 7] == bounds.first.as<u64>() && arena.good(slab.mem)) => break
+        let idx = arena.valueof(slab.mem, tp)
+        let entry = copy(lens.Slab { mem: slab.mem }, tp)
+        slab.mem[entry] = 35
+        slab.mem[entry + 7] = 0
+        slab.mem[entry + 9] = bounds.second.as<u64>()
+        slab.mem[entry + 3] = arena.argat(args, idx).as<u64>()
+        slab.mem[entry + 4] = idx.as<u64>()
+        index.addtmap(slab.mem, lens.Bounds { first: entry, second: bounds.second })
         tp += arena.stride
     }
 }
 
-pub fn specializeargs(data: &[u8], mem: &var [u64], row: usize, stop: usize, kind: usize) {
-    let pos = arena.pos(mem)
-    let name = mem[arena.generic]
-    let prior = mem[arena.actual]
-    let prevmap = mem[arena.tmap]
-    mem[arena.generic] = mem[row + 12]
-    mem[arena.actual] = kind.as<u64>()
-    mem[arena.tmap] = row.as<u64>()
+pub fn specializeargs(ctx: lens.Analysis, triple: lens.Triple) {
+    const row = triple.first
+    let pos = arena.pos(ctx.mem)
+    let name = ctx.mem[arena.generic]
+    let prior = ctx.mem[arena.actual]
+    let prevmap = ctx.mem[arena.tmap]
+    ctx.mem[arena.generic] = ctx.mem[row + 12]
+    ctx.mem[arena.actual] = triple.third.as<u64>()
+    ctx.mem[arena.tmap] = row.as<u64>()
     let param = row
     let offset: usize = 0
     loop {
-        early param >= stop || !arena.good(mem) => break
-        let got = resolve(data, mem, arena.cell(mem, param + 10))
-        mem[param + 3] = got.as<u64>()
-        offset = place(mem, Step { param, home: row, offset, got })
+        early param >= triple.second || !arena.good(ctx.mem) => break
+        let got = resolve(lens.Analysis { data: ctx.data, mem: ctx.mem }, arena.cell(ctx.mem, param + 10))
+        ctx.mem[param + 3] = got.as<u64>()
+        offset = place(lens.Slab { mem: ctx.mem }, Step { param, home: row, offset, got })
         param += arena.stride
     }
-    mem[arena.generic] = name
-    mem[arena.actual] = prior
-    mem[arena.tmap] = prevmap
-    arena.seek(mem, pos)
+    ctx.mem[arena.generic] = name
+    ctx.mem[arena.actual] = prior
+    ctx.mem[arena.tmap] = prevmap
+    arena.seek(lens.Slab { mem: ctx.mem }, pos)
 }
 
-pub fn pattern(data: &[u8], mem: &var [u64], item: usize, row: usize) -> usize {
-    let at = arena.cell(mem, row + 10)
-    let name = arena.cell(mem, item + 12)
-    early frame.equal(data, mem, name, at) => 1
-    early frame.spells(data, mem, at, "&") &&
-        (frame.equal(data, mem, name, at + 1) || (frame.spells(data, mem, at + 1, "var") &&
-            frame.equal(data, mem, name, at + 2))) => 2
-    0
-}
-
-pub fn cached(mem: &var [u64], item: usize, kind: usize) -> usize {
-    let row = index.insthead(mem, item)
-    loop {
-        early row == 0 => break 0
-        early mem[row] == 20 && mem[row + 7] == item.as<u64>() && mem[row + 9] == kind.as<u64>() => break row
-        row = arena.cell(mem, row + index.link)
-    }
-}
-
-pub fn copy(mem: &var [u64], source: usize) -> usize {
-    let row = frame.reserve(mem)
-    early row <= 0 => frame.fail(mem)
-    for i in 0..index.link { mem[row + i] = mem[source + i] }
-    mem[row + index.link] = 0
+pub fn copy(slab: lens.Slab, source: usize) -> usize {
+    let row = frame.reserve(slab.mem)
+    early row <= 0 => frame.fail(slab.mem)
+    for i in 0..index.link { slab.mem[row + i] = slab.mem[source + i] }
+    slab.mem[row + index.link] = 0
     row
 }
 
-pub fn valid(data: &[u8], mem: &var [u64], item: usize, kind: usize) -> bool {
-    let bound = arena.cell(mem, item + 9)
-    bound == 0 || (kind >= 32 && dispatch.claim(mem, kind - 32, table.lookup(data, mem, bound)) > 0)
-}
-
-pub fn specialize(data: &[u8], mem: &var [u64], row: usize, kind: usize) {
-    let pos = arena.pos(mem)
-    let name = mem[arena.generic]
-    let prior = mem[arena.actual]
-    mem[arena.generic] = mem[row + 12]
-    mem[arena.actual] = kind.as<u64>()
-    let stop = arena.cell(mem, arena.ceiling)
-    let param = row
-    let offset: usize = 0
-    loop {
-        early param >= stop || !arena.good(mem) => break
-        let got = resolve(data, mem, arena.cell(mem, param + 10))
-        mem[param + 3] = got.as<u64>()
-        offset = place(mem, Step { param, home: row, offset, got })
-        param += arena.stride
-    }
-    mem[arena.generic] = name
-    mem[arena.actual] = prior
-    arena.seek(mem, pos)
-}
-
-pub fn resolve(data: &[u8], mem: &var [u64], at: usize) -> usize {
+fn resolve(ctx: lens.Analysis, at: usize) -> usize {
     early at <= 0 => 0
-    arena.seek(mem, at)
-    kinds.annotation(data, mem)
+    arena.seek(lens.Slab { mem: ctx.mem }, at)
+    kinds.annotation(ctx.data, ctx.mem)
 }

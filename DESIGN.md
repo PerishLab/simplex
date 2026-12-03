@@ -83,10 +83,11 @@ accumulate.
   while pure top-level state classifiers start with `bucket name(...) -> Enum`.
   Anonymous function values keep their parameter list and body, including the
   contextual inference used by closures.
-- **Declarations** begin with their kind. Types use `struct Name`, `enum Name`,
-  `interface Name` and `type Name = Target`; generic parameters follow the
-  declared name. Interface and conformance methods use `fn` only (`bucket` and
-  retired `inline` are refused). Fields keep `name: Type`. Visibility precedes
+- **Declarations** begin with their kind. Types use `struct Name`, `view Name`,
+  `enum Name`, `interface Name` and `type Name = Target`; generic parameters
+  follow the declared name. Interface and conformance methods use `fn` only
+  (`bucket` and retired `inline` are refused). Fields keep `name: Type`.
+  Visibility precedes
   the declaration, as in `pub dylib fn scan(...)` or
   `pub dylib bucket classify(...) -> Rule on value`. A `const` binding takes its value once. Module-level
   `const` accepts direct compile-time literals and pure constant expressions
@@ -99,11 +100,14 @@ accumulate.
   Both accept an optional type annotation. `comptime` selects compile-time
   evaluation, and `&var` denotes a mutable borrow.
 - **Bounded topology and canonical form**: Compiler limits cap block nesting
-  depth (`block <= 4`), parameter count (`param <= 4`), `struct` field count
-  (`field <= 6`, reporting `model.field` (`76`) with zero exemptions), and
-  member access chains (`path <= 3`), refusing anonymous tuples across
-  boundaries, paired with one canonical formatting representation per syntax
-  tree. A `build` loads at most 300 newline bytes per `.sx` source,
+  depth (`block <= 4`), parameter count (`param <= 4`, reporting `module.arity`
+  (`89`) with zero exemptions), single-file unordered bare basic-parameter pair
+  repetition (`pair <= 2` per file piercing `type` aliases, reporting
+  `module.signature` (`90`) with `extern`, `Type : Interface` methods and
+  `@derive` exempt), `struct` and `view` field count (`field <= 6`, reporting
+  `model.field` (`76`) with zero exemptions), and member access chains
+  (`path <= 3`), refusing anonymous tuples across boundaries, paired with one
+  canonical formatting representation per syntax tree. A `build` loads at most 300 newline bytes per `.sx` source,
   including imports, and reports `module.file` at line 301, column 1 when the
   limit is exceeded. Each source directory in `lemmas`, `apps` and `tools`
   admits at most 10 direct non-hidden entries. Workspace builds walk these trees,
@@ -273,6 +277,33 @@ Borrowed whole-value deref reads and writes a complete `T` through a borrow.
 `*ref` copies from `&T` or `&var T` when `T : Copy`. `*slot = value` writes
 through `&var T` and keeps the existing move and borrow-conflict checks.
 `*ref` does not move a non-`Copy` value out of a borrow.
+
+#### Lexical `view` bundles, `param <= 4` and signature cohesion (#143, #171)
+
+Cohesive borrow bundles use first-class `'a`-free lexical views:
+`[pub] view Name[<T>] { ... }` (`field <= 6`, reporting `model.field` (`76`)).
+Unlike owning `struct`s (which forbid borrow fields with `borrow.storage` (`47`)),
+a `view` bundles read-only and mutable borrows (`&T`, `&var T`, `&[T]`,
+`&var [T]`), scalars, and nested `view`s without lifetime annotations, supports
+same-name `{ field }` shorthand and `..base` record updates (`surface.record`
+(`85`)), participates in `View : Interface { ... }` conformances, and admits
+`View : Copy {}` iff no field (directly or transitively) carries `&var`
+(`borrow.copy` (`56`)). Views remain strictly lexical: storing a `view` inside a
+`struct`, `enum`, `[V; N]`, `List<V>`, or `&[V]` reports `borrow.storage`
+(`47`), exposing a `view` across `pub dylib` is refused, and returning or
+escaping a `view` derived from a local variable reports `borrow.escape` (`52`)
+while parameter-derived `view` returns and NLL last-use release remain legal.
+
+Every function, `bucket`, method and closure admits at most 4 parameters
+(`param <= 4`), reporting `module.arity` (`89`). Within any single `.sx` file,
+any unordered pair `{T1, T2}` of bare basic parameter types — primitive scalars,
+borrows of primitive scalars, bare slices (`&[T]`, `&var [T]`), and fixed-size
+arrays (`[T; N]`, `&[T; N]`, `&var [T; N]`), piercing `type` aliases while
+excluding named `struct`, `view`, `enum`, `interface`, `Text`, `Regexp`,
+`List<T>`, `Fiber<T>`, `Option<T>`, `Result<T, E>`, `Pool<T>`, `Id<T>`,
+`Span<T>`, and generic type parameters — may appear in at most 2 function or
+`bucket` signatures (`extern`, `Type : Interface` conformance methods, and
+`@derive` exempt), reporting `module.signature` (`90`) when exceeded.
 
 #### Append-only contiguous pools and compact handles (#150)
 

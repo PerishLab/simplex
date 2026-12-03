@@ -1,3 +1,4 @@
+import flow
 import instruction
 import limits
 import site
@@ -10,28 +11,28 @@ enum Effect {
     invalid
 }
 
-bucket effect(opcode: u64, operand: u64, arity: u64, depth: usize) -> Effect {
-    opcode == 2 || (opcode == 3 && operand < arity) => Effect.push
-    opcode == 12 => Effect.call
-    operand != 0 => Effect.invalid
-    opcode >= 4 && opcode <= 11 && depth >= 2 => Effect.binary
-    opcode == 13 && depth >= 3 => Effect.select
+bucket effect(op: flow.Op, st: flow.Word) -> Effect {
+    op.code == 2 || (op.code == 3 && op.arg < st.arg) => Effect.push
+    op.code == 12 => Effect.call
+    op.arg != 0 => Effect.invalid
+    op.code >= 4 && op.code <= 11 && st.level >= 2 => Effect.binary
+    op.code == 13 && st.level >= 3 => Effect.select
     _ => Effect.invalid
 }
 
-fn follow(words: &[u64], operand: u64, depth: usize) -> usize {
-    const place = site.site(words, operand)
-    early place.live && place.arity <= depth.into<u64>() => depth + 1 - place.arity.as<usize>()
+fn follow(words: &[u64], st: flow.Word) -> usize {
+    const place = site.site(words, st.arg)
+    early place.live && place.arity <= st.level.into<u64>() => st.level + 1 - place.arity.as<usize>()
     0
 }
 
-pub fn height(words: &[u64], index: usize, arity: u64, depth: usize) -> usize {
-    let operand = words[index + 1]
-    switch effect(words[index], operand, arity, depth) {
-        Effect.push => depth + 1
-        Effect.call => follow(words, operand, depth)
-        Effect.binary => depth - 1
-        Effect.select => depth - 2
+pub fn height(s: flow.Stream, index: usize, st: flow.Word) -> usize {
+    let operand = s.words[index + 1]
+    switch effect(flow.Op { code: s.words[index], arg: operand }, st) {
+        Effect.push => st.level + 1
+        Effect.call => follow(s.words, flow.Word { level: st.level, arg: operand })
+        Effect.binary => st.level - 1
+        Effect.select => st.level - 2
         Effect.invalid => 0
     }
 }
@@ -44,25 +45,26 @@ enum Phase {
     invalid
 }
 
-bucket phase(opcode: u64, operand: u64, arity: u64, depth: usize) -> Phase {
-    opcode == 1 && arity == 2 && operand <= 1 => Phase.begin
-    opcode == 14 && arity < 2 && operand == 0 && depth == 1 => Phase.end
-    opcode == 15 && arity == 2 => Phase.entry
-    opcode >= 2 && opcode <= 13 && arity < 2 => Phase.expression
+bucket phase(op: flow.Op, st: flow.Word) -> Phase {
+    op.code == 1 && st.arg == 2 && op.arg <= 1 => Phase.begin
+    op.code == 14 && st.arg < 2 && op.arg == 0 && st.level == 1 => Phase.end
+    op.code == 15 && st.arg == 2 => Phase.entry
+    op.code >= 2 && op.code <= 13 && st.arg < 2 => Phase.expression
     _ => Phase.invalid
 }
 
-fn closed(words: &[u64], index: usize, ordinal: u64) -> bool {
-    const place = site.site(words, ordinal)
-    index == words.len() && place.live && place.arity == 0
+fn closed(s: flow.Stream, index: usize, ordinal: u64) -> bool {
+    const place = site.site(s.words, ordinal)
+    index == s.words.len() && place.live && place.arity == 0
 }
 
-fn verdict(words: &[u64], index: usize, operand: u64) -> site.Verdict {
-    early closed(words, index, operand) => site.judgment(operand, true)
+fn verdict(s: flow.Stream, index: usize, operand: u64) -> site.Verdict {
+    early closed(s, index, operand) => site.judgment(operand, true)
     site.judgment(0, false)
 }
 
 pub fn walk(words: &[u64]) -> site.Verdict {
+    const stream = flow.Stream { words }
     let index: usize = 0
     let arity: u64 = 2
     let depth: usize = 0
@@ -71,14 +73,15 @@ pub fn walk(words: &[u64]) -> site.Verdict {
         const opcode = words[index]
         let operand = words[index + 1]
         index += 2
-        switch phase(opcode, operand, arity, depth) {
+        const st = flow.Word { level: depth, arg: arity }
+        switch phase(flow.Op { code: opcode, arg: operand }, st) {
             Phase.begin => {
                 arity = operand
                 depth = 0
             }
             Phase.end => { arity = 2 }
-            Phase.entry => break verdict(words, index, operand)
-            Phase.expression => { depth = height(words, index - 2, arity, depth) }
+            Phase.entry => break verdict(stream, index, operand)
+            Phase.expression => { depth = height(stream, index - 2, st) }
             Phase.invalid => break site.judgment(0, false)
         }
         early opcode != 1 && arity < 2 && depth == 0 => break site.judgment(0, false)

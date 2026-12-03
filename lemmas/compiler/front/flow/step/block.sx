@@ -1,6 +1,8 @@
 import assign
 import bail
 import front.check.cleanup
+import front.check.infer
+import front.check.provenance
 import front.fiber.cancel
 import front.fiber.layout
 import front.flow.expr.coerce
@@ -10,6 +12,7 @@ import front.flow.expr.walk.index
 import front.model.frame.arena
 import front.model.frame.array
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.pool.vault
@@ -18,59 +21,51 @@ import mutate
 import outcome
 import plan
 
-fn chosen(mem: &var [u64], low: usize, high: usize) -> usize {
-    let kind = stack.settle(mem, low, high)
-    early plan.integral(kind) && stack.width(mem, kind) == 1 => kind
-    frame.fail(mem)
+fn chosen(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    let kind = stack.settle(slab.mem, bounds)
+    early plan.integral(kind) && stack.width(slab.mem, kind) == 1 => kind
+    frame.fail(slab.mem)
     0
 }
 
-fn bump(mem: &var [u64], cursor: usize, kind: usize) {
-    stack.load(mem, cursor, kind)
-    frame.emit(mem, instruction.literal, 1)
-    frame.emit(mem, instruction.add, 0)
-    stack.clip(mem, kind)
-    stack.store(mem, cursor, kind)
+fn bump(slab: lens.Slab, bounds: lens.Bounds) {
+    stack.load(slab.mem, bounds)
+    frame.emit(slab.mem, instruction.literal, 1)
+    frame.emit(slab.mem, instruction.add, 0)
+    stack.clip(slab.mem, bounds.second)
+    stack.store(slab.mem, bounds)
 }
 
-fn stepback(mem: &var [u64], got: plan.Yield, cursor: usize, kind: usize) {
-    forget(got, mem)
-    const cycle = got.place.cycle
-    plan.mend(mem, cycle.conts)
-    bump(mem, cursor, kind)
-    frame.emit(mem, instruction.jump, cycle.head.as<u64>())
-}
-
-fn course(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, spec: plan.Range) -> plan.Yield {
-    let outer = arena.scope(mem)
-    let end = stack.local(mem, 0, spec.kind)
-    let cursor = stack.local(mem, 0, spec.kind)
-    stack.store(mem, end, spec.kind)
-    stack.store(mem, cursor, spec.kind)
-    let slot = stack.local(mem, spec.token, spec.kind)
-    let head = arena.here(mem)
-    stack.load(mem, cursor, spec.kind)
-    stack.load(mem, end, spec.kind)
-    frame.emit(mem, instruction.ge, 0)
-    let leave = frame.emit(mem, instruction.nonzero, 0)
-    stack.load(mem, cursor, spec.kind)
-    stack.store(mem, slot, spec.kind)
-    let inner = plan.Form { kind: 0, kept: 0, mark: 0, cycle: plan.Cycle { head, breaks: 0, conts: 0, ranged: true, back: false, floor: plan.packfloor(outer, arena.scope(mem)) } }
-    let got = block(driver, data, mem, inner)
-    repeat(got, mem, cursor, spec)
-    frame.patch(mem, leave, arena.here(mem))
-    plan.mend(mem, got.place.cycle.breaks)
-    table.restore(mem, outer)
-    early !arena.good(mem) => plan.halt(form)
+fn course(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, spec: plan.Range) -> plan.Yield {
+    let outer = arena.scope(ctx.mem)
+    let end = stack.local(ctx.mem, lens.Bounds { first: 0, second: spec.kind })
+    let cursor = stack.local(ctx.mem, lens.Bounds { first: 0, second: spec.kind })
+    stack.store(ctx.mem, lens.Bounds { first: end, second: spec.kind })
+    stack.store(ctx.mem, lens.Bounds { first: cursor, second: spec.kind })
+    let slot = stack.local(ctx.mem, lens.Bounds { first: spec.token, second: spec.kind })
+    let head = arena.here(ctx.mem)
+    stack.load(ctx.mem, lens.Bounds { first: cursor, second: spec.kind })
+    stack.load(ctx.mem, lens.Bounds { first: end, second: spec.kind })
+    frame.emit(ctx.mem, instruction.ge, 0)
+    let leave = frame.emit(ctx.mem, instruction.nonzero, 0)
+    stack.load(ctx.mem, lens.Bounds { first: cursor, second: spec.kind })
+    stack.store(ctx.mem, lens.Bounds { first: slot, second: spec.kind })
+    let inner = plan.Form { kind: 0, kept: 0, mark: 0, cycle: plan.Cycle { head, breaks: 0, conts: 0, ranged: true, back: false, floor: plan.packfloor(outer, arena.scope(ctx.mem)) } }
+    let got = runblock(driver, ctx, inner, false)
+    repeat(got, lens.Slab { mem: ctx.mem }, cursor, spec)
+    frame.patch(ctx.mem, leave, arena.here(ctx.mem))
+    plan.mend(ctx.mem, got.place.cycle.breaks)
+    table.restore(ctx.mem, outer)
+    early !arena.good(ctx.mem) => plan.halt(form)
     plan.pass(form, 0, false)
 }
 
-fn bounded(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, spec: plan.Range) -> plan.Yield {
-    let high = expr.value(data, mem)
-    let kind = chosen(mem, spec.low, high)
-    early !(kind == 0 || !arena.good(mem)) => course(driver, data, mem, form, plan.Range { kind, ..spec })
-    plan.forget(mem, high)
-    plan.forget(mem, spec.low)
+fn bounded(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, spec: plan.Range) -> plan.Yield {
+    let high = expr.value(ctx.data, ctx.mem)
+    let kind = chosen(lens.Slab { mem: ctx.mem }, lens.Bounds { first: spec.low, second: high })
+    early !(kind == 0 || !arena.good(ctx.mem)) => course(driver, ctx, form, plan.Range { kind, ..spec })
+    plan.forget(ctx.mem, high)
+    plan.forget(ctx.mem, spec.low)
     plan.halt(form)
 }
 
@@ -84,212 +79,221 @@ struct Iter {
 
 Iter : Copy {}
 
-fn prepareiter(mem: &var [u64], low: usize, token: usize, outer: usize) -> Iter {
-    early array.isarray(mem, low) => iterarray(mem, low, token, outer)
-    let inner = array.targetarr(mem, low)
-    early inner > 0 => iterref(mem, inner, token, outer)
-    early coerce.rows(mem, low) => iterslice(mem, low, token, outer)
-    Iter { ptr: 0, len: 0, elem: 0, token, outer }
+fn prepareiter(slab: lens.Slab, triple: lens.Triple) -> Iter {
+    early array.isarray(slab.mem, triple.first) => iterarray(slab, triple)
+    let inner = array.targetarr(lens.Words { mem: slab.mem }, triple.first)
+    early inner > 0 => iterref(slab, lens.Triple { first: inner, ..triple })
+    early coerce.rows(slab.mem, triple.first) => iterslice(slab, triple)
+    Iter { ptr: 0, len: 0, elem: 0, token: triple.second, outer: triple.third }
 }
 
-fn iterarray(mem: &var [u64], kind: usize, token: usize, outer: usize) -> Iter {
-    let buf = stack.local(mem, 0, kind)
-    cleanup.attach(mem, mem.len() - arena.scope(mem) * arena.binding)
-    stack.store(mem, buf, kind)
-    let ptr = stack.local(mem, 0, 3)
-    stack.localaddr(mem, buf, stack.width(mem, kind))
-    stack.store(mem, ptr, 3)
-    let len = stack.local(mem, 0, 3)
-    frame.emit(mem, instruction.literal, array.lenof(mem, kind).as<u64>())
-    stack.store(mem, len, 3)
-    Iter { ptr, len, elem: array.elemof(mem, kind), token, outer }
+fn iterarray(slab: lens.Slab, triple: lens.Triple) -> Iter {
+    let buf = stack.local(slab.mem, lens.Bounds { first: 0, second: triple.first })
+    cleanup.attach(lens.Slab { mem: slab.mem }, slab.mem.len() - arena.scope(slab.mem) * arena.binding)
+    stack.store(slab.mem, lens.Bounds { first: buf, second: triple.first })
+    let ptr = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    stack.localaddr(slab.mem, lens.Bounds { first: buf, second: stack.width(slab.mem, triple.first) })
+    stack.store(slab.mem, lens.Bounds { first: ptr, second: 3 })
+    let len = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    frame.emit(slab.mem, instruction.literal, array.lenof(lens.Words { mem: slab.mem }, triple.first).as<u64>())
+    stack.store(slab.mem, lens.Bounds { first: len, second: 3 })
+    Iter { ptr, len, elem: array.elemof(lens.Words { mem: slab.mem }, triple.first), token: triple.second, outer: triple.third }
 }
 
-fn iterref(mem: &var [u64], inner: usize, token: usize, outer: usize) -> Iter {
-    let ptr = stack.local(mem, 0, 3)
-    stack.store(mem, ptr, 3)
-    let len = stack.local(mem, 0, 3)
-    frame.emit(mem, instruction.literal, array.lenof(mem, inner).as<u64>())
-    stack.store(mem, len, 3)
-    Iter { ptr, len, elem: array.elemof(mem, inner), token, outer }
+fn iterref(slab: lens.Slab, triple: lens.Triple) -> Iter {
+    let ptr = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(slab.mem, lens.Bounds { first: ptr, second: 3 })
+    let len = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    frame.emit(slab.mem, instruction.literal, array.lenof(lens.Words { mem: slab.mem }, triple.first).as<u64>())
+    stack.store(slab.mem, lens.Bounds { first: len, second: 3 })
+    Iter { ptr, len, elem: array.elemof(lens.Words { mem: slab.mem }, triple.first), token: triple.second, outer: triple.third }
 }
 
-fn iterslice(mem: &var [u64], kind: usize, token: usize, outer: usize) -> Iter {
-    let pair = stack.local(mem, 0, kind)
-    const row = mem.len() - arena.scope(mem) * arena.binding
-    stack.store(mem, pair, kind)
-    cleanup.attach(mem, row)
-    Iter { ptr: pair, len: pair + 1, elem: array.elemof(mem, kind), token, outer }
+fn iterslice(slab: lens.Slab, triple: lens.Triple) -> Iter {
+    let pair = stack.local(slab.mem, lens.Bounds { first: 0, second: triple.first })
+    const row = slab.mem.len() - arena.scope(slab.mem) * arena.binding
+    stack.store(slab.mem, lens.Bounds { first: pair, second: triple.first })
+    cleanup.attach(lens.Slab { mem: slab.mem }, row)
+    Iter { ptr: pair, len: pair + 1, elem: array.elemof(lens.Words { mem: slab.mem }, triple.first), token: triple.second, outer: triple.third }
 }
 
-fn walkiter(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, it: Iter) -> plan.Yield {
-    let cursor = stack.local(mem, 0, 3)
-    frame.emit(mem, instruction.literal, 0)
-    stack.store(mem, cursor, 3)
-    let slot = stack.local(mem, it.token, it.elem)
-    let head = arena.here(mem)
-    stack.load(mem, cursor, 3)
-    stack.load(mem, it.len, 3)
-    frame.emit(mem, instruction.ge, 0)
-    let leave = frame.emit(mem, instruction.nonzero, 0)
-    stack.load(mem, it.ptr, 3)
-    stack.load(mem, it.len, 3)
-    stack.load(mem, cursor, 3)
-    index.emitread(mem, it.elem)
-    stack.store(mem, slot, it.elem)
-    let bodyfloor = arena.scope(mem)
+fn walkiter(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, it: Iter) -> plan.Yield {
+    let cursor = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    frame.emit(ctx.mem, instruction.literal, 0)
+    stack.store(ctx.mem, lens.Bounds { first: cursor, second: 3 })
+    let slot = stack.local(ctx.mem, lens.Bounds { first: it.token, second: it.elem })
+    let head = arena.here(ctx.mem)
+    stack.load(ctx.mem, lens.Bounds { first: cursor, second: 3 })
+    stack.load(ctx.mem, lens.Bounds { first: it.len, second: 3 })
+    frame.emit(ctx.mem, instruction.ge, 0)
+    let leave = frame.emit(ctx.mem, instruction.nonzero, 0)
+    stack.load(ctx.mem, lens.Bounds { first: it.ptr, second: 3 })
+    stack.load(ctx.mem, lens.Bounds { first: it.len, second: 3 })
+    stack.load(ctx.mem, lens.Bounds { first: cursor, second: 3 })
+    index.emitread(ctx.mem, it.elem)
+    stack.store(ctx.mem, lens.Bounds { first: slot, second: it.elem })
+    let bodyfloor = arena.scope(ctx.mem)
     let inner = plan.Form { kind: 0, kept: 0, mark: 0, cycle: plan.Cycle { head, breaks: 0, conts: 0, ranged: true, back: false, floor: plan.packfloor(it.outer, bodyfloor) } }
-    let got = block(driver, data, mem, inner)
-    repeat(got, mem, cursor, plan.Range { token: it.token, low: 0, kind: 3 })
-    frame.patch(mem, leave, arena.here(mem))
-    cleanup.dropscope(mem, it.outer, bodyfloor)
-    plan.mend(mem, got.place.cycle.breaks)
-    table.restore(mem, it.outer)
-    early !arena.good(mem) => plan.halt(form)
+    let got = runblock(driver, ctx, inner, false)
+    repeat(got, lens.Slab { mem: ctx.mem }, cursor, plan.Range { token: it.token, low: 0, kind: 3 })
+    frame.patch(ctx.mem, leave, arena.here(ctx.mem))
+    cleanup.dropscope(ctx.mem, lens.Bounds { first: it.outer, second: bodyfloor })
+    plan.mend(ctx.mem, got.place.cycle.breaks)
+    table.restore(ctx.mem, it.outer)
+    early !arena.good(ctx.mem) => plan.halt(form)
     plan.pass(form, 0, false)
 }
 
-fn iterate(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, spec: plan.Range) -> plan.Yield {
-    let outer = arena.scope(mem)
-    let it = prepareiter(mem, spec.low, spec.token, outer)
-    early it.elem > 0 => walkiter(driver, data, mem, form, it)
-    table.restore(mem, outer)
-    plan.forget(mem, spec.low)
-    frame.fail(mem)
+fn iterate(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, spec: plan.Range) -> plan.Yield {
+    let outer = arena.scope(ctx.mem)
+    let it = prepareiter(lens.Slab { mem: ctx.mem }, lens.Triple { first: spec.low, second: spec.token, third: outer })
+    early it.elem > 0 => walkiter(driver, ctx, form, it)
+    table.restore(ctx.mem, outer)
+    plan.forget(ctx.mem, spec.low)
+    frame.fail(ctx.mem)
     plan.halt(form)
 }
 
-fn counting(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    let token = stack.name(mem)
-    table.need(data, mem, "in")
-    let exprat = arena.pos(mem)
-    let low = expr.value(data, mem)
-    early table.take(data, mem, "..") => bounded(driver, data, mem, form, plan.Range { token, low, kind: 0 })
-    vault.piniter(data, mem, exprat)
-    iterate(driver, data, mem, form, plan.Range { token, low, kind: 0 })
+fn counting(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    let token = stack.name(ctx.mem)
+    table.need(ctx.data, ctx.mem, "in")
+    let exprat = arena.pos(ctx.mem)
+    let low = expr.value(ctx.data, ctx.mem)
+    early table.take(ctx.data, ctx.mem, "..") => bounded(driver, ctx, form, plan.Range { token, low, kind: 0 })
+    vault.piniter(lens.Analysis { data: ctx.data, mem: ctx.mem }, exprat)
+    iterate(driver, ctx, form, plan.Range { token, low, kind: 0 })
 }
 
-fn stmtword(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    let tok = mem[arena.position].as<usize>()
-    let base = arena.header + 3 * tok
-    let s = mem[base].as<usize>()
-    let len = mem[base + 1].as<usize>() - s
-    let c = data[s]
-    early c == 0x6c && len == 3 && table.take(data, mem, "let") => assign.binding(driver, data, mem, form)
-    early c == 0x66 && len == 3 && table.take(data, mem, "for") => counting(driver, data, mem, form)
-    early c == 0x63 && len == 5 && table.take(data, mem, "const") => assign.binding(driver, data, mem, form)
-    early c == 0x65 && len == 5 && table.take(data, mem, "early") => bail.guard(driver, data, mem, form)
-    early c == 0x62 && len == 5 && table.take(data, mem, "break") => outcome.breaker(driver, data, mem, form)
-    early c == 0x63 && len == 8 && table.take(data, mem, "continue") => outcome.again(mem, form)
-    early mutate.aimed(data, mem) => assign.update(driver, data, mem, form)
-    early mutate.dotted(data, mem) => mutate.fieldup(driver, data, mem, form)
-    plan.evalvalue(driver, mem, form)
+fn stmtword(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    let tok = ctx.mem[arena.position].as<usize>()
+    let s = ctx.mem[arena.header + 3 * tok].as<usize>()
+    let len = ctx.mem[arena.header + 3 * tok + 1].as<usize>() - s
+    let c = ctx.data[s]
+    early c == 0x6c && len == 3 && table.take(ctx.data, ctx.mem, "let") => assign.binding(driver, ctx, form)
+    early c == 0x66 && len == 3 && table.take(ctx.data, ctx.mem, "for") => counting(driver, ctx, form)
+    early c == 0x63 && len == 5 && table.take(ctx.data, ctx.mem, "const") => assign.binding(driver, ctx, form)
+    early c == 0x65 && len == 5 && table.take(ctx.data, ctx.mem, "early") => bail.guard(driver, ctx, form)
+    early c == 0x62 && len == 5 && table.take(ctx.data, ctx.mem, "break") => outcome.breaker(driver, ctx, form)
+    early c == 0x63 && len == 8 && table.take(ctx.data, ctx.mem, "continue") => outcome.again(lens.Slab { mem: ctx.mem }, form)
+    early mutate.aimed(ctx) => assign.update(driver, ctx, form)
+    early mutate.dotted(ctx) => mutate.fieldup(driver, ctx, form)
+    plan.evalvalue(driver, ctx.mem, form)
 }
 
-fn statement(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    let tok = mem[arena.position].as<usize>()
-    early tok < mem[arena.tokens].as<usize>() && (mem[arena.header + 3 * tok + 2] & 255) == 3 => stmtword(driver, data, mem, form)
-    early deref.assigned(data, mem, tok) => mutate.derefup(driver, data, mem, form)
-    plan.evalvalue(driver, mem, form)
+fn statement(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    let tok = ctx.mem[arena.position].as<usize>()
+    early tok < ctx.mem[arena.tokens].as<usize>() && (ctx.mem[arena.header + 3 * tok + 2] & 255) == 3 => stmtword(driver, ctx, form)
+    early deref.assigned(ctx.data, ctx.mem, tok) => mutate.derefup(driver, ctx, form)
+    plan.evalvalue(driver, ctx.mem, form)
 }
 
-fn discard(mem: &var [u64], kind: usize, seen: bool) {
-    diagnose(seen, mem, kind)
+fn discard(slab: lens.Slab, kind: usize, seen: bool) {
     early !seen
-    plan.forget(mem, kind)
+    early layout.ishandle(slab.mem, kind) && frame.diagnose(slab.mem, arena.pos(slab.mem) - 1, 58) == 999999
+    plan.forget(slab.mem, kind)
 }
 
-fn checkdetached(mem: &var [u64], level: usize) {
-    let depth = arena.scope(mem)
-    let count = depth - level
+fn checkdetached(slab: lens.Slab, level: usize) {
+    let count = arena.scope(slab.mem) - level
     for step in 0..count {
-        let row = mem.len() - (level + step + 1) * arena.binding
-        let kind = arena.kind(mem, row)
-        check(mem, row, kind)
+        let row = slab.mem.len() - (level + step + 1) * arena.binding
+        early !(arena.cell(slab.mem, row) > 0 && layout.ishandle(slab.mem, arena.kind(lens.Words { mem: slab.mem }, row)) && (slab.mem[row + 4] & 2) == 0) => continue
+        frame.diagnose(slab.mem, arena.cell(slab.mem, row), 58)
     }
 }
 
-fn dropblock(mem: &var [u64], item: usize, minslot: usize, prior: plan.Yield) {
-    let base = arena.cell(mem, arena.asyncbase)
-    let words = stack.width(mem, prior.kind)
-    const saved = spill(mem, prior.kind, words)
-    cancel.emitdrops(mem, item, base, minslot)
-    early words == 0
-    stack.load(mem, saved, prior.kind)
-}
-
-fn releaseblock(mem: &var [u64], minslot: usize, prior: plan.Yield) {
-    let item = arena.cell(mem, arena.asyncitem)
+fn releaseblock(slab: lens.Slab, minslot: usize, prior: plan.Yield) {
+    let item = arena.cell(slab.mem, arena.asyncitem)
     early !(item > 0 && !prior.stop)
-    dropblock(mem, item, minslot, prior)
+    let base = arena.cell(slab.mem, arena.asyncbase)
+    let words = stack.width(slab.mem, prior.kind)
+    const saved = spill(lens.Slab { mem: slab.mem }, lens.Bounds { first: prior.kind, second: words })
+    cancel.emitdrops(lens.Slab { mem: slab.mem }, lens.Triple { first: item, second: base, third: minslot })
+    early words == 0
+    stack.load(slab.mem, lens.Bounds { first: saved, second: prior.kind })
 }
 
-pub fn block(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    table.need(data, mem, "{")
-    let level = arena.scope(mem)
-    let minslot = arena.cell(mem, arena.slots)
+fn escapeif(ctx: &var lens.Analysis, ok: bool, blk: infer.Block) {
+    early !ok
+    infer.blockescape(ctx.data, ctx.mem, blk)
+}
+
+fn runblock(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, fnexit: bool) -> plan.Yield {
+    table.need(ctx.data, ctx.mem, "{")
+    let level = arena.scope(ctx.mem)
+    let minslot = arena.cell(ctx.mem, arena.slots)
     let prior = plan.pass(form, 0, false)
     let seen = false
     let ended = false
+    let span = provenance.Span { start: 0, stop: 0 }
     loop {
-        early !(!stack.at(data, mem, "}") && arena.good(mem) && !prior.stop) => break
-        const cycle = prior.place.cycle
-        let wasback = cycle.back
-        discard(mem, prior.kind, seen)
-        prior = statement(driver, data, mem, prior.place)
+        early !(!stack.at(ctx.data, ctx.mem, "}") && arena.good(ctx.mem) && !prior.stop) => break
+        let wasback = prior.place.cycle.back
+        discard(lens.Slab { mem: ctx.mem }, prior.kind, seen)
+        let st = arena.pos(ctx.mem)
+        prior = statement(driver, ctx, prior.place)
+        span = provenance.Span { start: st, stop: arena.pos(ctx.mem) }
         let next = prior.place
-        const change = wasback || (!ended && next.cycle.back)
-        plan.backward(&var next.cycle, change)
+        plan.backward(&var next.cycle, wasback || (!ended && next.cycle.back))
         prior.place = next
         ended = ended || prior.ended || prior.stop
         seen = true
     }
-    table.need(data, mem, "}")
-    checkdetached(mem, level)
-    releaseblock(mem, minslot, prior)
-    unwindblock(mem, level, prior)
-    table.restore(mem, level)
+    table.need(ctx.data, ctx.mem, "}")
+    escapeif(ctx, seen && !prior.stop, infer.Block { kind: prior.kind, span, level, fnexit })
+    checkdetached(lens.Slab { mem: ctx.mem }, level)
+    releaseblock(lens.Slab { mem: ctx.mem }, minslot, prior)
+    unwindblock(lens.Slab { mem: ctx.mem }, level, prior)
+    table.restore(ctx.mem, level)
     prior.ended = ended
     early seen => prior
     plan.pass(form, 0, false)
 }
 
+pub fn block(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
+    let ctx = lens.Analysis { data, mem }
+    runblock(driver, &var ctx, form, false)
+}
+
+fn shortentry(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    let level = arena.scope(ctx.mem)
+    let st = arena.pos(ctx.mem)
+    let got = plan.evalvalue(driver, ctx.mem, form)
+    early got.stop => got
+    infer.blockescape(ctx.data, ctx.mem, infer.Block { kind: got.kind, span: provenance.Span { start: st, stop: arena.pos(ctx.mem) }, level, fnexit: true })
+    got
+}
+
 pub fn entry(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    early stack.at(data, mem, "{") => block(driver, data, mem, form)
-    early stack.at(data, mem, "switch") || stack.at(data, mem, "bucket") || stack.at(data, mem, "loop") => plan.evalvalue(driver, mem, form)
-    frame.fail(mem)
+    let ctx = lens.Analysis { data, mem }
+    early stack.at(ctx.data, ctx.mem, "{") => runblock(driver, &var ctx, form, true)
+    early stack.at(ctx.data, ctx.mem, "switch") || stack.at(ctx.data, ctx.mem, "bucket") || stack.at(ctx.data, ctx.mem, "loop") => shortentry(driver, &var ctx, form)
+    frame.fail(ctx.mem)
     plan.halt(form)
 }
 
-fn check(mem: &var [u64], row: usize, kind: usize) {
-    early !(arena.cell(mem, row) > 0 && layout.ishandle(mem, kind) && (mem[row + 4] & 2) == 0)
-    frame.diagnose(mem, arena.cell(mem, row), 58)
+fn forget(got: plan.Yield, slab: lens.Slab) {
+    early got.stop
+    plan.forget(slab.mem, got.kind)
 }
 
-fn diagnose(seen: bool, mem: &var [u64], kind: usize) {
-    early !(seen && layout.ishandle(mem, kind))
-    frame.diagnose(mem, arena.pos(mem) - 1, 58)
-}
-
-fn repeat(got: plan.Yield, mem: &var [u64], cursor: usize, spec: plan.Range) {
+fn repeat(got: plan.Yield, slab: lens.Slab, cursor: usize, spec: plan.Range) {
     const cycle = got.place.cycle
     early !(!got.stop || cycle.conts != 0)
-    stepback(mem, got, cursor, spec.kind)
+    forget(got, lens.Slab { mem: slab.mem })
+    plan.mend(slab.mem, cycle.conts)
+    bump(lens.Slab { mem: slab.mem }, lens.Bounds { first: cursor, second: spec.kind })
+    frame.emit(slab.mem, instruction.jump, cycle.head.as<u64>())
 }
 
-fn forget(got: plan.Yield, mem: &var [u64]) {
-    early got.stop
-    plan.forget(mem, got.kind)
-}
-
-fn unwindblock(mem: &var [u64], level: usize, prior: plan.Yield) {
+fn unwindblock(slab: lens.Slab, level: usize, prior: plan.Yield) {
     early prior.stop
-    cleanup.unwind(mem, level, prior.kind)
+    cleanup.unwind(slab.mem, lens.Bounds { first: level, second: prior.kind })
 }
 
-fn spill(mem: &var [u64], kind: usize, words: usize) -> usize {
-    early words == 0 => 0
-    let saved = stack.local(mem, 0, kind)
-    stack.store(mem, saved, kind)
+fn spill(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    early bounds.second == 0 => 0
+    let saved = stack.local(slab.mem, lens.Bounds { first: 0, second: bounds.first })
+    stack.store(slab.mem, lens.Bounds { first: saved, second: bounds.first })
     saved
 }
