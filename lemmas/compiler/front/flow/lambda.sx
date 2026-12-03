@@ -3,36 +3,37 @@ import front.fiber.cancel
 import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.index
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import ir.instruction
 
-fn indexlocal(mem: &var [u64], at: usize, class: usize, token: usize) {
-    early token == 0 || (class != 6 && class != 17)
-    index.addresolve(mem, at)
+fn indexlocal(slab: lens.Slab, triple: lens.Triple) {
+    early triple.third == 0 || (triple.second != 6 && triple.second != 17)
+    index.addresolve(slab, triple.first)
 }
 
-pub fn row(mem: &var [u64], class: usize, parent: usize, token: usize) -> usize {
-    let at = frame.reserve(mem)
-    early !(at > 0) => frame.fail(mem)
-    for lane in 0..arena.stride { mem[at + lane] = 0 }
-    mem[at] = class.as<u64>()
-    mem[at + 1] = mem[arena.owner]
-    mem[at + 2] = token.as<u64>()
-    mem[at + 7] = parent.as<u64>()
-    indexlocal(mem, at, class, token)
+fn row(slab: lens.Slab, triple: lens.Triple) -> usize {
+    let at = frame.reserve(slab.mem)
+    early !(at > 0) => frame.fail(slab.mem)
+    for lane in 0..arena.stride { slab.mem[at + lane] = 0 }
+    slab.mem[at] = triple.first.as<u64>()
+    slab.mem[at + 1] = slab.mem[arena.owner]
+    slab.mem[at + 2] = triple.third.as<u64>()
+    slab.mem[at + 7] = triple.second.as<u64>()
+    indexlocal(slab, lens.Triple { first: at, second: triple.first, third: triple.third })
     at
 }
 
-pub fn begins(data: &[u8], mem: &var [u64], formal: usize) -> bool {
-    let token = arena.pos(mem)
-    let open = handle(data, mem, token)
-    open = opening(data, mem, open)
+pub fn begins(data: &[u8], mem: &[u64], formal: usize) -> bool {
+    let token = mem[arena.position].as<usize>()
+    let rd = lens.Reader { data, words: mem }
+    let open = opening(rd, handle(rd, token))
     formal >= 32 && mem[formal - 32] == 15 && frame.spells(data, mem, open, "(") &&
         parameters(data, mem, open + 1)
 }
 
-pub fn parameters(data: &[u8], mem: &var [u64], start: usize) -> bool {
+pub fn parameters(data: &[u8], mem: &[u64], start: usize) -> bool {
     let token = start
     loop {
         early frame.spells(data, mem, token, ")") => break frame.spells(data, mem, token + 1, "{")
@@ -43,179 +44,185 @@ pub fn parameters(data: &[u8], mem: &var [u64], start: usize) -> bool {
     }
 }
 
-pub fn requirement(mem: &var [u64], formal: usize) -> usize {
-    let parent = arena.valueof(mem, formal - 32)
+fn unique(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    early bounds.first == 0 => bounds.second
+    frame.diagnose(slab.mem, arena.pos(slab.mem), 54)
+}
+
+fn select(slab: lens.Slab, triple: lens.Triple) -> usize {
+    early !(slab.mem[triple.first] == 13 && slab.mem[triple.first + 7] == triple.second.as<u64>()) => triple.third
+    unique(slab, lens.Bounds { first: triple.third, second: triple.first })
+}
+
+pub fn requirement(slab: lens.Slab, formal: usize) -> usize {
+    let parent = arena.valueof(slab.mem, formal - 32)
     let scan = parent + arena.stride
     let found: usize = 0
     loop {
-        early scan >= arena.cell(mem, arena.ceiling) => break found
-        found = select(mem, scan, parent, found)
+        early scan >= arena.cell(slab.mem, arena.ceiling) => break found
+        found = select(lens.Slab { mem: slab.mem }, lens.Triple { first: scan, second: parent, third: found })
         scan += arena.stride
     }
 }
 
-pub fn unique(mem: &var [u64], prior: usize, item: usize) -> usize {
-    early prior == 0 => item
-    frame.diagnose(mem, arena.pos(mem), 54)
-}
-
-pub fn find(mem: &var [u64], token: usize) -> usize {
-    let scan = arena.cell(mem, arena.symbols)
+pub fn find(words: lens.Words, token: usize) -> usize {
+    let scan = words.mem[arena.symbols].as<usize>()
+    let ceil = words.mem[arena.ceiling].as<usize>()
     loop {
-        early !(scan < arena.cell(mem, arena.ceiling)) => break 0
-        early mem[scan] == 16 && mem[scan + 2] == token.as<u64>() => break scan
+        early !(scan < ceil) => break 0
+        early words.mem[scan] == 16 && words.mem[scan + 2] == token.as<u64>() => break scan
         scan += arena.stride
     }
 }
 
-pub fn parameter(mem: &var [u64], routine: usize, token: usize, kind: usize) -> usize {
-    let item = row(mem, 6, routine, token)
-    let offset = mem[routine + 8]
-    mem[item + 3] = kind.as<u64>()
-    mem[item + 4] = offset
-    mem[routine + 8] += stack.width(mem, kind).as<u64>()
+fn parameter(slab: lens.Slab, triple: lens.Triple) -> usize {
+    let item = row(lens.Slab { mem: slab.mem }, lens.Triple { first: 6, second: triple.first, third: triple.second })
+    let offset = slab.mem[triple.first + 8]
+    slab.mem[item + 3] = triple.third.as<u64>()
+    slab.mem[item + 4] = offset
+    slab.mem[triple.first + 8] += stack.width(slab.mem, triple.third).as<u64>()
     item
 }
 
-pub fn args(data: &[u8], mem: &var [u64], item: usize, method: usize) {
-    table.need(data, mem, "(")
-    parameter(mem, item, 0, 3)
-    let next = method + arena.stride * 2
+fn args(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    table.need(ctx.data, ctx.mem, "(")
+    parameter(lens.Slab { mem: ctx.mem }, lens.Triple { first: bounds.first, second: 0, third: 3 })
+    let next = bounds.second + arena.stride * 2
     loop {
-        let more = next < arena.cell(mem, arena.ceiling) && mem[next + 7] == method.as<u64>()
-        early !arena.good(mem) || !more => break
-        let name = stack.name(mem)
-        parameter(mem, item, name, arena.typeof(mem, next))
+        let more = next < arena.cell(ctx.mem, arena.ceiling) && ctx.mem[next + 7] == bounds.second.as<u64>()
+        early !arena.good(ctx.mem) || !more => break
+        let name = stack.name(ctx.mem)
+        let fkind = arena.typeof(ctx.mem, next)
+        parameter(lens.Slab { mem: ctx.mem }, lens.Triple { first: bounds.first, second: name, third: fkind })
         next += arena.stride
-        early !table.take(data, mem, ",") => break
+        early !table.take(ctx.data, ctx.mem, ",") => break
     }
-    excess(next, mem, method)
-    table.need(data, mem, ")")
+    excess(lens.Slab { mem: ctx.mem }, lens.Bounds { first: next, second: bounds.second })
+    table.need(ctx.data, ctx.mem, ")")
 }
 
-pub fn capture(data: &[u8], mem: &var [u64], parent: usize, token: usize) {
-    let domain = arena.Domain { module: arena.cell(mem, arena.owner), parent }
-    let found = stack.resolve(data, mem, domain, token)
-    let root = stack.find(data, mem, token)
-    early !(root > 0 && found == 0 && !frame.spells(data, mem, token - 1, ".") &&
-        !frame.spells(data, mem, token + 1, ":"))
-    add(data, mem, parent, token)
+fn capture(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    let domain = arena.Domain { module: arena.cell(ctx.mem, arena.owner), parent: bounds.first }
+    let found = stack.resolve(lens.Analysis { data: ctx.data, mem: ctx.mem }, domain, bounds.second)
+    let root = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.second)
+    early !(root > 0 && found == 0 && !frame.spells(ctx.data, ctx.mem, bounds.second - 1, ".") &&
+        !frame.spells(ctx.data, ctx.mem, bounds.second + 1, ":"))
+    add(ctx, bounds)
 }
 
-pub fn add(data: &[u8], mem: &var [u64], parent: usize, token: usize) {
-    let field = obtain(data, mem, parent, token)
-    let write = frame.spells(data, mem, token + 1, "=") || frame.spells(data, mem, token + 1, "+=") ||
-        frame.spells(data, mem, token + 1, "-=") || frame.spells(data, mem, token - 1, "var")
-    early !(write && field > 0)
-    mutating(data, mem, field, token)
+fn add(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    let f = obtain(ctx, bounds)
+    let token = bounds.second
+    let write = frame.spells(ctx.data, ctx.mem, token + 1, "=") || frame.spells(ctx.data, ctx.mem, token + 1, "+=") ||
+        frame.spells(ctx.data, ctx.mem, token + 1, "-=") || frame.spells(ctx.data, ctx.mem, token - 1, "var")
+    early !(write && f > 0)
+    mutating(ctx, lens.Bounds { first: f, second: token })
 }
 
-pub fn field(data: &[u8], mem: &var [u64], parent: usize, token: usize) -> usize {
-    let shell = arena.cell(mem, parent + 7)
-    let found = row(mem, 17, shell, token)
-    let root = stack.find(data, mem, token)
-    mem[found + 10] = mem[root]
-    mem[found + 3] = mem[root + 1]
-    mem[found + 4] = mem[shell + 8]
-    mem[shell + 8] += 1
+fn field(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let shell = arena.cell(ctx.mem, bounds.first + 7)
+    let found = row(lens.Slab { mem: ctx.mem }, lens.Triple { first: 17, second: shell, third: bounds.second })
+    let root = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.second)
+    ctx.mem[found + 10] = ctx.mem[root]
+    ctx.mem[found + 3] = ctx.mem[root + 1]
+    ctx.mem[found + 4] = ctx.mem[shell + 8]
+    ctx.mem[shell + 8] += 1
     found
 }
 
-pub fn mutating(data: &[u8], mem: &var [u64], field: usize, token: usize) {
-    let shell = arena.cell(mem, field + 7)
-    const option = !(mem[shell + 9] > 0)
-    mark(option, mem, token)
+fn mutating(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    let shell = arena.cell(ctx.mem, bounds.first + 7)
+    const option = !(ctx.mem[shell + 9] > 0)
+    mark(lens.Slab { mem: ctx.mem }, option, bounds.second)
     early option
-    borrow.require(data, mem, stack.find(data, mem, token), token)
-    mem[field + 9] = 1
+    let root = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.second)
+    borrow.require(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: root, second: bounds.second })
+    ctx.mem[bounds.first + 9] = 1
 }
 
-pub fn contents(data: &[u8], mem: &var [u64], item: usize) {
+fn contents(ctx: &var lens.Analysis, item: usize) {
     let depth: usize = 1
-    mem[item + 5] = mem[arena.position]
-    table.need(data, mem, "{")
+    ctx.mem[item + 5] = ctx.mem[arena.position]
+    table.need(ctx.data, ctx.mem, "{")
     loop {
-        early !(arena.good(mem) && depth > 0) => break
-        let token = frame.next(mem)
-        depth = nesting(data, mem, token, depth)
-        apply(mem, token, data, item)
+        early !(arena.good(ctx.mem) && depth > 0) => break
+        let token = frame.next(ctx.mem)
+        depth = nesting(ctx, lens.Bounds { first: token, second: depth })
+        apply(ctx, lens.Bounds { first: item, second: token })
     }
-    mem[item + 6] = mem[arena.position]
+    ctx.mem[item + 6] = ctx.mem[arena.position]
 }
 
-pub fn nesting(data: &[u8], mem: &var [u64], token: usize, depth: usize) -> usize {
-    early frame.spells(data, mem, token, "{") => depth + 1
-    early frame.spells(data, mem, token, "}") => depth - 1
-    early arena.tag(mem, token) == 0 => frame.fail(mem)
-    depth
+fn nesting(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "{") => bounds.second + 1
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "}") => bounds.second - 1
+    early arena.tag(ctx.mem, bounds.first) == 0 => frame.fail(ctx.mem)
+    bounds.second
 }
 
-pub fn build(data: &[u8], mem: &var [u64], method: usize, write: bool, delayed: bool) -> usize {
-    let token = arena.pos(mem)
-    let shell = row(mem, 18, 0, token)
-    let item = row(mem, 16, shell, token)
-    mem[shell + 4] = shell.as<u64>()
-    mem[shell + 9] = flag(write)
-    mem[item + 11] = mem[arena.source]
-    mem[item + 3] = mem[method + 3]
-    mem[item + 9] = method.as<u64>()
-    mem[item + 13] = flag(delayed)
-    index.setroutine(mem, item)
-    args(data, mem, item, method)
-    contents(data, mem, item)
-    cancel.ensure(mem, item)
+pub fn build(ctx: lens.Analysis, method: usize, write: bool, delayed: bool) -> usize {
+    let mutctx = ctx
+    let token = arena.pos(mutctx.mem)
+    let shell = row(lens.Slab { mem: mutctx.mem }, lens.Triple { first: 18, second: 0, third: token })
+    let item = row(lens.Slab { mem: mutctx.mem }, lens.Triple { first: 16, second: shell, third: token })
+    mutctx.mem[shell + 4] = shell.as<u64>()
+    mutctx.mem[shell + 9] = flag(write)
+    mutctx.mem[item + 11] = mutctx.mem[arena.source]
+    mutctx.mem[item + 3] = mutctx.mem[method + 3]
+    mutctx.mem[item + 9] = method.as<u64>()
+    mutctx.mem[item + 13] = flag(delayed)
+    index.setroutine(mutctx.mem, item)
+    args(&var mutctx, lens.Bounds { first: item, second: method })
+    contents(&var mutctx, item)
+    cancel.ensure(mutctx.mem, item)
     item
 }
 
-pub fn pointer(mem: &var [u64], slot: usize, words: usize) {
-    stack.localaddr(mem, slot, words)
+pub fn pointer(mem: &var [u64], bounds: lens.Bounds) {
+    stack.localaddr(mem, bounds)
 }
 
-pub fn envbase(mem: &var [u64]) -> usize {
-    early arena.cell(mem, arena.asyncbase) > 0 => 0
+pub fn envbase(mem: &[u64]) -> usize {
+    early mem[arena.asyncbase] > 0 => 0
     arena.argument
 }
 
-pub fn mutable(data: &[u8], mem: &var [u64], param: usize) -> bool {
-    frame.spells(data, mem, arena.cell(mem, param + 2) + 3, "var")
+pub fn mutable(ctx: lens.Analysis, param: usize) -> bool {
+    let tok = arena.cell(ctx.mem, param + 2)
+    frame.spells(ctx.data, ctx.mem, tok + 3, "var")
 }
 
-fn apply(mem: &var [u64], token: usize, data: &[u8], item: usize) {
-    early !(arena.tag(mem, token) == 3)
-    capture(data, mem, item, token)
+fn apply(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early !(arena.tag(ctx.mem, bounds.second) == 3)
+    capture(ctx, bounds)
 }
 
-fn mark(option: bool, mem: &var [u64], token: usize) {
+fn mark(slab: lens.Slab, option: bool, token: usize) {
     early !option
-    frame.diagnose(mem, token, 46)
+    frame.diagnose(slab.mem, token, 46)
 }
 
-fn excess(next: usize, mem: &var [u64], method: usize) {
-    early !(next < arena.cell(mem, arena.ceiling) && mem[next + 7] == method.as<u64>())
-    frame.diagnose(mem, arena.pos(mem), 54)
+fn excess(slab: lens.Slab, bounds: lens.Bounds) {
+    early !(bounds.first < arena.cell(slab.mem, arena.ceiling) && slab.mem[bounds.first + 7] == bounds.second.as<u64>())
+    frame.diagnose(slab.mem, arena.pos(slab.mem), 54)
 }
 
-fn select(mem: &var [u64], scan: usize, parent: usize, found: usize) -> usize {
-    early !(mem[scan] == 13 && mem[scan + 7] == parent.as<u64>()) => found
-    unique(mem, found, scan)
-}
-
-fn opening(data: &[u8], mem: &var [u64], open: usize) -> usize {
-    early !(frame.spells(data, mem, open, "async")) => open
+fn opening(rd: lens.Reader, open: usize) -> usize {
+    early !(frame.spells(rd.data, rd.words, open, "async")) => open
     open + 1
 }
 
-fn handle(data: &[u8], mem: &var [u64], token: usize) -> usize {
-    early frame.spells(data, mem, token, "&") && frame.spells(data, mem, token + 1, "var") => token + 2
+fn handle(rd: lens.Reader, token: usize) -> usize {
+    early frame.spells(rd.data, rd.words, token, "&") && frame.spells(rd.data, rd.words, token + 1, "var") => token + 2
     token
 }
 
-fn obtain(data: &[u8], mem: &var [u64], parent: usize, token: usize) -> usize {
-    let shell = arena.cell(mem, parent + 7)
-    let domain = arena.Domain { module: arena.cell(mem, arena.owner), parent: shell }
-    let found = stack.resolve(data, mem, domain, token)
+fn obtain(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let shell = arena.cell(ctx.mem, bounds.first + 7)
+    let domain = arena.Domain { module: arena.cell(ctx.mem, arena.owner), parent: shell }
+    let found = stack.resolve(lens.Analysis { data: ctx.data, mem: ctx.mem }, domain, bounds.second)
     early found > 0 => found
-    field(data, mem, parent, token)
+    field(ctx, bounds)
 }
 
 fn flag(active: bool) -> u64 {

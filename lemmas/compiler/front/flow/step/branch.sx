@@ -4,6 +4,7 @@ import front.flow.expr.expr
 import front.flow.policy
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.regex.lower
@@ -12,218 +13,219 @@ import outcome
 import pattern
 import plan
 
-fn pureout(driver: &var plan.Driver, data: &[u8], mem: &var [u64], place: plan.Form) -> plan.Yield {
-    let bad = stack.at(data, mem, "{") || stack.at(data, mem, "break") || stack.at(data, mem, "continue")
-    early bad => rejectbucket(mem, arena.pos(mem), place)
-    plan.evalvalue(driver, mem, place)
+fn pureout(driver: &var plan.Driver, ctx: &var lens.Analysis, place: plan.Form) -> plan.Yield {
+    let bad = stack.at(ctx.data, ctx.mem, "{") || stack.at(ctx.data, ctx.mem, "break") || stack.at(ctx.data, ctx.mem, "continue")
+    early bad => rejectbucket(lens.Slab { mem: ctx.mem }, arena.pos(ctx.mem), place)
+    plan.evalvalue(driver, ctx.mem, place)
 }
 
-fn rejectbucket(mem: &var [u64], at: usize, form: plan.Form) -> plan.Yield {
-    frame.diagnose(mem, at, 87)
+fn rejectbucket(slab: lens.Slab, at: usize, form: plan.Form) -> plan.Yield {
+    frame.diagnose(slab.mem, at, 87)
     plan.halt(form)
 }
 
-fn armout(driver: &var plan.Driver, data: &[u8], mem: &var [u64], sub: plan.Subject, place: plan.Form) -> plan.Yield {
-    early sub.open == 2 => pureout(driver, data, mem, place)
-    outcome.outcome(driver, data, mem, place)
+fn armout(driver: &var plan.Driver, ctx: &var lens.Analysis, sub: plan.Subject, place: plan.Form) -> plan.Yield {
+    early sub.open == 2 => pureout(driver, ctx, place)
+    outcome.outcome(driver, ctx, place)
 }
 
-fn arm(driver: &var plan.Driver, data: &[u8], mem: &var [u64], sub: plan.Subject, prior: plan.Yield) -> plan.Yield {
-    let level = arena.scope(mem)
-    let test = pattern.pattern(data, mem, sub)
-    table.need(data, mem, "=>")
-    let full = cover.needed(mem, sub)
-    let skip = cover.filled(prior.cover.mask, test.mask, full)
-    let miss = cover.admit(mem, test, skip)
-    armbind(mem, sub, level)
-    let out = armout(driver, data, mem, sub, prior.place)
-    result(mem, sub, out)
-    unwindarm(mem, level, out)
-    let chain = prior.park
-    chain = park(out, mem, prior, chain)
-    cover.plant(mem, test.wild, miss)
-    table.restore(mem, level)
-    let step = outcome.merge(mem, prior, out, chain)
-    plan.coverage(&var step.cover, test.wild, prior.cover.mask | test.mask)
+fn arm(driver: &var plan.Driver, ctx: &var lens.Analysis, sub: plan.Subject, prior: plan.Yield) -> plan.Yield {
+    let level = arena.scope(ctx.mem)
+    let test = pattern.pattern(ctx, sub)
+    table.need(ctx.data, ctx.mem, "=>")
+    let full = cover.needed(lens.Slab { mem: ctx.mem }, sub)
+    let skip = cover.filled(lens.Triple { first: prior.cover.mask, second: test.mask, third: full })
+    let miss = cover.admit(lens.Slab { mem: ctx.mem }, test, skip)
+    armbind(lens.Slab { mem: ctx.mem }, sub, level)
+    let out = armout(driver, ctx, sub, prior.place)
+    result(lens.Slab { mem: ctx.mem }, sub, out)
+    unwindarm(lens.Slab { mem: ctx.mem }, level, out)
+    let chain = park(out, lens.Slab { mem: ctx.mem }, prior, prior.park)
+    cover.plant(lens.Slab { mem: ctx.mem }, test.wild, miss)
+    table.restore(ctx.mem, level)
+    let step = outcome.merge(lens.Slab { mem: ctx.mem }, prior, out, chain)
+    plan.coverage(&var step.cover, plan.Coverage { wild: test.wild, mask: prior.cover.mask | test.mask })
     step
 }
 
-fn pull(driver: &var plan.Driver, data: &[u8], mem: &var [u64], sub: plan.Subject, prior: plan.Yield) -> plan.Yield {
-    let step = arm(driver, data, mem, sub, prior)
-    early !(table.take(data, mem, ",")) => step
-    frame.fail(mem)
+fn pull(driver: &var plan.Driver, ctx: &var lens.Analysis, sub: plan.Subject, prior: plan.Yield) -> plan.Yield {
+    let step = arm(driver, ctx, sub, prior)
+    early !(table.take(ctx.data, ctx.mem, ",")) => step
+    frame.fail(ctx.mem)
     step
 }
 
-fn advance(driver: &var plan.Driver, data: &[u8], mem: &var [u64], sub: plan.Subject, prior: plan.Yield) -> plan.Yield {
-    early !(prior.cover.wild || cover.crowded(mem, sub, prior.cover.mask)) => pull(driver, data, mem, sub, prior)
-    frame.fail(mem)
+fn advance(driver: &var plan.Driver, ctx: &var lens.Analysis, sub: plan.Subject, prior: plan.Yield) -> plan.Yield {
+    early !(prior.cover.wild || cover.crowded(lens.Slab { mem: ctx.mem }, sub, prior.cover.mask)) => pull(driver, ctx, sub, prior)
+    frame.fail(ctx.mem)
     prior
 }
 
-fn select(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, open: usize) -> plan.Yield {
-    let before = arena.scope(mem)
-    let ready = cover.prepare(driver, data, mem, form, open)
+fn select(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, open: usize) -> plan.Yield {
+    let before = arena.scope(ctx.mem)
+    let ready = cover.prepare(driver, ctx, form, open)
     let sub = cover.expose(ready)
-    table.need(data, mem, "{")
+    table.need(ctx.data, ctx.mem, "{")
     let prior = plan.halt(ready.place)
     let count: usize = 0
     loop {
-        early !(!stack.at(data, mem, "}") && arena.good(mem)) => break
-        prior = advance(driver, data, mem, sub, prior)
+        early !(!stack.at(ctx.data, ctx.mem, "}") && arena.good(ctx.mem)) => break
+        prior = advance(driver, ctx, sub, prior)
         count += 1
     }
-    table.need(data, mem, "}")
-    cover.punish(mem, ready.sub.open, count, prior.cover.wild)
-    cover.covered(mem, sub, prior.cover.mask)
-    drain(prior, mem)
-    unwindarm(mem, before, prior)
-    table.restore(mem, before)
+    table.need(ctx.data, ctx.mem, "}")
+    cover.punish(lens.Slab { mem: ctx.mem }, lens.Bounds { first: ready.sub.open, second: count }, prior.cover.wild)
+    cover.covered(lens.Slab { mem: ctx.mem }, sub, prior.cover.mask)
+    drain(prior, lens.Slab { mem: ctx.mem })
+    unwindarm(lens.Slab { mem: ctx.mem }, before, prior)
+    table.restore(ctx.mem, before)
     prior
 }
 
-fn express(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, open: usize) -> plan.Yield {
-    let got = select(driver, data, mem, plan.nest(form), open)
+fn express(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, open: usize) -> plan.Yield {
+    let got = select(driver, ctx, plan.nest(form), open)
     plan.pass(plan.absorb(form, got.place), got.kind, got.stop)
 }
 
-fn settle(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, inner: plan.Form) -> plan.Yield {
-    let got = select(driver, data, mem, inner, 0)
+fn settle(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, inner: plan.Form) -> plan.Yield {
+    let got = select(driver, ctx, inner, 0)
     const cycle = got.place.cycle
-    plan.mend(mem, cycle.breaks)
+    plan.mend(ctx.mem, cycle.breaks)
     plan.pass(form, got.place.kind, false)
 }
 
-fn buckets(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, inner: plan.Form) -> plan.Yield {
-    let got = select(driver, data, mem, inner, 1)
+fn buckets(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, inner: plan.Form) -> plan.Yield {
+    let got = select(driver, ctx, inner, 1)
     const cycle = got.place.cycle
-    plan.mend(mem, cycle.breaks)
+    plan.mend(ctx.mem, cycle.breaks)
     plan.pass(form, got.place.kind, false)
 }
 
-fn spin(driver: &var plan.Driver, mem: &var [u64], form: plan.Form, inner: plan.Form) -> plan.Yield {
-    let got = plan.evalblock(driver, mem, inner)
+fn spin(driver: &var plan.Driver, slab: lens.Slab, form: plan.Form, inner: plan.Form) -> plan.Yield {
+    let got = plan.evalblock(driver, slab.mem, inner)
     const cycle = got.place.cycle
     let hasback = cycle.back || (!got.stop && !got.ended)
-    forget(got, mem, inner)
-    backedge(mem, hasback, inner)
-    plan.mend(mem, cycle.breaks)
+    forget(got, lens.Slab { mem: slab.mem }, inner)
+    backedge(lens.Slab { mem: slab.mem }, hasback, inner)
+    plan.mend(slab.mem, cycle.breaks)
     plan.pass(form, got.place.kind, false)
 }
 
-fn around(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, inner: plan.Form) -> plan.Yield {
-    early stack.at(data, mem, "{") => spin(driver, mem, form, inner)
-    frame.fail(mem)
+fn around(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, inner: plan.Form) -> plan.Yield {
+    early stack.at(ctx.data, ctx.mem, "{") => spin(driver, lens.Slab { mem: ctx.mem }, form, inner)
+    frame.fail(ctx.mem)
     plan.halt(form)
 }
 
-fn other(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, inner: plan.Form) -> plan.Yield {
-    let bk = arena.pos(mem)
-    early !(table.take(data, mem, "bucket")) => around(driver, data, mem, form, inner)
-    early policy.bucketstrict => rejectbucket(mem, bk, form)
-    buckets(driver, data, mem, form, inner)
+fn other(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, inner: plan.Form) -> plan.Yield {
+    let bk = arena.pos(ctx.mem)
+    early !(table.take(ctx.data, ctx.mem, "bucket")) => around(driver, ctx, form, inner)
+    early policy.bucketstrict => rejectbucket(lens.Slab { mem: ctx.mem }, bk, form)
+    buckets(driver, ctx, form, inner)
 }
 
-fn repeat(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    let mark = arena.pos(mem) - 1
-    let head = arena.here(mem)
-    const floor = arena.scope(mem)
+fn repeat(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    let mark = arena.pos(ctx.mem) - 1
+    let head = arena.here(ctx.mem)
+    const floor = arena.scope(ctx.mem)
     let inner = plan.Form { kind: 0, kept: 0, mark, cycle: plan.Cycle { head, breaks: 0, conts: 0, ranged: false, back: false, floor: plan.packfloor(floor, floor) } }
-    let sw = arena.pos(mem)
-    early !(table.take(data, mem, "switch")) => other(driver, data, mem, form, inner)
-    early !policy.strict => settle(driver, data, mem, form, inner)
-    frame.diagnose(mem, sw, 30)
+    let sw = arena.pos(ctx.mem)
+    early !(table.take(ctx.data, ctx.mem, "switch")) => other(driver, ctx, form, inner)
+    early !policy.strict => settle(driver, ctx, form, inner)
+    frame.diagnose(ctx.mem, sw, 30)
     plan.halt(form)
 }
 
-fn compute(data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    let kind = expr.value(data, mem)
+fn compute(ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    let kind = expr.value(ctx.data, ctx.mem)
     plan.pass(form, kind, false)
 }
 
-fn looped(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    early table.take(data, mem, "loop") => repeat(driver, data, mem, form)
-    compute(data, mem, form)
+fn looped(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    early table.take(ctx.data, ctx.mem, "loop") => repeat(driver, ctx, form)
+    compute(ctx, form)
 }
 
-fn choice(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    let bk = arena.pos(mem)
-    early !table.take(data, mem, "bucket") => looped(driver, data, mem, form)
-    early policy.bucketstrict => rejectbucket(mem, bk, form)
-    express(driver, data, mem, form, 1)
+fn choice(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    let bk = arena.pos(ctx.mem)
+    early !table.take(ctx.data, ctx.mem, "bucket") => looped(driver, ctx, form)
+    early policy.bucketstrict => rejectbucket(lens.Slab { mem: ctx.mem }, bk, form)
+    express(driver, ctx, form, 1)
 }
 
 pub fn topbucket(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
     let has = table.take(data, mem, "on")
-    early has && stack.at(data, mem, "{") => rejectbucket(mem, arena.pos(mem), form)
-    early !has && !stack.at(data, mem, "{") => rejectbucket(mem, arena.pos(mem), form)
-    express(driver, data, mem, form, 2)
+    let ctx = lens.Analysis { data, mem }
+    early has && stack.at(ctx.data, ctx.mem, "{") => rejectbucket(lens.Slab { mem: ctx.mem }, arena.pos(ctx.mem), form)
+    early !has && !stack.at(ctx.data, ctx.mem, "{") => rejectbucket(lens.Slab { mem: ctx.mem }, arena.pos(ctx.mem), form)
+    express(driver, &var ctx, form, 2)
 }
 
 pub fn value(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    early table.take(data, mem, "switch") => express(driver, data, mem, form, 0)
-    choice(driver, data, mem, form)
+    let ctx = lens.Analysis { data, mem }
+    early table.take(ctx.data, ctx.mem, "switch") => express(driver, &var ctx, form, 0)
+    choice(driver, &var ctx, form)
 }
 
-fn backedge(mem: &var [u64], hasback: bool, inner: plan.Form) {
-    early !(policy.strict && arena.good(mem) && !hasback)
-    frame.diagnose(mem, inner.mark, 75)
+fn backedge(slab: lens.Slab, hasback: bool, inner: plan.Form) {
+    early !(policy.strict && arena.good(slab.mem) && !hasback)
+    frame.diagnose(slab.mem, inner.mark, 75)
 }
 
-fn forget(got: plan.Yield, mem: &var [u64], inner: plan.Form) {
+fn forget(got: plan.Yield, slab: lens.Slab, inner: plan.Form) {
     early got.stop
-    plan.forget(mem, got.kind)
-    frame.emit(mem, instruction.jump, inner.cycle.head.as<u64>())
+    plan.forget(slab.mem, got.kind)
+    frame.emit(slab.mem, instruction.jump, inner.cycle.head.as<u64>())
 }
 
-fn drain(prior: plan.Yield, mem: &var [u64]) {
+fn drain(prior: plan.Yield, slab: lens.Slab) {
     early prior.stop
-    outcome.drain(mem, prior)
+    outcome.drain(slab, prior)
 }
 
-fn park(out: plan.Yield, mem: &var [u64], prior: plan.Yield, chain: plan.Park) -> plan.Park {
+fn park(out: plan.Yield, slab: lens.Slab, prior: plan.Yield, chain: plan.Park) -> plan.Park {
     early out.stop => chain
-    outcome.park(mem, prior.place, out.kind, chain)
+    outcome.park(slab, prior.place, out.kind, chain)
 }
 
-fn armbind(mem: &var [u64], sub: plan.Subject, level: usize) {
-    let top = arena.scope(mem)
+fn armbind(slab: lens.Slab, sub: plan.Subject, level: usize) {
+    let top = arena.scope(slab.mem)
     early !(top > level)
-    disarmsub(mem, sub, level)
+    disarmsub(lens.Slab { mem: slab.mem }, sub, level)
     let depth = top
     loop {
         early depth <= level => break
-        const row = mem.len() - depth * arena.binding
-        cleanup.setflag(mem, row, 1)
+        const row = slab.mem.len() - depth * arena.binding
+        cleanup.setflag(lens.Slab { mem: slab.mem }, row, 1)
         depth -= 1
     }
 }
 
-fn disarmsub(mem: &var [u64], sub: plan.Subject, level: usize) {
+fn disarmsub(slab: lens.Slab, sub: plan.Subject, level: usize) {
     early sub.live == 0
     let depth = level
     loop {
         early depth == 0 => break
-        const row = mem.len() - depth * arena.binding
-        const hit = arena.slot(mem, row) == sub.slot && cleanup.hasflag(mem, row)
-        disarmhit(hit, mem, row)
+        const row = slab.mem.len() - depth * arena.binding
+        const hit = arena.slot(lens.Words { mem: slab.mem }, row) == sub.slot && cleanup.hasflag(lens.Words { mem: slab.mem }, row)
+        disarmhit(hit, lens.Slab { mem: slab.mem }, row)
         early hit => break
         depth -= 1
     }
 }
 
-fn disarmhit(hit: bool, mem: &var [u64], row: usize) {
+fn disarmhit(hit: bool, slab: lens.Slab, row: usize) {
     early !hit
-    cleanup.disarm(mem, row)
+    cleanup.disarm(lens.Slab { mem: slab.mem }, row)
 }
 
-fn unwindarm(mem: &var [u64], level: usize, out: plan.Yield) {
+fn unwindarm(slab: lens.Slab, level: usize, out: plan.Yield) {
     early out.stop
-    cleanup.unwind(mem, level, out.kind)
+    cleanup.unwind(slab.mem, lens.Bounds { first: level, second: out.kind })
 }
 
-fn result(mem: &var [u64], sub: plan.Subject, out: plan.Yield) {
+fn result(slab: lens.Slab, sub: plan.Subject, out: plan.Yield) {
     early sub.open == 0 || !lower.subject(sub.kind)
-    early !out.stop && plan.enumerated(mem, out.kind)
-    frame.diagnose(mem, arena.pos(mem) - 1, 64)
+    early !out.stop && plan.enumerated(lens.Words { mem: slab.mem }, out.kind)
+    frame.diagnose(slab.mem, arena.pos(slab.mem) - 1, 64)
 }

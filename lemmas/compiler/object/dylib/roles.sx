@@ -5,6 +5,16 @@ import slices
 import surface
 import tokens
 
+pub view Stage {
+    pub sdata: &var [u8]
+    pub sfiles: &var [modules.File]
+}
+
+view Rolemap {
+    g: modules.Graph
+    roles: &var [usize]
+}
+
 enum Projection {
     invalid
     local
@@ -17,14 +27,16 @@ bucket projection(ok: bool, role: usize) -> Projection {
     _ => Projection.imported
 }
 
-fn next(roles: &var [usize], target: usize, want: usize, curstate: usize) -> usize {
-    early roles[target] == 0 && want == 1 => 1
-    curstate
+fn nextrole(cur: usize, want: usize, prev: usize) -> usize {
+    early cur == 0 && want == 1 => 1
+    prev
 }
 
-fn applyrole(roles: &var [usize], target: usize, want: usize, curstate: usize) -> usize {
+fn applyrole(roles: &var [usize], pair: slices.Pair, curstate: usize) -> usize {
+    const target = pair.first
+    const want = pair.second
     early target >= roles.len() || (roles[target] != 0 && roles[target] != want) => 2
-    let next = next(roles, target, want, curstate)
+    let next = nextrole(roles[target], want, curstate)
     roles[target] = want
     next
 }
@@ -35,9 +47,9 @@ fn role(kind: usize) -> usize {
     0
 }
 
-fn steproles(data: &[u8], files: &[modules.File], owner: usize, roles: &var [usize]) -> usize {
-    let f = files[owner]
-    let src = &data[f.source..f.end]
+fn steproles(rm: Rolemap, owner: usize) -> usize {
+    let f = rm.g.files[owner]
+    let src = &rm.g.data[f.source..f.end]
     let off: usize = 0
     let state: usize = 0
     loop {
@@ -45,8 +57,8 @@ fn steproles(data: &[u8], files: &[modules.File], owner: usize, roles: &var [usi
         early edge.kind == 0 || state == 2 => break state
         let want: usize = role(edge.kind)
         early want == 0 => break 2
-        let target = modules.locate(data, files, modules.Route { owner, entry: 0 }, &src[edge.start..edge.end])
-        state = applyrole(roles, target, want, state)
+        let target = modules.locate(rm.g.data, rm.g.files, modules.Route { owner, entry: 0 }, &src[edge.start..edge.end])
+        state = applyrole(rm.roles, slices.Pair { first: target, second: want }, state)
         off = edge.next
     }
 }
@@ -56,43 +68,43 @@ fn maxusize(a: usize, b: usize) -> usize {
     b
 }
 
-fn passroles(data: &[u8], files: &[modules.File], roles: &var [usize]) -> usize {
+fn passroles(rm: Rolemap) -> usize {
     let flag: usize = 0
-    for i in 0..files.len() {
-        early !(flag != 2 && roles[i] == 1) => continue
-        flag = maxusize(flag, steproles(data, files, i, roles))
+    for i in 0..rm.g.files.len() {
+        early !(flag != 2 && rm.roles[i] == 1) => continue
+        flag = maxusize(flag, steproles(Rolemap { g: rm.g, roles: rm.roles }, i))
     }
     flag
 }
 
-fn runroleloop(data: &[u8], files: &[modules.File], roles: &var [usize]) -> bool {
-    roles[0] = 1
-    seed(data, files, roles)
+fn runroleloop(rm: Rolemap) -> bool {
+    rm.roles[0] = 1
+    seed(Rolemap { g: rm.g, roles: rm.roles })
     loop {
-        let flag = passroles(data, files, roles)
+        let flag = passroles(Rolemap { g: rm.g, roles: rm.roles })
         early flag == 0 => break true
         early flag == 2 => break false
     }
 }
 
-fn computeroles(data: &[u8], files: &[modules.File], roles: &var [usize]) -> bool {
-    early files.len() == 0 => false
-    runroleloop(data, files, roles)
+fn computeroles(rm: Rolemap) -> bool {
+    early rm.g.files.len() == 0 => false
+    runroleloop(rm)
 }
 
-fn rewritemodule(src: &[u8], toks: &[u64], items: &[u64]) -> List<u8> {
-    let cap = src.len() * 2 + 256
+fn rewritemodule(s: slices.Stream, items: slices.Words) -> List<u8> {
+    let cap = s.source.len() * 2 + 256
     let tmp = List.filled(cap, slices.bytezero)
-    let len = project.copyrewritten(src, toks, items, &var tmp[..cap])
+    let len = project.copyrewritten(s, items, &var tmp[..cap])
     let res = List.filled(len + 1, slices.bytezero)
-    slices.copybytes(&var res[..len + 1], 0, &tmp[..len])
+    slices.copybytes(slices.Buffer { bytes: &var res[..len + 1], at: 0 }, &tmp[..len])
     res[len] = 1
     res
 }
 
-fn record(src: &[u8], toks: &[u64], items: &[u64], names: &var [u64]) {
-    early items.len() == 0
-    surface.recordexports(src, toks, items, names)
+fn record(s: slices.Stream, items: slices.Words, names: &var [u64]) {
+    early items.data.len() == 0
+    surface.recordexports(s, items, names)
 }
 
 fn scanextent(ready: bool, size: usize) -> usize {
@@ -100,9 +112,9 @@ fn scanextent(ready: bool, size: usize) -> usize {
     0
 }
 
-fn register(src: &[u8], toks: &[u64], items: &[u64], names: &var [u64]) {
-    early items.len() == 0
-    surface.registerpubtypes(src, toks, items, names)
+fn register(s: slices.Stream, items: slices.Words, names: &var [u64]) {
+    early items.data.len() == 0
+    surface.registerpubtypes(s, items, names)
 }
 
 fn writeonefile(src: &[u8], role: usize, pubtypes: &var [u64], expnames: &var [u64]) -> List<u8> {
@@ -110,15 +122,17 @@ fn writeonefile(src: &[u8], role: usize, pubtypes: &var [u64], expnames: &var [u
     let toks = List.filled(tcap, slices.wordzero)
     let items = List.filled(769, slices.wordzero)
     let ntoks = tokens.lexnonws(src, &var toks[..tcap])
-    let ok = surface.scanfileitems(src, &toks[..tcap], ntoks, &var items[..769])
+    const s = slices.Stream { source: src, toks: &toks[..tcap] }
+    let ok = surface.scanfileitems(s, ntoks, &var items[..769])
     let exporting = ok && pubtypes[pubtypes.len() - 1] == 0 && role == 1
     let extent = scanextent(exporting, 769)
-    record(src, &toks[..tcap], &items[..extent], expnames)
-    register(src, &toks[..tcap], &items[..scanextent(ok, 769)], pubtypes)
+    record(s, slices.Words { data: &items[..extent] }, expnames)
+    register(s, slices.Words { data: &items[..scanextent(ok, 769)] }, pubtypes)
+    const allitems = slices.Words { data: &items[..769] }
     switch projection(ok, role) {
         Projection.invalid => List.filled(0, slices.bytezero)
-        Projection.local => rewritemodule(src, &toks[..tcap], &items[..769])
-        Projection.imported => project.projectmodule(src, &toks[..tcap], &items[..769], pubtypes)
+        Projection.local => rewritemodule(s, allitems)
+        Projection.imported => project.projectmodule(s, allitems, slices.Words { data: pubtypes })
     }
 }
 
@@ -129,15 +143,15 @@ pub fn makefiles(raw: &[usize]) -> List<modules.File> {
     })
 }
 
-fn stagefile(piece: &[u8], ps: usize, pe: usize, sdata: &var [u8]) -> modules.File {
+fn stagefile(piece: &[u8], pair: slices.Pair, sdata: &var [u8]) -> modules.File {
     let plen = piece.len() - 1
-    let se = slices.copybytes(sdata, pe, &piece[..plen])
-    modules.File { path: ps, start: pe, source: pe, end: se }
+    let se = slices.copybytes(slices.Buffer { bytes: sdata, at: pair.second }, &piece[..plen])
+    modules.File { path: pair.first, start: pair.second, source: pair.second, end: se }
 }
 
-fn applypiece(piece: &[u8], ps: usize, pe: usize, sdata: &var [u8]) -> modules.File {
+fn applypiece(piece: &[u8], pair: slices.Pair, sdata: &var [u8]) -> modules.File {
     early piece.len() == 0 => modules.File { path: 0, start: 0, source: 1, end: 0 }
-    stagefile(piece, ps, pe, sdata)
+    stagefile(piece, pair, sdata)
 }
 
 fn stageallchoice(ok: bool) -> u64 {
@@ -145,31 +159,31 @@ fn stageallchoice(ok: bool) -> u64 {
     0
 }
 
-fn pathcopy(dest: &var [u8], at: usize, path: &[u8], ready: bool) -> usize {
-    early !ready => at
-    slices.copybytes(dest, at, path)
+fn pathcopy(buf: slices.Buffer, path: &[u8], ready: bool) -> usize {
+    early !ready => buf.at
+    slices.copybytes(buf, path)
 }
 
-pub fn stageall(data: &[u8], files: &[modules.File], sdata: &var [u8], sfiles: &var [modules.File]) -> List<u64> {
-    let n = files.len()
+pub fn stageall(g: modules.Graph, st: Stage) -> List<u64> {
+    let n = g.files.len()
     let roles = List.filled(n + 1, slices.sizezero)
     let meta = List.filled(1024, slices.wordzero)
     let pubtypes = List.filled(386, slices.wordzero)
     let expnames = List.filled(258, slices.wordzero)
-    let ok = computeroles(data, &files[..n], &var roles[..n])
+    let ok = computeroles(Rolemap { g: modules.Graph { data: g.data, files: &g.files[..n] }, roles: &var roles[..n] })
     let spos: usize = 0
     for i in 0..n {
-        let f = files[i]
+        let f = g.files[i]
         let ps = spos
-        let pe = pathcopy(sdata, ps, &data[f.path..f.start], ok)
+        let pe = pathcopy(slices.Buffer { bytes: st.sdata, at: ps }, &g.data[f.path..f.start], ok)
         spos = pe
-        sfiles[i] = modules.File { path: ps, start: pe, source: pe, end: pe }
+        st.sfiles[i] = modules.File { path: ps, start: pe, source: pe, end: pe }
         early !(ok && roles[i] != 0) => continue
         pubtypes[385] = i.as<u64>()
-        let piece = writeonefile(&data[f.source..f.end], roles[i], &var pubtypes[..386], &var expnames[..258])
-        let sf = applypiece(&piece, ps, pe, sdata)
+        let piece = writeonefile(&g.data[f.source..f.end], roles[i], &var pubtypes[..386], &var expnames[..258])
+        let sf = applypiece(&piece, slices.Pair { first: ps, second: pe }, st.sdata)
         ok = sf.source <= sf.end
-        sfiles[i] = sf
+        st.sfiles[i] = sf
         spos = sf.end
     }
     meta[0] = stageallchoice(ok)
@@ -180,8 +194,8 @@ pub fn stageall(data: &[u8], files: &[modules.File], sdata: &var [u8], sfiles: &
     meta
 }
 
-fn seed(data: &[u8], files: &[modules.File], roles: &var [usize]) {
-    const owner = files.len() - 1
-    early !modules.synthetic(data, files[owner])
-    roles[owner] = 1
+fn seed(rm: Rolemap) {
+    const owner = rm.g.files.len() - 1
+    early !modules.synthetic(rm.g.data, rm.g.files[owner])
+    rm.roles[owner] = 1
 }

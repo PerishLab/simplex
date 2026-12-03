@@ -1,19 +1,14 @@
 import front.check.cleanup
-import front.check.infer
 import front.check.ownership
 import front.fiber.abi
 import front.fiber.cancel
 import front.fiber.fiber
 import front.fiber.layout
-import front.flow.closure
-import front.flow.control
-import front.model.derive
-import front.model.dispatch
 import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.index
+import front.model.frame.lens
 import front.model.frame.stack
-import front.model.pool
 import front.pool.types
 import ir.instruction
 
@@ -33,27 +28,27 @@ pub fn routine(mem: &var [u64], ordinal: usize) -> usize {
     }
 }
 
-pub fn localparams(mem: &var [u64], item: usize) -> usize {
+pub fn localparams(slab: lens.Slab, item: usize) -> usize {
     let offset: usize = 0
     loop {
-        const member = frame.member(mem, item, offset)
-        early member == 0 || !arena.good(mem) => break offset
-        let name = arena.cell(mem, member + 2)
-        const kind = arena.typeof(mem, member)
-        stack.local(mem, name, kind)
-        offset += stack.width(mem, kind)
+        const member = frame.member(slab.mem, lens.Bounds { first: item, second: offset })
+        early member == 0 || !arena.good(slab.mem) => break offset
+        let name = arena.cell(slab.mem, member + 2)
+        const kind = arena.typeof(slab.mem, member)
+        stack.local(slab.mem, lens.Bounds { first: name, second: kind })
+        offset += stack.width(slab.mem, kind)
     }
 }
 
-pub fn parameters(mem: &var [u64], item: usize) -> usize {
+pub fn parameters(slab: lens.Slab, item: usize) -> usize {
     let offset: usize = 0
     loop {
-        const member = frame.member(mem, item, offset)
-        early member == 0 || !arena.good(mem) => break offset
-        let name = arena.cell(mem, member + 2)
-        const kind = arena.typeof(mem, member)
-        stack.parameter(mem, name, kind, offset)
-        offset += stack.width(mem, kind)
+        const member = frame.member(slab.mem, lens.Bounds { first: item, second: offset })
+        early member == 0 || !arena.good(slab.mem) => break offset
+        let name = arena.cell(slab.mem, member + 2)
+        const kind = arena.typeof(slab.mem, member)
+        stack.parameter(slab.mem, lens.Triple { first: name, second: kind, third: offset })
+        offset += stack.width(slab.mem, kind)
     }
 }
 
@@ -70,60 +65,62 @@ struct Slot {
 
 Slot : Copy {}
 
-fn hasarray(mem: &var [u64], item: usize) -> bool {
+fn hasarray(slab: lens.Slab, item: usize) -> bool {
     let row = item + arena.stride
-    let ceil = arena.cell(mem, arena.ceiling)
+    let ceil = arena.cell(slab.mem, arena.ceiling)
     loop {
-        early !(row < ceil && mem[row + 7] == item.as<u64>()) => break false
-        let kind = arena.typeof(mem, row)
-        early kind >= 32 && (mem[kind - 32] == 37 || (mem[kind - 32] == 4 && hasarray(mem, kind - 32))) => break true
+        early !(row < ceil && slab.mem[row + 7] == item.as<u64>()) => break false
+        let kind = arena.typeof(slab.mem, row)
+        early kind >= 32 && (slab.mem[kind - 32] == 37 || (slab.mem[kind - 32] == 4 && hasarray(lens.Slab { mem: slab.mem }, kind - 32))) => break true
         row += arena.stride
     }
 }
 
-fn copyin(data: &[u8], mem: &var [u64], slot: Slot) {
-    let kind = arena.typeof(mem, slot.member)
-    let isarr = kind >= 32 && mem[kind - 32] == 37
-    let ispool = types.ispool(mem, kind)
-    let isenum = kind >= 32 && mem[kind - 32] == 3 && cleanup.needsdrop(mem, kind)
-    let isrec = kind >= 32 && mem[kind - 32] == 4 && (addressed(data, mem, slot.item, slot.member) || hasarray(mem, kind - 32) || cleanup.needsdrop(mem, kind))
+fn copyin(ctx: &var lens.Analysis, slot: Slot) {
+    let kind = arena.typeof(ctx.mem, slot.member)
+    let isarr = kind >= 32 && ctx.mem[kind - 32] == 37
+    let ispool = types.ispool(ctx.mem, kind)
+    let isenum = kind >= 32 && ctx.mem[kind - 32] == 3 && cleanup.needsdrop(ctx.mem, kind)
+    let isrec = kind >= 32 && ctx.mem[kind - 32] == 4 &&
+        (addressed(ctx, lens.Bounds { first: slot.item, second: slot.member }) ||
+            hasarray(lens.Slab { mem: ctx.mem }, kind - 32) || cleanup.needsdrop(ctx.mem, kind))
     early !(isarr || isrec || ispool || isenum)
-    let name = arena.cell(mem, slot.member + 2)
-    let place = stack.local(mem, name, kind)
-    stack.load(mem, arena.argument + slot.offset, kind)
-    stack.store(mem, place, kind)
+    let name = arena.cell(ctx.mem, slot.member + 2)
+    let place = stack.local(ctx.mem, lens.Bounds { first: name, second: kind })
+    stack.load(ctx.mem, lens.Bounds { first: arena.argument + slot.offset, second: kind })
+    stack.store(ctx.mem, lens.Bounds { first: place, second: kind })
 }
 
-fn cover(mask: u64, offset: usize, size: usize, used: usize) -> u64 {
-    early !(size <= 2 && used + size <= 6) => mask
-    mask | lanes(offset, size, used)
+fn cover(mask: u64, triple: lens.Triple) -> u64 {
+    early !(triple.second <= 2 && triple.third + triple.second <= 6) => mask
+    mask | lanes(triple)
 }
 
-fn spent(used: usize, size: usize) -> usize {
-    early !(size <= 2 && used + size <= 6) => used
-    used + size
+fn spent(bounds: lens.Bounds) -> usize {
+    early !(bounds.second <= 2 && bounds.first + bounds.second <= 6) => bounds.first
+    bounds.first + bounds.second
 }
 
-fn shed(mem: &var [u64], kind: usize) {
-    early !(layout.ishandle(mem, kind))
-    frame.diagnose(mem, arena.pos(mem) - 1, 58)
+fn shed(slab: lens.Slab, kind: usize) {
+    early !(layout.ishandle(slab.mem, kind))
+    frame.diagnose(slab.mem, arena.pos(slab.mem) - 1, 58)
 }
 
-fn known(mem: &var [u64], declared: usize, kind: usize) -> usize {
-    early arena.compatible(declared, kind) => declared
-    frame.fail(mem)
+fn known(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    early arena.compatible(bounds.first, bounds.second) => bounds.first
+    frame.fail(slab.mem)
 }
 
-pub fn addressed(data: &[u8], mem: &var [u64], item: usize, member: usize) -> bool {
-    let start = arena.cell(mem, item + 5)
-    let stop = arena.cell(mem, item + 6)
-    let name = arena.cell(mem, member + 2)
+pub fn addressed(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    let start = arena.cell(ctx.mem, bounds.first + 5)
+    let stop = arena.cell(ctx.mem, bounds.first + 6)
+    let name = arena.cell(ctx.mem, bounds.second + 2)
     let token = start
     loop {
         early token >= stop => break false
-        let next = skip(frame.spells(data, mem, token + 1, "var"), token + 1)
-        early frame.spells(data, mem, token, "&") &&
-            frame.equal(data, mem, name, next) => break true
+        let next = skip(frame.spells(ctx.data, ctx.mem, token + 1, "var"), token + 1)
+        early frame.spells(ctx.data, ctx.mem, token, "&") &&
+            frame.equal(lens.Reader { data: ctx.data, words: ctx.mem }, lens.Bounds { first: name, second: next }) => break true
         token += 1
     }
 }
@@ -134,125 +131,126 @@ pub fn armparams(mem: &var [u64]) {
     loop {
         early depth > top => break
         const row = mem.len() - depth * arena.binding
-        attachif(mem, row, depth, top)
+        attachif(lens.Slab { mem }, lens.Triple { first: row, second: depth, third: top })
         depth += 1
     }
 }
 
-fn shadowed(mem: &var [u64], tok: usize, from: usize, top: usize) -> bool {
-    early tok == 0 => true
-    let d = from
+fn shadowed(slab: lens.Slab, triple: lens.Triple) -> bool {
+    early triple.first == 0 => true
+    let d = triple.second
     loop {
-        early d > top => break false
-        const r = mem.len() - d * arena.binding
-        early arena.cell(mem, r) == tok => break true
+        early d > triple.third => break false
+        const r = slab.mem.len() - d * arena.binding
+        early arena.cell(slab.mem, r) == triple.first => break true
         d += 1
     }
 }
 
-fn attachif(mem: &var [u64], row: usize, depth: usize, top: usize) {
-    early shadowed(mem, arena.cell(mem, row), depth + 1, top)
-    cleanup.attach(mem, row)
+fn attachif(slab: lens.Slab, triple: lens.Triple) {
+    const tok = arena.cell(slab.mem, triple.first)
+    early shadowed(lens.Slab { mem: slab.mem }, lens.Triple { first: tok, second: triple.second + 1, third: triple.third })
+    cleanup.attach(lens.Slab { mem: slab.mem }, triple.first)
 }
 
-pub fn materialize(data: &[u8], mem: &var [u64], item: usize, count: usize) {
+pub fn materialize(ctx: &var lens.Analysis, bounds: lens.Bounds) {
     let offset: usize = 0
     loop {
-        early offset >= count => break
-        let member = frame.member(mem, item, offset)
-        let kind = arena.typeof(mem, member)
-        copyin(data, mem, Slot { item, member, offset })
-        offset += stack.width(mem, kind)
+        early offset >= bounds.second => break
+        let member = frame.member(ctx.mem, lens.Bounds { first: bounds.first, second: offset })
+        let kind = arena.typeof(ctx.mem, member)
+        copyin(ctx, Slot { item: bounds.first, member, offset })
+        offset += stack.width(ctx.mem, kind)
     }
 }
 
-pub fn lanes(offset: usize, size: usize, used: usize) -> u64 {
+pub fn lanes(triple: lens.Triple) -> u64 {
     let mask: u64 = 0
-    for lane in 0..size {
-        mask = mask | ((offset + lane + 1).as<u64>() << ((used + lane) * 8).as<u64>())
+    for lane in 0..triple.second {
+        mask = mask | ((triple.first + lane + 1).as<u64>() << ((triple.third + lane) * 8).as<u64>())
     }
     mask
 }
 
-pub fn aligned(mem: &var [u64], item: usize) -> bool {
+pub fn aligned(slab: lens.Slab, item: usize) -> bool {
     let field = item + arena.stride
-    let valid = mem[item] == 4
+    let valid = slab.mem[item] == 4
     loop {
-        early !(valid && field < mem[arena.ceiling].as<usize>() && mem[field + 7] == item.as<u64>()) => break valid
-        let kind = arena.typeof(mem, field)
-        valid = kind == 3 || kind == 7 || types.ishandle(mem, kind) || types.isenum(mem, kind) ||
-            (kind >= 32 && mem[kind - 32] == 37 && external(mem, kind))
+        early !(valid && field < slab.mem[arena.ceiling].as<usize>() && slab.mem[field + 7] == item.as<u64>()) => break valid
+        let kind = arena.typeof(slab.mem, field)
+        valid = kind == 3 || kind == 7 || types.ishandle(lens.Words { mem: slab.mem }, kind) || types.isenum(lens.Words { mem: slab.mem }, kind) ||
+            (kind >= 32 && slab.mem[kind - 32] == 37 && external(lens.Slab { mem: slab.mem }, kind))
         field += arena.stride
     }
 }
 
-pub fn external(mem: &var [u64], kind: usize) -> bool {
+pub fn external(slab: lens.Slab, kind: usize) -> bool {
     early kind < 32 => true
-    early types.ishandle(mem, kind) || types.isenum(mem, kind) => true
+    early types.ishandle(lens.Words { mem: slab.mem }, kind) || types.isenum(lens.Words { mem: slab.mem }, kind) => true
     let item = kind - 32
-    early !(item >= mem[arena.symbols].as<usize>() && item < mem[arena.ceiling].as<usize>()) => false
-    early mem[item] == 37 => external(mem, arena.typeof(mem, item))
-    aligned(mem, item)
+    early !(item >= slab.mem[arena.symbols].as<usize>() && item < slab.mem[arena.ceiling].as<usize>()) => false
+    early slab.mem[item] == 37 => external(lens.Slab { mem: slab.mem }, arena.typeof(slab.mem, item))
+    aligned(slab, item)
 }
 
-pub fn registers(data: &[u8], mem: &var [u64], item: usize, count: usize) -> u64 {
+pub fn registers(ctx: &var lens.Analysis, bounds: lens.Bounds) -> u64 {
     let offset: usize = 0
     let used: usize = 0
     let mask: u64 = 0
     loop {
-        early offset == count => break mask
-        let member = frame.member(mem, item, offset)
-        let kind = arena.typeof(mem, member)
-        let name = arena.cell(mem, member + 2)
-        early !(external(mem, kind) || frame.spells(data, mem, name + 2, "&")) => break frame.fail(mem).as<u64>()
-        let size = stack.width(mem, kind)
-        mask = cover(mask, offset, size, used)
-        used = spent(used, size)
+        early offset == bounds.second => break mask
+        let member = frame.member(ctx.mem, lens.Bounds { first: bounds.first, second: offset })
+        let kind = arena.typeof(ctx.mem, member)
+        let name = arena.cell(ctx.mem, member + 2)
+        early !(external(lens.Slab { mem: ctx.mem }, kind) || frame.spells(ctx.data, ctx.mem, name + 2, "&")) => break frame.fail(ctx.mem).as<u64>()
+        let size = stack.width(ctx.mem, kind)
+        mask = cover(mask, lens.Triple { first: offset, second: size, third: used })
+        used = spent(lens.Bounds { first: used, second: size })
         offset += size
     }
 }
 
-pub fn inferred(data: &[u8], mem: &var [u64], item: usize) -> bool {
-    let name = arena.cell(mem, item + 2)
-    frame.spells(data, mem, name - 1, "inline")
+pub fn inferred(ctx: &var lens.Analysis, item: usize) -> bool {
+    let name = arena.cell(ctx.mem, item + 2)
+    frame.spells(ctx.data, ctx.mem, name - 1, "inline")
 }
 
-pub fn discard(mem: &var [u64], kind: usize) -> usize {
-    shed(mem, kind)
-    cleanup.discard(mem, kind)
+pub fn discard(slab: lens.Slab, kind: usize) -> usize {
+    shed(lens.Slab { mem: slab.mem }, kind)
+    cleanup.discard(slab.mem, kind)
     0
 }
 
-pub fn result(data: &[u8], mem: &var [u64], item: usize, kind: usize) -> usize {
-    const declared = arena.typeof(mem, item)
-    early declared > 0 => known(mem, declared, kind)
-    early !(inferred(data, mem, item)) => discard(mem, kind)
-    arena.set(mem, item + 3, kind)
-    kind
+pub fn result(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    const declared = arena.typeof(ctx.mem, bounds.first)
+    early declared > 0 => known(lens.Slab { mem: ctx.mem }, lens.Bounds { first: declared, second: bounds.second })
+    early !(inferred(ctx, bounds.first)) => discard(lens.Slab { mem: ctx.mem }, bounds.second)
+    arena.set(ctx.mem, lens.Bounds { first: bounds.first + 3, second: bounds.second })
+    bounds.second
 }
 
-pub fn helperfn(mem: &var [u64], item: usize) {
-    let kind = arena.cell(mem, item + 5)
-    let site = arena.here(mem)
-    begin(mem, abi.runtimearity(kind))
-    frame.patch(mem, site + 2, abi.runtimerets(kind))
-    frame.patch(mem, site + 4, abi.runtimeslots(kind))
-    fiber.runtimebody(mem, item)
+pub fn helperfn(slab: lens.Slab, item: usize) {
+    let kind = arena.cell(slab.mem, item + 5)
+    let site = arena.here(slab.mem)
+    begin(lens.Slab { mem: slab.mem }, abi.runtimearity(kind))
+    frame.patch(slab.mem, site + 2, abi.runtimerets(kind))
+    frame.patch(slab.mem, site + 4, abi.runtimeslots(kind))
+    fiber.runtimebody(slab, item)
 }
 
-pub fn cancelfn(mem: &var [u64], item: usize) {
-    let target = arena.cell(mem, item + 7)
-    let site = arena.here(mem)
-    begin(mem, 1)
-    frame.patch(mem, site + 2, 0)
-    frame.patch(mem, site + 4, 4)
-    cancel.cancelbody(mem, target)
+pub fn cancelfn(slab: lens.Slab, item: usize) {
+    let target = arena.cell(slab.mem, item + 7)
+    let site = arena.here(slab.mem)
+    begin(lens.Slab { mem: slab.mem }, 1)
+    frame.patch(slab.mem, site + 2, 0)
+    frame.patch(slab.mem, site + 4, 4)
+    cancel.cancelbody(slab.mem, target)
 }
 
-pub fn begin(mem: &var [u64], count: usize) {
-    frame.emit(mem, instruction.frame, count.as<u64>())
-    frame.emit(mem, instruction.results, 0)
-    frame.emit(mem, instruction.slots, 0)
+pub fn begin(slab: lens.Slab, count: usize) {
+    frame.emit(slab.mem, instruction.frame, count.as<u64>())
+    frame.emit(slab.mem, instruction.results, 0)
+    frame.emit(slab.mem, instruction.slots, 0)
 }
 
 pub fn mendtry(mem: &var [u64]) {
@@ -268,15 +266,15 @@ pub fn mendtry(mem: &var [u64]) {
     mem[arena.tryexit] = 0
 }
 
-pub fn finish(mem: &var [u64], site: usize, kind: usize) {
-    mendtry(mem)
-    const size = stack.width(mem, kind)
-    let peak = mem[arena.peak].as<usize>()
-    frame.patch(mem, site + 2, size)
-    frame.patch(mem, site + 4, peak)
-    stack.clip(mem, kind)
-    frame.emit(mem, terminal(size), 0)
-    ownership.finish(mem, site)
+pub fn finish(slab: lens.Slab, bounds: lens.Bounds) {
+    mendtry(slab.mem)
+    const size = stack.width(slab.mem, bounds.second)
+    let peak = slab.mem[arena.peak].as<usize>()
+    frame.patch(slab.mem, bounds.first + 2, size)
+    frame.patch(slab.mem, bounds.first + 4, peak)
+    stack.clip(slab.mem, bounds.second)
+    frame.emit(slab.mem, terminal(size), 0)
+    ownership.finish(slab.mem, bounds.first)
 }
 
 pub fn terminal(size: usize) -> u64 {

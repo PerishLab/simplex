@@ -4,6 +4,7 @@ import front.flow.policy
 import front.model.frame.arena
 import front.model.frame.array
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import ir.instruction
@@ -29,179 +30,184 @@ pub struct Bounds {
 
 Bounds : Copy {}
 
-pub fn isslice(mem: &var [u64], kind: usize) -> bool {
-    kind == 4 || kind == 8 || kind == 10 || rules.recordslice(mem, kind) || array.isplain(mem, kind) || array.islist(mem, kind)
+pub fn isslice(mem: &[u64], kind: usize) -> bool {
+    kind == 4 || kind == 8 || kind == 10 || rules.recordslice(lens.Words { mem }, kind) || array.isplain(mem, kind) || array.islist(lens.Words { mem }, kind)
 }
 
-fn unwrap(data: &[u8], mem: &var [u64], span: Span) -> Span {
+fn unwrap(ctx: &var lens.Analysis, span: Span) -> Span {
     let start = span.start
     let end = span.end
     loop {
-        early end <= start + 2 || !frame.spells(data, mem, start, "(") ||
-            !frame.spells(data, mem, end - 1, ")") => break Span { start, end }
+        early end <= start + 2 || !frame.spells(ctx.data, ctx.mem, start, "(") ||
+            !frame.spells(ctx.data, ctx.mem, end - 1, ")") => break Span { start, end }
         start += 1
         end = end - 1
     }
 }
 
-pub fn zero(data: &[u8], mem: &var [u64], span: Span) -> bool {
-    let inner = unwrap(data, mem, span)
-    inner.end == inner.start + 1 && arena.tag(mem, inner.start) == 4 &&
-        stack.number(data, mem, inner.start) == 0
+fn zero(ctx: &var lens.Analysis, span: Span) -> bool {
+    let inner = unwrap(ctx, span)
+    inner.end == inner.start + 1 && arena.tag(ctx.mem, inner.start) == 4 &&
+        stack.number(lens.Analysis { data: ctx.data, mem: ctx.mem }, inner.start) == 0
 }
 
-fn sameprefix(data: &[u8], mem: &var [u64], base: Span, high: Span) -> bool {
+fn sameprefix(ctx: &var lens.Analysis, base: Span, high: Span) -> bool {
     let count = base.end - base.start
     let index: usize = 0
     loop {
         early index >= count => break true
-        early !frame.equal(data, mem, base.start + index, high.start + index) => break false
+        early !frame.equal(lens.Reader { data: ctx.data, words: ctx.mem }, lens.Bounds { first: base.start + index, second: high.start + index }) => break false
         index += 1
     }
 }
 
-pub fn samelen(data: &[u8], mem: &var [u64], base: Span, high: Span) -> bool {
-    let left = unwrap(data, mem, base)
-    let right = unwrap(data, mem, high)
+fn samelen(ctx: &var lens.Analysis, base: Span, high: Span) -> bool {
+    let left = unwrap(ctx, base)
+    let right = unwrap(ctx, high)
     let count = left.end - left.start
     early count == 0 || right.end != right.start + count + 4 => false
     let tail = right.start + count
-    frame.spells(data, mem, tail, ".") && frame.spells(data, mem, tail + 1, "len") &&
-        frame.spells(data, mem, tail + 2, "(") && frame.spells(data, mem, tail + 3, ")") &&
-        sameprefix(data, mem, left, right)
+    frame.spells(ctx.data, ctx.mem, tail, ".") && frame.spells(ctx.data, ctx.mem, tail + 1, "len") &&
+        frame.spells(ctx.data, ctx.mem, tail + 2, "(") && frame.spells(ctx.data, ctx.mem, tail + 3, ")") &&
+        sameprefix(ctx, left, right)
 }
 
-pub fn badtoken(data: &[u8], mem: &var [u64], bounds: Bounds, dotdot: usize) -> usize {
+fn badtoken(ctx: &var lens.Analysis, bounds: Bounds, dotdot: usize) -> usize {
     early !policy.slicestrict => 0
     let openlow = bounds.lowstart == bounds.lowend
     let openhigh = bounds.highstart == bounds.highend
     early openlow && openhigh => dotdot
     let low = Span { start: bounds.lowstart, end: bounds.lowend }
-    early !openlow && zero(data, mem, low) => bounds.lowstart
+    early !openlow && zero(ctx, low) => bounds.lowstart
     let base = Span { start: bounds.basestart, end: bounds.baseend }
     let high = Span { start: bounds.highstart, end: bounds.highend }
-    early !openhigh && samelen(data, mem, base, high) => bounds.highstart
+    early !openhigh && samelen(ctx, base, high) => bounds.highstart
     0
 }
 
 pub fn audit(data: &[u8], mem: &var [u64], bounds: Bounds, dotdot: usize) {
-    let bad = badtoken(data, mem, bounds, dotdot)
+    let ctx = lens.Analysis { data, mem }
+    let bad = badtoken(&var ctx, bounds, dotdot)
     early bad == 0
-    frame.diagnose(mem, bad, 84)
+    frame.diagnose(ctx.mem, bad, 84)
 }
 
-fn advance(eval: &var driver.Eval, mem: &var [u64], kind: usize, seen: bool) -> usize {
-    discard(seen, mem, kind)
-    eval.value(mem)
+fn advance(eval: &var driver.Eval, slab: lens.Slab, kind: usize, seen: bool) -> usize {
+    discard(lens.Slab { mem: slab.mem }, seen, kind)
+    eval.value(slab.mem)
 }
 
-fn suite(eval: &var driver.Eval, data: &[u8], mem: &var [u64]) -> usize {
-    table.need(data, mem, "{")
-    let level = arena.scope(mem)
+fn suite(eval: &var driver.Eval, ctx: &var lens.Analysis) -> usize {
+    table.need(ctx.data, ctx.mem, "{")
+    let level = arena.scope(ctx.mem)
     let kind: usize = 0
     let seen = false
     loop {
-        early !(!stack.at(data, mem, "}") && arena.good(mem)) => break
-        kind = advance(eval, mem, kind, seen)
+        early !(!stack.at(ctx.data, ctx.mem, "}") && arena.good(ctx.mem)) => break
+        kind = advance(eval, lens.Slab { mem: ctx.mem }, kind, seen)
         seen = true
     }
-    table.need(data, mem, "}")
-    table.restore(mem, level)
-    early seen && arena.good(mem) => kind
-    frame.fail(mem)
+    table.need(ctx.data, ctx.mem, "}")
+    table.restore(ctx.mem, level)
+    early seen && arena.good(ctx.mem) => kind
+    frame.fail(ctx.mem)
 }
 
-fn laymap(eval: &var driver.Eval, data: &[u8], mem: &var [u64], packed: usize, list: usize) -> usize {
+fn laymap(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    const packed = bounds.first
+    const list = bounds.second
     let src = packed & 65535
     let param = packed >> 16
-    let srckind = frame.bound(mem, src)
-    let elem = coerce.itemof(mem, srckind)
-    let out = coerce.itemof(mem, list)
-    let words = stack.width(mem, out)
-    let idx = stack.local(mem, 0, 3)
-    frame.emit(mem, instruction.literal, 0)
-    stack.store(mem, idx, 3)
-    let dest = coerce.reserve(mem, src, list, words)
-    let head = arena.here(mem)
-    stack.load(mem, idx, 3)
-    stack.load(mem, src + 1, 3)
-    frame.emit(mem, instruction.ge, 0)
-    let leave = frame.emit(mem, instruction.nonzero, 0)
-    coerce.bring(mem, src, idx, elem)
-    stack.store(mem, param, coerce.mapitem(mem, elem))
-    let got = suite(eval, data, mem)
-    sink(mem, rules.Place { base: dest, index: idx }, out, got)
-    stack.load(mem, idx, 3)
-    frame.emit(mem, instruction.literal, 1)
-    frame.emit(mem, instruction.add, 0)
-    stack.store(mem, idx, 3)
-    frame.emit(mem, instruction.jump, head.as<u64>())
-    let landat = arena.here(mem)
-    frame.patch(mem, leave, landat)
-    stack.load(mem, dest, list)
+    let srckind = frame.bound(lens.Slab { mem: ctx.mem }, src)
+    let elem = coerce.itemof(ctx.mem, srckind)
+    let out = coerce.itemof(ctx.mem, list)
+    let words = stack.width(ctx.mem, out)
+    let idx = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    frame.emit(ctx.mem, instruction.literal, 0)
+    stack.store(ctx.mem, lens.Bounds { first: idx, second: 3 })
+    let dest = coerce.reserve(ctx.mem, lens.Triple { first: src, second: list, third: words })
+    let head = arena.here(ctx.mem)
+    stack.load(ctx.mem, lens.Bounds { first: idx, second: 3 })
+    stack.load(ctx.mem, lens.Bounds { first: src + 1, second: 3 })
+    frame.emit(ctx.mem, instruction.ge, 0)
+    let leave = frame.emit(ctx.mem, instruction.nonzero, 0)
+    coerce.bring(ctx.mem, lens.Triple { first: src, second: idx, third: elem })
+    let mkind = coerce.mapitem(ctx.mem, elem)
+    stack.store(ctx.mem, lens.Bounds { first: param, second: mkind })
+    let got = suite(eval, ctx)
+    sink(lens.Slab { mem: ctx.mem }, rules.Place { base: dest, index: idx }, lens.Bounds { first: out, second: got })
+    stack.load(ctx.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(ctx.mem, instruction.literal, 1)
+    frame.emit(ctx.mem, instruction.add, 0)
+    stack.store(ctx.mem, lens.Bounds { first: idx, second: 3 })
+    frame.emit(ctx.mem, instruction.jump, head.as<u64>())
+    frame.patch(ctx.mem, leave, arena.here(ctx.mem))
+    stack.load(ctx.mem, lens.Bounds { first: dest, second: list })
     list
 }
 
-fn emitmap(eval: &var driver.Eval, data: &[u8], mem: &var [u64], packed: usize) -> usize {
-    let start = arena.pos(mem)
-    let site = arena.here(mem)
-    let depth = arena.scope(mem)
-    let top = arena.cell(mem, arena.slots)
-    let probed = suite(eval, data, mem)
-    let list = coerce.listof(mem, probed)
-    arena.set(mem, arena.used, site)
-    arena.set(mem, arena.names, depth)
-    arena.set(mem, arena.slots, top)
-    arena.seek(mem, start)
-    early list == 0 || !arena.good(mem) => frame.fail(mem)
-    laymap(eval, data, mem, packed, list)
+fn emitmap(eval: &var driver.Eval, ctx: &var lens.Analysis, packed: usize) -> usize {
+    let start = arena.pos(ctx.mem)
+    let site = arena.here(ctx.mem)
+    let depth = arena.scope(ctx.mem)
+    let top = arena.cell(ctx.mem, arena.slots)
+    let probed = suite(eval, ctx)
+    let list = coerce.listof(ctx.mem, probed)
+    arena.set(ctx.mem, lens.Bounds { first: arena.used, second: site })
+    arena.set(ctx.mem, lens.Bounds { first: arena.names, second: depth })
+    arena.set(ctx.mem, lens.Bounds { first: arena.slots, second: top })
+    arena.seek(lens.Slab { mem: ctx.mem }, start)
+    early list == 0 || !arena.good(ctx.mem) => frame.fail(ctx.mem)
+    laymap(eval, ctx, lens.Bounds { first: packed, second: list })
 }
 
-fn dropsrc(mem: &var [u64], src: usize, kind: usize, out: usize) {
-    early !(array.islist(mem, kind) && out > 0)
-    const saved = stack.local(mem, 0, out)
-    stack.store(mem, saved, out)
-    cleanup.emitvalue(mem, src, kind)
-    stack.load(mem, saved, out)
+fn dropsrc(slab: lens.Slab, triple: lens.Triple) {
+    early !(array.islist(lens.Words { mem: slab.mem }, triple.second) && triple.third > 0)
+    const saved = stack.local(slab.mem, lens.Bounds { first: 0, second: triple.third })
+    stack.store(slab.mem, lens.Bounds { first: saved, second: triple.third })
+    cleanup.emitvalue(slab.mem, lens.Bounds { first: triple.first, second: triple.second })
+    stack.load(slab.mem, lens.Bounds { first: saved, second: triple.third })
 }
 
-fn capture(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
-    let level = arena.scope(mem)
-    let src = stack.local(mem, 0, kind)
-    stack.store(mem, src, kind)
-    table.need(data, mem, "(")
-    table.need(data, mem, "(")
-    let token = stack.name(mem)
-    table.need(data, mem, ")")
-    let elem = coerce.itemof(mem, kind)
-    let param = stack.local(mem, token, coerce.mapitem(mem, elem))
-    let out = emitmap(eval, data, mem, src | (param << 16))
-    table.need(data, mem, ")")
-    dropsrc(mem, src, kind, out)
-    table.restore(mem, level)
+fn capture(eval: &var driver.Eval, ctx: &var lens.Analysis, kind: usize) -> usize {
+    let level = arena.scope(ctx.mem)
+    let src = stack.local(ctx.mem, lens.Bounds { first: 0, second: kind })
+    stack.store(ctx.mem, lens.Bounds { first: src, second: kind })
+    table.need(ctx.data, ctx.mem, "(")
+    table.need(ctx.data, ctx.mem, "(")
+    let token = stack.name(ctx.mem)
+    table.need(ctx.data, ctx.mem, ")")
+    let elem = coerce.itemof(ctx.mem, kind)
+    let mkind = coerce.mapitem(ctx.mem, elem)
+    let param = stack.local(ctx.mem, lens.Bounds { first: token, second: mkind })
+    let out = emitmap(eval, ctx, src | (param << 16))
+    table.need(ctx.data, ctx.mem, ")")
+    dropsrc(lens.Slab { mem: ctx.mem }, lens.Triple { first: src, second: kind, third: out })
+    table.restore(ctx.mem, level)
     out
 }
 
 pub fn mapping(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize) -> usize {
-    early coerce.rows(mem, kind) => capture(eval, data, mem, kind)
-    rules.shed(mem, kind)
-    frame.fail(mem)
+    let ctx = lens.Analysis { data, mem }
+    early coerce.rows(ctx.mem, kind) => capture(eval, &var ctx, kind)
+    rules.shed(ctx.mem, kind)
+    frame.fail(ctx.mem)
 }
 
-fn discard(seen: bool, mem: &var [u64], kind: usize) {
+fn discard(slab: lens.Slab, seen: bool, kind: usize) {
     early !seen
-    rules.shed(mem, kind)
+    rules.shed(slab.mem, kind)
 }
 
-fn sink(mem: &var [u64], place: rules.Place, out: usize, got: usize) {
-    const bad = !rules.sameish(mem, got, out)
-    reject(mem, got, bad)
+fn sink(slab: lens.Slab, place: rules.Place, bounds: lens.Bounds) {
+    const bad = !rules.sameish(slab.mem, lens.Bounds { first: bounds.second, second: bounds.first })
+    reject(lens.Slab { mem: slab.mem }, bounds, bad)
     early bad
-    stock.sink(mem, place.base, place.index, out)
+    stock.sink(slab.mem, lens.Triple { first: place.base, second: place.index, third: bounds.first })
 }
 
-fn reject(mem: &var [u64], got: usize, bad: bool) {
+fn reject(slab: lens.Slab, bounds: lens.Bounds, bad: bool) {
     early !bad
-    rules.shed(mem, got)
-    frame.fail(mem)
+    rules.shed(slab.mem, bounds.second)
+    frame.fail(slab.mem)
 }

@@ -3,46 +3,59 @@ import pack.record.disk
 import pack.record.identity
 import pack.record.syntax
 import pack.record.values
+import pack.source.model
 
-fn rollback(dir: &var [u8], len: usize) {
+fn rollback(buf: values.Buffer) {
+    const len = buf.at
+    const dir = buf.bytes
     let file = List.filled(512, values.blank)
-    disk.leaf(&dir[..len], "source.tar", &var file[..512])
+    disk.leaf(values.Cursor { text: &dir[..len], at: 0 }, "source.tar", &var file[..512])
     disk.erase(&var file[..512], 0)
-    disk.leaf(&dir[..len], "seal.toml", &var file[..512])
+    disk.leaf(values.Cursor { text: &dir[..len], at: 0 }, "seal.toml", &var file[..512])
     disk.erase(&var file[..512], 0)
     disk.erase(dir, 8)
 }
 
-fn save(dir: &[u8], seal: &[u8], tar: &[u8]) -> i64 {
-    let code = disk.save(dir, "source.tar", tar)
+fn save(dir: &[u8], pair: model.Pair) -> i64 {
+    let code = disk.save(dir, "source.tar", pair.right)
     early code != 0 => code
-    disk.save(dir, "seal.toml", seal)
+    disk.save(dir, "seal.toml", pair.left)
 }
 
-fn claimed(dir: &var [u8], len: usize, seal: &[u8], tar: &[u8]) -> i64 {
-    let code = save(&dir[..len], seal, tar)
+fn claimed(buf: values.Buffer, pair: model.Pair) -> i64 {
+    const len = buf.at
+    const dir = buf.bytes
+    let code = save(&dir[..len], pair)
     early code == 0 => 0
-    rollback(dir, len)
+    rollback(values.Buffer { bytes: dir, at: len })
     code
 }
 
-fn exists(dir: &[u8], len: usize) -> i64 {
-    disk.say2("object already exists: ", &dir[..len])
+fn exists(dir: &[u8]) -> i64 {
+    disk.say2("object already exists: ", dir)
     13
 }
 
-fn shipnew(dir: &var [u8], len: usize, seal: &[u8], tar: &[u8]) -> i64 {
+fn shipnew(buf: values.Buffer, pair: model.Pair) -> i64 {
+    const len = buf.at
+    const dir = buf.bytes
     let code = disk.claim(dir)
-    early code == 0 => claimed(dir, len, seal, tar)
-    early code == -17 => exists(dir, len)
+    early code == 0 => claimed(values.Buffer { bytes: dir, at: len }, pair)
+    early code == -17 => exists(&dir[..len])
     8
 }
 
-fn shipat(dir: &var [u8], home: &[u8], scope: &[u8], name: &[u8], version: &[u8], channel: &[u8], seal: &[u8], tar: &[u8]) -> i64 {
-    let len = disk.nest(dir, home, "store", &scope[..syntax.zlen(scope)], &name[..syntax.zlen(name)], &version[..syntax.zlen(version)], &channel[..syntax.zlen(channel)])
+fn shipat(dir: &var [u8], home: &[u8], q: values.Quad, pair: model.Pair) -> i64 {
+    let trimmed = values.Quad {
+        scope: &q.scope[..syntax.zlen(q.scope)],
+        name: &q.name[..syntax.zlen(q.name)],
+        version: &q.version[..syntax.zlen(q.version)],
+        channel: &q.channel[..syntax.zlen(q.channel)],
+    }
+    let len = disk.nest(dir, values.Cursor { text: home, at: 0 }, "store", trimmed)
     let parent = paths.directory(&dir[..len])
     early parent == 0 || disk.mkdirp(&dir[..parent - 1]) != 0 => 8
-    shipnew(dir, len, seal, tar)
+    shipnew(values.Buffer { bytes: dir, at: len }, pair)
 }
 
 pub fn ship(home: &[u8], seal: &[u8], tar: &[u8]) -> i64 {
@@ -51,6 +64,20 @@ pub fn ship(home: &[u8], seal: &[u8], tar: &[u8]) -> i64 {
     let version = List.filled(32, values.blank)
     let channel = List.filled(32, values.blank)
     let dir = List.filled(512, values.blank)
-    early !identity.id4(seal, &var scope[..64], &var name[..64], &var version[..32], &var channel[..32]) => 7
-    shipat(&var dir[..512], home, &scope[..64], &name[..64], &version[..32], &channel[..32], seal, tar)
+    early !identity.id4(
+        seal,
+        values.Quadout {
+            scope: &var scope[..64],
+            name: &var name[..64],
+            version: &var version[..32],
+            channel: &var channel[..32],
+        },
+    ) => 7
+    let q = values.Quad {
+        scope: &scope[..64],
+        name: &name[..64],
+        version: &version[..32],
+        channel: &channel[..32],
+    }
+    shipat(&var dir[..512], home, q, model.Pair { left: seal, right: tar })
 }

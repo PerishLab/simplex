@@ -1,90 +1,91 @@
 import buffer
 import cli.site.modules
 import cli.site.output
+import cli.store
 import front.lex.directives
 import front.lex.scan
 import front.lower.input
+import front.model.frame.lens
 import front.regex.runtime
 import host
 import modes
 import report
 import spec
 
-pub fn plain(token: &var [u8], entry: &var [u8], base: spec.Lens) -> spec.Lens {
-    let count = spec.take(base.index, token)
-    early count < 0 => buffer.carry(buffer.withskip(base, 1), 2, base.entry, base.output)
-    report.textual(token, entry, base, count)
+pub fn plain(args: &var spec.Args, base: spec.Lens) -> spec.Lens {
+    let count = spec.take(base.index, args.token)
+    early count < 0 => buffer.carry(buffer.withskip(base, 1), 2, spec.Span { start: base.entry, end: base.output })
+    report.textual(args, base, count)
 }
 
-pub fn aimed(token: &var [u8], entry: &var [u8], base: spec.Lens) -> spec.Lens {
-    early buffer.fits(base.index, token, "--target") => report.target(token, base)
-    early modes.isdylibopt(base.index, token) => modes.dylibof(base)
-    plain(token, entry, base)
+pub fn aimed(args: &var spec.Args, base: spec.Lens) -> spec.Lens {
+    early buffer.fits(base.index, args.token, "--target") => report.target(args.token, base)
+    early modes.isdylibopt(base.index, args) => modes.dylibof(base)
+    plain(args, base)
 }
 
-pub fn option(token: &var [u8], entry: &var [u8], output: &var [u8], base: spec.Lens) -> spec.Lens {
-    early buffer.fits(base.index, token, "-o") || buffer.fits(base.index, token, "--output") => report.outputof(output, base)
-    early buffer.fits(base.index, token, "--home") => skiphome(token, base)
-    aimed(token, entry, base)
+pub fn option(args: &var spec.Args, base: spec.Lens) -> spec.Lens {
+    early buffer.fits(base.index, args.token, "-o") || buffer.fits(base.index, args.token, "--output") => report.outputof(args.output, base)
+    early buffer.fits(base.index, args.token, "--home") => skiphome(args.token, base)
+    aimed(args, base)
 }
 
 fn skiphome(token: &var [u8], base: spec.Lens) -> spec.Lens {
     let got = spec.take(base.index + 1, token)
     let next = buffer.withskip(base, 2)
     early got > 0 && !spec.dashed(&token[..got.as<usize>()]) => next
-    buffer.carry(next, 2, base.entry, base.output)
+    buffer.carry(next, 2, spec.Span { start: base.entry, end: base.output })
 }
 
-pub fn readin(handle: i64, data: &var [u8], at: usize) -> i64 {
-    let bound = buffer.cap(data.len())
-    let got = report.fill(handle, &var data[..bound], at)
+pub fn readin(handle: i64, buf: store.Buffer) -> i64 {
+    let bound = buffer.cap(buf.dest.len())
+    let got = report.fill(handle, store.Buffer { dest: &var buf.dest[..bound], at: buf.at })
     host.close(handle)
     got
 }
 
-pub fn consume(path: &[u8], data: &var [u8], at: usize) -> i64 {
+pub fn consume(path: &[u8], buf: store.Buffer) -> i64 {
     let handle = host.open(path, 0)
     early handle < 0 => -3
-    readin(handle, data, at)
+    readin(handle, buf)
 }
 
-pub fn stored(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, fs: &[u8]) -> i64 {
-    let got = consume(fs, data, cursor.span.mark)
+pub fn stored(src: &var spec.Source, cursor: &var spec.Cursor, fs: &[u8]) -> i64 {
+    let got = consume(fs, store.Buffer { dest: src.data, at: cursor.span.mark })
     early got < 0 => spec.failed(got, 9)
-    modes.note(table, cursor, got)
+    modes.note(src.table, cursor, got)
 }
 
-pub fn trial(data: &var [u8], dir: &[u8], rel: &[u8]) -> i64 {
-    early !buffer.within(dir, rel) => -8
-    report.joined(data, dir, rel)
+pub fn trial(data: &var [u8], pair: store.Pair) -> i64 {
+    early !buffer.within(pair) => -8
+    report.joined(data, pair)
 }
 
-pub fn near(data: &var [u8], table: &[modules.File], cursor: &var spec.Cursor) -> i64 {
+pub fn near(src: &var spec.Source, cursor: &var spec.Cursor) -> i64 {
     let fold: [u8; 1024] = [spec.blank; 1024]
     let rel: [u8; 1024] = [spec.blank; 1024]
     early cursor.span.mark >= 1024 => -8
-    let at = buffer.zone(data.len())
-    spec.copyinto(&data[at..at + cursor.span.mark], &var rel)
-    let dir = modes.folder(data, table[cursor.owner], cursor.rooted, &var fold)
-    trial(data, &fold[..dir], &rel[..cursor.span.mark])
+    let at = buffer.zone(src.data.len())
+    spec.copyinto(&src.data[at..at + cursor.span.mark], &var rel)
+    let dir = modes.folder(store.Cursor { text: &src.data, index: 0 }, src.table[cursor.owner], cursor.rooted, &var fold)
+    trial(src.data, store.Pair { left: &fold[..dir], right: &rel[..cursor.span.mark] })
 }
 
-pub fn stamp(data: &var [u8], fold: &var [u8], rel: &[u8], cursor: &spec.Cursor) -> i64 {
-    let base = cursor.span.path
-    const end = "pass/".write(fold, base)
-    trial(data, &fold[..end], rel)
+fn stamp(data: &var [u8], fold: store.Buffer, rel: &[u8]) -> i64 {
+    const end = "pass/".write(fold.dest, fold.at)
+    trial(data, store.Pair { left: &fold.dest[..end], right: rel })
 }
 
-pub fn pass(data: &var [u8], table: &[modules.File], cursor: &var spec.Cursor) -> i64 {
+pub fn pass(src: &var spec.Source, cursor: &var spec.Cursor) -> i64 {
     let fold: [u8; 1024] = [spec.blank; 1024]
     let rel: [u8; 1024] = [spec.blank; 1024]
     early cursor.span.mark >= 1024 => -8
-    let at = buffer.zone(data.len())
-    spec.copyinto(&data[at..at + cursor.span.mark], &var rel)
-    let dir = modes.folder(data, table[cursor.owner], cursor.rooted, &var fold)
+    let at = buffer.zone(src.data.len())
+    spec.copyinto(&src.data[at..at + cursor.span.mark], &var rel)
+    let dir = modes.folder(store.Cursor { text: &src.data, index: 0 }, src.table[cursor.owner], cursor.rooted, &var fold)
     cursor.span.path = spec.parentof(&fold[..dir], dir)
     early cursor.span.path + 5 > fold.len() => -8
-    stamp(data, &var fold, &rel[..cursor.span.mark], cursor)
+    stamp(src.data, store.Buffer { dest: &var fold, at: cursor.span.path }, &rel[..cursor.span.mark])
 }
 
 fn rootof(fold: &[u8]) -> usize {
@@ -92,19 +93,20 @@ fn rootof(fold: &[u8]) -> usize {
     0
 }
 
-pub fn shoot(data: &var [u8], fold: &[u8], rel: &[u8]) -> i64 {
-    let root = rootof(fold)
-    early root == 0 || root > fold.len() => 0
-    trial(data, &fold[..root], rel)
+pub fn shoot(data: &var [u8], pair: store.Pair) -> i64 {
+    let root = rootof(pair.left)
+    early root == 0 || root > pair.left.len() => 0
+    trial(data, store.Pair { left: &pair.left[..root], right: pair.right })
 }
 
-pub fn stage(data: &var [u8], table: &[modules.File], cursor: &var spec.Cursor, fold: &var [u8]) -> i64 {
+pub fn stage(src: &var spec.Source, cursor: &var spec.Cursor) -> i64 {
+    let fold: [u8; 1024] = [spec.blank; 1024]
     let rel: [u8; 1024] = [spec.blank; 1024]
-    let at = buffer.zone(data.len())
-    early cursor.span.mark >= 1024 || at + cursor.span.mark > data.len() => -8
-    spec.copyinto(&data[at..at + cursor.span.mark], &var rel)
-    let dir = modes.folder(data, table[cursor.owner], cursor.rooted, fold)
-    shoot(data, &fold[..dir], &rel[..cursor.span.mark])
+    let at = buffer.zone(src.data.len())
+    early cursor.span.mark >= 1024 || at + cursor.span.mark > src.data.len() => -8
+    spec.copyinto(&src.data[at..at + cursor.span.mark], &var rel)
+    let dir = modes.folder(store.Cursor { text: &src.data, index: 0 }, src.table[cursor.owner], cursor.rooted, &var fold)
+    shoot(src.data, store.Pair { left: &fold[..dir], right: &rel[..cursor.span.mark] })
 }
 
 pub fn library(data: &var [u8], cursor: &var spec.Cursor) -> i64 {
@@ -114,10 +116,10 @@ pub fn library(data: &var [u8], cursor: &var spec.Cursor) -> i64 {
     let at = buffer.zone(data.len())
     spec.copyinto(&data[at..at + cursor.span.mark], &var rel)
     const end = "lemmas/".write(&var fold, 0)
-    trial(data, &fold[..end], &rel[..cursor.span.mark])
+    trial(data, store.Pair { left: &fold[..end], right: &rel[..cursor.span.mark] })
 }
 
-pub fn seek(data: &[u8], table: &[modules.File], cursor: &var spec.Cursor) -> bool {
+pub fn seek(g: modules.Graph, cursor: &var spec.Cursor) -> bool {
     let count = cursor.count
     let saved = cursor.owner
     let index: usize = 0
@@ -125,7 +127,7 @@ pub fn seek(data: &[u8], table: &[modules.File], cursor: &var spec.Cursor) -> bo
     loop {
         early index >= count || hit => break
         cursor.owner = index
-        hit = report.mention(data, table, cursor)
+        hit = report.mention(spec.View { data: g.data, table: g.files, cursor: *cursor })
         index += 1
     }
     early hit => true
@@ -133,34 +135,32 @@ pub fn seek(data: &[u8], table: &[modules.File], cursor: &var spec.Cursor) -> bo
     false
 }
 
-pub fn trace(data: &[u8], table: &[modules.File], cursor: &var spec.Cursor) {
-    early seek(data, table, cursor)
-    let file = table[cursor.owner]
-    let source = file.source
-    let end = file.end
-    report.relay(data, table, cursor, input.screen(data, source, end))
+pub fn trace(g: modules.Graph, cursor: &var spec.Cursor) {
+    early seek(g, cursor)
+    let file = g.files[cursor.owner]
+    report.relay(spec.View { data: g.data, table: g.files, cursor: *cursor }, input.screen(g.data, lens.Span { start: file.source, stop: file.end }))
 }
 
-pub fn fallback(data: &[u8], table: &[modules.File], cursor: &var spec.Cursor, edge: directives.Edge) {
+pub fn fallback(g: modules.Graph, cursor: &var spec.Cursor, edge: directives.Edge) {
     early !spec.structural(edge.kind)
-    trace(data, table, cursor)
+    trace(g, cursor)
 }
 
-pub fn admit(data: &var [u8], table: &var [modules.File], cursor: &var spec.Cursor, entry: &[u8]) -> i64 {
-    let got = consume(entry, data, cursor.span.mark)
+pub fn admit(src: &var spec.Source, cursor: &var spec.Cursor, entry: &[u8]) -> i64 {
+    let got = consume(entry, store.Buffer { dest: src.data, at: cursor.span.mark })
     early got < 0 => spec.failed(got, 3)
-    buffer.accept(table, cursor, got)
+    buffer.accept(src.table, cursor, got)
 }
 
-fn fallbackfail(data: &[u8], table: &[modules.File]) -> i64 {
-    modes.point(data, table[0], 79, 0)
+fn fallbackfail(g: modules.Graph) -> i64 {
+    modes.point(g.data, g.files[0], spec.Span { start: 79, end: 0 })
     7
 }
 
-pub fn failedout(data: &[u8], table: &[modules.File], words: &[u64], mode: u64) -> i64 {
-    early spec.diagnosed(words) => report.refuse(data, table, words)
-    early mode == 2 => report.reprint(data, table, mode)
-    early table.len() > 0 => fallbackfail(data, table)
+pub fn failedout(g: modules.Graph, words: &[u64], mode: u64) -> i64 {
+    early spec.diagnosed(words) => report.refuse(g, words)
+    early mode == 2 => report.reprint(g, mode)
+    early g.files.len() > 0 => fallbackfail(g)
     7
 }
 
@@ -169,58 +169,57 @@ pub fn replayspan(data: &[u8], outcome: spec.Outcome) -> i64 {
     7
 }
 
-pub fn choose(path: &[u8], bytes: &[u8], data: &[u8], outcome: spec.Outcome) -> i64 {
+pub fn choose(pair: store.Pair, data: &[u8], outcome: spec.Outcome) -> i64 {
     let mode = outcome.mode & 255
     let shared = ((outcome.mode >> 8) & 1) == 1
-    early mode >= 10 => buffer.execbuilt(bytes, outcome)
-    early mode == 0 => spec.deliver(path, bytes, outcome.size, shared)
+    early mode >= 10 => buffer.execbuilt(pair.right, outcome)
+    early mode == 0 => spec.deliver(pair, outcome.size, shared)
     early mode == 2 => replayspan(data, outcome)
     modes.statusline(data)
 }
 
-pub fn produce(data: &[u8], table: &[modules.File], words: &var [u64], bytes: &var [u8]) -> i64 {
+pub fn produce(g: modules.Graph, words: &var [u64], bytes: &var [u8]) -> i64 {
     let mode = words[7]
     let shared = words[9]
     let used = words[0].as<usize>()
     let olen = words[1].as<usize>()
     let path: [u8; 1024] = [spec.blank; 1024]
-    let file = table[0]
+    let file = g.files[0]
     early olen >= 1024 || used > spec.room => 8
-    spec.copyinto(&data[spec.room + spec.limit..spec.room + spec.limit + olen], &var path)
-    let size = spec.emit(&data[..used], table, words, bytes)
-    early size == 0 => failedout(data, table, words, mode)
+    spec.copyinto(&g.data[spec.room + spec.limit..spec.room + spec.limit + olen], &var path)
+    let size = spec.emit(modules.Graph { data: &g.data[..used], files: g.files }, words, bytes)
+    early size == 0 => failedout(g, words, mode)
     choose(
-        &path[..olen],
-        bytes,
-        data,
+        store.Pair { left: &path[..olen], right: &bytes },
+        g.data,
         spec.Outcome { mode: mode | (shared << 8), size, start: file.source, end: file.end },
     )
 }
 
-fn formatbuf(path: &[u8], buf: &var [u8]) -> i64 {
-    let got = consume(path, buf, 0)
+fn formatbuf(path: &[u8], buf: store.Buffer) -> i64 {
+    let got = consume(path, buf)
     early got < 0 => spec.failed(got, 3)
-    report.formatloaded(path, &buf[..got.as<usize>()])
+    report.formatloaded(store.Pair { left: path, right: &buf.dest[..got.as<usize>()] })
 }
 
 pub fn formatfile(path: &[u8]) -> i64 {
     let cap: usize = 262144
     let buf = List.filled(cap + spec.reserve, spec.blank)
     early buf.len() != cap + spec.reserve => 8
-    formatbuf(path, &var buf[..cap + spec.reserve])
+    formatbuf(path, store.Buffer { dest: &var buf[..cap + spec.reserve], at: 0 })
 }
 
-fn checkfmtbuf(path: &[u8], buf: &var [u8]) -> i64 {
-    let got = consume(path, buf, 0)
+fn checkfmtbuf(path: &[u8], buf: store.Buffer) -> i64 {
+    let got = consume(path, buf)
     early got < 0 => spec.failed(got, 3)
-    report.formatassert(path, &buf[..got.as<usize>()])
+    report.formatassert(store.Pair { left: path, right: &buf.dest[..got.as<usize>()] })
 }
 
 pub fn checkformat(path: &[u8]) -> i64 {
     let cap: usize = 262144
     let buf = List.filled(cap + spec.reserve, spec.blank)
     early buf.len() != cap + spec.reserve => 8
-    checkfmtbuf(path, &var buf[..cap + spec.reserve])
+    checkfmtbuf(path, store.Buffer { dest: &var buf[..cap + spec.reserve], at: 0 })
 }
 
 pub fn expand(entry: &var [u8], choice: spec.Lens) -> spec.Lens {
@@ -228,12 +227,12 @@ pub fn expand(entry: &var [u8], choice: spec.Lens) -> spec.Lens {
     choice
 }
 
-fn patterns(data: &[u8], files: &[modules.File]) -> bool {
+fn patterns(g: modules.Graph) -> bool {
     let index: usize = 0
     loop {
-        early index >= files.len() => break false
-        const file = files[index]
-        early contains(&data[file.source..file.end]) => break true
+        early index >= g.files.len() => break false
+        const file = g.files[index]
+        early contains(&g.data[file.source..file.end]) => break true
         index += 1
     }
 }
@@ -268,13 +267,13 @@ fn needed(source: &[u8]) -> bool {
     }
 }
 
-pub fn stagepatterns(data: &var [u8], table: &var [modules.File], words: &var [u64]) -> usize {
-    const count = words[2].as<usize>()
-    early !patterns(data, &table[..count]) => count
-    const used = words[0].as<usize>()
-    early count >= table.len() || used > spec.room || spec.room - used < 16384 => 0
-    const file = runtime.stage(&var data[..spec.room], used)
-    table[count] = file
-    words[0] = file.end.as<u64>()
+pub fn stagepatterns(img: &var spec.Image) -> usize {
+    const count = img.words[2].as<usize>()
+    early !patterns(modules.Graph { data: &img.data, files: &img.table[..count] }) => count
+    const used = img.words[0].as<usize>()
+    early count >= img.table.len() || used > spec.room || spec.room - used < 16384 => 0
+    const file = runtime.stage(&var img.data[..spec.room], used)
+    img.table[count] = file
+    img.words[0] = file.end.as<u64>()
     count + 1
 }

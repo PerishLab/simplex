@@ -2,6 +2,7 @@ import audit
 import cli.site.modules
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.pool
 import ir.instruction
 import slices
@@ -19,28 +20,28 @@ pub fn appendanchor(sdata: &[u8], mem: &var [u64]) -> bool {
     arena.good(mem) && pool.finish(sdata, mem)
 }
 
-fn fillimports(sdata: &[u8], mem: &var [u64], meta: &var [u64], names: &var [u8]) {
+fn fillimports(ctx: lens.Analysis, meta: &var [u64], names: &var [u8]) {
     let fidx = meta[6].as<usize>()
     let liboff = meta[7]
     let liblen = meta[8]
-    let off = meta[9].as<usize>()
-    let coords: [u8; 578] = [slices.bytezero; 578]
-    for idx in 0..578 { coords[idx] = names[off + idx] }
+    let cstart = meta[9].as<usize>()
     let npos = meta[10].as<usize>()
     let k = meta[2].as<usize>() + meta[3].as<usize>()
-    let item = mem[arena.symbols].as<usize>()
-    let ceil = mem[arena.ceiling].as<usize>()
+    let item = ctx.mem[arena.symbols].as<usize>()
+    let ceil = ctx.mem[arena.ceiling].as<usize>()
     let spec: [u64; 4] = [slices.wordzero; 4]
+    let ccopy: [u8; 578] = [slices.bytezero; 578]
+    for ci in 0..578 { ccopy[ci] = names[cstart + ci] }
     loop {
         early item >= ceil => break
         let current = item
         item += arena.stride
-        early mem[current] != 2 || mem[current + 1].as<usize>() != fidx || symbols.isinline(sdata, mem, current) => continue
-        symbols.fnspec(mem, current, &var spec[..4])
-        let ntok = mem[current + 2].as<usize>()
-        let ns = arena.start(mem, ntok)
-        let ne = arena.end(mem, ntok)
-        let symend = symbols.putmangled(names, npos, &coords[..578], &sdata[ns..ne])
+        early ctx.mem[current] != 2 || ctx.mem[current + 1].as<usize>() != fidx || symbols.isinline(ctx.data, ctx.mem, current) => continue
+        symbols.fnspec(ctx.mem, current, &var spec[..4])
+        let ntok = ctx.mem[current + 2].as<usize>()
+        let ns = lens.startat(ctx.mem, arena.header, ntok)
+        let ne = lens.endat(ctx.mem, arena.header, ntok)
+        let symend = symbols.putmangled(slices.Buffer { bytes: names, at: npos }, &ccopy[..578], &ctx.data[ns..ne])
         let b = 16 + k * 8
         meta[b] = spec[0]
         meta[b + 1] = spec[1]
@@ -62,38 +63,38 @@ fn ecnt(shared: bool, mem: &var [u64], expoff: usize) -> usize {
     0
 }
 
-fn namespace(shared: bool, names: &var [u8], coord: &[u8], file: &[u8]) -> usize {
-    early shared => slices.copybytes(names, 0, coord)
+fn namespace(shared: bool, names: &var [u8], coord: slices.Cursor, file: &[u8]) -> usize {
+    early shared => slices.copybytes(slices.Buffer { bytes: names, at: 0 }, coord.text)
     slices.fileleaf(file, names)
 }
 
-pub fn buildmeta(data: &[u8], files: &[modules.File], sdata: &[u8], mem: &var [u64]) -> List<u64> {
-    let tail = mem.len() - 8
-    let shared = mem[tail] == 1
-    let rooted = mem[tail + 1] != 0
-    let target = mem[tail + 2]
-    let expoff = mem[tail + 3].as<usize>()
-    let roleoff = mem[tail + 4].as<usize>()
+pub fn buildmeta(g: modules.Graph, ctx: lens.Analysis) -> List<u64> {
+    let tail = lens.wordslen(lens.Words { mem: ctx.mem }) - 8
+    let shared = ctx.mem[tail] == 1
+    let rooted = ctx.mem[tail + 1] != 0
+    let target = ctx.mem[tail + 2]
+    let expoff = ctx.mem[tail + 3].as<usize>()
+    let roleoff = ctx.mem[tail + 4].as<usize>()
     let meta = List.filled(16 + 512 * 8, slices.wordzero)
     let names = List.filled(32768, slices.bytezero)
     let coords = List.filled(578, slices.bytezero)
-    let fv0 = symbols.fspath(data, files[0], rooted)
-    let slen0 = symbols.packcoords(&data[fv0.start..fv0.end], &var coords[..578])
-    let npos = namespace(shared, &var names[..32768], &coords[322..322 + slen0], &data[fv0.start..fv0.end])
+    let fv0 = symbols.fspath(g.data, g.files[0], rooted)
+    let slen0 = symbols.packcoords(&g.data[fv0.start..fv0.end], &var coords[..578])
+    let npos = namespace(shared, &var names[..32768], slices.Cursor { text: &coords[322..322 + slen0], at: 0 }, &g.data[fv0.start..fv0.end])
     meta[0] = target
-    meta[1] = mem[tail]
+    meta[1] = ctx.mem[tail]
     meta[4] = 0
     meta[5] = npos.as<u64>()
     let spec: [u64; 4] = [slices.wordzero; 4]
-    let ecnt = ecnt(shared, mem, expoff)
-    meta[2] = ecnt.as<u64>()
-    let f0src = files[0].source
-    for i in 0..ecnt {
-        let s = f0src + mem[expoff + 1 + i * 2].as<usize>()
-        let e = f0src + mem[expoff + 1 + i * 2 + 1].as<usize>()
-        let item = audit.findfnitem(sdata, mem, 0, &data[s..e])
-        symbols.fnspec(mem, item, &var spec[..4])
-        let symend = symbols.putmangled(&var names[..32768], npos, &coords[..578], &data[s..e])
+    let exports = ecnt(shared, ctx.mem, expoff)
+    meta[2] = exports.as<u64>()
+    let f0src = g.files[0].source
+    for i in 0..exports {
+        let s = f0src + ctx.mem[expoff + 1 + i * 2].as<usize>()
+        let e = f0src + ctx.mem[expoff + 1 + i * 2 + 1].as<usize>()
+        let item = audit.findfnitem(lens.Analysis { data: ctx.data, mem: ctx.mem }, 0, &g.data[s..e])
+        symbols.fnspec(ctx.mem, item, &var spec[..4])
+        let symend = symbols.putmangled(slices.Buffer { bytes: &var names[..32768], at: npos }, &coords[..578], &g.data[s..e])
         let b = 16 + i * 8
         meta[b] = spec[0]
         meta[b + 1] = spec[1]
@@ -103,20 +104,20 @@ pub fn buildmeta(data: &[u8], files: &[modules.File], sdata: &[u8], mem: &var [u
         meta[b + 5] = (symend - npos).as<u64>()
         npos = symend
     }
-    for f in 0..files.len() {
-        early !(mem[roleoff + f] == 2) => continue
-        let fvf = symbols.fspath(data, files[f], rooted)
-        let slenf = symbols.packcoords(&data[fvf.start..fvf.end], &var coords[..578])
+    for f in 0..g.files.len() {
+        early !(ctx.mem[roleoff + f] == 2) => continue
+        let fvf = symbols.fspath(g.data, g.files[f], rooted)
+        let slenf = symbols.packcoords(&g.data[fvf.start..fvf.end], &var coords[..578])
         let liboff = npos
-        npos = slices.copybytes(&var names[..32768], npos, &coords[322..322 + slenf])
+        npos = slices.copybytes(slices.Buffer { bytes: &var names[..32768], at: npos }, &coords[322..322 + slenf])
         let scratch = 32000
-        slices.copybytes(&var names[..32768], scratch, &coords[..578])
+        slices.copybytes(slices.Buffer { bytes: &var names[..32768], at: scratch }, &coords[..578])
         meta[6] = f.as<u64>()
         meta[7] = liboff.as<u64>()
         meta[8] = slenf.as<u64>()
         meta[9] = scratch.as<u64>()
         meta[10] = npos.as<u64>()
-        fillimports(sdata, mem, &var meta, &var names[..32768])
+        fillimports(lens.Analysis { data: ctx.data, mem: ctx.mem }, &var meta, &var names[..32768])
         npos = meta[10].as<usize>()
     }
     for j in 6..16 { meta[j] = 0 }

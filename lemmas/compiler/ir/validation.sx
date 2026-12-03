@@ -32,36 +32,38 @@ fn begin(abi: bool, index: usize) -> usize {
     index + 6
 }
 
-fn header(words: &[u64], index: usize, end: usize) -> flow.Head {
-    let arity = words[index + 1]
-    early !(control.opening(words, index, end)) => flow.Head {
+fn header(s: flow.Stream, bounds: flow.Pair) -> flow.Head {
+    let index = bounds.first
+    let end = bounds.second
+    let arity = s.words[index + 1]
+    early !control.opening(s, bounds) => flow.Head {
         begin: index + 2,
         term: instruction.exit,
         live: arity <= 3,
         limit: end,
         shape: flow.Shape { rets: 1, slots: 1, shaped: false },
     }
-    let rets = words[index + 3]
-    let slots = words[index + 5]
+    let rets = s.words[index + 3]
+    let slots = s.words[index + 5]
     let term = control.terminal(rets)
-    let abi = control.mapped(words, index, end)
-    let begin = begin(abi, index)
+    let abi = control.mapped(s.words, index, end)
+    let start = begin(abi, index)
     flow.Head {
-        begin,
+        begin: start,
         term,
-        live: rets <= limits.parameters && slots <= limits.locals && (!abi || ordered(words[index + 7], arity)),
+        live: rets <= limits.parameters && slots <= limits.locals && (!abi || ordered(s.words[index + 7], arity)),
         limit: end,
         shape: flow.Shape { rets, slots, shaped: true },
     }
 }
 
-fn block(words: &[u64], index: usize, head: flow.Head, stop: usize) -> flow.Block {
+fn block(s: flow.Stream, bounds: flow.Pair, head: flow.Head) -> flow.Block {
     flow.Block {
         begin: head.begin,
-        end: stop,
+        end: bounds.second,
         limit: head.limit,
         shape: head.shape,
-        arity: words[index + 1],
+        arity: s.words[bounds.first + 1],
         base: 0,
     }
 }
@@ -73,52 +75,57 @@ struct Take {
 
 Take : Copy {}
 
-fn windows(words: &[u64], block: flow.Block, levels: &var [usize]) -> bool {
-    let part = block
-    let live = control.function(words, part, levels)
+fn windows(pass: &var flow.Pass, blk: flow.Block) -> bool {
+    let part = blk
+    let live = control.function(pass, part)
     loop {
         early !(live && part.base + 48 < part.shape.slots) => break live
-        for index in (part.begin >> 1)..((part.end >> 1) + 1) { levels[index] = 0 }
+        for index in (part.begin >> 1)..((part.end >> 1) + 1) { pass.levels[index] = 0 }
         part.base += 48
-        live = control.function(words, part, levels)
+        live = control.function(pass, part)
     }
 }
 
-fn accept(words: &[u64], index: usize, head: flow.Head, levels: &var [usize]) -> Take {
-    let stop = control.finish(words, head.begin, head.limit, head.term)
-    early stop < head.limit && words[stop] == head.term => Take {
-        index: stop + 2,
-        valid: windows(words, block(words, index, head, stop), levels),
-    }
+fn accept(pass: &var flow.Pass, index: usize, head: flow.Head) -> Take {
+    let s = flow.Stream { words: pass.words }
+    let stop = control.finish(s, flow.Pair { first: head.begin, second: head.limit }, head.term)
+    early !(stop < head.limit && pass.words[stop] == head.term) => Take { index, valid: false }
+    const blk = block(s, flow.Pair { first: index, second: stop }, head)
+    Take { index: stop + 2, valid: windows(pass, blk) }
+}
+
+fn take(pass: &var flow.Pass, bounds: flow.Pair) -> Take {
+    let index = bounds.first
+    let head = header(flow.Stream { words: pass.words }, bounds)
+    early pass.words[index] == instruction.frame && pass.words[index + 1] <= limits.parameters && head.live => accept(pass, index, head)
     Take { index, valid: false }
 }
 
-fn take(words: &[u64], index: usize, end: usize, levels: &var [usize]) -> Take {
-    let head = header(words, index, end)
-    early words[index] == instruction.frame && words[index + 1] <= limits.parameters && head.live => accept(words, index, head, levels)
-    Take { index, valid: false }
-}
-
-fn functions(words: &[u64], end: usize, levels: &var [usize]) -> bool {
+fn functions(pass: &var flow.Pass, end: usize) -> bool {
     let index: usize = 0
     let valid = true
     loop {
         early !(valid && index < end) => break valid && index == end
-        let step = take(words, index, end, levels)
+        let step = take(pass, flow.Pair { first: index, second: end })
         valid = step.valid
         index = step.index
     }
 }
 
-fn directory(words: &[u64], end: usize, levels: &var [usize]) -> bool {
+fn directory(pass: &var flow.Pass, end: usize) -> bool {
     let base = end >> 1
     let ordinal: usize = 0
     for pair in 0..base {
-        early !(words[pair * 2] == instruction.frame) => continue
-        levels[base + ordinal] = pair * 2 + 1
+        early !(pass.words[pair * 2] == instruction.frame) => continue
+        pass.levels[base + ordinal] = pair * 2 + 1
         ordinal += 1
     }
-    words[end + 1] < ordinal.into<u64>()
+    pass.words[end + 1] < ordinal.into<u64>()
+}
+
+fn runextended(words: &[u64], end: usize, levels: &var [usize]) -> bool {
+    let pass = flow.Pass { words, levels }
+    directory(&var pass, end) && functions(&var pass, end)
 }
 
 fn extended(words: &[u64]) -> site.Verdict {
@@ -126,8 +133,8 @@ fn extended(words: &[u64]) -> site.Verdict {
     let entry = words[end + 1]
     let place = site.site(words, entry)
     let levels = List.filled(words.len(), 0)
-    let live = levels.len() == words.len() && directory(words, end, &var levels) &&
+    let live = levels.len() == words.len() &&
         place.live && (place.arity <= 6 || control.mapped(words, place.index, end)) && memory.retwidth(words, place.index, end) <= 2 &&
-        functions(words, end, &var levels)
+        runextended(words, end, &var levels)
     site.judgment(entry, live)
 }

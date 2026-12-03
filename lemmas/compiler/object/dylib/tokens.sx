@@ -12,16 +12,12 @@ struct Input {
 Input : Copy {}
 
 fn lexnonwsstep(needed: bool, toks: &var [u64], context: Input) -> usize {
+    early !needed => context.count
     let count = context.count
-    let off = context.off
-    let end = context.end
-    let k = context.k
-    early !needed => count
-    toks[count * 3] = off.as<u64>()
-    toks[count * 3 + 1] = end.as<u64>()
-    toks[count * 3 + 2] = k.as<u64>()
-    count += 1
-    count
+    toks[count * 3] = context.off.as<u64>()
+    toks[count * 3 + 1] = context.end.as<u64>()
+    toks[count * 3 + 2] = context.k.as<u64>()
+    count + 1
 }
 
 pub fn lexnonws(source: &[u8], toks: &var [u64]) -> usize {
@@ -47,94 +43,92 @@ pub fn prolend(source: &[u8]) -> usize {
     }
 }
 
-pub fn tokslice(source: &[u8], toks: &[u64], idx: usize) -> slices.View {
-    slices.View { start: toks[idx * 3].as<usize>(), end: toks[idx * 3 + 1].as<usize>() }
+pub fn tokslice(s: slices.Stream, idx: usize) -> slices.View {
+    slices.View { start: s.toks[idx * 3].as<usize>(), end: s.toks[idx * 3 + 1].as<usize>() }
 }
 
-pub fn tokchar(source: &[u8], toks: &[u64], idx: usize, ntoks: usize) -> u8 {
-    early !(idx < ntoks) => 0
-    let v = tokslice(source, toks, idx)
-    early v.end == v.start + 1 => source[v.start]
+pub fn tokchar(s: slices.Stream, pair: slices.Pair) -> u8 {
+    early !(pair.first < pair.second) => 0
+    let v = tokslice(s, pair.first)
+    early v.end == v.start + 1 => s.source[v.start]
     0
 }
 
-fn matchtext(source: &[u8], toks: &[u64], idx: usize, candidate: &[u8]) -> bool {
-    early idx >= toks.len() / 3 => false
-    let view = tokslice(source, toks, idx)
-    slices.samebytes(&source[view.start..view.end], candidate)
+pub fn tokeq(s: slices.Stream, idx: usize, seq: &[u8]) -> bool {
+    early idx >= s.toks.len() / 3 => false
+    let v = tokslice(s, idx)
+    slices.samebytes(&s.source[v.start..v.end], seq)
 }
 
-pub fn tokeq(source: &[u8], toks: &[u64], idx: usize, seq: &[u8]) -> bool {
-    matchtext(source, toks, idx, seq)
-}
-
-pub fn matchpair(source: &[u8], toks: &[u64], openidx: usize, pair: u64) -> usize {
-    let ntoks = toks.len() / 3
-    let opench = (pair & 255).as<u8>()
-    let closech = ((pair >> 8) & 255).as<u8>()
+pub fn matchpair(s: slices.Stream, openidx: usize, pair: u64) -> usize {
+    let ntoks = s.toks.len() / 3
+    let opench = (pair & 255).as<usize>()
+    let closech = ((pair >> 8) & 255).as<usize>()
+    let bounds = slices.Pair { first: opench, second: closech }
     let cur = openidx
     let depth: usize = 0
     loop {
         early cur >= ntoks => break ntoks
-        let ch = tokchar(source, toks, cur, ntoks)
-        depth = upddepth(ch, opench, closech, depth)
+        let ch = tokchar(s, slices.Pair { first: cur, second: ntoks })
+        depth = upddepth(ch, bounds, depth)
         early cur >= openidx && depth == 0 => break cur
         cur += 1
     }
 }
 
-fn hasbadparam(source: &[u8], toks: &[u64], from: usize, stop: usize) -> bool {
-    let idx = from
+fn hasbadparam(s: slices.Stream, pair: slices.Pair) -> bool {
+    let idx = pair.first
     let bad = false
     loop {
-        early bad || idx >= stop => break bad
-        let c1 = tokeq(source, toks, idx, &[0x63, 0x6f, 0x6d, 0x70, 0x74, 0x69, 0x6d, 0x65])
-        let c2 = tokeq(source, toks, idx, &[0x4c, 0x69, 0x73, 0x74]) && tokchar(source, toks, idx + 1, stop + 1) == 0x3c
+        early bad || idx >= pair.second => break bad
+        let c1 = tokeq(s, idx, &[0x63, 0x6f, 0x6d, 0x70, 0x74, 0x69, 0x6d, 0x65])
+        let c2 = tokeq(s, idx, &[0x4c, 0x69, 0x73, 0x74]) && tokchar(s, slices.Pair { first: idx + 1, second: pair.second + 1 }) == 0x3c
         bad = c1 || c2
         idx += 1
     }
 }
 
-fn checkstructfields(source: &[u8], toks: &[u64], from: usize, close: usize) -> bool {
-    let idx = from
+fn checkstructfields(s: slices.Stream, pair: slices.Pair) -> bool {
+    let idx = pair.first
     let pdepth: usize = 0
     let kdepth: usize = 0
     let ok = true
     loop {
-        early !ok || idx >= close => break ok
-        let ch = tokchar(source, toks, idx, close + 1)
-        pdepth = upddepth(ch, 0x28, 0x29, pdepth)
-        kdepth = upddepth(ch, 0x5b, 0x5d, kdepth)
+        early !ok || idx >= pair.second => break ok
+        let ch = tokchar(s, slices.Pair { first: idx, second: pair.second + 1 })
+        pdepth = upddepth(ch, slices.Pair { first: 0x28, second: 0x29 }, pdepth)
+        kdepth = upddepth(ch, slices.Pair { first: 0x5b, second: 0x5d }, kdepth)
         let check = ch == 0x3a && pdepth == 0 && kdepth == 0
-        ok = !check || (idx >= from + 2 && tokeq(source, toks, idx - 2, &[0x70, 0x75, 0x62]))
+        ok = !check || (idx >= pair.first + 2 && tokeq(s, idx - 2, &[0x70, 0x75, 0x62]))
         idx += 1
     }
 }
 
-fn skiptypespecchoice(source: &[u8], toks: &[u64], cur: usize, ntoks: usize) -> usize {
-    early tokchar(source, toks, cur, ntoks) == 0x26 => cur + 1
+fn skiptypespecchoice(s: slices.Stream, pair: slices.Pair) -> usize {
+    early tokchar(s, pair) == 0x26 => pair.first + 1
+    pair.first
+}
+
+fn choose(s: slices.Stream, cur: usize) -> usize {
+    early tokeq(s, cur, &[0x76, 0x61, 0x72]) => cur + 1
     cur
 }
 
-fn choose(source: &[u8], toks: &[u64], cur: usize) -> usize {
-    early tokeq(source, toks, cur, &[0x76, 0x61, 0x72]) => cur + 1
-    cur
+fn afterdot(s: slices.Stream, pair: slices.Pair) -> usize {
+    early tokchar(s, pair) == 0x2e => pair.first + 2
+    pair.first
 }
 
-fn afterdot(source: &[u8], toks: &[u64], next: usize, ntoks: usize) -> usize {
-    early tokchar(source, toks, next, ntoks) == 0x2e => next + 2
-    next
-}
-
-pub fn skiptypespec(source: &[u8], toks: &[u64], at: usize, ntoks: usize) -> usize {
-    let cur = at
-    cur = skiptypespecchoice(source, toks, cur, ntoks)
-    cur = choose(source, toks, cur)
-    early tokchar(source, toks, cur, ntoks) == 0x5b => matchpair(&source, &toks[..ntoks * 3], cur, 0x5d5b) + 1
+pub fn skiptypespec(s: slices.Stream, pair: slices.Pair) -> usize {
+    const ntoks = pair.second
+    let cur = skiptypespecchoice(s, pair)
+    cur = choose(s, cur)
+    const clipped = slices.Stream { source: s.source, toks: &s.toks[..ntoks * 3] }
+    early tokchar(s, slices.Pair { first: cur, second: ntoks }) == 0x5b => matchpair(clipped, cur, 0x5d5b) + 1
     let next = cur + 1
-    let afterdot = afterdot(source, toks, next, ntoks)
-    early tokchar(source, toks, afterdot, ntoks) == 0x3c => matchpair(&source, &toks[..ntoks * 3], afterdot, 0x3e3c) + 1
-    afterdot
+    let dot = afterdot(s, slices.Pair { first: next, second: ntoks })
+    early tokchar(s, slices.Pair { first: dot, second: ntoks }) == 0x3c => matchpair(clipped, dot, 0x3e3c) + 1
+    dot
 }
 
 pub fn pushpubtype(pubtypes: &var [u64], fidx: usize, v: slices.View) {
@@ -147,112 +141,112 @@ pub fn pushpubtype(pubtypes: &var [u64], fidx: usize, v: slices.View) {
     pubtypes[0] = (cnt + 1).as<u64>()
 }
 
-pub fn ispubtypename(source: &[u8], pubtypes: &[u64], fidx: usize, v: slices.View) -> bool {
-    let cnt = pubtypes[0].as<usize>()
+pub fn ispubtypename(source: &[u8], pubtypes: slices.Words, fidx: usize, v: slices.View) -> bool {
+    let cnt = pubtypes.data[0].as<usize>()
     let idx: usize = 0
     let hit = false
     loop {
         early hit || idx >= cnt => break hit
         let slot = 1 + idx * 3
-        let s = pubtypes[slot + 1].as<usize>()
-        let e = pubtypes[slot + 2].as<usize>()
-        hit = pubtypes[slot].as<usize>() == fidx && slices.samebytes(&source[s..e], &source[v.start..v.end])
+        let s = pubtypes.data[slot + 1].as<usize>()
+        let e = pubtypes.data[slot + 2].as<usize>()
+        hit = pubtypes.data[slot].as<usize>() == fidx && slices.samebytes(&source[s..e], &source[v.start..v.end])
         idx += 1
     }
 }
 
-pub fn fnbodyopen(source: &[u8], toks: &[u64], cparen: usize, ntoks: usize) -> usize {
-    let next = cparen + 1
-    early !(tokeq(source, toks, next, &[0x2d, 0x3e])) => next
-    let bopen = skiptypespec(source, toks, next + 1, ntoks)
-    early hasbadparam(source, toks, next + 1, bopen) => ntoks
+pub fn fnbodyopen(s: slices.Stream, pair: slices.Pair) -> usize {
+    let next = pair.first + 1
+    early !(tokeq(s, next, &[0x2d, 0x3e])) => next
+    let bopen = skiptypespec(s, slices.Pair { first: next + 1, second: pair.second })
+    early hasbadparam(s, slices.Pair { first: next + 1, second: bopen }) => pair.second
     bopen
 }
 
-fn findbrace(source: &[u8], toks: &[u64], start: usize, ntoks: usize) -> usize {
-    let cur = start
+fn findbrace(s: slices.Stream, pair: slices.Pair) -> usize {
+    let cur = pair.first
     loop {
-        early cur >= ntoks || tokchar(source, toks, cur, ntoks) == 0x7b => break cur
+        early cur >= pair.second || tokchar(s, slices.Pair { first: cur, second: pair.second }) == 0x7b => break cur
         cur += 1
     }
 }
 
-fn cparen(oparen: usize, ntoks: usize, source: &[u8], toks: &[u64]) -> usize {
-    early oparen < ntoks && tokchar(source, toks, oparen, ntoks) == 0x28 => matchpair(source, &toks[..ntoks * 3], oparen, 0x2928)
+fn cparen(s: slices.Stream, pair: slices.Pair) -> usize {
+    early pair.first < pair.second && tokchar(s, pair) == 0x28 => matchpair(slices.Stream { source: s.source, toks: &s.toks[..pair.second * 3] }, pair.first, 0x2928)
+    pair.second
+}
+
+pub fn checkpubfn(s: slices.Stream, pair: slices.Pair) -> usize {
+    const ntoks = pair.second
+    let oparen = pair.first + 2
+    let cp = cparen(s, slices.Pair { first: oparen, second: ntoks })
+    early cp >= ntoks || hasbadparam(s, slices.Pair { first: oparen + 1, second: cp }) => ntoks
+    let bopen = fnbodyopen(s, slices.Pair { first: cp, second: ntoks })
+    early bopen < ntoks && tokchar(s, slices.Pair { first: bopen, second: ntoks }) == 0x7b => matchpair(slices.Stream { source: s.source, toks: &s.toks[..ntoks * 3] }, bopen, 0x7d7b)
     ntoks
 }
 
-pub fn checkpubfn(source: &[u8], toks: &[u64], kw: usize, ntoks: usize) -> usize {
-    let oparen = kw + 2
-    let cparen = cparen(oparen, ntoks, source, toks)
-    early cparen >= ntoks || hasbadparam(source, toks, oparen + 1, cparen) => ntoks
-    let bopen = fnbodyopen(source, toks, cparen, ntoks)
-    early bopen < ntoks && tokchar(source, toks, bopen, ntoks) == 0x7b => matchpair(source, &toks[..ntoks * 3], bopen, 0x7d7b)
-    ntoks
-}
-
-pub fn checkpubbucket(source: &[u8], toks: &[u64], kw: usize, ntoks: usize) -> usize {
-    let oparen = kw + 2
-    let cparen = cparen(oparen, ntoks, source, toks)
-    early cparen + 1 >= ntoks || hasbadparam(source, toks, oparen + 1, cparen) ||
-        !tokeq(source, toks, cparen + 1, &[0x2d, 0x3e]) => ntoks
-    let after = fnbodyopen(source, toks, cparen, ntoks)
+pub fn checkpubbucket(s: slices.Stream, pair: slices.Pair) -> usize {
+    const ntoks = pair.second
+    let oparen = pair.first + 2
+    let cp = cparen(s, slices.Pair { first: oparen, second: ntoks })
+    early cp + 1 >= ntoks || hasbadparam(s, slices.Pair { first: oparen + 1, second: cp }) ||
+        !tokeq(s, cp + 1, &[0x2d, 0x3e]) => ntoks
+    let after = fnbodyopen(s, slices.Pair { first: cp, second: ntoks })
     early after >= ntoks => ntoks
-    let bopen = findbrace(source, toks, after, ntoks)
-    early bopen < ntoks && tokchar(source, toks, bopen, ntoks) == 0x7b => matchpair(source, &toks[..ntoks * 3], bopen, 0x7d7b)
+    let bopen = findbrace(s, slices.Pair { first: after, second: ntoks })
+    early bopen < ntoks && tokchar(s, slices.Pair { first: bopen, second: ntoks }) == 0x7b => matchpair(slices.Stream { source: s.source, toks: &s.toks[..ntoks * 3] }, bopen, 0x7d7b)
     ntoks
 }
 
-fn close(bopen: usize, ntoks: usize, source: &[u8], toks: &[u64]) -> usize {
-    early bopen < ntoks && tokchar(source, toks, bopen, ntoks) == 0x7b => matchpair(source, toks, bopen, 0x7d7b)
-    ntoks
+fn closebrace(s: slices.Stream, pair: slices.Pair) -> usize {
+    early pair.first < pair.second && tokchar(s, pair) == 0x7b => matchpair(s, pair.first, 0x7d7b)
+    pair.second
 }
 
-pub fn checkpubagg(source: &[u8], toks: &[u64], kw: usize, isstruct: bool) -> usize {
-    let ntoks = toks.len() / 3
+pub fn checkpubagg(s: slices.Stream, kw: usize, isstruct: bool) -> usize {
+    let ntoks = s.toks.len() / 3
     let bopen = kw + 2
-    let close = close(bopen, ntoks, source, toks)
-    let ok = close < ntoks && (!isstruct || checkstructfields(source, toks, bopen + 1, close))
+    let close = closebrace(s, slices.Pair { first: bopen, second: ntoks })
+    let ok = close < ntoks && (!isstruct || checkstructfields(s, slices.Pair { first: bopen + 1, second: close }))
     early ok => close
     ntoks
 }
 
-fn checkpubinlinechoice(oparen: usize, ntoks: usize, source: &[u8], toks: &[u64]) -> usize {
-    early oparen < ntoks && tokchar(source, toks, oparen, ntoks) == 0x28 => matchpair(source, &toks[..ntoks * 3], oparen, 0x2928)
+fn curbrace(s: slices.Stream, pair: slices.Pair) -> usize {
+    early pair.first < pair.second => findbrace(s, slices.Pair { first: pair.first + 1, second: pair.second })
+    pair.second
+}
+
+pub fn checkpubinline(s: slices.Stream, pair: slices.Pair) -> usize {
+    const ntoks = pair.second
+    let cp = cparen(s, slices.Pair { first: pair.first + 2, second: ntoks })
+    let cur = curbrace(s, slices.Pair { first: cp, second: ntoks })
+    early cur < ntoks => matchpair(slices.Stream { source: s.source, toks: &s.toks[..ntoks * 3] }, cur, 0x7d7b)
     ntoks
 }
 
-fn cur(cparen: usize, ntoks: usize, source: &[u8], toks: &[u64]) -> usize {
-    early cparen < ntoks => findbrace(source, toks, cparen + 1, ntoks)
-    ntoks
-}
-
-pub fn checkpubinline(source: &[u8], toks: &[u64], kw: usize, ntoks: usize) -> usize {
-    let oparen = kw + 2
-    let cparen = checkpubinlinechoice(oparen, ntoks, source, toks)
-    let cur = cur(cparen, ntoks, source, toks)
-    early cur < ntoks => matchpair(source, &toks[..ntoks * 3], cur, 0x7d7b)
-    ntoks
-}
-
-fn findeq(source: &[u8], toks: &[u64], start: usize, ntoks: usize) -> usize {
-    let cur = start
+fn findeq(s: slices.Stream, pair: slices.Pair) -> usize {
+    let cur = pair.first
     loop {
-        early cur >= ntoks || tokchar(source, toks, cur, ntoks) == 0x3d => break cur
+        early cur >= pair.second || tokchar(s, slices.Pair { first: cur, second: pair.second }) == 0x3d => break cur
         cur += 1
     }
 }
 
-pub fn checkpubconst(source: &[u8], toks: &[u64], kw: usize, ntoks: usize) -> usize {
-    let eq = findeq(source, toks, kw + 2, ntoks)
-    early eq + 1 < ntoks && tokchar(source, toks, eq + 1, ntoks) == 0x5b => matchpair(source, &toks[..ntoks * 3], eq + 1, 0x5d5b)
-    let cur = findbrace(source, toks, kw + 2, ntoks)
-    early cur < ntoks => matchpair(source, &toks[..ntoks * 3], cur, 0x7d7b)
+pub fn checkpubconst(s: slices.Stream, pair: slices.Pair) -> usize {
+    const ntoks = pair.second
+    const clipped = slices.Stream { source: s.source, toks: &s.toks[..ntoks * 3] }
+    let eq = findeq(s, slices.Pair { first: pair.first + 2, second: ntoks })
+    early eq + 1 < ntoks && tokchar(s, slices.Pair { first: eq + 1, second: ntoks }) == 0x5b => matchpair(clipped, eq + 1, 0x5d5b)
+    let cur = findbrace(s, slices.Pair { first: pair.first + 2, second: ntoks })
+    early cur < ntoks => matchpair(clipped, cur, 0x7d7b)
     ntoks
 }
 
-pub fn upddepth(ch: u8, opench: u8, closech: u8, d: usize) -> usize {
-    early ch == opench => d + 1
-    early ch == closech && d > 0 => d - 1
+pub fn upddepth(ch: u8, bounds: slices.Pair, d: usize) -> usize {
+    const code = ch.into<usize>()
+    early code == bounds.first => d + 1
+    early code == bounds.second && d > 0 => d - 1
     d
 }

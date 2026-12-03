@@ -1,6 +1,7 @@
 import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.index
+import front.model.frame.lens
 
 pub const poolform: usize = 43
 pub const idform: usize = 44
@@ -9,68 +10,72 @@ pub const nonebits: u64 = 4294967295
 pub const rtgrow: usize = 11
 pub const rtdrop: usize = 12
 
-pub fn ispool(mem: &var [u64], kind: usize) -> bool {
-    kind >= 32 && arena.cell(mem, kind - 32) == poolform
+pub fn ispool(mem: &[u64], kind: usize) -> bool {
+    kind >= 32 && mem[kind - 32] == poolform.as<u64>()
 }
 
-pub fn isid(mem: &var [u64], kind: usize) -> bool {
-    kind >= 32 && arena.cell(mem, kind - 32) == idform
+pub fn isid(mem: &[u64], kind: usize) -> bool {
+    kind >= 32 && mem[kind - 32] == idform.as<u64>()
 }
 
-pub fn isspan(mem: &var [u64], kind: usize) -> bool {
-    kind >= 32 && arena.cell(mem, kind - 32) == spanform
+pub fn isspan(words: lens.Words, kind: usize) -> bool {
+    kind >= 32 && words.mem[kind - 32] == spanform.as<u64>()
 }
 
-pub fn isenum(mem: &var [u64], kind: usize) -> bool {
-    kind >= 32 && arena.cell(mem, kind - 32) == 3 && arena.cell(mem, kind - 32 + 13) == 2
+pub fn isenum(words: lens.Words, kind: usize) -> bool {
+    kind >= 32 && words.mem[kind - 32] == 3 && words.mem[kind - 32 + 13] == 2
 }
 
-pub fn isniche(mem: &var [u64], kind: usize) -> bool {
-    isenum(mem, kind)
+pub fn isniche(words: lens.Words, kind: usize) -> bool {
+    isenum(words, kind)
 }
 
-pub fn ishandle(mem: &var [u64], kind: usize) -> bool {
-    isid(mem, kind) || isspan(mem, kind)
+pub fn ishandle(words: lens.Words, kind: usize) -> bool {
+    isid(words.mem, kind) || isspan(words, kind)
 }
 
-pub fn poolref(mem: &var [u64], kind: usize) -> usize {
-    early ispool(mem, kind) => kind
-    early !(kind >= 32 && arena.cell(mem, kind - 32) == 10) => 0
-    let inner = arena.valueof(mem, kind - 32) + 32
-    early ispool(mem, inner) => inner
+pub fn poolref(words: lens.Words, kind: usize) -> usize {
+    early ispool(words.mem, kind) => kind
+    early !(kind >= 32 && words.mem[kind - 32] == 10) => 0
+    let inner = words.mem[kind - 32 + 4].as<usize>() + 32
+    early ispool(words.mem, inner) => inner
     0
 }
 
-pub fn elemof(mem: &var [u64], kind: usize) -> usize {
-    early ispool(mem, kind) || isid(mem, kind) || isspan(mem, kind) => arena.typeof(mem, kind - 32)
+pub fn elemof(words: lens.Words, kind: usize) -> usize {
+    early ispool(words.mem, kind) || isid(words.mem, kind) || isspan(words, kind) => words.mem[kind - 32 + 3].as<usize>()
     0
 }
 
-pub fn nichepayload(mem: &var [u64], kind: usize) -> usize {
-    early !isenum(mem, kind) => 0
+pub fn nichepayload(words: lens.Words, kind: usize) -> usize {
+    early !isenum(words, kind) => 0
     let parent = kind - 32
     let row = parent + arena.stride
-    let ceil = arena.cell(mem, arena.ceiling)
+    let ceil = words.mem[arena.ceiling].as<usize>()
     loop {
-        early !(row < ceil && arena.cell(mem, row + 7) == parent) => break 0
-        let pay = arena.typeof(mem, row)
+        early !(row < ceil && words.mem[row + 7].as<usize>() == parent) => break 0
+        let pay = words.mem[row + 3].as<usize>()
         early pay > 0 => break pay
         row += arena.stride
     }
 }
 
-fn find(mem: &var [u64], form: usize, elem: usize) -> usize {
-    let row = index.typehead(mem, form, elem)
+fn find(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    let row = index.typehead(slab.mem, bounds)
     loop {
         early row == 0 => break 0
-        early arena.cell(mem, row) == form && arena.typeof(mem, row) == elem => break row
-        row = arena.cell(mem, row + index.link)
+        early arena.cell(slab.mem, row) == bounds.first && arena.typeof(slab.mem, row) == bounds.second => break row
+        row = arena.cell(slab.mem, row + index.link)
     }
 }
 
-fn make(mem: &var [u64], form: usize, elem: usize, tok: usize) -> usize {
+fn make(mem: &var [u64], triple: lens.Triple) -> usize {
+    const form = triple.first
+    const elem = triple.second
+    const tok = triple.third
     early elem == 0 => frame.fail(mem)
-    let found = find(mem, form, elem)
+    early arena.forbidstore(lens.Words { mem }, elem) => frame.diagnose(mem, tok, 47)
+    let found = find(lens.Slab { mem }, lens.Bounds { first: form, second: elem })
     early found > 0 => found + 32
     let row = frame.reserve(mem)
     early row == 0 => 0
@@ -81,7 +86,7 @@ fn make(mem: &var [u64], form: usize, elem: usize, tok: usize) -> usize {
     mem[row + 4] = wordsfor(form)
     mem[row + 5] = tok.as<u64>()
     mem[row + 9] = copybit(form)
-    index.addtype(mem, row, form, elem)
+    index.addtype(mem, lens.Triple { first: row, second: form, third: elem })
     row + 32
 }
 
@@ -95,27 +100,27 @@ fn copybit(form: usize) -> u64 {
     1
 }
 
-pub fn makepool(mem: &var [u64], elem: usize, tok: usize) -> usize {
-    make(mem, poolform, elem, tok)
+pub fn makepool(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    make(mem, lens.Triple { first: poolform, second: bounds.first, third: bounds.second })
 }
 
-pub fn makeid(mem: &var [u64], elem: usize, tok: usize) -> usize {
-    make(mem, idform, elem, tok)
+pub fn makeid(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    make(mem, lens.Triple { first: idform, second: bounds.first, third: bounds.second })
 }
 
-pub fn makespan(mem: &var [u64], elem: usize, tok: usize) -> usize {
-    make(mem, spanform, elem, tok)
+pub fn makespan(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    make(mem, lens.Triple { first: spanform, second: bounds.first, third: bounds.second })
 }
 
-pub fn duplicable(mem: &var [u64], kind: usize) -> bool {
-    early kind >= 32 => mem[kind - 32 + 9] > 0
+pub fn duplicable(words: lens.Words, kind: usize) -> bool {
+    early kind >= 32 => words.mem[kind - 32 + 9] > 0
     kind != 4 && kind != 8 && kind != 10
 }
 
 pub fn checkpool(mem: &var [u64], row: usize) {
     early arena.cell(mem, row) != poolform
     let elem = arena.typeof(mem, row)
-    early duplicable(mem, elem)
+    early duplicable(lens.Words { mem }, elem)
     let saved = mem[arena.owner]
     mem[arena.owner] = mem[row + 1]
     frame.diagnose(mem, arena.cell(mem, row + 5), 91)
@@ -132,11 +137,11 @@ pub fn verifypools(mem: &var [u64]) {
     }
 }
 
-fn blamecycle(mem: &var [u64], row: usize) -> bool {
-    let form = arena.cell(mem, row)
-    early !((form == 3 || form == 4) && arena.valueof(mem, row) == 0) => false
-    mem[arena.owner] = mem[row + 1]
-    frame.diagnose(mem, arena.cell(mem, row + 2), 91)
+fn blamecycle(slab: lens.Slab, row: usize) -> bool {
+    let form = arena.cell(slab.mem, row)
+    early !((form == 3 || form == 4) && arena.valueof(slab.mem, row) == 0) => false
+    slab.mem[arena.owner] = slab.mem[row + 1]
+    frame.diagnose(slab.mem, arena.cell(slab.mem, row + 2), 91)
     true
 }
 
@@ -145,7 +150,7 @@ pub fn diagnosecycle(mem: &var [u64]) {
     let ceil = arena.cell(mem, arena.ceiling)
     loop {
         early !arena.good(mem) || row >= ceil => break
-        early blamecycle(mem, row) => break
+        early blamecycle(lens.Slab { mem }, row) => break
         row += arena.stride
     }
 }
@@ -175,85 +180,89 @@ pub fn checkniche(mem: &var [u64], item: usize) {
     mem[item + 4] = 1
 }
 
-pub fn clash(mem: &var [u64], holder: usize, fallback: usize) -> usize {
-    early (mem[holder + 4] & 4) != 0 => 92
-    fallback
+pub fn clash(words: lens.Words, bounds: lens.Bounds) -> usize {
+    early (words.mem[bounds.first + 4] & 4) != 0 => 92
+    bounds.second
 }
 
-pub fn haspool(mem: &var [u64], kind: usize) -> bool {
-    early ispool(mem, kind) => true
-    early !(kind >= 32 && arena.cell(mem, kind - 32) == 4) => false
+pub fn haspool(words: lens.Words, kind: usize) -> bool {
+    early ispool(words.mem, kind) => true
+    early !(kind >= 32 && words.mem[kind - 32] == 4) => false
     let parent = kind - 32
     let row = parent + arena.stride
-    let ceil = arena.cell(mem, arena.ceiling)
+    let ceil = words.mem[arena.ceiling].as<usize>()
     loop {
-        early !(row < ceil && arena.cell(mem, row + 7) == parent) => break false
-        early haspool(mem, arena.typeof(mem, row)) => break true
+        early !(row < ceil && words.mem[row + 7].as<usize>() == parent) => break false
+        early haspool(words, words.mem[row + 3].as<usize>()) => break true
         row += arena.stride
     }
 }
 
-fn angledepth(data: &[u8], mem: &var [u64], tok: usize, depth: usize) -> usize {
-    early arena.tag(mem, tok) == 0 => frame.fail(mem)
-    early frame.spells(data, mem, tok, "<") => depth + 1
-    early frame.spells(data, mem, tok, ">") => depth - 1
+fn angledepth(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    const tok = bounds.first
+    const depth = bounds.second
+    early arena.tag(ctx.mem, tok) == 0 => frame.fail(ctx.mem)
+    early frame.spells(ctx.data, ctx.mem, tok, "<") => depth + 1
+    early frame.spells(ctx.data, ctx.mem, tok, ">") => depth - 1
     depth
 }
 
-pub fn skipangles(data: &[u8], mem: &var [u64]) {
+pub fn skipangles(ctx: &var lens.Analysis) {
     let depth: usize = 1
     loop {
-        early depth == 0 || !arena.good(mem) => break
-        let tok = frame.next(mem)
-        depth = angledepth(data, mem, tok, depth)
+        early depth == 0 || !arena.good(ctx.mem) => break
+        let tok = frame.next(ctx.mem)
+        depth = angledepth(ctx, lens.Bounds { first: tok, second: depth })
     }
 }
 
-fn genniche(mem: &var [u64], item: usize) -> bool {
-    let ceil = arena.cell(mem, arena.ceiling)
+fn genniche(words: lens.Words, item: usize) -> bool {
+    let ceil = words.mem[arena.ceiling].as<usize>()
     let row = item + arena.stride
     let units: usize = 0
     let pays: usize = 0
     loop {
-        early !(row < ceil && mem[row + 7] == item.as<u64>()) => break units == 1 && pays == 1
-        units += countbit(mem[row] == 5 && mem[row + 10] == 0)
-        pays += countbit(mem[row] == 5 && mem[row + 10] > 0)
+        early !(row < ceil && words.mem[row + 7] == item.as<u64>()) => break units == 1 && pays == 1
+        units += countbit(words.mem[row] == 5 && words.mem[row + 10] == 0)
+        pays += countbit(words.mem[row] == 5 && words.mem[row + 10] > 0)
         row += arena.stride
     }
 }
 
-fn skipbytes(data: &[u8], mem: &var [u64], size: usize) -> usize {
-    frame.next(mem)
-    skipangles(data, mem)
+fn skipbytes(ctx: &var lens.Analysis, size: usize) -> usize {
+    frame.next(ctx.mem)
+    skipangles(ctx)
     size
 }
 
-fn optniche(data: &[u8], mem: &var [u64]) -> usize {
-    frame.next(mem)
-    let tok = arena.pos(mem)
-    early !(frame.spells(data, mem, tok, "Id") && frame.spells(data, mem, tok + 1, "<")) => 0
-    frame.next(mem)
-    frame.next(mem)
-    skipangles(data, mem)
-    early !frame.spells(data, mem, arena.pos(mem), ">") => 0
-    frame.next(mem)
+fn optniche(ctx: &var lens.Analysis) -> usize {
+    frame.next(ctx.mem)
+    let tok = arena.pos(ctx.mem)
+    early !(frame.spells(ctx.data, ctx.mem, tok, "Id") && frame.spells(ctx.data, ctx.mem, tok + 1, "<")) => 0
+    frame.next(ctx.mem)
+    frame.next(ctx.mem)
+    skipangles(ctx)
+    early !frame.spells(ctx.data, ctx.mem, arena.pos(ctx.mem), ">") => 0
+    frame.next(ctx.mem)
     4
 }
 
-pub fn poolsize(data: &[u8], mem: &var [u64], token: usize) -> usize {
-    let at = arena.pos(mem)
-    early !frame.spells(data, mem, at, "<") => 0
-    early frame.spells(data, mem, token, "Id") => skipbytes(data, mem, 4)
-    early frame.spells(data, mem, token, "Span") => skipbytes(data, mem, 8)
-    early frame.spells(data, mem, token, "Pool") => skipbytes(data, mem, 24)
-    early frame.spells(data, mem, token, "Option") => optniche(data, mem)
+pub fn poolsize(ctx: lens.Analysis, token: usize) -> usize {
+    let mutctx = ctx
+    let at = arena.pos(mutctx.mem)
+    early !frame.spells(mutctx.data, mutctx.mem, at, "<") => 0
+    early frame.spells(mutctx.data, mutctx.mem, token, "Id") => skipbytes(&var mutctx, 4)
+    early frame.spells(mutctx.data, mutctx.mem, token, "Span") => skipbytes(&var mutctx, 8)
+    early frame.spells(mutctx.data, mutctx.mem, token, "Pool") => skipbytes(&var mutctx, 24)
+    early frame.spells(mutctx.data, mutctx.mem, token, "Option") => optniche(&var mutctx)
     0
 }
 
-pub fn gensize(data: &[u8], mem: &var [u64], item: usize) -> usize {
-    let arg = arena.pos(mem)
-    let isid = frame.spells(data, mem, arg, "Id") && frame.spells(data, mem, arg + 1, "<")
-    skipangles(data, mem)
-    early mem[item] == 32 && isid && genniche(mem, item) => 4
+pub fn gensize(ctx: lens.Analysis, item: usize) -> usize {
+    let mutctx = ctx
+    let arg = arena.pos(mutctx.mem)
+    let idarg = frame.spells(mutctx.data, mutctx.mem, arg, "Id") && frame.spells(mutctx.data, mutctx.mem, arg + 1, "<")
+    skipangles(&var mutctx)
+    early mutctx.mem[item] == 32 && idarg && genniche(lens.Words { mem: mutctx.mem }, item) => 4
     0
 }

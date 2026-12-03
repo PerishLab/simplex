@@ -2,121 +2,132 @@ import front.check.borrow
 import front.flow.expr.rules
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import ir.instruction
 import ir.limits
 
-fn readone(mem: &var [u64], target: usize) -> usize {
-    frame.emit(mem, instruction.literal, 1)
-    frame.emit(mem, instruction.literal, 0)
-    frame.emit(mem, instruction.read, rules.grain(target))
-    stack.clip(mem, target)
+fn readone(slab: lens.Slab, target: usize) -> usize {
+    frame.emit(slab.mem, instruction.literal, 1)
+    frame.emit(slab.mem, instruction.literal, 0)
+    frame.emit(slab.mem, instruction.read, rules.grain(target))
+    stack.clip(slab.mem, target)
     target
 }
 
-fn readrow(mem: &var [u64], target: usize, words: usize) -> usize {
-    frame.emit(mem, instruction.literal, 1)
-    frame.emit(mem, instruction.literal, 0)
-    frame.emit(mem, instruction.record, words.as<u64>())
-    target
+fn readrow(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    frame.emit(slab.mem, instruction.literal, 1)
+    frame.emit(slab.mem, instruction.literal, 0)
+    frame.emit(slab.mem, instruction.record, bounds.second.as<u64>())
+    bounds.first
 }
 
-fn readwide(mem: &var [u64], target: usize, words: usize) -> usize {
-    let level = arena.scope(mem)
-    let ptr = stack.local(mem, 0, 3)
-    stack.store(mem, ptr, 3)
-    for lane in 0..words {
-        stack.load(mem, ptr, 3)
-        frame.emit(mem, instruction.literal, words.as<u64>())
-        frame.emit(mem, instruction.literal, lane.as<u64>())
-        frame.emit(mem, instruction.read, 8)
+fn readwide(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    let level = arena.scope(slab.mem)
+    let ptr = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(slab.mem, lens.Bounds { first: ptr, second: 3 })
+    for lane in 0..bounds.second {
+        stack.load(slab.mem, lens.Bounds { first: ptr, second: 3 })
+        frame.emit(slab.mem, instruction.literal, bounds.second.as<u64>())
+        frame.emit(slab.mem, instruction.literal, lane.as<u64>())
+        frame.emit(slab.mem, instruction.read, 8)
     }
-    table.restore(mem, level)
+    table.restore(slab.mem, level)
+    bounds.first
+}
+
+fn readzero(slab: lens.Slab, target: usize) -> usize {
+    frame.emit(slab.mem, instruction.drop, 0)
     target
 }
 
-fn readzero(mem: &var [u64], target: usize) -> usize {
-    frame.emit(mem, instruction.drop, 0)
-    target
+fn badcopy(slab: lens.Slab, star: usize) -> usize {
+    frame.emit(slab.mem, instruction.drop, 0)
+    frame.diagnose(slab.mem, star, 56)
 }
 
-fn badcopy(mem: &var [u64], star: usize) -> usize {
-    frame.emit(mem, instruction.drop, 0)
-    frame.diagnose(mem, star, 56)
+fn badref(slab: lens.Slab, kind: usize) -> usize {
+    rules.shed(slab.mem, kind)
+    frame.fail(slab.mem)
 }
 
-fn badref(mem: &var [u64], kind: usize) -> usize {
-    rules.shed(mem, kind)
-    frame.fail(mem)
-}
-
-pub fn read(mem: &var [u64], kind: usize, star: usize) -> usize {
-    let target = rules.pointee(mem, kind)
-    early target == 0 => badref(mem, kind)
-    early !borrow.duplicable(mem, target) => badcopy(mem, star)
+pub fn read(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    let kind = bounds.first
+    let star = bounds.second
+    let target = rules.pointee(lens.Words { mem }, kind)
+    early target == 0 => badref(lens.Slab { mem }, kind)
+    early !borrow.duplicable(mem, target) => badcopy(lens.Slab { mem }, star)
     let words = stack.width(mem, target)
-    early words == 0 => readzero(mem, target)
-    early words == 1 => readone(mem, target)
-    early words <= limits.parameters.as<usize>() => readrow(mem, target, words)
-    readwide(mem, target, words)
+    early words == 0 => readzero(lens.Slab { mem }, target)
+    early words == 1 => readone(lens.Slab { mem }, target)
+    early words <= limits.parameters.as<usize>() => readrow(lens.Slab { mem }, lens.Bounds { first: target, second: words })
+    readwide(lens.Slab { mem }, lens.Bounds { first: target, second: words })
 }
 
-fn writeone(mem: &var [u64], slot: usize, target: usize) {
-    stack.clip(mem, target)
-    let level = arena.scope(mem)
-    let held = stack.local(mem, 0, 3)
-    stack.store(mem, held, 3)
-    stack.load(mem, slot, 3)
-    frame.emit(mem, instruction.literal, 1)
-    frame.emit(mem, instruction.literal, 0)
-    stack.load(mem, held, 3)
-    frame.emit(mem, instruction.write, rules.grain(target))
-    table.restore(mem, level)
+fn writeone(slab: lens.Slab, bounds: lens.Bounds) {
+    let slot = bounds.first
+    let target = bounds.second
+    stack.clip(slab.mem, target)
+    let level = arena.scope(slab.mem)
+    let held = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(slab.mem, lens.Bounds { first: held, second: 3 })
+    stack.load(slab.mem, lens.Bounds { first: slot, second: 3 })
+    frame.emit(slab.mem, instruction.literal, 1)
+    frame.emit(slab.mem, instruction.literal, 0)
+    stack.load(slab.mem, lens.Bounds { first: held, second: 3 })
+    frame.emit(slab.mem, instruction.write, rules.grain(target))
+    table.restore(slab.mem, level)
 }
 
-fn writerow(mem: &var [u64], slot: usize, target: usize, words: usize) {
-    let level = arena.scope(mem)
-    let saved = stack.local(mem, 0, target)
-    stack.store(mem, saved, target)
-    stack.load(mem, slot, 3)
-    frame.emit(mem, instruction.literal, 1)
-    frame.emit(mem, instruction.literal, 0)
-    for lane in 0..words { stack.load(mem, saved + lane, 3) }
-    frame.emit(mem, instruction.row, words.as<u64>())
-    table.restore(mem, level)
+fn writerow(slab: lens.Slab, triple: lens.Triple) {
+    let slot = triple.first
+    let target = triple.second
+    let words = triple.third
+    let level = arena.scope(slab.mem)
+    let saved = stack.local(slab.mem, lens.Bounds { first: 0, second: target })
+    stack.store(slab.mem, lens.Bounds { first: saved, second: target })
+    stack.load(slab.mem, lens.Bounds { first: slot, second: 3 })
+    frame.emit(slab.mem, instruction.literal, 1)
+    frame.emit(slab.mem, instruction.literal, 0)
+    for lane in 0..words { stack.load(slab.mem, lens.Bounds { first: saved + lane, second: 3 }) }
+    frame.emit(slab.mem, instruction.row, words.as<u64>())
+    table.restore(slab.mem, level)
 }
 
-fn writewide(mem: &var [u64], slot: usize, target: usize, words: usize) {
-    let level = arena.scope(mem)
-    let saved = stack.local(mem, 0, target)
-    stack.store(mem, saved, target)
+fn writewide(slab: lens.Slab, triple: lens.Triple) {
+    let slot = triple.first
+    let target = triple.second
+    let words = triple.third
+    let level = arena.scope(slab.mem)
+    let saved = stack.local(slab.mem, lens.Bounds { first: 0, second: target })
+    stack.store(slab.mem, lens.Bounds { first: saved, second: target })
     for lane in 0..words {
-        stack.load(mem, slot, 3)
-        frame.emit(mem, instruction.literal, words.as<u64>())
-        frame.emit(mem, instruction.literal, lane.as<u64>())
-        stack.load(mem, saved + lane, 3)
-        frame.emit(mem, instruction.write, 8)
+        stack.load(slab.mem, lens.Bounds { first: slot, second: 3 })
+        frame.emit(slab.mem, instruction.literal, words.as<u64>())
+        frame.emit(slab.mem, instruction.literal, lane.as<u64>())
+        stack.load(slab.mem, lens.Bounds { first: saved + lane, second: 3 })
+        frame.emit(slab.mem, instruction.write, 8)
     }
-    table.restore(mem, level)
+    table.restore(slab.mem, level)
 }
 
-fn writeoneok(mem: &var [u64], slot: usize, target: usize) -> bool {
-    writeone(mem, slot, target)
+fn writeoneok(slab: lens.Slab, bounds: lens.Bounds) -> bool {
+    writeone(slab, bounds)
     true
 }
 
-fn writerowok(mem: &var [u64], slot: usize, target: usize, words: usize) -> bool {
-    writerow(mem, slot, target, words)
+fn writerowok(slab: lens.Slab, triple: lens.Triple) -> bool {
+    writerow(slab, triple)
     true
 }
 
 pub fn write(mem: &var [u64], slot: usize, target: usize) {
     let words = stack.width(mem, target)
     early words == 0
-    early words == 1 && writeoneok(mem, slot, target)
-    early words <= limits.parameters.as<usize>() && writerowok(mem, slot, target, words)
-    writewide(mem, slot, target, words)
+    early words == 1 && writeoneok(lens.Slab { mem }, lens.Bounds { first: slot, second: target })
+    early words <= limits.parameters.as<usize>() && writerowok(lens.Slab { mem }, lens.Triple { first: slot, second: target, third: words })
+    writewide(lens.Slab { mem }, lens.Triple { first: slot, second: target, third: words })
 }
 
 pub fn assigned(data: &[u8], mem: &var [u64], token: usize) -> bool {

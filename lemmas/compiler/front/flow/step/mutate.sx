@@ -4,6 +4,7 @@ import front.flow.expr.rules
 import front.flow.expr.shape.deref
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.model.projection
@@ -11,197 +12,207 @@ import ir.instruction
 import ir.limits
 import plan
 
-pub fn dotted(data: &[u8], mem: &var [u64]) -> bool {
-    let token = arena.pos(mem)
-    early arena.tag(mem, token) != 3 => false
+struct Target {
+    aim: plan.Aim
+    op: u64
+}
+
+Target : Copy {}
+
+pub fn dotted(ctx: &var lens.Analysis) -> bool {
+    let token = arena.pos(ctx.mem)
+    early arena.tag(ctx.mem, token) != 3 => false
     let index = token + 1
     loop {
-        early !(frame.spells(data, mem, index, ".") && arena.tag(mem, index + 1) == 3) => break
+        early !(frame.spells(ctx.data, ctx.mem, index, ".") && arena.tag(ctx.mem, index + 1) == 3) => break
         index += 2
     }
-    early index <= token + 1 || arena.tag(mem, index) != 5 => false
-    early frame.spells(data, mem, index, "+=") || frame.spells(data, mem, index, "-=") => true
-    early !(index > token + 3 && frame.spells(data, mem, index, "=")) => false
-    let row = stack.find(data, mem, token)
-    row > 0 && referred(mem, plan.rowkind(mem, row))
+    early index <= token + 1 || arena.tag(ctx.mem, index) != 5 => false
+    early frame.spells(ctx.data, ctx.mem, index, "+=") || frame.spells(ctx.data, ctx.mem, index, "-=") => true
+    early !(index > token + 3 && frame.spells(ctx.data, ctx.mem, index, "=")) => false
+    let row = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    let rkind = plan.rowkind(lens.Words { mem: ctx.mem }, row)
+    row > 0 && referred(lens.Words { mem: ctx.mem }, rkind)
 }
 
-fn accrue(mem: &var [u64], got: plan.Yield, row: usize, member: usize, op: u64) -> plan.Yield {
-    let slot = plan.rowslot(mem, row)
-    let field = arena.typeof(mem, member)
-    early !(row > 0 && member > 0) => field(mem, got)
-    let at = slot + arena.valueof(mem, member)
-    early op == instruction.subtract => assign.deductat(mem, got, at, field)
-    assign.revise(mem, got, at, field)
+fn accrue(slab: lens.Slab, got: plan.Yield, bounds: lens.Bounds, op: u64) -> plan.Yield {
+    let slot = plan.rowslot(lens.Words { mem: slab.mem }, bounds.first)
+    let fkind = arena.typeof(slab.mem, bounds.second)
+    early !(bounds.first > 0 && bounds.second > 0) => field(slab, got)
+    let at = slot + arena.valueof(slab.mem, bounds.second)
+    early op == instruction.subtract => assign.deductat(slab, got, lens.Bounds { first: at, second: fkind })
+    assign.revise(slab, got, lens.Bounds { first: at, second: fkind })
 }
 
-fn referred(mem: &var [u64], kind: usize) -> bool {
-    early kind >= 32 => arena.cell(mem, kind - 32) == 10
+fn referred(words: lens.Words, kind: usize) -> bool {
+    early kind >= 32 => words.mem[kind - 32] == 10
     false
 }
 
-fn opened(mem: &var [u64], kind: usize) -> usize {
-    early referred(mem, kind) => arena.valueof(mem, kind - 32) + 32
+fn opened(slab: lens.Slab, kind: usize) -> usize {
+    early referred(lens.Words { mem: slab.mem }, kind) => arena.valueof(slab.mem, kind - 32) + 32
     kind
 }
 
-fn permit(data: &[u8], mem: &var [u64], row: usize) -> bool {
-    borrow.writable(data, mem, row)
+fn permit(ctx: &var lens.Analysis, row: usize) -> bool {
+    borrow.writable(lens.Analysis { data: ctx.data, mem: ctx.mem }, row)
 }
 
-fn refuse(mem: &var [u64], got: plan.Yield) -> plan.Yield {
-    plan.forget(mem, got.kind)
-    frame.fail(mem)
+fn refuse(slab: lens.Slab, got: plan.Yield) -> plan.Yield {
+    plan.forget(slab.mem, got.kind)
+    frame.fail(slab.mem)
     plan.halt(got.place)
 }
 
-fn usable(data: &[u8], mem: &var [u64], aim: plan.Aim) -> bool {
-    let kind = plan.rowkind(mem, aim.row)
-    let field = arena.typeof(mem, aim.member)
-    early !(referred(mem, kind) && aim.row > 0 && aim.member > 0 && permit(data, mem, aim.row) &&
-        plan.integral(field) && stack.width(mem, field) == 1) => false
+fn usable(ctx: &var lens.Analysis, aim: plan.Aim) -> bool {
+    let kind = plan.rowkind(lens.Words { mem: ctx.mem }, aim.row)
+    let fkind = arena.typeof(ctx.mem, aim.member)
+    early !(referred(lens.Words { mem: ctx.mem }, kind) && aim.row > 0 && aim.member > 0 && permit(ctx, aim.row) &&
+        plan.integral(fkind) && stack.width(ctx.mem, fkind) == 1) => false
     let offset = aim.offset
-    let item = arena.valueof(mem, kind - 32)
-    let size = stack.width(mem, item + 32)
+    let item = arena.valueof(ctx.mem, kind - 32)
+    let size = stack.width(ctx.mem, item + 32)
     offset < size && size <= limits.parameters.as<usize>()
 }
 
-fn sketch(mem: &var [u64], aim: plan.Aim, op: u64) -> plan.Edit {
-    let field = arena.typeof(mem, aim.member)
+fn sketch(slab: lens.Slab, aim: plan.Aim, op: u64) -> plan.Edit {
+    let fkind = arena.typeof(slab.mem, aim.member)
     let offset = aim.offset
-    let kind = plan.rowkind(mem, aim.row)
-    let item = arena.valueof(mem, kind - 32)
-    let size = stack.width(mem, item + 32)
-    plan.Edit { slot: plan.rowslot(mem, aim.row), field, offset, size, op }
+    let kind = plan.rowkind(lens.Words { mem: slab.mem }, aim.row)
+    let item = arena.valueof(slab.mem, kind - 32)
+    let size = stack.width(slab.mem, item + 32)
+    plan.Edit { slot: plan.rowslot(lens.Words { mem: slab.mem }, aim.row), field: fkind, offset, size, op }
 }
 
-fn recall(mem: &var [u64], edit: plan.Edit) {
-    stack.load(mem, edit.slot, 3)
-    frame.emit(mem, instruction.literal, edit.size.as<u64>())
-    frame.emit(mem, instruction.literal, edit.offset.as<u64>())
-    frame.emit(mem, instruction.read, 8)
+fn recall(slab: lens.Slab, edit: plan.Edit) {
+    stack.load(slab.mem, lens.Bounds { first: edit.slot, second: 3 })
+    frame.emit(slab.mem, instruction.literal, edit.size.as<u64>())
+    frame.emit(slab.mem, instruction.literal, edit.offset.as<u64>())
+    frame.emit(slab.mem, instruction.read, 8)
 }
 
-fn commit(mem: &var [u64], place: plan.Form, edit: plan.Edit) -> plan.Yield {
-    let level = arena.scope(mem)
-    let held = stack.local(mem, 0, 3)
-    stack.store(mem, held, edit.field)
-    calculate(edit, mem, held)
-    stack.load(mem, edit.slot, 3)
-    frame.emit(mem, instruction.literal, edit.size.as<u64>())
-    frame.emit(mem, instruction.literal, edit.offset.as<u64>())
-    stack.load(mem, held, edit.field)
-    frame.emit(mem, instruction.write, 8)
-    table.restore(mem, level)
+fn commit(slab: lens.Slab, place: plan.Form, edit: plan.Edit) -> plan.Yield {
+    let level = arena.scope(slab.mem)
+    let held = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(slab.mem, lens.Bounds { first: held, second: edit.field })
+    calculate(edit, lens.Slab { mem: slab.mem }, held)
+    stack.load(slab.mem, lens.Bounds { first: edit.slot, second: 3 })
+    frame.emit(slab.mem, instruction.literal, edit.size.as<u64>())
+    frame.emit(slab.mem, instruction.literal, edit.offset.as<u64>())
+    stack.load(slab.mem, lens.Bounds { first: held, second: edit.field })
+    frame.emit(slab.mem, instruction.write, 8)
+    table.restore(slab.mem, level)
     plan.pass(place, 0, false)
 }
 
-fn borrowadd(driver: &var plan.Driver, mem: &var [u64], form: plan.Form, edit: plan.Edit) -> plan.Yield {
-    let got = plan.evalvalue(driver, mem, form)
+fn borrowadd(driver: &var plan.Driver, slab: lens.Slab, form: plan.Form, edit: plan.Edit) -> plan.Yield {
+    let got = plan.evalvalue(driver, slab.mem, form)
     early got.stop => plan.halt(got.place)
-    early plan.integral(got.kind) && stack.width(mem, got.kind) == 1 &&
-        arena.compatible(edit.field, got.kind) => commit(mem, got.place, edit)
-    plan.forget(mem, got.kind)
-    frame.fail(mem)
+    early plan.integral(got.kind) && stack.width(slab.mem, got.kind) == 1 &&
+        arena.compatible(edit.field, got.kind) => commit(slab, got.place, edit)
+    plan.forget(slab.mem, got.kind)
+    frame.fail(slab.mem)
     plan.halt(got.place)
 }
 
-fn usual(driver: &var plan.Driver, mem: &var [u64], form: plan.Form, aim: plan.Aim, op: u64) -> plan.Yield {
-    let got = plan.evalvalue(driver, mem, form)
+fn usual(driver: &var plan.Driver, slab: lens.Slab, form: plan.Form, tgt: Target) -> plan.Yield {
+    let got = plan.evalvalue(driver, slab.mem, form)
     early got.stop => plan.halt(got.place)
-    let kind = plan.rowkind(mem, aim.row)
-    early referred(mem, kind) => refuse(mem, got)
-    accrue(mem, got, aim.row, aim.member, op)
+    let kind = plan.rowkind(lens.Words { mem: slab.mem }, tgt.aim.row)
+    early referred(lens.Words { mem: slab.mem }, kind) => refuse(slab, got)
+    accrue(slab, got, lens.Bounds { first: tgt.aim.row, second: tgt.aim.member }, tgt.op)
 }
 
-fn mutation(data: &[u8], mem: &var [u64]) -> u64 {
-    early table.take(data, mem, "+=") => instruction.add
-    early table.take(data, mem, "-=") => instruction.subtract
-    early table.take(data, mem, "=") => 0
-    frame.fail(mem).as<u64>()
+fn mutation(ctx: &var lens.Analysis) -> u64 {
+    early table.take(ctx.data, ctx.mem, "+=") => instruction.add
+    early table.take(ctx.data, ctx.mem, "-=") => instruction.subtract
+    early table.take(ctx.data, ctx.mem, "=") => 0
+    frame.fail(ctx.mem).as<u64>()
 }
 
-pub fn fieldup(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    let token = stack.name(mem)
-    let row = stack.find(data, mem, token)
-    let kind = plan.rowkind(mem, row)
-    let base = opened(mem, kind)
-    let field = projection.path(data, mem, base)
-    let op = mutation(data, mem)
-    access(row, data, mem, token)
-    update(row > 0 && referred(mem, kind) && !permit(data, mem, row), mem, token)
-    let aim = plan.Aim { row, member: field.member, offset: field.offset }
-    early usable(data, mem, aim) => borrowadd(driver, mem, form, sketch(mem, aim, op))
-    early op == instruction.add || op == instruction.subtract => usual(driver, mem, form, aim, op)
-    frame.fail(mem)
+pub fn fieldup(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    let token = stack.name(ctx.mem)
+    let row = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    let kind = plan.rowkind(lens.Words { mem: ctx.mem }, row)
+    let base = opened(lens.Slab { mem: ctx.mem }, kind)
+    let proj = projection.path(ctx.data, ctx.mem, base)
+    let op = mutation(ctx)
+    access(ctx, lens.Bounds { first: row, second: token })
+    let bad = row > 0 && referred(lens.Words { mem: ctx.mem }, kind) && !permit(ctx, row)
+    update(bad, lens.Slab { mem: ctx.mem }, token)
+    let aim = plan.Aim { row, member: proj.member, offset: proj.offset }
+    early usable(ctx, aim) => borrowadd(driver, lens.Slab { mem: ctx.mem }, form, sketch(lens.Slab { mem: ctx.mem }, aim, op))
+    early op == instruction.add || op == instruction.subtract => usual(driver, lens.Slab { mem: ctx.mem }, form, Target { aim, op })
+    frame.fail(ctx.mem)
     plan.halt(form)
 }
 
-fn marked(data: &[u8], mem: &var [u64], token: usize) -> bool {
-    early arena.tag(mem, token) != 5 => false
-    frame.spells(data, mem, token, "+=") ||
-        frame.spells(data, mem, token, "-=") ||
-        frame.spells(data, mem, token, "=")
+fn marked(ctx: &var lens.Analysis, token: usize) -> bool {
+    early arena.tag(ctx.mem, token) != 5 => false
+    frame.spells(ctx.data, ctx.mem, token, "+=") ||
+        frame.spells(ctx.data, ctx.mem, token, "-=") ||
+        frame.spells(ctx.data, ctx.mem, token, "=")
 }
 
-pub fn aimed(data: &[u8], mem: &var [u64]) -> bool {
-    let token = arena.pos(mem)
-    arena.tag(mem, token) == 3 && marked(data, mem, token + 1)
+pub fn aimed(ctx: &var lens.Analysis) -> bool {
+    let token = arena.pos(ctx.mem)
+    arena.tag(ctx.mem, token) == 3 && marked(ctx, token + 1)
 }
 
-fn update(ready: bool, mem: &var [u64], token: usize) {
+fn update(ready: bool, slab: lens.Slab, token: usize) {
     early !ready
-    frame.diagnose(mem, token, 46)
+    frame.diagnose(slab.mem, token, 46)
 }
 
-fn access(row: usize, data: &[u8], mem: &var [u64], token: usize) {
-    early !(row > 0)
-    borrow.access(data, mem, row, token, true)
+fn access(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early !(bounds.first > 0)
+    borrow.access(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds, true)
 }
 
-fn calculate(edit: plan.Edit, mem: &var [u64], held: usize) {
+fn calculate(edit: plan.Edit, slab: lens.Slab, held: usize) {
     early !(edit.op > 0)
-    recall(mem, edit)
-    stack.load(mem, held, edit.field)
-    frame.emit(mem, edit.op, 0)
-    stack.store(mem, held, edit.field)
+    recall(lens.Slab { mem: slab.mem }, edit)
+    stack.load(slab.mem, lens.Bounds { first: held, second: edit.field })
+    frame.emit(slab.mem, edit.op, 0)
+    stack.store(slab.mem, lens.Bounds { first: held, second: edit.field })
 }
 
-fn field(mem: &var [u64], got: plan.Yield) -> plan.Yield {
-    plan.forget(mem, got.kind)
-    frame.fail(mem)
+fn field(slab: lens.Slab, got: plan.Yield) -> plan.Yield {
+    plan.forget(slab.mem, got.kind)
+    frame.fail(slab.mem)
     plan.halt(got.place)
 }
 
-fn commitderef(mem: &var [u64], got: plan.Yield, slot: usize, target: usize) -> plan.Yield {
-    early !(arena.compatible(target, got.kind) && stack.width(mem, target) == stack.width(mem, got.kind)) => refuse(mem, got)
-    deref.write(mem, slot, target)
+fn commitderef(slab: lens.Slab, got: plan.Yield, bounds: lens.Bounds) -> plan.Yield {
+    early !(arena.compatible(bounds.second, got.kind) && stack.width(slab.mem, bounds.second) == stack.width(slab.mem, got.kind)) => refuse(slab, got)
+    deref.write(slab.mem, bounds.first, bounds.second)
     plan.pass(got.place, 0, false)
 }
 
-fn writederef(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, row: usize, target: usize) -> plan.Yield {
-    table.need(data, mem, "=")
-    let prior = mem[arena.hint]
-    mem[arena.hint] = target.as<u64>()
-    let got = plan.evalvalue(driver, mem, form)
-    mem[arena.hint] = prior
+fn writederef(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, bounds: lens.Bounds) -> plan.Yield {
+    table.need(ctx.data, ctx.mem, "=")
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = bounds.second.as<u64>()
+    let got = plan.evalvalue(driver, ctx.mem, form)
+    ctx.mem[arena.hint] = prior
     early got.stop => plan.halt(got.place)
-    commitderef(mem, got, plan.rowslot(mem, row), target)
+    let slot = plan.rowslot(lens.Words { mem: ctx.mem }, bounds.first)
+    commitderef(lens.Slab { mem: ctx.mem }, got, lens.Bounds { first: slot, second: bounds.second })
 }
 
-fn failderef(mem: &var [u64], form: plan.Form) -> plan.Yield {
-    frame.fail(mem)
+fn failderef(slab: lens.Slab, form: plan.Form) -> plan.Yield {
+    frame.fail(slab.mem)
     plan.halt(form)
 }
 
-pub fn derefup(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    table.need(data, mem, "*")
-    let token = stack.name(mem)
-    let row = stack.find(data, mem, token)
-    let kind = plan.rowkind(mem, row)
-    let target = rules.pointee(mem, kind)
-    early row == 0 || target == 0 => failderef(mem, form)
-    borrow.require(data, mem, row, token)
-    borrow.access(data, mem, row, token, true)
-    writederef(driver, data, mem, form, row, target)
+pub fn derefup(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    table.need(ctx.data, ctx.mem, "*")
+    let token = stack.name(ctx.mem)
+    let row = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    let kind = plan.rowkind(lens.Words { mem: ctx.mem }, row)
+    let target = rules.pointee(lens.Words { mem: ctx.mem }, kind)
+    early row == 0 || target == 0 => failderef(lens.Slab { mem: ctx.mem }, form)
+    borrow.require(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: token })
+    borrow.access(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: token }, true)
+    writederef(driver, ctx, form, lens.Bounds { first: row, second: target })
 }

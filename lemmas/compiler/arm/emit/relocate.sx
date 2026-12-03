@@ -19,6 +19,11 @@ bucket budget(total: usize, buffer: usize) -> Budget {
     _ => Budget.exceeded
 }
 
+view Target {
+    out: &var [u64]
+    code: &var [u8]
+}
+
 fn resolvejumptarget(op: u64, arg: u64, offsets: &[usize]) -> usize {
     early op == instruction.call || op == instruction.dual || op == instruction.invoke => offsets[offsets.len() / 2 + arg.as<usize>()]
     early op == instruction.zero || op == instruction.jump || op == instruction.nonzero => offsets[arg.as<usize>() / 2]
@@ -44,70 +49,66 @@ struct Progress {
 
 Progress : Copy {}
 
-fn emitmodirstep(needed: bool, words: &[u64], meta: &[u64], context: Input) -> Progress {
-    let cursor = context.cursor
-    let arg = context.arg
-    let pair = context.pair
-    let skipping = context.skipping
-    let frames = context.frames
-    let nimp = context.nimp
-    early !needed => Progress { cursor, skipping, frames }
-    cursor.arity = arg
-    cursor.slots = calls.slots(words, pair * 2)
-    skipping = calls.findimport(meta, frames) < nimp
-    frames += 1
-    Progress { cursor, skipping, frames }
+fn emitmodirstep(needed: bool, w: calls.Words, meta: &[u64], context: Input) -> Progress {
+    let cur = context.cursor
+    early !needed => Progress { cursor: cur, skipping: context.skipping, frames: context.frames }
+    cur.arity = context.arg
+    cur.slots = calls.slots(w, context.pair * 2)
+    let skipping = calls.findimport(meta, context.frames) < context.nimp
+    Progress { cursor: cur, skipping, frames: context.frames + 1 }
 }
 
-fn cursor(needed: bool, cursor: calls.Cursor, arg: u64) -> calls.Cursor {
-    early !needed => cursor
-    let cursor = cursor
-    cursor.rets = arg
-    cursor
+fn stepcursor(needed: bool, cur: calls.Cursor, arg: u64) -> calls.Cursor {
+    early !needed => cur
+    let next = cur
+    next.rets = arg
+    next
 }
 
-fn emitmodir(words: &[u64], meta: &[u64], offsets: &[usize], code: &var [u8]) {
+fn emitmodir(w: calls.Words, meta: &[u64], offsets: &[usize], code: &var [u8]) {
     let end = offsets.len()
     let nimp = meta[3].as<usize>()
-    let cursor = calls.Cursor { slots: 0, arity: 0, rets: 0 }
+    let cur = calls.Cursor { slots: 0, arity: 0, rets: 0 }
     let frames: usize = 0
     let skipping = false
     let step: [u64; 6] = [word.wordzero; 6]
     for pair in 0..(end / 2) {
-        let op = words[pair * 2]
-        let arg = words[pair * 2 + 1]
+        let op = w.data[pair * 2]
+        let arg = w.data[pair * 2 + 1]
         let pos = offsets[pair]
-        let change = emitmodirstep(op == instruction.frame, words, meta, Input { cursor, arg, pair, skipping, frames, nimp })
-        cursor = change.cursor
+        let change = emitmodirstep(op == instruction.frame, w, meta, Input { cursor: cur, arg, pair, skipping, frames, nimp })
+        cur = change.cursor
         skipping = change.skipping
         frames = change.frames
-        cursor = cursor(op == instruction.results, cursor, arg)
+        cur = stepcursor(op == instruction.results, cur, arg)
         early skipping => continue
         step[0] = op
         step[1] = arg
-        step[2] = cursor.slots
-        step[3] = cursor.arity
-        step[4] = cursor.rets
+        step[2] = cur.slots
+        step[3] = cur.arity
+        step[4] = cur.rets
         step[5] = resolvejumptarget(op, arg, offsets).as<u64>()
-        execute.instruction(code, pos, &step[..6], meta)
+        execute.instruction(word.Buffer { code, at: pos }, &step[..6], meta)
     }
 }
 
-fn emitimports(meta: &[u64], offsets: &[usize], out: &var [u64], code: &var [u8]) -> usize {
+fn emitimports(meta: calls.Words, offsets: &[usize], tgt: Target) -> usize {
     let end = offsets.len()
-    let lead = out[0].as<usize>()
-    let nexp = meta[2].as<usize>()
-    let nimp = meta[3].as<usize>()
+    let lead = tgt.out[0].as<usize>()
+    let nexp = meta.data[2].as<usize>()
+    let nimp = meta.data[3].as<usize>()
+    const rawout = tgt.out
+    let olen = rawout.len()
     let site: [u64; 1] = [word.wordzero; 1]
     let rcount: usize = 0
     for idx in 0..nimp {
-        let spec = calls.readspec(meta, nexp + idx)
+        let spec = calls.readspec(meta.data, nexp + idx)
         let pos = lead + offsets[end / 2 + spec.ordinal]
-        let span = foreign.inbound(code, pos, spec, &var site[..1])
+        let span = foreign.inbound(word.Buffer { code: tgt.code, at: pos }, spec, &var site[..1])
         let base = 3 + nexp * 2 + rcount * 2
-        early !(span > 0 && base + 1 < out.len()) => continue
-        out[base] = site[0]
-        out[base + 1] = idx.as<u64>()
+        early !(span > 0 && base + 1 < olen) => continue
+        tgt.out[base] = site[0]
+        tgt.out[base + 1] = idx.as<u64>()
         rcount += 1
     }
     rcount
@@ -118,65 +119,66 @@ fn clean(heap: bool, meta: &[u64]) -> u64 {
     0
 }
 
-fn emitexports(meta: &[u64], offsets: &[usize], out: &var [u64], code: &var [u8]) {
+fn emitexports(meta: calls.Words, offsets: &[usize], tgt: Target) {
     let end = offsets.len()
-    let lead = out[0].as<usize>()
-    let heap = (out[1] & 1) != 0
-    let nexp = meta[2].as<usize>()
+    let lead = tgt.out[0].as<usize>()
+    let heap = (tgt.out[1] & 1) != 0
+    let nexp = meta.data[2].as<usize>()
     let at: usize = 0
     for idx in 0..nexp {
-        let spec = calls.readspec(meta, idx)
+        let spec = calls.readspec(meta.data, idx)
         let target = lead + offsets[end / 2 + spec.ordinal]
-        let clean: u64 = clean(heap, meta)
-        let info = target.as<u64>() | (clean << 32)
-        let stop = outbound.outbound(code, at, spec, info)
+        let cval: u64 = clean(heap, meta.data)
+        let info = target.as<u64>() | (cval << 32)
+        let stop = outbound.outbound(word.Buffer { code: tgt.code, at }, spec, info)
         let next = ((stop + 15) / 16) * 16
         let pad = stop
         loop {
             early !(pad < next) => break
-            word.putword(code, pad, 0xd503201f)
+            word.putword(tgt.code, pad, 0xd503201f)
             pad += 4
         }
-        out[3 + idx * 2] = at.as<u64>()
-        out[3 + idx * 2 + 1] = (stop - at).as<u64>()
+        tgt.out[3 + idx * 2] = at.as<u64>()
+        tgt.out[3 + idx * 2 + 1] = (stop - at).as<u64>()
         at = next
     }
 }
 
-fn shiftmeta(meta: &[u64], shifted: &var [u64], lead: usize, modoff: usize) {
+fn shiftmeta(meta: &[u64], shifted: &var [u64], pair: word.Pair) {
     for k in 0..shifted.len() { shifted[k] = meta[k] }
-    shifted[0] = (modoff + lead).as<u64>()
+    shifted[0] = (pair.second + pair.first).as<u64>()
     for h in 4..15 {
         early !(shifted[h] > 0) => continue
-        shifted[h] += lead.as<u64>()
+        shifted[h] += pair.first.as<u64>()
     }
 }
 
-fn render(words: &[u64], meta: &[u64], out: &var [u64], code: &var [u8]) -> usize {
-    let end = site.mark(words)
+fn render(w: calls.Words, meta: &[u64], tgt: &var Target) -> usize {
+    let end = site.mark(w.data)
     let offsets = List.filled(end, word.sizezero)
-    let surv = survey.surveyir(words, meta, &var offsets[..end], end)
-    out[1] = surv.flags
+    let surv = survey.surveyir(w, meta, &var offsets[..end], end)
+    tgt.out[1] = surv.flags
     let heap = (surv.flags & 1) != 0
     let nexp = meta[2].as<usize>()
     let lead: usize = 0
     for idx in 0..nexp { lead += survey.armexpwidth(meta, idx, heap) }
-    let rawpool = calls.poolsize(words, end)
+    let rawpool = calls.poolsize(w, end)
     let pool = ((rawpool + 3) / 4) * 4
     let total = lead + surv.room + pool
-    switch budget(total, code.len()) {
+    let clen = tgt.code.len()
+    switch budget(total, clen) {
         Budget.available => {
             let mlen = 16 + (nexp + meta[3].as<usize>()) * 8
             let shifted = List.filled(mlen, word.wordzero)
-            shiftmeta(meta, &var shifted[..mlen], lead, out[0].as<usize>())
-            emitmodir(words, &shifted[..mlen], &offsets[..end], &var code[lead..lead + surv.room])
-            let ignored = calls.pourpool(words, &var code[lead + surv.room..total], end)
-            out[0] = lead.as<u64>() + (ignored - ignored).as<u64>()
-            let rcount = emitimports(meta, &offsets[..end], out, &var code[..total])
-            emitexports(meta, &offsets[..end], out, &var code[..total])
-            let entry = words[end + 1].as<usize>()
-            out[0] = (lead + offsets[end / 2 + entry]).as<u64>()
-            out[2] = rcount.as<u64>()
+            shiftmeta(meta, &var shifted[..mlen], word.Pair { first: lead, second: tgt.out[0].as<usize>() })
+            emitmodir(w, &shifted[..mlen], &offsets[..end], &var tgt.code[lead..lead + surv.room])
+            let ignored = calls.pourpool(w, &var tgt.code[lead + surv.room..total], end)
+            tgt.out[0] = lead.as<u64>() + (ignored - ignored).as<u64>()
+            let rcount = emitimports(calls.Words { data: meta }, &offsets[..end], Target { out: tgt.out, code: &var tgt.code[..total] })
+            emitexports(calls.Words { data: meta }, &offsets[..end], Target { out: tgt.out, code: &var tgt.code[..total] })
+            let entry = w.data[end + 1].as<usize>()
+            tgt.out[0] = (lead + offsets[end / 2 + entry]).as<u64>()
+            tgt.out[2] = rcount.as<u64>()
             total
         }
         Budget.exceeded => 0
@@ -187,6 +189,7 @@ pub fn modular(words: &[u64], meta: &[u64], out: &var [u64], code: &var [u8]) ->
     let verdict = validation.check(words)
     let end = site.mark(words)
     let ready = verdict.live && effect.callable(words) && meta.len() >= 16 && out.len() >= 3 && end > 0
-    early ready => render(words, meta, out, code)
+    let tgt = Target { out, code }
+    early ready => render(calls.Words { data: words }, meta, &var tgt)
     0
 }

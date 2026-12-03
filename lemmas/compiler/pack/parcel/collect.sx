@@ -4,13 +4,21 @@ import cli.query
 import pack.parcel.archive
 import pack.parcel.seal
 import pack.record.rewrite
+import pack.record.values
 import pack.source.coordinate
 import pack.source.model
 import pack.source.reader
 import pack.source.render
 import pack.source.spelling
 
-fn joinpath(root: &[u8], rel: &[u8], dest: &var [u8]) -> usize {
+view Work {
+    files: &[u8]
+    tar: &var [u8]
+}
+
+fn joinpath(pair: model.Pair, dest: &var [u8]) -> usize {
+    const root = pair.left
+    const rel = pair.right
     early root.len() == 0 || rel.len() == 0 || root.len() + rel.len() + 1 >= dest.len() => 0
     spelling.copy(dest, root)
     dest[root.len()] = 0x2f
@@ -18,30 +26,31 @@ fn joinpath(root: &[u8], rel: &[u8], dest: &var [u8]) -> usize {
     root.len() + rel.len() + 1
 }
 
-fn checksource(root: &[u8], rel: &[u8], buf: &[u8]) -> i64 {
+fn checksource(pair: model.Pair, buf: &[u8]) -> i64 {
     let full: [u8; 512] = [model.blank; 512]
-    let flen = joinpath(root, rel, &var full)
-    early flen == 0 => format.formatassert(rel, buf)
+    let flen = joinpath(pair, &var full)
+    early flen == 0 => format.formatassert(pair.right, buf)
     format.formatassert(&full[..flen], buf)
 }
 
-fn appendread(rel: &[u8], buf: &[u8], tar: &var [u8], used: usize) -> model.Piece {
-    archive.member(tar, used, buf, rel)
+fn appendread(rel: &[u8], buf: &[u8], tar: model.Buffer) -> model.Piece {
+    archive.member(tar, buf, rel)
 }
 
-fn appendfound(root: &[u8], rel: &[u8], tar: &var [u8], used: usize) -> model.Piece {
+fn appendfound(pair: model.Pair, tar: model.Buffer) -> model.Piece {
+    const used = tar.at
     let buf = List.filled(model.page, model.blank)
     early buf.len() != model.page => model.Piece { code: 8, used }
-    let got = reader.readpath(root, rel, &var buf[..model.page])
+    let got = reader.readpath(pair.left, pair.right, &var buf[..model.page])
     early got.code != 0 => model.Piece { code: reader.reportio(got.code), used }
-    let fcode = checksource(root, rel, &buf[..got.used])
+    let fcode = checksource(pair, &buf[..got.used])
     early fcode != 0 => model.Piece { code: fcode, used }
-    appendread(rel, &buf[..got.used], tar, used)
+    appendread(pair.right, &buf[..got.used], tar)
 }
 
-fn appendentry(root: &[u8], rel: &[u8], len: usize, tar: &var [u8], used: usize) -> model.Piece {
-    early len > rel.len() => model.Piece { code: 8, used }
-    appendfound(root, &rel[..len], tar, used)
+fn appendentry(pair: model.Pair, len: usize, tar: model.Buffer) -> model.Piece {
+    early len > pair.right.len() => model.Piece { code: 8, used: tar.at }
+    appendfound(model.Pair { left: pair.left, right: &pair.right[..len] }, tar)
 }
 
 fn appendloop(root: &[u8], tar: &var [u8], rel: &var [u8], start: model.Piece) -> model.Piece {
@@ -51,7 +60,7 @@ fn appendloop(root: &[u8], tar: &var [u8], rel: &var [u8], start: model.Piece) -
         early cur.code != 0 => break cur
         let rlen = query.relsource(root, index, rel)
         early rlen == 0 => break model.Piece { code: 0, used: cur.used + 1024 }
-        cur = appendentry(root, rel, rlen, tar, cur.used)
+        cur = appendentry(model.Pair { left: root, right: rel }, rlen, model.Buffer { bytes: tar, at: cur.used })
         index += 1
     }
 }
@@ -63,69 +72,82 @@ fn appendall(root: &[u8], tar: &var [u8], start: model.Piece) -> model.Piece {
     appendloop(root, tar, &var rel[..model.slot], start)
 }
 
-fn archivedir(root: &[u8], tar: &var [u8], manifest: &[u8]) -> model.Piece {
+fn archivedir(pair: model.Pair, tar: &var [u8]) -> model.Piece {
     let toml = List.filled(16, model.blank)
     early toml.len() != 16 => model.Piece { code: 8, used: 0 }
     let nlen = spelling.inscribe(&var toml[..16], 0, "simplex.toml")
-    let first = archive.member(tar, 0, manifest, &toml[..nlen])
-    appendall(root, tar, first)
+    let first = archive.member(model.Buffer { bytes: tar, at: 0 }, pair.right, &toml[..nlen])
+    appendall(pair.left, tar, first)
 }
 
-fn buildsingle(files: &[u8], tar: &var [u8], cursor: model.Cursor, manifest: &[u8]) -> model.Piece {
-    let root = &files[model.page - model.slot * 4..model.page - model.slot * 4 + cursor.paths.root]
-    let rel = &files[model.page - model.slot..model.page - model.slot + cursor.paths.source]
-    let source = &files[model.page..model.page + cursor.manifest.end]
-    let fcode = checksource(root, rel, source)
+fn buildsingle(w: &var Work, cursor: model.Cursor, manifest: &[u8]) -> model.Piece {
+    let fcode = checksource(
+        model.Pair {
+            left: &w.files[model.page - model.slot * 4..model.page - model.slot * 4 + cursor.paths.root],
+            right: &w.files[model.page - model.slot..model.page - model.slot + cursor.paths.source],
+        },
+        &w.files[model.page..model.page + cursor.manifest.end],
+    )
     early fcode != 0 => model.Piece { code: fcode, used: 0 }
-    archive.archive(tar, manifest, source, rel)
+    archive.archive(
+        w.tar,
+        manifest,
+        &w.files[model.page..model.page + cursor.manifest.end],
+        &w.files[model.page - model.slot..model.page - model.slot + cursor.paths.source],
+    )
 }
 
-fn picktar(root: &[u8], files: &[u8], tar: &var [u8], cursor: model.Cursor, manifest: &[u8]) -> model.Piece {
-    early cursor.paths.source == 0 => archivedir(root, tar, manifest)
-    buildsingle(files, tar, cursor, manifest)
+fn picktar(w: &var Work, cursor: model.Cursor, manifest: &[u8]) -> model.Piece {
+    early cursor.paths.source == 0 => archivedir(model.Pair { left: &w.files[model.page - model.slot * 4..model.page - model.slot * 4 + cursor.paths.root], right: manifest }, w.tar)
+    buildsingle(w, cursor, manifest)
 }
 
-fn buildtar(files: &[u8], tar: &var [u8], cursor: model.Cursor, manifest: &[u8]) -> model.Piece {
-    let root = &files[model.page - model.slot * 4..model.page - model.slot * 4 + cursor.paths.root]
-    let piece = picktar(root, files, tar, cursor, manifest)
+fn buildtar(w: &var Work, cursor: model.Cursor, manifest: &[u8]) -> model.Piece {
+    let piece = picktar(w, cursor, manifest)
     early piece.code != 0 => piece
+    let root = &w.files[model.page - model.slot * 4..model.page - model.slot * 4 + cursor.paths.root]
     let acode = audit.auditlemma(root)
     early acode != 0 => model.Piece { code: acode, used: 0 }
     piece
 }
 
-fn commit(files: &[u8], tar: &var [u8], cursor: model.Cursor, manifest: &[u8], locks: &[u8]) -> i64 {
-    let piece = buildtar(files, tar, cursor, manifest)
+fn commit(w: &var Work, cursor: model.Cursor, pair: model.Pair) -> i64 {
+    let piece = buildtar(w, cursor, pair.left)
     early piece.code != 0 => piece.code
-    seal.finish(cursor, files, &tar[..piece.used], locks)
+    seal.finish(cursor, w.files, &w.tar[..piece.used], pair.right)
 }
 
-fn emitlaid(files: &[u8], tar: &var [u8], cursor: model.Cursor, rendered: &var [u8], rlen: usize) -> i64 {
+fn emitlaid(w: &var Work, cursor: model.Cursor, rendered: model.Buffer) -> i64 {
+    const rlen = rendered.at
+    const man = rendered.bytes
     let locks = List.filled(2048, model.blank)
     early locks.len() != 2048 => 8
-    let bound = rewrite.attach(
-        &files[..cursor.manifest.mark],
-        &files[model.page - model.slot * 2..model.page - model.slot * 2 + cursor.paths.home],
-        &files[model.page - model.slot * 4..model.page - model.slot * 4 + cursor.paths.root],
-        rendered,
-        rlen,
-        &var locks[..2048],
-    )
+    let ctx = rewrite.Context {
+        home: &w.files[model.page - model.slot * 2..model.page - model.slot * 2 + cursor.paths.home],
+        root: &w.files[model.page - model.slot * 4..model.page - model.slot * 4 + cursor.paths.root],
+    }
+    let tgt = rewrite.Targets {
+        man,
+        locks: &var locks[..2048],
+        cur: values.bd(0, values.Pair { first: rlen, second: 0 }),
+    }
+    let bound = rewrite.attach(&w.files[..cursor.manifest.mark], ctx, tgt)
     early bound.code != 0 => bound.code
-    commit(files, tar, cursor, &rendered[..bound.at], &locks[..bound.lock])
+    commit(w, cursor, model.Pair { left: &man[..bound.at], right: &locks[..bound.lock] })
 }
 
-fn laid(files: &[u8], tar: &var [u8], cursor: model.Cursor) -> i64 {
-    let item = coordinate.decode(&files[..cursor.manifest.mark])
+fn laid(w: &var Work, cursor: model.Cursor) -> i64 {
+    let item = coordinate.decode(&w.files[..cursor.manifest.mark])
     let rendered = List.filled(model.sealroom, model.blank)
     early item.code != 0 || rendered.len() != model.sealroom => 8
-    let rlen = render.render(&files[..cursor.manifest.mark], item.lemma, &var rendered[..model.sealroom])
+    let rlen = render.render(&w.files[..cursor.manifest.mark], item.lemma, &var rendered[..model.sealroom])
     early rlen == 0 => 8
-    emitlaid(files, tar, cursor, &var rendered[..model.sealroom], rlen)
+    emitlaid(w, cursor, model.Buffer { bytes: &var rendered[..model.sealroom], at: rlen })
 }
 
 pub fn packed(files: &[u8], cursor: model.Cursor) -> i64 {
     let tar = List.filled(model.volume, model.blank)
     early tar.len() != model.volume => 8
-    laid(files, &var tar[..model.volume], cursor)
+    let w = Work { files, tar: &var tar[..model.volume] }
+    laid(&var w, cursor)
 }

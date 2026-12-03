@@ -1,3 +1,4 @@
+import intel.encoding
 import signature
 
 enum Width {
@@ -10,18 +11,18 @@ bucket width(words: usize) -> Width on words {
     _ => Width.aggregate
 }
 
-fn winpushparam(bytes: &var [u8], pos: usize, w: usize, home: u64) -> usize {
+fn winpushparam(buf: encoding.Buffer, w: usize, home: u64) -> usize {
     switch width(w) {
         Width.single => {
-            let at = signature.put(bytes, pos, &[0xff, 0xb5])
-            signature.putnum(bytes, at, 4, home)
+            let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0xff, 0xb5])
+            signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, home)
         }
         Width.aggregate => {
-            let at = signature.put(bytes, pos, &[0x4c, 0x8b, 0x95])
-            at = signature.putnum(bytes, at, 4, home)
+            let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x4c, 0x8b, 0x95])
+            at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, home)
             for lane in 0..w {
-                at = signature.put(bytes, at, &[0x41, 0xff, 0xb2])
-                at = signature.putnum(bytes, at, 4, (lane * 8).as<u64>())
+                at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x41, 0xff, 0xb2])
+                at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, (lane * 8).as<u64>())
             }
             at
         }
@@ -33,68 +34,64 @@ fn slot(spec: signature.Spec) -> usize {
     0
 }
 
-fn winargs(bytes: &var [u8], pos: usize, spec: signature.Spec) -> usize {
-    let at = pos
-    let slot: usize = slot(spec)
+fn winargs(buf: encoding.Buffer, spec: signature.Spec) -> usize {
+    let at = buf.pos
+    let sl: usize = slot(spec)
     let pushed: usize = 0
     for p in 0..8 {
         let w = ((spec.shapes >> (p * 8).as<u64>()) & 127).as<usize>()
         early w == 0 => continue
-        at = winpushparam(bytes, at, w, (16 + slot * 8).as<u64>())
-        slot += 1
+        at = winpushparam(encoding.Buffer { bytes: buf.bytes, pos: at }, w, (16 + sl * 8).as<u64>())
+        sl += 1
         pushed += w
     }
     early !(pushed == 0 && spec.arity > 0) => at
     for idx in 0..spec.arity {
-        at = winpushparam(bytes, at, 1, (16 + (slot + idx) * 8).as<u64>())
+        at = winpushparam(encoding.Buffer { bytes: buf.bytes, pos: at }, 1, (16 + (sl + idx) * 8).as<u64>())
     }
     at
 }
 
-fn outboundchoice(spec: signature.Spec, bytes: &var [u8], at: usize) -> usize {
-    early spec.arity % 2 == 1 => signature.put(bytes, at, &[0x48, 0x83, 0xec, 0x08])
-    at
+fn outboundchoice(buf: encoding.Buffer, spec: signature.Spec) -> usize {
+    early spec.arity % 2 == 1 => signature.put(buf, &[0x48, 0x83, 0xec, 0x08])
+    buf.pos
 }
 
-fn at(spec: signature.Spec, bytes: &var [u8], at: usize) -> usize {
-    early !(spec.rets == 2) => at
-    signature.put(bytes, at, &[0x48, 0x8b, 0x4d, 0x10, 0x48, 0x89, 0x01, 0x48, 0x89, 0x51, 0x08, 0x48, 0x89, 0xc8])
+fn pairret(buf: encoding.Buffer, spec: signature.Spec) -> usize {
+    early !(spec.rets == 2) => buf.pos
+    signature.put(buf, &[0x48, 0x8b, 0x4d, 0x10, 0x48, 0x89, 0x01, 0x48, 0x89, 0x51, 0x08, 0x48, 0x89, 0xc8])
 }
 
-fn outboundstep(spec: signature.Spec, bytes: &var [u8], at: usize) -> usize {
-    early !(spec.rets > 2) => at
-    let at = at
-    at = signature.put(bytes, at, &[0x48, 0x8b, 0x4d, 0x10])
+fn outboundstep(buf: encoding.Buffer, spec: signature.Spec) -> usize {
+    early !(spec.rets > 2) => buf.pos
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x48, 0x8b, 0x4d, 0x10])
     for k in 0..spec.rets {
-        at = signature.put(bytes, at, &[0x5a, 0x48, 0x89, 0x91])
-        at = signature.putnum(bytes, at, 4, ((spec.rets - 1 - k) * 8).as<u64>())
+        at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x5a, 0x48, 0x89, 0x91])
+        at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, ((spec.rets - 1 - k) * 8).as<u64>())
     }
-    at = signature.put(bytes, at, &[0x48, 0x89, 0xc8])
-    at
+    signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x89, 0xc8])
 }
 
-fn choose(clean: u64, bytes: &var [u8], at: usize) -> usize {
-    early !(clean > 0) => at
-    let at = at
-    at = signature.put(bytes, at, &[0x48, 0x8d, 0x65, 0xe0, 0x50, 0x48, 0x83, 0xec, 0x28, 0xe8])
-    at = signature.putnum(bytes, at, 4, 0 - clean - (at + 4).as<u64>())
-    at = signature.put(bytes, at, &[0x48, 0x83, 0xc4, 0x28, 0x58])
-    at
+fn choose(buf: encoding.Buffer, clean: u64) -> usize {
+    early !(clean > 0) => buf.pos
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x48, 0x8d, 0x65, 0xe0, 0x50, 0x48, 0x83, 0xec, 0x28, 0xe8])
+    at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, 0 - clean - (at + 4).as<u64>())
+    signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x83, 0xc4, 0x28, 0x58])
 }
 
-pub fn outbound(bytes: &var [u8], pos: usize, spec: signature.Spec, info: u64) -> usize {
+pub fn outbound(buf: encoding.Buffer, spec: signature.Spec, info: u64) -> usize {
     let target = (info & 0xffffffff).as<usize>()
     let clean = info >> 32
-    let at = signature.put(bytes, pos, &[0x55, 0x48, 0x89, 0xe5])
-    at = signature.put(bytes, at, &[0x48, 0x89, 0x4d, 0x10, 0x48, 0x89, 0x55, 0x18])
-    at = signature.put(bytes, at, &[0x4c, 0x89, 0x45, 0x20, 0x4c, 0x89, 0x4d, 0x28])
-    at = signature.put(bytes, at, &[0x57, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x08, 0x45, 0x31, 0xff])
-    at = outboundchoice(spec, bytes, at)
-    at = winargs(bytes, at, spec)
-    at = signature.put(bytes, at, &[0xe8])
-    at = signature.putnum(bytes, at, 4, target.as<u64>() - (at + 4).as<u64>())
-    at = at(spec, bytes, at)
-    at = outboundstep(spec, bytes, at)
-    at = choose(clean, bytes, at)
-    signature.put(bytes, at, &[0x4c, 0x8b, 0x7d, 0xe8, 0x48, 0x8b, 0x75, 0xf0, 0x48, 0x8b, 0x7d, 0xf8, 0xc9, 0xc3])
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x55, 0x48, 0x89, 0xe5])
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x89, 0x4d, 0x10, 0x48, 0x89, 0x55, 0x18])
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x4c, 0x89, 0x45, 0x20, 0x4c, 0x89, 0x4d, 0x28])
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x57, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x08, 0x45, 0x31, 0xff])
+    at = outboundchoice(encoding.Buffer { bytes: buf.bytes, pos: at }, spec)
+    at = winargs(encoding.Buffer { bytes: buf.bytes, pos: at }, spec)
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0xe8])
+    at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, target.as<u64>() - (at + 4).as<u64>())
+    at = pairret(encoding.Buffer { bytes: buf.bytes, pos: at }, spec)
+    at = outboundstep(encoding.Buffer { bytes: buf.bytes, pos: at }, spec)
+    at = choose(encoding.Buffer { bytes: buf.bytes, pos: at }, clean)
+    signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x4c, 0x8b, 0x7d, 0xe8, 0x48, 0x8b, 0x75, 0xf0, 0x48, 0x8b, 0x7d, 0xf8, 0xc9, 0xc3])
 }

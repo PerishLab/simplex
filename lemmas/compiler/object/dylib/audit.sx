@@ -3,6 +3,7 @@ import front.lower.input
 import front.lower.lower
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import ir.limits
 import roles
 import slices
@@ -12,147 +13,149 @@ fn capped(output: usize) -> usize {
     limits.words
 }
 
-fn accumulate(terms: usize, stride: usize, span: usize) -> usize {
-    early terms > 0 && span < (slices.maximum - terms) / stride => terms + stride * span
+fn accumulate(pair: slices.Pair, span: usize) -> usize {
+    early pair.first > 0 && span < (slices.maximum - pair.first) / pair.second => pair.first + pair.second * span
     0
 }
 
-pub fn memroom(data: &[u8], files: &[modules.File], output: usize) -> usize {
-    let capped = capped(output)
-    let terms = capped + arena.header + 1024 + arena.binding * (limits.parameters + limits.locals).as<usize>()
+pub fn memroom(g: modules.Graph, output: usize) -> usize {
+    let cap = capped(output)
+    let terms = cap + arena.header + 1024 + arena.binding * (limits.parameters + limits.locals).as<usize>()
     let stride = 3 + arena.stride
-    for i in 0..files.len() {
-        let f = files[i]
+    for i in 0..g.files.len() {
+        let f = g.files[i]
         let span = f.end - f.source + 1
-        terms = accumulate(terms, stride, span)
+        terms = accumulate(slices.Pair { first: terms, second: stride }, span)
     }
     terms
 }
 
-fn nextkind(form: u64, mem: &var [u64], sym: usize) -> usize {
-    early form == 3 && mem[sym + 12] == 1 => mem[sym + arena.stride * 2 + 3].as<usize>()
-    early form == 37 || (form >= 43 && form <= 45) => mem[sym + 3].as<usize>()
-    mem[sym + 4].as<usize>() + 32
+fn nextkind(form: u64, slab: lens.Slab, sym: usize) -> usize {
+    early form == 3 && slab.mem[sym + 12] == 1 => slab.mem[sym + arena.stride * 2 + 3].as<usize>()
+    early form == 37 || (form >= 43 && form <= 45) => slab.mem[sym + 3].as<usize>()
+    slab.mem[sym + 4].as<usize>() + 32
 }
 
-fn unwrapped(mem: &var [u64], kind: usize) -> usize {
+fn unwrapped(slab: lens.Slab, kind: usize) -> usize {
     let cur = kind
     loop {
         early cur < 32 => break 0
-        let sym = frame.follow(mem, cur - 32)
-        let form = mem[sym]
-        early form == 38 || form == 39 || form == 40 => break 0
-        let isopt = form == 3 && mem[sym + 12] == 1
+        let sym = frame.follow(lens.Slab { mem: slab.mem }, cur - 32)
+        let form = slab.mem[sym]
+        early form == 38 || form == 39 || form == 40 || (form == 4 && slab.mem[sym + 13] == 1) => break 0
+        let isopt = form == 3 && slab.mem[sym + 12] == 1
         early !(form == 37 || form == 10 || form == 11 || isopt || (form >= 43 && form <= 45)) => break sym
-        cur = nextkind(form, mem, sym)
+        cur = nextkind(form, lens.Slab { mem: slab.mem }, sym)
     }
 }
 
-fn matchpubtype(data: &[u8], fsrc: usize, targetname: &[u8], info: &[u64]) -> bool {
-    let owner = info[0].as<usize>()
-    let cnt = info[400].as<usize>()
+fn matchpubtype(cur: slices.Cursor, targetname: &[u8], info: slices.Words) -> bool {
+    let owner = info.data[0].as<usize>()
+    let cnt = info.data[400].as<usize>()
     let hit = false
     for k in 0..cnt {
         let b = 401 + k * 3
-        let ps = fsrc + info[b + 1].as<usize>()
-        let pe = fsrc + info[b + 2].as<usize>()
-        hit = hit || (info[b].as<usize>() == owner && slices.samebytes(targetname, &data[ps..pe]))
+        let ps = cur.at + info.data[b + 1].as<usize>()
+        let pe = cur.at + info.data[b + 2].as<usize>()
+        hit = hit || (info.data[b].as<usize>() == owner && slices.samebytes(targetname, &cur.text[ps..pe]))
     }
     hit
 }
 
-fn owner(nominal: bool, mem: &var [u64], sym: usize) -> usize {
-    early nominal => mem[sym + 1].as<usize>()
+fn ownerof(nominal: bool, slab: lens.Slab, sym: usize) -> usize {
+    early nominal => slab.mem[sym + 1].as<usize>()
     0
 }
 
-fn typeallowed(data: &[u8], files: &[modules.File], sdata: &[u8], mem: &var [u64]) -> bool {
-    let infooff = mem[mem.len() - 1].as<usize>()
-    let kind = mem[mem.len() - 2].as<usize>()
-    let sym = unwrapped(mem, kind)
-    let nominal = sym != 0 && (mem[sym] == 3 || mem[sym] == 4)
-    let owner: usize = owner(nominal, mem, sym)
-    early !nominal || mem[infooff + 2 + owner] == 2 => true
-    let ntok = mem[sym + 2].as<usize>()
-    let ns = arena.start(mem, ntok)
-    let ne = arena.end(mem, ntok)
-    mem[infooff] = owner.as<u64>()
-    matchpubtype(data, files[owner].source, &sdata[ns..ne], &mem[infooff..infooff + 1024])
+fn typeallowed(g: modules.Graph, ctx: lens.Analysis) -> bool {
+    let mlen = lens.wordslen(lens.Words { mem: ctx.mem })
+    let infooff = ctx.mem[mlen - 1].as<usize>()
+    let kind = ctx.mem[mlen - 2].as<usize>()
+    let sym = unwrapped(lens.Slab { mem: ctx.mem }, kind)
+    let nominal = sym != 0 && (ctx.mem[sym] == 3 || (ctx.mem[sym] == 4 && ctx.mem[sym + 13] != 1))
+    let owner: usize = ownerof(nominal, lens.Slab { mem: ctx.mem }, sym)
+    early !nominal || ctx.mem[infooff + 2 + owner] == 2 => true
+    let ntok = ctx.mem[sym + 2].as<usize>()
+    let ns = lens.startat(ctx.mem, arena.header, ntok)
+    let ne = lens.endat(ctx.mem, arena.header, ntok)
+    ctx.mem[infooff] = owner.as<u64>()
+    matchpubtype(slices.Cursor { text: g.data, at: g.files[owner].source }, &ctx.data[ns..ne], slices.Words { data: &ctx.mem[infooff..infooff + 1024] })
 }
 
-fn itemtypesok(data: &[u8], files: &[modules.File], sdata: &[u8], mem: &var [u64]) -> bool {
-    let item = mem[mem.len() - 3].as<usize>()
-    mem[mem.len() - 2] = mem[item + 3]
-    let ok = typeallowed(data, files, sdata, mem)
+fn itemtypesok(g: modules.Graph, ctx: lens.Analysis) -> bool {
+    let mlen = lens.wordslen(lens.Words { mem: ctx.mem })
+    let item = ctx.mem[mlen - 3].as<usize>()
+    ctx.mem[mlen - 2] = ctx.mem[item + 3]
+    let ok = typeallowed(g, lens.Analysis { data: ctx.data, mem: ctx.mem })
     let m = item + arena.stride
-    let ceil = mem[arena.ceiling].as<usize>()
+    let ceil = ctx.mem[arena.ceiling].as<usize>()
     loop {
-        early !ok || m >= ceil || mem[m + 7].as<usize>() != item => break ok
-        mem[mem.len() - 2] = mem[m + 3]
-        ok = typeallowed(data, files, sdata, mem)
+        early !ok || m >= ceil || ctx.mem[m + 7].as<usize>() != item => break ok
+        ctx.mem[mlen - 2] = ctx.mem[m + 3]
+        ok = typeallowed(g, lens.Analysis { data: ctx.data, mem: ctx.mem })
         m += arena.stride
     }
 }
 
-fn fnamematches(sdata: &[u8], mem: &var [u64], item: usize, name: &[u8]) -> bool {
-    let ntok = mem[item + 2].as<usize>()
-    let ns = arena.start(mem, ntok)
-    let ne = arena.end(mem, ntok)
-    slices.samebytes(&sdata[ns..ne], name)
+fn fnamematches(ctx: lens.Analysis, item: usize, name: &[u8]) -> bool {
+    let ntok = ctx.mem[item + 2].as<usize>()
+    let ns = lens.startat(ctx.mem, arena.header, ntok)
+    let ne = lens.endat(ctx.mem, arena.header, ntok)
+    slices.samebytes(&ctx.data[ns..ne], name)
 }
 
-fn findfnitemstep(needed: bool, hit: usize, item: usize) -> usize {
-    early !needed => hit
-    let hit = hit
-    hit = item
+fn pickhit(matched: bool, item: usize, hit: usize) -> usize {
+    early matched => item
     hit
 }
 
-pub fn findfnitem(sdata: &[u8], mem: &var [u64], owner: usize, name: &[u8]) -> usize {
-    let item = mem[arena.symbols].as<usize>()
-    let ceil = mem[arena.ceiling].as<usize>()
+pub fn findfnitem(ctx: lens.Analysis, owner: usize, name: &[u8]) -> usize {
+    let item = ctx.mem[arena.symbols].as<usize>()
+    let ceil = ctx.mem[arena.ceiling].as<usize>()
     let hit: usize = 0
     loop {
         early hit != 0 || item >= ceil => break hit
-        hit = findfnitemstep(mem[item] == 2 && mem[item + 1].as<usize>() == owner && fnamematches(sdata, mem, item, name), hit, item)
+        let matched = ctx.mem[item] == 2 && ctx.mem[item + 1].as<usize>() == owner && fnamematches(lens.Analysis { data: ctx.data, mem: ctx.mem }, item, name)
+        hit = pickhit(matched, item, hit)
         item += arena.stride
     }
 }
 
-pub fn checkexports(data: &[u8], files: &[modules.File], sdata: &[u8], mem: &var [u64]) -> bool {
-    let infooff = mem[mem.len() - 1].as<usize>()
-    let ecnt = mem[infooff + 132].as<usize>()
-    let f0src = files[0].source
+pub fn checkexports(g: modules.Graph, ctx: lens.Analysis) -> bool {
+    let mlen = lens.wordslen(lens.Words { mem: ctx.mem })
+    let infooff = ctx.mem[mlen - 1].as<usize>()
+    let ecnt = ctx.mem[infooff + 132].as<usize>()
+    let f0src = g.files[0].source
     let ok = true
     for i in 0..ecnt {
-        let s = f0src + mem[infooff + 133 + i * 2].as<usize>()
-        let e = f0src + mem[infooff + 133 + i * 2 + 1].as<usize>()
-        let item = findfnitem(sdata, mem, 0, &data[s..e])
-        mem[mem.len() - 3] = item.as<u64>()
-        ok = ok && item != 0 && itemtypesok(data, files, sdata, mem)
+        let s = f0src + ctx.mem[infooff + 133 + i * 2].as<usize>()
+        let e = f0src + ctx.mem[infooff + 133 + i * 2 + 1].as<usize>()
+        let item = findfnitem(lens.Analysis { data: ctx.data, mem: ctx.mem }, 0, &g.data[s..e])
+        ctx.mem[mlen - 3] = item.as<u64>()
+        ok = ok && item != 0 && itemtypesok(g, lens.Analysis { data: ctx.data, mem: ctx.mem })
     }
     ok
 }
 
-pub fn nohostruntime(mem: &[u64], info: &[u64]) -> bool {
-    let item = mem[arena.symbols].as<usize>()
-    let ceil = mem[arena.ceiling].as<usize>()
+pub fn nohostruntime(mem: slices.Words, info: slices.Words) -> bool {
+    let item = mem.data[arena.symbols].as<usize>()
+    let ceil = mem.data[arena.ceiling].as<usize>()
     let ok = true
     loop {
         early !ok || item >= ceil => break ok
-        let owner = mem[item + 1].as<usize>()
-        ok = !(mem[item] == 9 && mem[item + 4] >= 1 && info[2 + owner] == 1)
+        let owner = mem.data[item + 1].as<usize>()
+        ok = !(mem.data[item] == 9 && mem.data[item + 4] >= 1 && info.data[2 + owner] == 1)
         item += arena.stride
     }
 }
 
-fn core(staged: u64, data: &[u8], files: &[modules.File], output: usize) -> usize {
+fn core(staged: u64, g: modules.Graph, output: usize) -> usize {
     early staged != 1 => 0
-    memroom(data, files, output)
+    memroom(g, output)
 }
 
-fn mcap(core: usize) -> usize {
-    early core > 0 => core + 1040
+fn mcap(c: usize) -> usize {
+    early c > 0 => c + 1040
     0
 }
 
@@ -171,18 +174,19 @@ pub fn verify(data: &[u8], files: &[modules.File], words: &var [u64]) -> usize {
     let sdata = List.filled(scap, slices.bytezero)
     let raw = List.filled(files.len(), slices.sizezero)
     let sfiles = roles.makefiles(&raw)
-    let info = roles.stageall(data, files, &var sdata[..scap], &var sfiles[..files.len()])
+    const g = modules.Graph { data, files }
+    let info: List<u64> = roles.stageall(g, roles.Stage { sdata: &var sdata[..scap], sfiles: &var sfiles[..files.len()] })
     let sused = info[1].as<usize>()
-    let core = core(info[0], &sdata[..sused], &sfiles[..files.len()], words.len())
-    let mcap = mcap(core)
-    let mem = List.filled(mcap, slices.wordzero)
-    let loaded = info[0] == 1 && core >= arena.header && mcap == core + 1040 && input.library(&sdata[..sused], &sfiles[..files.len()], &var mem[..core])
+    let c = core(info[0], modules.Graph { data: &sdata[..sused], files: &sfiles[..files.len()] }, words.len())
+    let cap = mcap(c)
+    let mem = List.filled(cap, slices.wordzero)
+    let loaded = info[0] == 1 && c >= arena.header && cap == c + 1040 && input.library(&sdata[..sused], &sfiles[..files.len()], &var mem[..c])
     let ok = switch readiness(loaded) {
         Readiness.library => {
-            for k in 0..1024 { mem[core + k] = info[k] }
-            mem[mcap - 1] = core.as<u64>()
-            checkexports(data, files, &sdata[..sused], &var mem[..mcap]) &&
-                lower.routines(&sdata[..sused], &var mem[..core])
+            for k in 0..1024 { mem[c + k] = info[k] }
+            mem[cap - 1] = c.as<u64>()
+            checkexports(g, lens.Analysis { data: &sdata[..sused], mem: &var mem[..cap] }) &&
+                lower.routines(&sdata[..sused], &var mem[..c])
         }
         Readiness.refused => false
     }

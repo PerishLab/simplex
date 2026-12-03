@@ -2,6 +2,7 @@ import arena
 import builtin
 import frame
 import index
+import lens
 import stack
 
 pub fn take(data: &[u8], mem: &var [u64], spelling: Text) -> bool {
@@ -18,142 +19,161 @@ pub fn need(data: &[u8], mem: &var [u64], spelling: Text) {
     frame.fail(mem)
 }
 
-pub fn lookup(data: &[u8], mem: &var [u64], token: usize) -> usize {
-    let home = arena.cell(mem, arena.owner)
-    stack.resolve(data, mem, arena.Domain { module: home, parent: 0 }, token)
+pub fn lookup(ctx: lens.Analysis, token: usize) -> usize {
+    let home = arena.cell(ctx.mem, arena.owner)
+    stack.resolve(ctx, arena.Domain { module: home, parent: 0 }, token)
 }
 
-pub fn variant(data: &[u8], mem: &var [u64], kind: usize, token: usize) -> usize {
-    early kind < 32 => 0
-    let item = kind - 32
-    let tag = arena.cell(mem, item + 12)
-    early tag == builtin.optiontag || tag == builtin.resulttag => builtin.variant(data, mem, item, token)
-    let home = arena.cell(mem, item + 1)
-    stack.resolve(data, mem, arena.Domain { module: home, parent: item }, token)
+pub fn variant(ctx: lens.Analysis, bounds: lens.Bounds) -> usize {
+    early bounds.first < 32 => 0
+    let item = bounds.first - 32
+    let tag = arena.cell(ctx.mem, item + 12)
+    early tag == builtin.optiontag || tag == builtin.resulttag => builtin.variant(ctx, lens.Bounds { first: item, second: bounds.second })
+    let home = arena.cell(ctx.mem, item + 1)
+    stack.resolve(ctx, arena.Domain { module: home, parent: item }, bounds.second)
 }
 
-fn peak(mem: &var [u64], row: usize, ok: bool) -> usize {
-    early ok => stack.ending(mem, row)
+fn peak(slab: lens.Slab, row: usize, ok: bool) -> usize {
+    early ok => stack.ending(slab, row)
     0
 }
 
 pub fn restore(mem: &var [u64], level: usize) {
-    arena.set(mem, arena.names, level)
+    arena.set(mem, lens.Bounds { first: arena.names, second: level })
     let row = mem.len() - level * arena.binding
-    let top: usize = peak(mem, row, level > 0)
-    arena.set(mem, arena.slots, top)
+    let top: usize = peak(lens.Slab { mem }, row, level > 0)
+    arena.set(mem, lens.Bounds { first: arena.slots, second: top })
 }
 
-pub fn fiberof(mem: &var [u64], inner: usize) -> usize {
-    stack.share(mem, 21, inner)
+pub fn fiberof(slab: lens.Slab, inner: usize) -> usize {
+    stack.share(slab.mem, lens.Bounds { first: 21, second: inner })
 }
 
-pub fn batchof(mem: &var [u64], form: usize, inner: usize) -> usize {
-    stack.share(mem, form, inner)
+pub fn batchof(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    stack.share(mem, bounds)
 }
 
-pub fn linked(mem: &var [u64], kind: usize, form: usize) -> usize {
-    let item = frame.follow(mem, kind - 32)
-    let class = arena.cell(mem, item)
+fn linked(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    const kind = bounds.first
+    const form = bounds.second
+    let item = frame.follow(lens.Slab { mem: slab.mem }, kind - 32)
+    let class = arena.cell(slab.mem, item)
+    early form == 11 && arena.forbidstore(lens.Words { mem: slab.mem }, item + 32) => frame.diagnose(slab.mem, arena.pos(slab.mem) - 1, 47)
     early class == 4 || class == 37 || ((class == 3 || class == 39) && (form == 10 || form == 11)) ||
         (class == 21 && form == 11) || (class == 43 && form == 10) ||
-        ((class == 44 || class == 45) && (form == 10 || form == 11)) => stack.share(mem, form, item)
-    early class == 12 && form == 10 => stack.share(mem, 15, item)
-    frame.fail(mem)
+        ((class == 44 || class == 45) && (form == 10 || form == 11)) => stack.share(slab.mem, lens.Bounds { first: form, second: item })
+    early class == 12 && form == 10 => stack.share(slab.mem, lens.Bounds { first: 15, second: item })
+    frame.fail(slab.mem)
 }
 
-pub fn anchor(mem: &var [u64], kind: usize, form: usize) -> usize {
-    early kind < 32 && form == 10 && kind > 0 => stack.share(mem, 40, kind)
-    early kind < 32 => frame.fail(mem)
-    linked(mem, kind, form)
+pub fn anchor(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    early bounds.first < 32 && bounds.second == 10 && bounds.first > 0 => stack.share(mem, lens.Bounds { first: 40, second: bounds.first })
+    early bounds.first < 32 => frame.fail(mem)
+    linked(lens.Slab { mem }, bounds)
 }
 
 pub fn pointer(mem: &var [u64], kind: usize) -> usize {
-    anchor(mem, kind, 10)
+    anchor(mem, lens.Bounds { first: kind, second: 10 })
 }
 
-pub fn series(mem: &var [u64], kind: usize) -> usize {
-    anchor(mem, kind, 11)
+pub fn series(slab: lens.Slab, kind: usize) -> usize {
+    anchor(slab.mem, lens.Bounds { first: kind, second: 11 })
 }
 
-pub fn foreign(data: &[u8], mem: &var [u64], token: usize) -> usize {
-    let item = lookup(data, mem, token)
-    early !(item > 0 && arena.cell(mem, item) == 1) => frame.fail(mem)
-    let domain = arena.Domain { module: arena.valueof(mem, item), parent: 0 }
-    let target = stack.name(mem)
-    let symbol = stack.resolve(data, mem, domain, target)
-    frame.reveal(mem, symbol)
+pub fn foreign(ctx: lens.Analysis, token: usize) -> usize {
+    let item = lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    early !(item > 0 && arena.cell(ctx.mem, item) == 1) => frame.fail(ctx.mem)
+    let domain = arena.Domain { module: arena.valueof(ctx.mem, item), parent: 0 }
+    let target = stack.name(ctx.mem)
+    let symbol = stack.resolve(lens.Analysis { data: ctx.data, mem: ctx.mem }, domain, target)
+    frame.reveal(lens.Slab { mem: ctx.mem }, symbol)
 }
 
-pub fn copymembers(mem: &var [u64], tmpl: usize, inst: usize, want: usize, stop: usize) {
-    let row = tmpl + arena.stride
-    loop {
-        early row >= stop || !arena.good(mem) => break
-        stack.copymemberone(mem, row, tmpl, inst, want)
-        row += arena.stride
-    }
+fn flagforbid(slab: lens.Slab, at: usize) -> bool {
+    frame.diagnose(slab.mem, at, 47)
+    true
 }
 
-pub fn copyparamone(mem: &var [u64], row: usize, src: usize, dst: usize) {
-    early !(arena.cell(mem, row) == 6 && arena.cell(mem, row + 7) == src)
-    stack.copyrow(mem, row, 6, dst)
-}
-
-pub fn copymethodparams(mem: &var [u64], src: usize, dst: usize, stop: usize) {
-    let row = src + arena.stride
-    loop {
-        early row >= stop || !arena.good(mem) => break
-        copyparamone(mem, row, src, dst)
-        row += arena.stride
-    }
-}
-
-pub fn copyifaceone(mem: &var [u64], row: usize, tmpl: usize, inst: usize, stop: usize) {
-    early !(arena.cell(mem, row) == 36 && arena.cell(mem, row + 7) == tmpl)
-    let dst = stack.copyrow(mem, row, 13, inst)
-    index.setroutine(mem, dst)
-    mem[dst + 12] = 7
-    copymethodparams(mem, row, dst, stop)
-}
-
-pub fn copyiface(mem: &var [u64], tmpl: usize, inst: usize, stop: usize) {
-    let row = tmpl + arena.stride
-    loop {
-        early row >= stop || !arena.good(mem) => break
-        copyifaceone(mem, row, tmpl, inst, stop)
-        row += arena.stride
-    }
-}
-
-pub fn bindone(mem: &var [u64], row: usize, tmpl: usize, inst: usize, args: arena.Args) {
-    early !(arena.cell(mem, row) == 31 && arena.cell(mem, row + 7) == tmpl)
-    let idx = arena.valueof(mem, row)
-    let entry = stack.copyrow(mem, row, 35, 0)
-    mem[entry + 3] = arena.argat(args, idx).as<u64>()
-    mem[entry + 4] = idx.as<u64>()
-    mem[entry + 9] = inst.as<u64>()
-    index.addtmap(mem, entry, inst)
-}
-
-pub fn bindargs(mem: &var [u64], tmpl: usize, inst: usize, args: arena.Args, stop: usize) {
-    let row = tmpl + arena.stride
-    loop {
-        early row >= stop || !arena.good(mem) => break
-        bindone(mem, row, tmpl, inst, args)
-        row += arena.stride
-    }
-}
-
-pub fn layoutifaceone(mem: &var [u64], row: usize, inst: usize) {
-    early !(arena.cell(mem, row) == 13 && arena.cell(mem, row + 7) == inst)
-    stack.layoutparams(mem, row)
-}
-
-pub fn layoutiface(mem: &var [u64], inst: usize, stop: usize) {
+pub fn checkinst(mem: &var [u64], triple: lens.Triple) {
+    const inst = triple.first
+    early !(mem[inst] == 3 || (mem[inst] == 4 && mem[inst + 13] == 0))
     let row = inst + arena.stride
     loop {
-        early row >= stop => break
-        layoutifaceone(mem, row, inst)
+        early row >= triple.second || !arena.good(mem) => break
+        early arena.forbidstore(lens.Words { mem }, arena.typeof(mem, row)) && flagforbid(lens.Slab { mem }, triple.third) => break
+        row += arena.stride
+    }
+}
+
+pub fn copymembers(slab: lens.Slab, triple: lens.Triple, want: usize) {
+    let row = triple.first + arena.stride
+    loop {
+        early row >= triple.third || !arena.good(slab.mem) => break
+        stack.copymemberone(lens.Slab { mem: slab.mem }, lens.Triple { first: row, second: triple.first, third: triple.second }, want)
+        row += arena.stride
+    }
+}
+
+fn copyparamone(slab: lens.Slab, triple: lens.Triple) {
+    early !(arena.cell(slab.mem, triple.first) == 6 && arena.cell(slab.mem, triple.first + 7) == triple.second)
+    stack.copyrow(slab.mem, lens.Triple { second: 6, ..triple })
+}
+
+fn copymethodparams(slab: lens.Slab, triple: lens.Triple) {
+    let row = triple.first + arena.stride
+    loop {
+        early row >= triple.third || !arena.good(slab.mem) => break
+        copyparamone(lens.Slab { mem: slab.mem }, lens.Triple { first: row, second: triple.first, third: triple.second })
+        row += arena.stride
+    }
+}
+
+fn copyifaceone(slab: lens.Slab, row: usize, triple: lens.Triple) {
+    early !(arena.cell(slab.mem, row) == 36 && arena.cell(slab.mem, row + 7) == triple.first)
+    let dst = stack.copyrow(slab.mem, lens.Triple { first: row, second: 13, third: triple.second })
+    index.setroutine(slab.mem, dst)
+    slab.mem[dst + 12] = 7
+    copymethodparams(slab, lens.Triple { first: row, second: dst, third: triple.third })
+}
+
+pub fn copyiface(mem: &var [u64], triple: lens.Triple) {
+    let row = triple.first + arena.stride
+    loop {
+        early row >= triple.third || !arena.good(mem) => break
+        copyifaceone(lens.Slab { mem }, row, triple)
+        row += arena.stride
+    }
+}
+
+fn bindone(slab: lens.Slab, triple: lens.Triple, args: arena.Args) {
+    early !(arena.cell(slab.mem, triple.first) == 31 && arena.cell(slab.mem, triple.first + 7) == triple.second)
+    let idx = arena.valueof(slab.mem, triple.first)
+    let entry = stack.copyrow(slab.mem, lens.Triple { first: triple.first, second: 35, third: 0 })
+    slab.mem[entry + 3] = arena.argat(args, idx).as<u64>()
+    slab.mem[entry + 4] = idx.as<u64>()
+    slab.mem[entry + 9] = triple.third.as<u64>()
+    index.addtmap(slab.mem, lens.Bounds { first: entry, second: triple.third })
+}
+
+pub fn bindargs(mem: &var [u64], triple: lens.Triple, args: arena.Args) {
+    let row = triple.first + arena.stride
+    loop {
+        early row >= triple.third || !arena.good(mem) => break
+        bindone(lens.Slab { mem }, lens.Triple { first: row, second: triple.first, third: triple.second }, args)
+        row += arena.stride
+    }
+}
+
+fn layoutifaceone(slab: lens.Slab, bounds: lens.Bounds) {
+    early !(arena.cell(slab.mem, bounds.first) == 13 && arena.cell(slab.mem, bounds.first + 7) == bounds.second)
+    stack.layoutparams(slab, bounds.first)
+}
+
+pub fn layoutiface(mem: &var [u64], bounds: lens.Bounds) {
+    let row = bounds.first + arena.stride
+    loop {
+        early row >= bounds.second => break
+        layoutifaceone(lens.Slab { mem }, lens.Bounds { first: row, second: bounds.first })
         row += arena.stride
     }
 }

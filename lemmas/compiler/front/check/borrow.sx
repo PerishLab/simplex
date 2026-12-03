@@ -1,5 +1,6 @@
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.pool.types
 
@@ -23,56 +24,60 @@ struct Scan {
     row: usize
 }
 
-pub fn declared(data: &[u8], mem: &var [u64], token: usize) -> bool {
-    frame.spells(data, mem, token + 1, ":") && frame.spells(data, mem, token + 2, "&")
+pub fn declared(ctx: lens.Analysis, token: usize) -> bool {
+    frame.spells(ctx.data, ctx.mem, token + 1, ":") && frame.spells(ctx.data, ctx.mem, token + 2, "&")
 }
 
-pub fn writable(data: &[u8], mem: &var [u64], row: usize) -> bool {
-    let token = arena.cell(mem, row)
-    early mem[row + 3] > 0 => (mem[row + 4] & 1) > 0
-    early declared(data, mem, token) => frame.spells(data, mem, token + 3, "var")
-    frame.spells(data, mem, token - 1, "let")
+pub fn writable(ctx: lens.Analysis, row: usize) -> bool {
+    let token = arena.cell(ctx.mem, row)
+    early ctx.mem[row + 3] > 0 => (ctx.mem[row + 4] & 1) > 0
+    early declared(lens.Analysis { data: ctx.data, mem: ctx.mem }, token) => frame.spells(ctx.data, ctx.mem, token + 3, "var")
+    frame.spells(ctx.data, ctx.mem, token - 1, "let")
 }
 
-pub fn require(data: &[u8], mem: &var [u64], row: usize, token: usize) {
-    early !(row > 0 && !writable(data, mem, row))
-    frame.diagnose(mem, token, 46)
+pub fn require(ctx: lens.Analysis, bounds: lens.Bounds) {
+    early !(bounds.first > 0 && !writable(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.first))
+    frame.diagnose(ctx.mem, bounds.second, 46)
 }
 
-pub fn used(data: &[u8], mem: &var [u64], name: usize, token: usize) -> bool {
-    let stop = arena.cell(mem, arena.stop)
-    let index = token
+fn used(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    let stop = arena.cell(ctx.mem, arena.stop)
+    let index = bounds.second
     loop {
         early index >= stop => break false
-        early arena.tag(mem, index) == 3 && frame.equal(data, mem, name, index) => break true
+        early arena.tag(ctx.mem, index) == 3 && frame.equal(lens.Reader { data: ctx.data, words: ctx.mem }, lens.Bounds { first: bounds.first, second: index }) => break true
         index += 1
     }
 }
 
-pub fn conflict(mem: &var [u64]) -> usize {
-    early arena.cell(mem, arena.asyncbase) > 0 => 60
+pub fn conflict(mem: &[u64]) -> usize {
+    early mem[arena.asyncbase] > 0 => 60
     55
 }
 
-fn note(data: &[u8], mem: &var [u64], holder: usize, claim: Claim) {
-    early !(claim.name > 0 && mem[holder + 3] == claim.name.as<u64>() &&
-        (claim.exclusive || (mem[holder + 4] & 1) > 0) &&
-        (mem[holder] == 0 || used(data, mem, arena.cell(mem, holder), claim.token)))
-    frame.diagnose(mem, claim.token, types.clash(mem, holder, conflict(mem)))
+fn note(ctx: &var lens.Analysis, holder: usize, claim: Claim) {
+    let own = (ctx.mem[holder] | (ctx.mem[holder + 4] >> 32)).as<usize>()
+    early !(claim.name > 0 && ctx.mem[holder + 3] == claim.name.as<u64>() &&
+        (claim.exclusive || (ctx.mem[holder + 4] & 1) > 0) &&
+        (own == 0 || used(ctx, lens.Bounds { first: own, second: claim.token })))
+    let code = types.clash(lens.Words { mem: ctx.mem }, lens.Bounds { first: holder, second: conflict(ctx.mem) })
+    frame.diagnose(ctx.mem, claim.token, code)
 }
 
-pub fn access(data: &[u8], mem: &var [u64], row: usize, token: usize, exclusive: bool) {
-    let name = origin(mem, row).as<usize>()
-    let holder = mem.len() - arena.scope(mem) * arena.binding
-    let claim = Claim { name, token, exclusive }
+pub fn access(ctx: lens.Analysis, bounds: lens.Bounds, exclusive: bool) {
+    let mutctx = ctx
+    let name = origin(mutctx.mem, bounds.first).as<usize>()
+    const total = lens.wordslen(lens.Words { mem: mutctx.mem })
+    let holder = total - arena.scope(mutctx.mem) * arena.binding
+    let claim = Claim { name, token: bounds.second, exclusive }
     loop {
-        early holder >= row || !arena.good(mem) => break
-        note(data, mem, holder, claim)
+        early holder >= bounds.first || !arena.good(mutctx.mem) => break
+        note(&var mutctx, holder, claim)
         holder += arena.binding
     }
 }
 
-pub fn origin(mem: &var [u64], root: usize) -> u64 {
+pub fn origin(mem: &[u64], root: usize) -> u64 {
     early mem[root + 3] > 0 => mem[root + 3]
     mem[root]
 }
@@ -82,35 +87,33 @@ fn bit(write: bool) -> u64 {
     0
 }
 
-pub fn link(mem: &var [u64], row: usize, root: usize, write: bool) {
-    mem[row + 3] = origin(mem, root)
-    mem[row + 4] = bit(write)
+pub fn link(mem: &var [u64], bounds: lens.Bounds, write: bool) {
+    mem[bounds.first + 3] = origin(mem, bounds.second)
+    mem[bounds.first + 4] = bit(write)
 }
 
-fn named(write: bool, token: usize) -> usize {
-    early write => token + 2
-    token + 1
+pub fn explicit(ctx: lens.Analysis, bounds: lens.Bounds) {
+    let write = frame.spells(ctx.data, ctx.mem, bounds.second + 1, "var")
+    let name = bounds.second + 1 + bit(write).as<usize>()
+    let root = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, name)
+    early !(root > 0 && root != bounds.first)
+    link(ctx.mem, lens.Bounds { first: bounds.first, second: root }, write)
 }
 
-pub fn explicit(data: &[u8], mem: &var [u64], row: usize, token: usize) {
-    let write = frame.spells(data, mem, token + 1, "var")
-    let name = named(write, token)
-    let root = stack.find(data, mem, name)
-    early !(root > 0 && root != row)
-    link(mem, row, root, write)
-}
-
-fn kindat(mem: &var [u64], root: usize) -> usize {
-    early root > 0 => arena.kind(mem, root)
+fn kindat(words: lens.Words, root: usize) -> usize {
+    early root > 0 => arena.kind(words, root)
     0
 }
 
-pub fn checkindirect(data: &[u8], mem: &var [u64], row: usize, token: usize, fiber: bool) {
-    let root = stack.find(data, mem, token)
-    let kind = kindat(mem, root)
-    let isref = kind >= 32 && (mem[kind - 32] == 10 || mem[kind - 32] == 15 || mem[kind - 32] == 40)
-    early !(root > 0 && root != row && isref)
-    link(mem, row, root, (fiber || (declared(data, mem, arena.cell(mem, row)) && frame.spells(data, mem, arena.cell(mem, row) + 3, "var"))) && writable(data, mem, root))
+pub fn checkindirect(ctx: lens.Analysis, bounds: lens.Bounds, fiber: bool) {
+    let root = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.second)
+    let kind = kindat(lens.Words { mem: ctx.mem }, root)
+    let isref = kind >= 32 && (ctx.mem[kind - 32] == 10 || ctx.mem[kind - 32] == 15 || ctx.mem[kind - 32] == 40)
+    early !(root > 0 && root != bounds.first && isref)
+    let rtok = arena.cell(ctx.mem, bounds.first)
+    let wantmut = fiber || (declared(lens.Analysis { data: ctx.data, mem: ctx.mem }, rtok) && frame.spells(ctx.data, ctx.mem, rtok + 3, "var"))
+    let canwrite = wantmut && writable(lens.Analysis { data: ctx.data, mem: ctx.mem }, root)
+    link(ctx.mem, lens.Bounds { first: bounds.first, second: root }, canwrite)
 }
 
 struct Step {
@@ -119,30 +122,31 @@ struct Step {
     fiber: bool
 }
 
-fn checkif(data: &[u8], mem: &var [u64], step: Step) {
-    early !(arena.tag(mem, step.token) == 3 && !frame.spells(data, mem, step.token + 1, "("))
-    checkindirect(data, mem, step.row, step.token, step.fiber)
+fn checkif(ctx: &var lens.Analysis, step: Step) {
+    early !(arena.tag(ctx.mem, step.token) == 3 && !frame.spells(ctx.data, ctx.mem, step.token + 1, "("))
+    checkindirect(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: step.row, second: step.token }, step.fiber)
 }
 
-pub fn indirect(data: &[u8], mem: &var [u64], row: usize, start: usize, fiber: bool) {
-    let token = start
-    let stop = arena.pos(mem)
+pub fn indirect(ctx: lens.Analysis, bounds: lens.Bounds, fiber: bool) {
+    let mutctx = ctx
+    let token = bounds.second
+    let stop = arena.pos(mutctx.mem)
     loop {
-        early token >= stop || mem[row + 3] > 0 => break
-        checkif(data, mem, Step { row, token, fiber })
+        early token >= stop || mutctx.mem[bounds.first + 3] > 0 => break
+        checkif(&var mutctx, Step { row: bounds.first, token, fiber })
         token += 1
     }
 }
 
 pub struct Pin {
-    next: usize
-    dirty: bool
+    pub next: usize
+    pub dirty: bool
 }
 
 Pin : Copy {}
 
-fn findat(data: &[u8], mem: &var [u64], next: usize) -> usize {
-    early arena.tag(mem, next) == 3 && !frame.spells(data, mem, next + 1, "(") => stack.find(data, mem, next)
+fn findat(ctx: &var lens.Analysis, next: usize) -> usize {
+    early arena.tag(ctx.mem, next) == 3 && !frame.spells(ctx.data, ctx.mem, next + 1, "(") => stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, next)
     0
 }
 
@@ -151,46 +155,52 @@ fn stain(dirty: bool, hit: bool) -> bool {
     dirty
 }
 
-fn hold(data: &[u8], mem: &var [u64], bind: Bind, token: usize) {
+fn hold(ctx: &var lens.Analysis, bind: Bind, token: usize) {
     early !(bind.root > 0 && (bind.excl || bind.next > token))
-    access(data, mem, bind.root, bind.next, bind.excl)
-    stack.local(mem, 0, 3)
-    let holder = mem.len() - arena.scope(mem) * arena.binding
-    link(mem, holder, bind.root, bind.excl)
+    access(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: bind.root, second: bind.next }, bind.excl)
+    stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    const total = lens.wordslen(lens.Words { mem: ctx.mem })
+    let holder = total - arena.scope(ctx.mem) * arena.binding
+    link(ctx.mem, lens.Bounds { first: holder, second: bind.root }, bind.excl)
 }
 
-pub fn pinone(data: &[u8], mem: &var [u64], token: usize, prior: bool) -> Pin {
+pub fn pinone(ctx: lens.Analysis, token: usize, prior: bool) -> Pin {
+    let mutctx = ctx
     let dirty = prior
-    let write = frame.spells(data, mem, token, "&") && frame.spells(data, mem, token + 1, "var")
-    let next = token + skip(data, mem, token, "&") + bit(write).as<usize>()
-    let root = findat(data, mem, next)
-    let kind = kindat(mem, root)
-    let isref = kind >= 32 && (mem[kind - 32] == 10 || mem[kind - 32] == 15 || mem[kind - 32] == 40)
-    let mutref = isref && writable(data, mem, root)
-    let mutcap = root > 0 && (frame.spells(data, mem, next + 1, "=") ||
-        frame.spells(data, mem, next + 1, "+=") || frame.spells(data, mem, next + 1, "-="))
+    let write = frame.spells(mutctx.data, mutctx.mem, token, "&") && frame.spells(mutctx.data, mutctx.mem, token + 1, "var")
+    let next = token + skip(&var mutctx, token, "&") + bit(write).as<usize>()
+    let root = findat(&var mutctx, next)
+    let kind = kindat(lens.Words { mem: mutctx.mem }, root)
+    let isref = kind >= 32 && (mutctx.mem[kind - 32] == 10 || mutctx.mem[kind - 32] == 15 || mutctx.mem[kind - 32] == 40)
+    let mutref = isref && writable(lens.Analysis { data: mutctx.data, mem: mutctx.mem }, root)
+    let mutcap = root > 0 && (frame.spells(mutctx.data, mutctx.mem, next + 1, "=") ||
+        frame.spells(mutctx.data, mutctx.mem, next + 1, "+=") || frame.spells(mutctx.data, mutctx.mem, next + 1, "-="))
     let excl = write || mutref || mutcap
     dirty = stain(dirty, write || (root > 0 && excl))
-    hold(data, mem, Bind { root, next, excl }, token)
+    hold(&var mutctx, Bind { root, next, excl }, token)
     Pin { next: next + 1, dirty }
 }
 
-fn skip(data: &[u8], mem: &var [u64], token: usize, spelling: Text) -> usize {
-    early frame.spells(data, mem, token, spelling) => 1
+fn skip(ctx: &var lens.Analysis, token: usize, spelling: Text) -> usize {
+    early frame.spells(ctx.data, ctx.mem, token, spelling) => 1
     0
 }
 
-pub fn alias(data: &[u8], mem: &var [u64], token: usize) -> usize {
-    let start = token
-    start += skip(data, mem, start, "&")
-    start += skip(data, mem, start, "var")
-    stack.find(data, mem, start)
+pub fn unamp(ctx: lens.Analysis, token: usize) -> usize {
+    let mutctx = ctx
+    let start = token + skip(&var mutctx, token, "&")
+    start + skip(&var mutctx, start, "var")
 }
 
-pub fn depth(data: &[u8], mem: &var [u64], token: usize, prior: usize) -> usize {
-    early frame.spells(data, mem, token, "(") || frame.spells(data, mem, token, "[") || frame.spells(data, mem, token, "{") => prior + 1
-    early prior > 0 && (frame.spells(data, mem, token, ")") || frame.spells(data, mem, token, "]") || frame.spells(data, mem, token, "}")) => prior - 1
-    prior
+pub fn alias(ctx: lens.Analysis, token: usize) -> usize {
+    let at = unamp(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    stack.find(ctx, at)
+}
+
+fn depth(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "(") || frame.spells(ctx.data, ctx.mem, bounds.first, "[") || frame.spells(ctx.data, ctx.mem, bounds.first, "{") => bounds.second + 1
+    early bounds.second > 0 && (frame.spells(ctx.data, ctx.mem, bounds.first, ")") || frame.spells(ctx.data, ctx.mem, bounds.first, "]") || frame.spells(ctx.data, ctx.mem, bounds.first, "}")) => bounds.second - 1
+    bounds.second
 }
 
 pub struct Argument {
@@ -200,88 +210,76 @@ pub struct Argument {
     pub first: usize
 }
 
-pub fn exclusive(data: &[u8], mem: &var [u64], name: usize) -> bool {
-    declared(data, mem, name) && frame.spells(data, mem, name + 3, "var")
+pub fn exclusive(ctx: lens.Analysis, name: usize) -> bool {
+    declared(lens.Analysis { data: ctx.data, mem: ctx.mem }, name) && frame.spells(ctx.data, ctx.mem, name + 3, "var")
 }
 
-struct Need {
-    row: usize
-    write: bool
+fn samefield(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    let lb = unamp(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.first)
+    let rb = unamp(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.second)
+    early frame.spells(ctx.data, ctx.mem, lb + 1, ".") && frame.spells(ctx.data, ctx.mem, rb + 1, ".") => frame.equal(lens.Reader { data: ctx.data, words: ctx.mem }, lens.Bounds { first: lb + 2, second: rb + 2 })
+    true
 }
 
-fn demand(data: &[u8], mem: &var [u64], site: Argument, need: Need) {
-    early !(need.write && need.row > 0)
-    require(data, mem, need.row, site.actual)
+fn paramwrite(ctx: &var lens.Analysis, param: usize) -> bool {
+    let name = arena.cell(ctx.mem, param + 2)
+    early declared(lens.Analysis { data: ctx.data, mem: ctx.mem }, name) => exclusive(lens.Analysis { data: ctx.data, mem: ctx.mem }, name)
+    let fkind = arena.typeof(ctx.mem, param)
+    arena.isview(lens.Words { mem: ctx.mem }, fkind) && !duplicable(ctx.mem, fkind)
 }
 
-fn forbid(data: &[u8], mem: &var [u64], site: Argument, write: bool) {
-    early !(write && frame.spells(data, mem, site.actual, "&") && !frame.spells(data, mem, site.actual + 1, "var"))
-    frame.diagnose(mem, site.actual, 46)
+fn paramloan(ctx: &var lens.Analysis, param: usize) -> bool {
+    let name = arena.cell(ctx.mem, param + 2)
+    let fkind = arena.typeof(ctx.mem, param)
+    declared(lens.Analysis { data: ctx.data, mem: ctx.mem }, name) || arena.isview(lens.Words { mem: ctx.mem }, fkind)
 }
 
-pub fn borrowed(data: &[u8], mem: &var [u64], site: Argument, write: bool) {
-    let row = alias(data, mem, site.actual)
-    demand(data, mem, site, Need { row, write })
-    forbid(data, mem, site, write)
-    early !(row > 0 && site.begin < site.actual)
-    overlap(data, mem, site, row)
-}
-
-fn comma(data: &[u8], mem: &var [u64], site: Argument, scan: Scan) -> Scan {
-    early !(scan.level == 0 && frame.spells(data, mem, scan.token, ",")) => scan
-    let other = arena.cell(mem, scan.prior + 2)
-    let name = arena.cell(mem, site.param + 2)
-    let write = exclusive(data, mem, name)
-    let clash = declared(data, mem, other) && (write || exclusive(data, mem, other))
-    let prev = alias(data, mem, scan.start)
-    check(mem, clash && prev > 0 && origin(mem, prev) == origin(mem, scan.row), site.actual)
+fn comma(ctx: &var lens.Analysis, site: Argument, scan: Scan) -> Scan {
+    early !(scan.level == 0 && frame.spells(ctx.data, ctx.mem, scan.token, ",")) => scan
+    let write = paramwrite(ctx, site.param)
+    let clash = paramloan(ctx, scan.prior) && (write || paramwrite(ctx, scan.prior))
+    let prev = alias(lens.Analysis { data: ctx.data, mem: ctx.mem }, scan.start)
+    let same = clash && prev > 0 && origin(ctx.mem, prev) == origin(ctx.mem, scan.row) &&
+        samefield(ctx, lens.Bounds { first: scan.start, second: site.actual })
+    check(lens.Slab { mem: ctx.mem }, same, site.actual)
     Scan { prior: scan.prior + arena.stride, start: scan.token + 1, ..scan }
 }
 
-pub fn overlap(data: &[u8], mem: &var [u64], site: Argument, row: usize) {
+pub fn overlap(ctx: lens.Analysis, site: Argument, row: usize) {
+    let mutctx = ctx
     let prior = site.first
     let token = site.begin
     let start = token
     let level: usize = 0
     loop {
-        early token >= site.actual || !arena.good(mem) => break
-        let scan = comma(data, mem, site, Scan {
-            prior,
-            start,
-            token,
-            level,
-            row,
-        })
+        early token >= site.actual || !arena.good(mutctx.mem) => break
+        let scan = comma(&var mutctx, site, Scan { prior, start, token, level, row })
         prior = scan.prior
         start = scan.start
-        level = depth(data, mem, token, level)
+        level = depth(&var mutctx, lens.Bounds { first: token, second: level })
         token += 1
     }
 }
 
-pub fn check(mem: &var [u64], clash: bool, token: usize) {
+fn check(slab: lens.Slab, clash: bool, token: usize) {
     early !clash
-    frame.diagnose(mem, token, conflict(mem))
+    let code = conflict(slab.mem)
+    frame.diagnose(slab.mem, token, code)
 }
 
-pub fn replica(data: &[u8], mem: &var [u64], item: usize) {
-    let token = arena.cell(mem, item + 9)
+pub fn replica(ctx: lens.Analysis, item: usize) {
+    let token = arena.cell(ctx.mem, item + 9)
     let row = item + arena.stride
     loop {
-        early !(row < arena.cell(mem, arena.ceiling) && mem[row + 7] == item.as<u64>() && mem[row] == 5) => break
-        let kind = arena.typeof(mem, row)
-        let valid = duplicable(mem, kind)
-        validate(mem, valid, token)
+        early !(row < arena.cell(ctx.mem, arena.ceiling) && ctx.mem[row + 7] == item.as<u64>() && ctx.mem[row] == 5) => break
+        let kind = arena.typeof(ctx.mem, row)
         row += arena.stride
+        early duplicable(ctx.mem, kind) => continue
+        frame.diagnose(ctx.mem, token, 56)
     }
 }
 
-pub fn validate(mem: &var [u64], valid: bool, token: usize) {
-    early valid
-    frame.diagnose(mem, token, 56)
-}
-
-pub fn duplicable(mem: &var [u64], kind: usize) -> bool {
+pub fn duplicable(mem: &[u64], kind: usize) -> bool {
     early kind >= 32 => mem[kind - 32 + 9] > 0
     kind != 4 && kind != 8 && kind != 10
 }
@@ -290,5 +288,4 @@ Claim : Copy {}
 Bind : Copy {}
 Scan : Copy {}
 Step : Copy {}
-Need : Copy {}
 Argument : Copy {}

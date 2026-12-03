@@ -7,6 +7,7 @@ import front.flow.policy
 import front.model.frame.arena
 import front.model.frame.array
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import ir.instruction
@@ -22,90 +23,92 @@ pub struct Place {
 Place : Copy {}
 
 pub fn pushptr(mem: &var [u64], place: Place) {
-    loadptr(mem, place.slot, place.indirect)
+    loadptr(lens.Slab { mem }, place.slot, place.indirect)
     early place.indirect
-    stack.localaddr(mem, place.slot, stack.width(mem, place.kind))
+    stack.localaddr(mem, lens.Bounds { first: place.slot, second: stack.width(mem, place.kind) })
 }
 
-fn loadptr(mem: &var [u64], slot: usize, indirect: bool) {
+fn loadptr(slab: lens.Slab, slot: usize, indirect: bool) {
     early !indirect
-    stack.load(mem, slot, 3)
+    stack.load(slab.mem, lens.Bounds { first: slot, second: 3 })
 }
 
-fn emitone(mem: &var [u64], op: u64, arg: u64) -> bool {
-    frame.emit(mem, op, arg)
+fn emitone(slab: lens.Slab, op: u64, arg: u64) -> bool {
+    frame.emit(slab.mem, op, arg)
     true
 }
 
-pub fn emitslice(mem: &var [u64], elem: usize) {
-    let ew = stack.width(mem, elem)
-    early elem == 2 && emitone(mem, instruction.slice, 1)
-    early ew == 1 && emitone(mem, instruction.slice, 8)
-    frame.emit(mem, instruction.span, ew.as<u64>())
+pub fn emitslice(slab: lens.Slab, elem: usize) {
+    let ew = stack.width(slab.mem, elem)
+    early elem == 2 && emitone(slab, instruction.slice, 1)
+    early ew == 1 && emitone(slab, instruction.slice, 8)
+    frame.emit(slab.mem, instruction.span, ew.as<u64>())
 }
 
 pub fn emitread(mem: &var [u64], elem: usize) {
     let ew = stack.width(mem, elem)
-    early elem == 2 && emitone(mem, instruction.read, 1)
-    early ew == 1 && emitone(mem, instruction.read, 8)
+    early elem == 2 && emitone(lens.Slab { mem }, instruction.read, 1)
+    early ew == 1 && emitone(lens.Slab { mem }, instruction.read, 8)
     frame.emit(mem, instruction.record, ew.as<u64>())
 }
 
-pub fn emitwrite(mem: &var [u64], elem: usize) {
-    let ew = stack.width(mem, elem)
-    stack.clip(mem, elem)
-    early elem == 2 && emitone(mem, instruction.write, 1)
-    early ew == 1 && emitone(mem, instruction.write, 8)
-    frame.emit(mem, instruction.row, ew.as<u64>())
+pub fn emitwrite(slab: lens.Slab, elem: usize) {
+    let ew = stack.width(slab.mem, elem)
+    stack.clip(slab.mem, elem)
+    early elem == 2 && emitone(slab, instruction.write, 1)
+    early ew == 1 && emitone(slab, instruction.write, 8)
+    frame.emit(slab.mem, instruction.row, ew.as<u64>())
 }
 
-pub fn emitaddr(mem: &var [u64], elem: usize, idxslot: usize) {
-    let ew = stack.width(mem, elem)
-    early elem == 2 && emitone(mem, instruction.address, 1)
-    early ew == 1 && emitone(mem, instruction.address, 8)
-    stack.load(mem, idxslot, 3)
-    frame.emit(mem, instruction.literal, 1)
-    frame.emit(mem, instruction.add, 0)
-    frame.emit(mem, instruction.span, ew.as<u64>())
-    frame.emit(mem, instruction.drop, 0)
+pub fn emitaddr(slab: lens.Slab, bounds: lens.Bounds) {
+    let elem = bounds.first
+    let idxslot = bounds.second
+    let ew = stack.width(slab.mem, elem)
+    early elem == 2 && emitone(slab, instruction.address, 1)
+    early ew == 1 && emitone(slab, instruction.address, 8)
+    stack.load(slab.mem, lens.Bounds { first: idxslot, second: 3 })
+    frame.emit(slab.mem, instruction.literal, 1)
+    frame.emit(slab.mem, instruction.add, 0)
+    frame.emit(slab.mem, instruction.span, ew.as<u64>())
+    frame.emit(slab.mem, instruction.drop, 0)
 }
 
-fn compoundop(data: &[u8], mem: &var [u64]) -> u64 {
-    early table.take(data, mem, "+=") => instruction.add
-    early table.take(data, mem, "-=") => instruction.subtract
-    early table.take(data, mem, "*=") => instruction.multiply
-    early table.take(data, mem, "/=") => instruction.divide
-    early table.take(data, mem, "%=") => instruction.remainder
-    early table.take(data, mem, "&=") => instruction.and
-    early table.take(data, mem, "|=") => instruction.or
-    early table.take(data, mem, "^=") => instruction.xor
-    early table.take(data, mem, "<<=") => instruction.left
-    early table.take(data, mem, ">>=") => instruction.right
+fn compoundop(ctx: &var lens.Analysis) -> u64 {
+    early table.take(ctx.data, ctx.mem, "+=") => instruction.add
+    early table.take(ctx.data, ctx.mem, "-=") => instruction.subtract
+    early table.take(ctx.data, ctx.mem, "*=") => instruction.multiply
+    early table.take(ctx.data, ctx.mem, "/=") => instruction.divide
+    early table.take(ctx.data, ctx.mem, "%=") => instruction.remainder
+    early table.take(ctx.data, ctx.mem, "&=") => instruction.and
+    early table.take(ctx.data, ctx.mem, "|=") => instruction.or
+    early table.take(ctx.data, ctx.mem, "^=") => instruction.xor
+    early table.take(ctx.data, ctx.mem, "<<=") => instruction.left
+    early table.take(ctx.data, ctx.mem, ">>=") => instruction.right
     0
 }
 
-fn requiremut(data: &[u8], mem: &var [u64], row: usize, tok: usize) {
-    early row == 0
-    borrow.require(data, mem, row, tok)
-    borrow.access(data, mem, row, tok, true)
+fn requiremut(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early bounds.first == 0
+    borrow.require(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds)
+    borrow.access(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds, true)
 }
 
-fn writemut(eval: &var driver.Eval, data: &[u8], mem: &var [u64], cur: Cursor) -> usize {
-    requiremut(data, mem, cur.row, cur.tok)
-    let elem = array.elemof(mem, cur.kind)
-    let prior = mem[arena.hint]
-    mem[arena.hint] = elem.as<u64>()
-    let got = eval.value(mem)
-    mem[arena.hint] = prior
-    early !rules.sameish(mem, elem, got) => faildrop(mem, got)
-    let saved = stack.local(mem, 0, elem)
-    stack.store(mem, saved, elem)
-    coerce.droparrat(mem, cur.ptr, cur.idx, cur.kind)
-    stack.load(mem, cur.ptr, 3)
-    frame.emit(mem, instruction.literal, array.lenof(mem, cur.kind).as<u64>())
-    stack.load(mem, cur.idx, 3)
-    stack.load(mem, saved, elem)
-    emitwrite(mem, elem)
+fn writemut(eval: &var driver.Eval, ctx: &var lens.Analysis, cur: Cursor) -> usize {
+    requiremut(ctx, lens.Bounds { first: cur.row, second: cur.tok })
+    let elem = array.elemof(lens.Words { mem: ctx.mem }, cur.kind)
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = elem.as<u64>()
+    let got = eval.value(ctx.mem)
+    ctx.mem[arena.hint] = prior
+    early !rules.sameish(ctx.mem, lens.Bounds { first: elem, second: got }) => faildrop(lens.Slab { mem: ctx.mem }, got)
+    let saved = stack.local(ctx.mem, lens.Bounds { first: 0, second: elem })
+    stack.store(ctx.mem, lens.Bounds { first: saved, second: elem })
+    coerce.droparrat(ctx.mem, lens.Triple { first: cur.ptr, second: cur.idx, third: cur.kind })
+    stack.load(ctx.mem, lens.Bounds { first: cur.ptr, second: 3 })
+    frame.emit(ctx.mem, instruction.literal, array.lenof(lens.Words { mem: ctx.mem }, cur.kind).as<u64>())
+    stack.load(ctx.mem, lens.Bounds { first: cur.idx, second: 3 })
+    stack.load(ctx.mem, lens.Bounds { first: saved, second: elem })
+    emitwrite(lens.Slab { mem: ctx.mem }, elem)
     0
 }
 
@@ -120,45 +123,45 @@ struct Cursor {
 
 Cursor : Copy {}
 
-fn compound(eval: &var driver.Eval, data: &[u8], mem: &var [u64], cur: Cursor) -> usize {
-    requiremut(data, mem, cur.row, cur.tok)
-    let elem = array.elemof(mem, cur.kind)
-    let got = eval.value(mem)
-    early !(stack.width(mem, elem) == 1 && rules.sameish(mem, elem, got)) => faildrop(mem, got)
-    let rhs = stack.local(mem, 0, 3)
-    stack.store(mem, rhs, 3)
-    stack.load(mem, cur.ptr, 3)
-    frame.emit(mem, instruction.literal, array.lenof(mem, cur.kind).as<u64>())
-    stack.load(mem, cur.idx, 3)
-    emitread(mem, elem)
-    stack.load(mem, rhs, 3)
-    frame.emit(mem, cur.op, 0)
-    stack.clip(mem, elem)
-    stack.store(mem, rhs, 3)
-    stack.load(mem, cur.ptr, 3)
-    frame.emit(mem, instruction.literal, array.lenof(mem, cur.kind).as<u64>())
-    stack.load(mem, cur.idx, 3)
-    stack.load(mem, rhs, 3)
-    emitwrite(mem, elem)
+fn compound(eval: &var driver.Eval, ctx: &var lens.Analysis, cur: Cursor) -> usize {
+    requiremut(ctx, lens.Bounds { first: cur.row, second: cur.tok })
+    let elem = array.elemof(lens.Words { mem: ctx.mem }, cur.kind)
+    let got = eval.value(ctx.mem)
+    early !(stack.width(ctx.mem, elem) == 1 && rules.sameish(ctx.mem, lens.Bounds { first: elem, second: got })) => faildrop(lens.Slab { mem: ctx.mem }, got)
+    let rhs = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(ctx.mem, lens.Bounds { first: rhs, second: 3 })
+    stack.load(ctx.mem, lens.Bounds { first: cur.ptr, second: 3 })
+    frame.emit(ctx.mem, instruction.literal, array.lenof(lens.Words { mem: ctx.mem }, cur.kind).as<u64>())
+    stack.load(ctx.mem, lens.Bounds { first: cur.idx, second: 3 })
+    emitread(ctx.mem, elem)
+    stack.load(ctx.mem, lens.Bounds { first: rhs, second: 3 })
+    frame.emit(ctx.mem, cur.op, 0)
+    stack.clip(ctx.mem, elem)
+    stack.store(ctx.mem, lens.Bounds { first: rhs, second: 3 })
+    stack.load(ctx.mem, lens.Bounds { first: cur.ptr, second: 3 })
+    frame.emit(ctx.mem, instruction.literal, array.lenof(lens.Words { mem: ctx.mem }, cur.kind).as<u64>())
+    stack.load(ctx.mem, lens.Bounds { first: cur.idx, second: 3 })
+    stack.load(ctx.mem, lens.Bounds { first: rhs, second: 3 })
+    emitwrite(lens.Slab { mem: ctx.mem }, elem)
     0
 }
 
-fn faildrop(mem: &var [u64], got: usize) -> usize {
-    rules.shed(mem, got)
-    frame.fail(mem)
+fn faildrop(slab: lens.Slab, got: usize) -> usize {
+    rules.shed(slab.mem, got)
+    frame.fail(slab.mem)
 }
 
-fn finish(eval: &var driver.Eval, data: &[u8], mem: &var [u64], cur: Cursor) -> usize {
-    early table.take(data, mem, "=") => writemut(eval, data, mem, cur)
-    let op = compoundop(data, mem)
-    early op != 0 => compound(eval, data, mem, Cursor { op, ..cur })
-    let elem = array.elemof(mem, cur.kind)
-    early !borrow.duplicable(mem, elem) && !array.islist(mem, elem) => frame.diagnose(mem, cur.tok, 56)
-    stack.load(mem, cur.ptr, 3)
-    frame.emit(mem, instruction.literal, array.lenof(mem, cur.kind).as<u64>())
-    stack.load(mem, cur.idx, 3)
-    emitread(mem, elem)
-    early array.islist(mem, elem) => array.sliceof(mem, array.elemof(mem, elem))
+fn finish(eval: &var driver.Eval, ctx: &var lens.Analysis, cur: Cursor) -> usize {
+    early table.take(ctx.data, ctx.mem, "=") => writemut(eval, ctx, cur)
+    let op = compoundop(ctx)
+    early op != 0 => compound(eval, ctx, Cursor { op, ..cur })
+    let elem = array.elemof(lens.Words { mem: ctx.mem }, cur.kind)
+    early !borrow.duplicable(ctx.mem, elem) && !array.islist(lens.Words { mem: ctx.mem }, elem) => frame.diagnose(ctx.mem, cur.tok, 56)
+    stack.load(ctx.mem, lens.Bounds { first: cur.ptr, second: 3 })
+    frame.emit(ctx.mem, instruction.literal, array.lenof(lens.Words { mem: ctx.mem }, cur.kind).as<u64>())
+    stack.load(ctx.mem, lens.Bounds { first: cur.idx, second: 3 })
+    emitread(ctx.mem, elem)
+    early array.islist(lens.Words { mem: ctx.mem }, elem) => array.sliceof(ctx.mem, array.elemof(lens.Words { mem: ctx.mem }, elem))
     elem
 }
 
@@ -172,116 +175,121 @@ struct Mark {
 
 Mark : Copy {}
 
-fn emitlit(mem: &var [u64], val: u64) -> bool {
-    frame.emit(mem, instruction.literal, val)
+fn emitlit(slab: lens.Slab, val: u64) -> bool {
+    frame.emit(slab.mem, instruction.literal, val)
     true
 }
 
-fn readhigh(eval: &var driver.Eval, data: &[u8], mem: &var [u64], hslot: usize, count: usize) {
-    early stack.at(data, mem, "]") && emitlit(mem, count.as<u64>()) && storeok(mem, hslot)
-    rules.require(mem, arena.compatible(eval.value(mem), 3))
-    stack.store(mem, hslot, 3)
+fn readhigh(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    let hslot = bounds.first
+    let count = bounds.second
+    early stack.at(ctx.data, ctx.mem, "]") && emitlit(lens.Slab { mem: ctx.mem }, count.as<u64>()) && storeok(lens.Slab { mem: ctx.mem }, hslot)
+    rules.require(ctx.mem, arena.compatible(eval.value(ctx.mem), 3))
+    stack.store(ctx.mem, lens.Bounds { first: hslot, second: 3 })
 }
 
-fn storeok(mem: &var [u64], hslot: usize) -> bool {
-    stack.store(mem, hslot, 3)
+fn storeok(slab: lens.Slab, hslot: usize) -> bool {
+    stack.store(slab.mem, lens.Bounds { first: hslot, second: 3 })
     true
 }
 
-fn rangeof(eval: &var driver.Eval, data: &[u8], mem: &var [u64], cur: Cursor, mark: Mark) -> usize {
-    let elem = array.elemof(mem, cur.kind)
-    let count = array.lenof(mem, cur.kind)
-    let hslot = stack.local(mem, 0, 3)
-    let highstart = arena.pos(mem)
-    readhigh(eval, data, mem, hslot, count)
-    let highend = arena.pos(mem)
-    table.need(data, mem, "]")
-    range.audit(data, mem, range.Bounds { basestart: mark.basestart, baseend: mark.baseend, lowstart: mark.lowstart, lowend: mark.lowend, highstart, highend }, mark.dotdot)
-    stack.load(mem, cur.ptr, 3)
-    frame.emit(mem, instruction.literal, array.lenof(mem, cur.kind).as<u64>())
-    stack.load(mem, cur.idx, 3)
-    stack.load(mem, hslot, 3)
-    emitslice(mem, array.elemof(mem, cur.kind))
-    array.sliceof(mem, array.elemof(mem, cur.kind))
+fn rangeof(eval: &var driver.Eval, ctx: &var lens.Analysis, cur: Cursor, mark: Mark) -> usize {
+    let count = array.lenof(lens.Words { mem: ctx.mem }, cur.kind)
+    let hslot = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    let highstart = arena.pos(ctx.mem)
+    readhigh(eval, ctx, lens.Bounds { first: hslot, second: count })
+    let highend = arena.pos(ctx.mem)
+    table.need(ctx.data, ctx.mem, "]")
+    range.audit(ctx.data, ctx.mem, range.Bounds { basestart: mark.basestart, baseend: mark.baseend, lowstart: mark.lowstart, lowend: mark.lowend, highstart, highend }, mark.dotdot)
+    stack.load(ctx.mem, lens.Bounds { first: cur.ptr, second: 3 })
+    frame.emit(ctx.mem, instruction.literal, array.lenof(lens.Words { mem: ctx.mem }, cur.kind).as<u64>())
+    stack.load(ctx.mem, lens.Bounds { first: cur.idx, second: 3 })
+    stack.load(ctx.mem, lens.Bounds { first: hslot, second: 3 })
+    let elem = array.elemof(lens.Words { mem: ctx.mem }, cur.kind)
+    emitslice(lens.Slab { mem: ctx.mem }, elem)
+    array.sliceof(ctx.mem, elem)
 }
 
-fn stepchain(mem: &var [u64], cur: Cursor) -> usize {
-    let elem = array.elemof(mem, cur.kind)
-    stack.load(mem, cur.ptr, 3)
-    frame.emit(mem, instruction.literal, array.lenof(mem, cur.kind).as<u64>())
-    stack.load(mem, cur.idx, 3)
-    emitaddr(mem, elem, cur.idx)
-    stack.store(mem, cur.ptr, 3)
+fn stepchain(slab: lens.Slab, cur: Cursor) -> usize {
+    let elem = array.elemof(lens.Words { mem: slab.mem }, cur.kind)
+    stack.load(slab.mem, lens.Bounds { first: cur.ptr, second: 3 })
+    frame.emit(slab.mem, instruction.literal, array.lenof(lens.Words { mem: slab.mem }, cur.kind).as<u64>())
+    stack.load(slab.mem, lens.Bounds { first: cur.idx, second: 3 })
+    emitaddr(slab, lens.Bounds { first: elem, second: cur.idx })
+    stack.store(slab.mem, lens.Bounds { first: cur.ptr, second: 3 })
     elem
 }
 
 pub fn indexplace(eval: &var driver.Eval, data: &[u8], mem: &var [u64], place: Place) -> usize {
     let tok = arena.pos(mem) - 1
     let level = arena.scope(mem)
-    let ptr = stack.local(mem, 0, 3)
+    let ptr = stack.local(mem, lens.Bounds { first: 0, second: 3 })
     pushptr(mem, place)
-    stack.store(mem, ptr, 3)
-    let kind = place.kind
-    let out = walkindex(eval, data, mem, Cursor { ptr, idx: 0, kind, row: place.row, tok, op: place.start.as<u64>() })
-    table.restore(mem, level)
+    stack.store(mem, lens.Bounds { first: ptr, second: 3 })
+    let ctx = lens.Analysis { data, mem }
+    let out = walkindex(eval, &var ctx, Cursor { ptr, idx: 0, kind: place.kind, row: place.row, tok, op: place.start.as<u64>() })
+    table.restore(ctx.mem, level)
     out
 }
 
-fn openrange(eval: &var driver.Eval, data: &[u8], mem: &var [u64], cur: Cursor, baseend: usize) -> usize {
-    let lowstart = arena.pos(mem)
-    let idx = stack.local(mem, 0, 3)
-    frame.emit(mem, instruction.literal, 0)
-    stack.store(mem, idx, 3)
-    let dotdot = arena.pos(mem)
-    frame.next(mem)
+fn openrange(eval: &var driver.Eval, ctx: &var lens.Analysis, cur: Cursor, baseend: usize) -> usize {
+    let lowstart = arena.pos(ctx.mem)
+    let idx = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    frame.emit(ctx.mem, instruction.literal, 0)
+    stack.store(ctx.mem, lens.Bounds { first: idx, second: 3 })
+    let dotdot = arena.pos(ctx.mem)
+    frame.next(ctx.mem)
     let next = Cursor { idx, op: 0, ..cur }
-    rangeof(eval, data, mem, next, Mark { basestart: cur.op.as<usize>(), baseend, lowstart, lowend: lowstart, dotdot })
+    rangeof(eval, ctx, next, Mark { basestart: cur.op.as<usize>(), baseend, lowstart, lowend: lowstart, dotdot })
 }
 
-fn walkindex(eval: &var driver.Eval, data: &[u8], mem: &var [u64], start: Cursor) -> usize {
+fn walkindex(eval: &var driver.Eval, ctx: &var lens.Analysis, start: Cursor) -> usize {
     let cur = start
     loop {
-        let baseend = arena.pos(mem) - 1
-        early stack.at(data, mem, "..") => break openrange(eval, data, mem, cur, baseend)
-        let lowstart = arena.pos(mem)
-        let at = eval.value(mem)
-        rules.require(mem, arena.compatible(at, 3))
-        let idx = stack.local(mem, 0, 3)
-        stack.store(mem, idx, 3)
+        let baseend = arena.pos(ctx.mem) - 1
+        early stack.at(ctx.data, ctx.mem, "..") => break openrange(eval, ctx, cur, baseend)
+        let lowstart = arena.pos(ctx.mem)
+        let at = eval.value(ctx.mem)
+        rules.require(ctx.mem, arena.compatible(at, 3))
+        let idx = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+        stack.store(ctx.mem, lens.Bounds { first: idx, second: 3 })
         cur.idx = idx
-        let lowend = arena.pos(mem)
-        let dotdot = arena.pos(mem)
-        early table.take(data, mem, "..") => break rangeof(eval, data, mem, cur, Mark { basestart: cur.op.as<usize>(), baseend, lowstart, lowend, dotdot })
-        table.need(data, mem, "]")
-        let elem = array.elemof(mem, cur.kind)
-        early !(array.isarray(mem, elem) && table.take(data, mem, "[")) => break finish(eval, data, mem, cur)
-        cur.kind = stepchain(mem, cur)
+        let lowend = arena.pos(ctx.mem)
+        let dotdot = arena.pos(ctx.mem)
+        early table.take(ctx.data, ctx.mem, "..") => break rangeof(eval, ctx, cur, Mark { basestart: cur.op.as<usize>(), baseend, lowstart, lowend, dotdot })
+        table.need(ctx.data, ctx.mem, "]")
+        let elem = array.elemof(lens.Words { mem: ctx.mem }, cur.kind)
+        early !(array.isarray(ctx.mem, elem) && table.take(ctx.data, ctx.mem, "[")) => break finish(eval, ctx, cur)
+        cur.kind = stepchain(lens.Slab { mem: ctx.mem }, cur)
     }
 }
 
-pub fn indexval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize, basestart: usize) -> usize {
-    early policy.regexpstrict && kind == 5 => frame.diagnose(mem, arena.pos(mem) - 1, 78)
-    early array.isarray(mem, kind) => indexarrval(eval, data, mem, kind, basestart)
-    early array.targetarr(mem, kind) > 0 => indexrefval(eval, data, mem, kind, basestart)
-    rules.shed(mem, kind)
-    frame.fail(mem)
+pub fn indexval(eval: &var driver.Eval, ctx: lens.Analysis, bounds: lens.Bounds) -> usize {
+    let mutctx = ctx
+    let kind = bounds.first
+    early policy.regexpstrict && kind == 5 => frame.diagnose(mutctx.mem, arena.pos(mutctx.mem) - 1, 78)
+    early array.isarray(mutctx.mem, kind) => indexarrval(eval, &var mutctx, bounds)
+    early array.targetarr(lens.Words { mem: mutctx.mem }, kind) > 0 => indexrefval(eval, &var mutctx, bounds)
+    rules.shed(mutctx.mem, kind)
+    frame.fail(mutctx.mem)
 }
 
-fn indexarrval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize, basestart: usize) -> usize {
-    let level = arena.scope(mem)
-    let slot = stack.local(mem, 0, kind)
-    stack.store(mem, slot, kind)
-    let out = indexplace(eval, data, mem, Place { slot, kind, indirect: false, row: 0, start: basestart })
-    table.restore(mem, level)
+fn indexarrval(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let kind = bounds.first
+    let level = arena.scope(ctx.mem)
+    let slot = stack.local(ctx.mem, lens.Bounds { first: 0, second: kind })
+    stack.store(ctx.mem, lens.Bounds { first: slot, second: kind })
+    let out = indexplace(eval, ctx.data, ctx.mem, Place { slot, kind, indirect: false, row: 0, start: bounds.second })
+    table.restore(ctx.mem, level)
     out
 }
 
-fn indexrefval(eval: &var driver.Eval, data: &[u8], mem: &var [u64], kind: usize, basestart: usize) -> usize {
-    let inner = array.targetarr(mem, kind)
-    let level = arena.scope(mem)
-    let slot = stack.local(mem, 0, 3)
-    stack.store(mem, slot, 3)
-    let out = indexplace(eval, data, mem, Place { slot, kind: inner, indirect: true, row: 0, start: basestart })
-    table.restore(mem, level)
+fn indexrefval(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let inner = array.targetarr(lens.Words { mem: ctx.mem }, bounds.first)
+    let level = arena.scope(ctx.mem)
+    let slot = stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(ctx.mem, lens.Bounds { first: slot, second: 3 })
+    let out = indexplace(eval, ctx.data, ctx.mem, Place { slot, kind: inner, indirect: true, row: 0, start: bounds.second })
+    table.restore(ctx.mem, level)
     out
 }

@@ -1,6 +1,7 @@
 import arena
 import frame
 import index
+import lens
 import stack
 import table
 
@@ -10,46 +11,53 @@ pub const sliceform: usize = 38
 
 pub const listform: usize = 39
 
-pub fn isarray(mem: &var [u64], kind: usize) -> bool {
-    kind >= 32 && arena.cell(mem, kind - 32) == arrayform
+struct Terms {
+    left: u64
+    right: u64
 }
 
-pub fn isplain(mem: &var [u64], kind: usize) -> bool {
-    kind >= 32 && arena.cell(mem, kind - 32) == sliceform
+Terms : Copy {}
+
+pub fn isarray(mem: &[u64], kind: usize) -> bool {
+    kind >= 32 && mem[kind - 32] == arrayform.as<u64>()
 }
 
-pub fn islist(mem: &var [u64], kind: usize) -> bool {
-    kind >= 32 && arena.cell(mem, kind - 32) == listform
+pub fn isplain(mem: &[u64], kind: usize) -> bool {
+    kind >= 32 && mem[kind - 32] == sliceform.as<u64>()
 }
 
-pub fn elemof(mem: &var [u64], kind: usize) -> usize {
-    early isarray(mem, kind) => arena.typeof(mem, kind - 32)
+pub fn islist(words: lens.Words, kind: usize) -> bool {
+    kind >= 32 && words.mem[kind - 32] == listform.as<u64>()
+}
+
+pub fn elemof(words: lens.Words, kind: usize) -> usize {
+    early isarray(words.mem, kind) => words.mem[kind - 32 + 3].as<usize>()
     early kind == 4 || kind == 5 => 2
     early kind == 8 => 7
     early kind == 10 => 3
-    early kind >= 32 && arena.cell(mem, kind - 32) == 11 => arena.valueof(mem, kind - 32) + 32
-    early isplain(mem, kind) || islist(mem, kind) => arena.valueof(mem, kind - 32)
+    early kind >= 32 && words.mem[kind - 32] == 11 => words.mem[kind - 32 + 4].as<usize>() + 32
+    early isplain(words.mem, kind) || islist(words, kind) => words.mem[kind - 32 + 4].as<usize>()
     0
 }
 
-pub fn lenof(mem: &var [u64], kind: usize) -> usize {
-    early isarray(mem, kind) => arena.cell(mem, kind - 32 + 5)
+pub fn lenof(words: lens.Words, kind: usize) -> usize {
+    early isarray(words.mem, kind) => words.mem[kind - 32 + 5].as<usize>()
     0
 }
 
-pub fn targetarr(mem: &var [u64], kind: usize) -> usize {
-    early !(kind >= 32 && arena.cell(mem, kind - 32) == 10) => 0
-    let inner = arena.valueof(mem, kind - 32) + 32
-    early isarray(mem, inner) => inner
+pub fn targetarr(words: lens.Words, kind: usize) -> usize {
+    early !(kind >= 32 && words.mem[kind - 32] == 10) => 0
+    let inner = words.mem[kind - 32 + 4].as<usize>() + 32
+    early isarray(words.mem, inner) => inner
     0
 }
 
-pub fn wordsfor(mem: &var [u64], elem: usize, count: usize) -> usize {
-    early elem == 2 => bytewords(count)
-    let ew = stack.width(mem, elem)
+pub fn wordsfor(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    early bounds.first == 2 => bytewords(bounds.second)
+    let ew = stack.width(mem, bounds.first)
     early ew == 0 => 0
-    early count == 0 => 1
-    count * ew
+    early bounds.second == 0 => 1
+    bounds.second * ew
 }
 
 fn bytewords(count: usize) -> usize {
@@ -57,53 +65,56 @@ fn bytewords(count: usize) -> usize {
     (count + 7) / 8
 }
 
-pub fn copyflag(mem: &var [u64], elem: usize) -> u64 {
-    early elem >= 32 => copyitem(mem, elem - 32)
+pub fn copyflag(words: lens.Words, elem: usize) -> u64 {
+    early elem >= 32 => copyitem(words, elem - 32)
     early elem != 4 && elem != 8 && elem != 10 => 1
     0
 }
 
-fn copyitem(mem: &var [u64], item: usize) -> u64 {
-    early arena.cell(mem, item) == arrayform => copyflag(mem, arena.typeof(mem, item))
-    early mem[item + 9] > 0 => 1
+fn copyitem(words: lens.Words, item: usize) -> u64 {
+    early words.mem[item] == arrayform.as<u64>() => copyflag(words, words.mem[item + 3].as<usize>())
+    early words.mem[item + 9] > 0 => 1
     0
 }
 
-fn find(mem: &var [u64], elem: usize, count: usize) -> usize {
-    let row = index.typehead(mem, arrayform, index.arraykey(elem, count))
+fn find(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    let row = index.typehead(slab.mem, lens.Bounds { first: arrayform, second: index.arraykey(bounds.first, bounds.second) })
     loop {
         early row == 0 => break 0
-        early arena.cell(mem, row) == arrayform && arena.typeof(mem, row) == elem &&
-            arena.cell(mem, row + 5) == count => break row
-        row = arena.cell(mem, row + index.link)
+        early arena.cell(slab.mem, row) == arrayform && arena.typeof(slab.mem, row) == bounds.first &&
+            arena.cell(slab.mem, row + 5) == bounds.second => break row
+        row = arena.cell(slab.mem, row + index.link)
     }
 }
 
-pub fn make(mem: &var [u64], elem: usize, count: usize) -> usize {
+pub fn make(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    const elem = bounds.first
+    const count = bounds.second
     early elem == 0 => frame.fail(mem)
-    let found = find(mem, elem, count)
-    early found > 0 => refresh(mem, found, elem, count)
+    early arena.forbidstore(lens.Words { mem }, elem) => frame.diagnose(mem, arena.pos(mem) - 1, 47)
+    let found = find(lens.Slab { mem }, bounds)
+    early found > 0 => refresh(lens.Slab { mem }, lens.Triple { first: found, second: elem, third: count })
     let row = frame.reserve(mem)
     early row == 0 => 0
     for lane in 0..arena.stride { mem[row + lane] = 0 }
     mem[row] = arrayform.as<u64>()
     mem[row + 3] = elem.as<u64>()
-    mem[row + 4] = wordsfor(mem, elem, count).as<u64>()
+    mem[row + 4] = wordsfor(mem, bounds).as<u64>()
     mem[row + 5] = count.as<u64>()
-    mem[row + 9] = copyflag(mem, elem)
-    index.addtype(mem, row, arrayform, index.arraykey(elem, count))
+    mem[row + 9] = copyflag(lens.Words { mem }, elem)
+    index.addtype(mem, lens.Triple { first: row, second: arrayform, third: index.arraykey(elem, count) })
     row + 32
 }
 
-fn refresh(mem: &var [u64], row: usize, elem: usize, count: usize) -> usize {
-    mem[row + 9] = copyflag(mem, elem)
-    early mem[row + 4] != 0 => row + 32
-    mem[row + 4] = wordsfor(mem, elem, count).as<u64>()
-    row + 32
+fn refresh(slab: lens.Slab, triple: lens.Triple) -> usize {
+    slab.mem[triple.first + 9] = copyflag(lens.Words { mem: slab.mem }, triple.second)
+    early slab.mem[triple.first + 4] != 0 => triple.first + 32
+    slab.mem[triple.first + 4] = wordsfor(slab.mem, lens.Bounds { first: triple.second, second: triple.third }).as<u64>()
+    triple.first + 32
 }
 
 pub fn listof(mem: &var [u64], elem: usize) -> usize {
-    early elem > 0 => stack.share(mem, listform, elem)
+    early elem > 0 => stack.share(mem, lens.Bounds { first: listform, second: elem })
     frame.fail(mem)
 }
 
@@ -111,118 +122,123 @@ pub fn sliceof(mem: &var [u64], elem: usize) -> usize {
     early elem == 2 => 4
     early elem == 7 => 8
     early elem == 3 => 10
-    early elem >= 32 => table.series(mem, elem)
-    early elem > 0 => stack.share(mem, sliceform, elem)
+    early elem >= 32 => table.series(lens.Slab { mem }, elem)
+    early elem > 0 => stack.share(mem, lens.Bounds { first: sliceform, second: elem })
     frame.fail(mem)
 }
 
 pub fn constlen(data: &[u8], mem: &var [u64]) -> usize {
-    let val = evalexpr(data, mem)
+    let val = evalexpr(lens.Analysis { data, mem })
     early !arena.good(mem) => 0
     early val > 65536 => frame.diagnose(mem, arena.pos(mem) - 1, 51)
     val.as<usize>()
 }
 
 pub fn evalconst(data: &[u8], mem: &var [u64]) -> u64 {
-    evalexpr(data, mem)
+    evalexpr(lens.Analysis { data, mem })
 }
 
-fn evalexpr(data: &[u8], mem: &var [u64]) -> u64 {
-    evaladd(data, mem)
+fn evalexpr(ctx: lens.Analysis) -> u64 {
+    evaladd(ctx)
 }
 
-fn addop(data: &[u8], mem: &var [u64]) -> u8 {
-    early table.take(data, mem, "+") => 1
-    early table.take(data, mem, "-") => 2
-    early table.take(data, mem, "|") => 3
-    early table.take(data, mem, "^") => 4
+fn addop(ctx: &var lens.Analysis) -> u8 {
+    early table.take(ctx.data, ctx.mem, "+") => 1
+    early table.take(ctx.data, ctx.mem, "-") => 2
+    early table.take(ctx.data, ctx.mem, "|") => 3
+    early table.take(ctx.data, ctx.mem, "^") => 4
     0
 }
 
-fn applyadd(op: u8, left: u64, right: u64) -> u64 {
-    early op == 1 => left + right
-    early op == 2 => left - right
-    early op == 3 => left | right
-    left ^ right
+fn applyadd(op: u8, t: Terms) -> u64 {
+    early op == 1 => t.left + t.right
+    early op == 2 => t.left - t.right
+    early op == 3 => t.left | t.right
+    t.left ^ t.right
 }
 
-fn evaladd(data: &[u8], mem: &var [u64]) -> u64 {
-    let left = evalmul(data, mem)
+fn evaladd(ctx: lens.Analysis) -> u64 {
+    let mutctx = ctx
+    let left = evalmul(lens.Analysis { data: mutctx.data, mem: mutctx.mem })
     loop {
-        early !arena.good(mem) => break left
-        let op = addop(data, mem)
+        early !arena.good(mutctx.mem) => break left
+        let op = addop(&var mutctx)
         early op == 0 => break left
-        left = applyadd(op, left, evalmul(data, mem))
+        let right = evalmul(lens.Analysis { data: mutctx.data, mem: mutctx.mem })
+        left = applyadd(op, Terms { left, right })
     }
 }
 
-fn mulop(data: &[u8], mem: &var [u64]) -> u8 {
-    early table.take(data, mem, "*") => 1
-    early table.take(data, mem, "/") => 2
-    early table.take(data, mem, "%") => 3
-    early table.take(data, mem, "<<") => 4
-    early table.take(data, mem, ">>") => 5
-    early table.take(data, mem, "&") => 6
+fn mulop(ctx: &var lens.Analysis) -> u8 {
+    early table.take(ctx.data, ctx.mem, "*") => 1
+    early table.take(ctx.data, ctx.mem, "/") => 2
+    early table.take(ctx.data, ctx.mem, "%") => 3
+    early table.take(ctx.data, ctx.mem, "<<") => 4
+    early table.take(ctx.data, ctx.mem, ">>") => 5
+    early table.take(ctx.data, ctx.mem, "&") => 6
     0
 }
 
-fn applymul(mem: &var [u64], op: u8, left: u64, right: u64) -> u64 {
-    early op == 1 => left * right
-    early op == 2 => safediv(mem, left, right, false)
-    early op == 3 => safediv(mem, left, right, true)
-    early op == 4 => left << right
-    early op == 5 => left >> right
-    left & right
+fn applymul(slab: lens.Slab, op: u8, t: Terms) -> u64 {
+    early op == 1 => t.left * t.right
+    early op == 2 => safediv(slab, t, false)
+    early op == 3 => safediv(slab, t, true)
+    early op == 4 => t.left << t.right
+    early op == 5 => t.left >> t.right
+    t.left & t.right
 }
 
-fn evalmul(data: &[u8], mem: &var [u64]) -> u64 {
-    let left = evalunary(data, mem)
+fn evalmul(ctx: lens.Analysis) -> u64 {
+    let mutctx = ctx
+    let left = evalunary(lens.Analysis { data: mutctx.data, mem: mutctx.mem })
     loop {
-        early !arena.good(mem) => break left
-        let op = mulop(data, mem)
+        early !arena.good(mutctx.mem) => break left
+        let op = mulop(&var mutctx)
         early op == 0 => break left
-        left = applymul(mem, op, left, evalunary(data, mem))
+        let right = evalunary(lens.Analysis { data: mutctx.data, mem: mutctx.mem })
+        left = applymul(lens.Slab { mem: mutctx.mem }, op, Terms { left, right })
     }
 }
 
-fn safediv(mem: &var [u64], left: u64, right: u64, rem: bool) -> u64 {
-    early right == 0 => frame.diagnose(mem, arena.pos(mem) - 1, 51).as<u64>()
-    early rem => left % right
-    left / right
+fn safediv(slab: lens.Slab, t: Terms, rem: bool) -> u64 {
+    early t.right == 0 => frame.diagnose(slab.mem, arena.pos(slab.mem) - 1, 51).as<u64>()
+    early rem => t.left % t.right
+    t.left / t.right
 }
 
-fn evalunary(data: &[u8], mem: &var [u64]) -> u64 {
-    early table.take(data, mem, "-") => 0 - evalunary(data, mem)
-    evalatom(data, mem)
+fn evalunary(ctx: lens.Analysis) -> u64 {
+    early table.take(ctx.data, ctx.mem, "-") => 0 - evalunary(ctx)
+    evalatom(ctx)
 }
 
-fn evalatom(data: &[u8], mem: &var [u64]) -> u64 {
-    let tok = frame.next(mem)
-    let tag = arena.tag(mem, tok)
-    early tag == 4 => stack.number(data, mem, tok)
-    early tag == 7 => stack.byte(data, mem, tok)
-    early frame.spells(data, mem, tok, "true") => 1
-    early frame.spells(data, mem, tok, "false") => 0
-    early frame.spells(data, mem, tok, "(") => evalgroup(data, mem)
-    early tag == 3 => evalname(data, mem, tok)
-    frame.diagnose(mem, tok, 51).as<u64>()
+fn evalatom(ctx: lens.Analysis) -> u64 {
+    let tok = frame.next(ctx.mem)
+    let tag = arena.tag(ctx.mem, tok)
+    early tag == 4 => stack.number(ctx, tok)
+    early tag == 7 => stack.byte(ctx, tok)
+    early frame.spells(ctx.data, ctx.mem, tok, "true") => 1
+    early frame.spells(ctx.data, ctx.mem, tok, "false") => 0
+    early frame.spells(ctx.data, ctx.mem, tok, "(") => evalgroup(ctx)
+    early tag == 3 => evalname(ctx, tok)
+    frame.diagnose(ctx.mem, tok, 51).as<u64>()
 }
 
-fn evalgroup(data: &[u8], mem: &var [u64]) -> u64 {
-    let v = evalexpr(data, mem)
-    table.need(data, mem, ")")
+fn evalgroup(ctx: lens.Analysis) -> u64 {
+    let v = evalexpr(lens.Analysis { data: ctx.data, mem: ctx.mem })
+    table.need(ctx.data, ctx.mem, ")")
     v
 }
 
-fn evalname(data: &[u8], mem: &var [u64], tok: usize) -> u64 {
-    let item = lookupconst(data, mem, tok)
-    early item > 0 && arena.cell(mem, item) == 8 && mem[item + 6] == 0 && mem[item + 5] != 4 && mem[item + 5] != 5 => mem[item + 4]
-    frame.diagnose(mem, tok, 51).as<u64>()
+fn evalname(ctx: lens.Analysis, tok: usize) -> u64 {
+    let item = lookupconst(lens.Analysis { data: ctx.data, mem: ctx.mem }, tok)
+    early item > 0 && arena.cell(ctx.mem, item) == 8 && ctx.mem[item + 6] == 0 && ctx.mem[item + 5] != 4 && ctx.mem[item + 5] != 5 => ctx.mem[item + 4]
+    frame.diagnose(ctx.mem, tok, 51).as<u64>()
 }
 
-fn lookupconst(data: &[u8], mem: &var [u64], tok: usize) -> usize {
-    let item = table.lookup(data, mem, tok)
-    early !(item > 0 && arena.cell(mem, item) == 1 && table.take(data, mem, ".")) => item
-    let target = stack.name(mem)
-    stack.resolve(data, mem, arena.Domain { module: arena.valueof(mem, item), parent: 0 }, target)
+fn lookupconst(ctx: lens.Analysis, tok: usize) -> usize {
+    let item = table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, tok)
+    early !(item > 0 && arena.cell(ctx.mem, item) == 1 && table.take(ctx.data, ctx.mem, ".")) => item
+    let target = stack.name(ctx.mem)
+    const home = arena.valueof(ctx.mem, item)
+    stack.resolve(ctx, arena.Domain { module: home, parent: 0 }, target)
 }

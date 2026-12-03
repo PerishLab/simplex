@@ -3,20 +3,27 @@ import host
 import manifest
 import store
 
+pub view Named {
+    pub key: Text
+    pub name: &[u8]
+}
+
+Named : Copy {}
+
 pub fn tool(name: &[u8], dest: &var [u8]) -> usize {
     let len = manifest.candidate("tools/", name, ".sx", dest)
     early len > 0 && manifest.exists(&dest[..len]) => len
     0
 }
 
-pub fn app(name: &[u8], dest: &var [u8]) -> usize {
-    let app = manifest.candidate("apps/", name, "/main.sx", dest)
-    early app > 0 && manifest.exists(&dest[..app]) => app
+pub fn app(cur: store.Cursor, dest: &var [u8]) -> usize {
+    let len = manifest.candidate("apps/", cur.text, "/main.sx", dest)
+    early len > 0 && manifest.exists(&dest[..len]) => len
     0
 }
 
 pub fn resolve(name: &[u8], dest: &var [u8]) -> usize {
-    let len = app(name, dest)
+    let len = app(store.Cursor { text: name, index: 0 }, dest)
     early len > 0 => len
     tool(name, dest)
 }
@@ -26,7 +33,7 @@ pub fn findkey(text: &[u8], key: Text) -> usize {
     let found: usize = text.len()
     loop {
         early found < text.len() || index >= text.len() => break found
-        found = manifest.mark(text, index, key, found)
+        found = manifest.mark(store.Cursor { text, index }, key, found)
         index += 1
     }
 }
@@ -36,20 +43,20 @@ fn stepmiss(seek: &var store.Seek) -> usize {
     0
 }
 
-pub fn step(text: &[u8], seek: &var store.Seek, dest: &var [u8]) -> usize {
-    early text[seek.cursor] != 0x22 => stepmiss(seek)
-    let span = manifest.takequote(text, *seek, dest)
+pub fn step(cur: store.Cursor, seek: &var store.Seek, dest: &var [u8]) -> usize {
+    early cur.text[seek.cursor] != 0x22 => stepmiss(seek)
+    let span = manifest.takequote(cur, *seek, dest)
     seek.seen = span.end
     seek.cursor = span.next
     span.start
 }
 
-pub fn pick(text: &[u8], origin: usize, want: usize, dest: &var [u8]) -> usize {
-    let seek = store.Seek { cursor: origin, seen: 0, want }
+pub fn pick(cur: store.Cursor, want: usize, dest: &var [u8]) -> usize {
+    let seek = store.Seek { cursor: cur.index, seen: 0, want }
     let hit: usize = 0
     loop {
-        early hit > 0 || seek.cursor >= text.len() || text[seek.cursor] == 0x5d => break hit
-        hit = step(text, &var seek, dest)
+        early hit > 0 || seek.cursor >= cur.text.len() || cur.text[seek.cursor] == 0x5d => break hit
+        hit = step(cur, &var seek, dest)
     }
 }
 
@@ -87,164 +94,162 @@ pub fn sortpool(data: &[u8], spans: &var [usize], count: usize) {
     let left: usize = 0
     loop {
         early left >= count || count > spans.len() / 2 => break
-        manifest.orderfrom(data, spans, left, count)
+        manifest.orderfrom(data, spans, store.Span { first: left, second: count })
         left += 1
     }
 }
 
-pub fn parsebatch(raw: &[u8], data: &var [u8], spans: &var [usize], pool: &var store.Pool) {
+pub fn parsebatch(raw: &[u8], tab: store.Table, pool: &var store.Pool) {
     let pos: usize = 0
     loop {
         early pos + 19 >= raw.len() => break
-        let item = manifest.stepbatch(raw, pos)
-        manifest.appendentry(&raw[item.start..item.start + item.end], data, spans, pool)
+        let item = manifest.stepbatch(store.Cursor { text: raw, index: pos })
+        manifest.appendentry(&raw[item.start..item.start + item.end], store.Table { data: tab.data, spans: tab.spans }, pool)
         pos = item.next
     }
 }
 
-pub fn drainloop(handle: i64, raw: &var [u8], data: &var [u8], spans: &var [usize]) -> store.Pool {
+pub fn drainloop(handle: i64, raw: &var [u8], tab: store.Table) -> store.Pool {
     let pool = store.Pool { used: 0, count: 0 }
     loop {
         let got = output.entries(handle, raw)
         early got == 0 => break pool
         early got < 0 => break store.Pool { used: 0, count: store.overflow }
-        parsebatch(&raw[..got.as<usize>()], data, spans, &var pool)
+        parsebatch(&raw[..got.as<usize>()], store.Table { data: tab.data, spans: tab.spans }, &var pool)
     }
 }
 
-pub fn readentries(handle: i64, data: &var [u8], spans: &var [usize]) -> usize {
+pub fn readentries(handle: i64, tab: store.Table) -> usize {
     let raw = List.filled(4096, store.blank)
     early raw.len() != 4096 => 0
-    let pool = drainloop(handle, &var raw[..4096], data, spans)
+    let pool = drainloop(handle, &var raw[..4096], tab)
     pool.count
 }
 
-pub fn listdir(path: &[u8], data: &var [u8], spans: &var [usize]) -> usize {
+pub fn listdir(path: &[u8], tab: store.Table) -> usize {
     let handle = host.open(path, 0)
     early handle < 0 => 0
-    let count = readentries(handle, data, spans)
+    let count = readentries(handle, store.Table { data: tab.data, spans: tab.spans })
     host.close(handle)
     early count == store.overflow => 0
-    sortpool(data, spans, count)
+    sortpool(&tab.data, tab.spans, count)
     count
 }
 
-fn drainstrict(handle: i64, raw: &var [u8], data: &var [u8], spans: &var [usize]) -> usize {
-    early raw.len() == 4096 => drainloop(handle, &var raw[..4096], data, spans).count
+fn drainstrict(handle: i64, raw: &var [u8], tab: store.Table) -> usize {
+    early raw.len() == 4096 => drainloop(handle, &var raw[..4096], tab).count
     store.overflow
 }
 
-pub fn liststrict(path: &[u8], data: &var [u8], spans: &var [usize]) -> usize {
+pub fn liststrict(path: &[u8], tab: store.Table) -> usize {
     let handle = host.open(path, 0)
     early handle < 0 => store.overflow
     let raw = List.filled(4096, store.blank)
-    let count = drainstrict(handle, &var raw, data, spans)
+    let count = drainstrict(handle, &var raw, store.Table { data: tab.data, spans: tab.spans })
     host.close(handle)
     early count == store.overflow => store.overflow
-    sortpool(data, spans, count)
+    sortpool(&tab.data, tab.spans, count)
     count
 }
 
-pub fn unitpath(key: Text, name: &[u8], probe: &var [u8]) -> usize {
-    early store.width(key) == 4 => manifest.candidate("apps/", name, "/main.sx", probe)
-    early store.width(key) == 6 => manifest.candidate("lemmas/", name, "/simplex.toml", probe)
-    toolpath(name, probe)
-}
-
-pub fn toolpath(name: &[u8], probe: &var [u8]) -> usize {
-    early store.endsx(name) => manifest.candidate("tools/", name, "", probe)
+pub fn unitpath(item: Named, probe: &var [u8]) -> usize {
+    early store.width(item.key) == 4 => manifest.candidate("apps/", item.name, "/main.sx", probe)
+    early store.width(item.key) == 6 => manifest.candidate("lemmas/", item.name, "/simplex.toml", probe)
+    early store.endsx(item.name) => manifest.candidate("tools/", item.name, "", probe)
     0
 }
 
-pub fn unitok(key: Text, name: &[u8], probe: &var [u8]) -> bool {
-    let len = unitpath(key, name, probe)
+pub fn unitok(item: Named, probe: &var [u8]) -> bool {
+    let len = unitpath(item, probe)
     len > 0 && manifest.exists(&probe[..len])
 }
 
-fn matchunit(key: Text, name: &[u8], state: &var store.Search, dest: &var [u8]) -> usize {
-    early state.seen == state.want => manifest.copyunit(key, name, dest)
+fn matchunit(item: Named, state: &var store.Search, dest: &var [u8]) -> usize {
+    early state.seen == state.want => manifest.copyunit(item.key, store.Cursor { text: item.name, index: 0 }, dest)
     0
 }
 
-fn acceptunit(key: Text, name: &[u8], state: &var store.Search, dest: &var [u8]) {
-    state.size = matchunit(key, name, state, dest)
+fn acceptunit(item: Named, state: &var store.Search, dest: &var [u8]) {
+    state.size = matchunit(item, state, dest)
     state.seen += 1
 }
 
-fn checkunit(key: Text, name: &[u8], state: &var store.Search, dest: &var [u8]) {
+fn checkunit(item: Named, state: &var store.Search, dest: &var [u8]) {
     let probe: [u8; 512] = [store.blank; 512]
-    let ok = unitok(key, name, &var probe)
+    let ok = unitok(item, &var probe)
     early !ok
-    acceptunit(key, name, state, dest)
+    acceptunit(item, state, dest)
 }
 
-pub fn consider(key: Text, name: &[u8], state: &var store.Search, dest: &var [u8]) {
-    checkunit(key, name, state, dest)
+pub fn consider(item: Named, state: &var store.Search, dest: &var [u8]) {
+    checkunit(item, state, dest)
 }
 
-pub fn manifestitem(key: Text, index: usize, text: &[u8], dest: &var [u8]) -> store.Slice {
-    let origin = findkey(text, key)
-    early origin >= text.len() => store.Slice { start: 0, end: 0, next: 0 }
-    store.Slice { start: pick(text, origin, index, dest), end: 0, next: 1 }
+pub fn manifestitem(key: Text, cur: store.Cursor, dest: &var [u8]) -> store.Slice {
+    let origin = findkey(cur.text, key)
+    early origin >= cur.text.len() => store.Slice { start: 0, end: 0, next: 0 }
+    store.Slice { start: pick(store.Cursor { text: cur.text, index: origin }, cur.index, dest), end: 0, next: 1 }
 }
 
-pub fn modeof(text: &[u8], index: usize) -> usize {
-    early manifest.keyword(text, index, "pass") => 1
-    early manifest.keyword(text, index, "fail") => 3
-    early manifest.keyword(text, index, "reject") => 2
-    manifest.syntaxmode(text, index)
+pub fn modeof(cur: store.Cursor) -> usize {
+    early manifest.keyword(cur, "pass") => 1
+    early manifest.keyword(cur, "fail") => 3
+    early manifest.keyword(cur, "reject") => 2
+    manifest.syntaxmode(cur)
 }
 
-fn parseuint(text: &[u8], index: usize) -> Option<store.Num> {
-    const got = manifest.num(text, index)
+fn parseuint(cur: store.Cursor) -> Option<store.Num> {
+    const got = manifest.num(cur)
     early !got.ok => Option.none
     Option.some(got)
 }
 
-fn parsereject(text: &[u8], index: usize, length: usize) -> Option<store.Item> {
-    const kind = parseuint(text, index)?
-    const mid = store.skipspaces(text, kind.next)
-    const site = parseuint(text, mid)?
-    const tail = store.skipspaces(text, site.next)
-    const line = store.eol(text, tail)
+fn parsereject(cur: store.Cursor, length: usize) -> Option<store.Item> {
+    const kind = parseuint(cur)?
+    const mid = store.skipspaces(store.Cursor { text: cur.text, index: kind.next })
+    const site = parseuint(store.Cursor { text: cur.text, index: mid })?
+    const tail = store.skipspaces(store.Cursor { text: cur.text, index: site.next })
+    const line = store.eol(cur.text, tail)
     early tail != line => Option.none
     Option.some(store.Item {
         mode: 2,
         kind: kind.value,
         at: site.value,
-        next: store.after(text, line),
+        next: store.after(store.Cursor { text: cur.text, index: line }),
         length,
     })
 }
 
-pub fn rejected(text: &[u8], index: usize, length: usize) -> store.Item {
-    switch parsereject(text, index, length) {
-        Option.none => store.bad(store.after(text, store.eol(text, index)))
+pub fn rejected(cur: store.Cursor, length: usize) -> store.Item {
+    switch parsereject(cur, length) {
+        Option.none => store.bad(store.after(store.Cursor { text: cur.text, index: store.eol(cur.text, cur.index) }))
         Option.some(item) => item
     }
 }
 
-pub fn tails(text: &[u8], mode: usize, end: usize, length: usize) -> store.Item {
-    let spaced = store.skipspaces(text, end)
-    early mode == 2 => rejected(text, spaced, length)
-    manifest.plain(text, mode, spaced, length)
+pub fn tails(cur: store.Cursor, span: store.Span) -> store.Item {
+    let spaced = store.skipspaces(cur)
+    const next = store.Cursor { text: cur.text, index: spaced }
+    early span.first == 2 => rejected(next, span.second)
+    manifest.plain(next, span)
 }
 
-pub fn rest(text: &[u8], mode: usize, index: usize, path: &var [u8]) -> store.Item {
-    let end = store.pathend(text, index)
-    let length = manifest.copyrange(text, index, end, path)
-    early length == 0 => store.bad(index)
-    tails(text, mode, end, length)
+pub fn rest(cur: store.Cursor, mode: usize, path: &var [u8]) -> store.Item {
+    let end = store.pathend(cur)
+    let length = manifest.copyrange(cur, end, path)
+    early length == 0 => store.bad(cur.index)
+    tails(store.Cursor { text: cur.text, index: end }, store.Span { first: mode, second: length })
 }
 
-pub fn parseitem(text: &[u8], start: usize, path: &var [u8]) -> store.Item {
-    let mode = modeof(text, start)
-    early mode == 4 => store.bad(start)
-    rest(text, mode, store.skipword(mode, start), path)
+pub fn parseitem(cur: store.Cursor, path: &var [u8]) -> store.Item {
+    let mode = modeof(cur)
+    early mode == 4 => store.bad(cur.index)
+    let next = store.skipword(store.Span { first: mode, second: cur.index })
+    rest(store.Cursor { text: cur.text, index: next }, mode, path)
 }
 
-pub fn reject(path: &[u8], kind: usize, at: usize) -> i64 {
+pub fn reject(path: &[u8], span: store.Span) -> i64 {
     let buf = List.filled(store.room, store.blank)
     early buf.len() != store.room => 8
-    manifest.finish(path, &var buf[..store.room], kind, at)
+    manifest.finish(store.Cursor { text: path, index: 0 }, &var buf[..store.room], span)
 }

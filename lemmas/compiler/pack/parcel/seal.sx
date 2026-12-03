@@ -2,12 +2,16 @@ import cli.site.digest
 import cli.site.output
 import pack.parcel.archive
 import pack.record.audit
+import pack.record.surface
+import pack.record.values
 import pack.source.coordinate
 import pack.source.model
 import pack.source.spelling
 import pack.store.deposit
 
-fn sealfield(dest: &var [u8], at: usize, key: Text, value: &[u8]) -> usize {
+fn sealfield(buf: model.Buffer, key: Text, value: &[u8]) -> usize {
+    const at = buf.at
+    const dest = buf.bytes
     let next = at + spelling.width(key) + value.len() + 6
     early next > dest.len() => 0
     let keyat = spelling.inscribe(dest, at, key)
@@ -18,58 +22,57 @@ fn sealfield(dest: &var [u8], at: usize, key: Text, value: &[u8]) -> usize {
     next
 }
 
-fn sealtail(dest: &var [u8], at: usize, sum: &[u8], api: &[u8], abi: &[u8]) -> usize {
-    let source = sealfield(dest, at, "source", sum)
+fn sealtail(buf: model.Buffer, dig: values.Digests) -> usize {
+    const at = buf.at
+    const dest = buf.bytes
+    let source = sealfield(model.Buffer { bytes: dest, at }, "source", dig.source)
     early source == 0 => 0
-    sealhash(dest, source, api, abi)
+    sealhash(model.Buffer { bytes: dest, at: source }, dig)
 }
 
-fn sealhash(dest: &var [u8], at: usize, api: &[u8], abi: &[u8]) -> usize {
-    let mid = sealfield(dest, at, "api", api)
+fn sealhash(buf: model.Buffer, dig: values.Digests) -> usize {
+    const at = buf.at
+    const dest = buf.bytes
+    let mid = sealfield(model.Buffer { bytes: dest, at }, "api", dig.api)
     early mid == 0 => 0
-    sealfield(dest, mid, "abi", abi)
+    sealfield(model.Buffer { bytes: dest, at: mid }, "abi", dig.abi)
 }
 
-fn sealchannel(dest: &var [u8], at: usize, text: &[u8], lemma: model.Lemma) -> usize {
-    sealfield(dest, at, "channel", &text[lemma.channel.start..lemma.channel.end])
+fn sealchannel(buf: model.Buffer, text: &[u8], lemma: model.Lemma) -> usize {
+    sealfield(buf, "channel", &text[lemma.channel.start..lemma.channel.end])
 }
 
-fn sealversion(dest: &var [u8], at: usize, text: &[u8], lemma: model.Lemma) -> usize {
-    let version = sealfield(dest, at, "version", &text[lemma.version.start..lemma.version.end])
+fn sealversion(buf: model.Buffer, text: &[u8], lemma: model.Lemma) -> usize {
+    const at = buf.at
+    const dest = buf.bytes
+    let version = sealfield(model.Buffer { bytes: dest, at }, "version", &text[lemma.version.start..lemma.version.end])
     early version == 0 => 0
-    sealchannel(dest, version, text, lemma)
+    sealchannel(model.Buffer { bytes: dest, at: version }, text, lemma)
 }
 
-fn sealbody(dest: &var [u8], at: usize, text: &[u8], lemma: model.Lemma) -> usize {
-    let name = sealfield(dest, at, "name", &text[lemma.name.start..lemma.name.end])
+fn sealbody(buf: model.Buffer, text: &[u8], lemma: model.Lemma) -> usize {
+    const at = buf.at
+    const dest = buf.bytes
+    let name = sealfield(model.Buffer { bytes: dest, at }, "name", &text[lemma.name.start..lemma.name.end])
     early name == 0 => 0
-    sealversion(dest, name, text, lemma)
+    sealversion(model.Buffer { bytes: dest, at: name }, text, lemma)
 }
 
-struct Sealat {
-    at: usize
-    lemma: model.Lemma
-}
-
-Sealat : Copy {}
-
-fn sealfinish(dest: &var [u8], text: &[u8], mark: Sealat, sum: &[u8], api: &[u8], abi: &[u8]) -> usize {
-    let body = sealbody(dest, mark.at, text, mark.lemma)
+fn sealfinish(buf: model.Buffer, text: &[u8], lemma: model.Lemma, dig: values.Digests) -> usize {
+    const at = buf.at
+    const dest = buf.bytes
+    let body = sealbody(model.Buffer { bytes: dest, at }, text, lemma)
     early body == 0 => 0
-    sealtail(dest, body, sum, api, abi)
+    sealtail(model.Buffer { bytes: dest, at: body }, dig)
 }
 
-fn sealtext(text: &[u8], lemma: model.Lemma, sum: &[u8], api: &[u8], abi: &[u8], dest: &var [u8]) -> usize {
+fn sealtext(text: &[u8], lemma: model.Lemma, dig: values.Digests, dest: &var [u8]) -> usize {
     let at = spelling.inscribe(dest, 0, "schema = \"simplex.seal/v1\"")
     early at + 1 >= dest.len() => 0
     dest[at] = 0x0a
-    let scope = sealfield(dest, at + 1, "scope", &text[lemma.scope.start..lemma.scope.end])
+    let scope = sealfield(model.Buffer { bytes: dest, at: at + 1 }, "scope", &text[lemma.scope.start..lemma.scope.end])
     early scope == 0 => 0
-    sealfinish(dest, text, Sealat { at: scope, lemma }, sum, api, abi)
-}
-
-fn showfile(path: &[u8], seal: &[u8]) -> i64 {
-    output.store(path, seal)
+    sealfinish(model.Buffer { bytes: dest, at: scope }, text, lemma, dig)
 }
 
 fn writeout(seal: &[u8]) -> i64 {
@@ -77,14 +80,14 @@ fn writeout(seal: &[u8]) -> i64 {
     6
 }
 
-fn showseal(cursor: model.Cursor, files: &[u8], seal: &[u8]) -> i64 {
-    early cursor.paths.out == 0 => writeout(seal)
-    showfile(&files[model.page - model.slot * 3..model.page - model.slot * 3 + cursor.paths.out], seal)
+fn showseal(cursor: model.Cursor, pair: model.Pair) -> i64 {
+    early cursor.paths.out == 0 => writeout(pair.right)
+    output.store(&pair.left[model.page - model.slot * 3..model.page - model.slot * 3 + cursor.paths.out], pair.right)
 }
 
-fn emit(cursor: model.Cursor, files: &[u8], seal: &[u8], tar: &[u8]) -> i64 {
-    early cursor.mode == 1 => deposit.ship(&files[model.page - model.slot * 2..model.page - model.slot * 2 + cursor.paths.home], seal, tar)
-    showseal(cursor, files, seal)
+fn emit(cursor: model.Cursor, pair: model.Pair, seal: &[u8]) -> i64 {
+    early cursor.mode == 1 => deposit.ship(&pair.left[model.page - model.slot * 2..model.page - model.slot * 2 + cursor.paths.home], seal, pair.right)
+    showseal(cursor, model.Pair { left: pair.left, right: seal })
 }
 
 fn announce(text: &[u8], lemma: model.Lemma) -> i64 {
@@ -110,55 +113,52 @@ fn afteremit(cursor: model.Cursor, text: &[u8], lemma: model.Lemma, code: i64) -
     code
 }
 
-fn shipout(cursor: model.Cursor, files: &[u8], seal: &[u8], tar: &[u8]) -> i64 {
-    let item = coordinate.decode(&files[..cursor.manifest.mark])
-    afteremit(cursor, &files[..cursor.manifest.mark], item.lemma, emit(cursor, files, seal, tar))
+fn shipout(cursor: model.Cursor, pair: model.Pair, seal: &[u8]) -> i64 {
+    let item = coordinate.decode(&pair.left[..cursor.manifest.mark])
+    afteremit(cursor, &pair.left[..cursor.manifest.mark], item.lemma, emit(cursor, pair, seal))
 }
 
-fn paint(files: &[u8], cursor: model.Cursor, sum: &[u8], api: &[u8], abi: &[u8], dest: &var [u8]) -> usize {
+fn paint(files: &[u8], cursor: model.Cursor, dig: values.Digests, dest: &var [u8]) -> usize {
     let item = coordinate.decode(&files[..cursor.manifest.mark])
     early item.code != 0 => 0
-    sealtext(&files[..cursor.manifest.mark], item.lemma, sum, api, abi, dest)
+    sealtext(&files[..cursor.manifest.mark], item.lemma, dig, dest)
 }
 
-fn glue(dest: &var [u8], seal: &[u8], locks: &[u8]) -> usize {
-    early seal.len() + locks.len() > dest.len() => 0
-    spelling.copy(dest, seal)
-    spelling.copy(&var dest[seal.len()..], locks)
-    seal.len() + locks.len()
+fn glue(dest: &var [u8], pair: model.Pair) -> usize {
+    early pair.left.len() + pair.right.len() > dest.len() => 0
+    spelling.copy(dest, pair.left)
+    spelling.copy(&var dest[pair.left.len()..], pair.right)
+    pair.left.len() + pair.right.len()
 }
 
-fn shipglue(cursor: model.Cursor, files: &[u8], tar: &[u8], rendered: &[u8], locks: &[u8]) -> i64 {
+fn shipglue(cursor: model.Cursor, pair: model.Pair, tail: model.Pair) -> i64 {
     let out = List.filled(model.sealroom, model.blank)
     early out.len() != model.sealroom => 8
-    let n = glue(&var out[..model.sealroom], rendered, locks)
+    let n = glue(&var out[..model.sealroom], tail)
     early n == 0 => 8
-    shipout(cursor, files, &out[..n], tar)
+    shipout(cursor, pair, &out[..n])
 }
 
-fn emitseal(cursor: model.Cursor, files: &[u8], tar: &[u8], sum: &[u8], api: &[u8], abi: &[u8], locks: &[u8]) -> i64 {
+fn emitseal(cursor: model.Cursor, pair: model.Pair, dig: values.Digests, locks: &[u8]) -> i64 {
     let rendered = List.filled(model.sealroom, model.blank)
     early rendered.len() != model.sealroom => 8
-    let len = paint(files, cursor, sum, api, abi, &var rendered[..model.sealroom])
+    let len = paint(pair.left, cursor, dig, &var rendered[..model.sealroom])
     early len == 0 => 8
-    shipglue(cursor, files, tar, &rendered[..len], locks)
+    shipglue(cursor, pair, model.Pair { left: &rendered[..len], right: locks })
 }
 
-fn vetted(cursor: model.Cursor, files: &[u8], tar: &[u8], sum: &[u8], locks: &[u8]) -> i64 {
+fn vetted(cursor: model.Cursor, pair: model.Pair, sum: &[u8], locks: &[u8]) -> i64 {
     let api = List.filled(64, model.blank)
     let abi = List.filled(64, model.blank)
     early api.len() != 64 || abi.len() != 64 => 8
-    let code = audit.vet(
-        &files[model.page - model.slot * 2..model.page - model.slot * 2 + cursor.paths.home],
-        &files[..cursor.manifest.mark],
-        tar,
-        &files[model.page - model.slot * 5..model.page - model.slot * 5 + cursor.audit.base],
-        cursor.audit.epoch,
-        &var api[..64],
-        &var abi[..64],
-    )
+    let ctx = audit.Context {
+        home: &pair.left[model.page - model.slot * 2..model.page - model.slot * 2 + cursor.paths.home],
+        base: &pair.left[model.page - model.slot * 5..model.page - model.slot * 5 + cursor.audit.base],
+        epoch: cursor.audit.epoch,
+    }
+    let code = audit.vet(ctx, &pair.left[..cursor.manifest.mark], pair.right, surface.Pairout { api: &var api[..64], abi: &var abi[..64] })
     early code != 0 => code
-    emitseal(cursor, files, tar, sum, &api[..64], &abi[..64], locks)
+    emitseal(cursor, pair, values.Digests { source: sum, api: &api[..64], abi: &abi[..64] }, locks)
 }
 
 pub fn finish(cursor: model.Cursor, files: &[u8], tar: &[u8], locks: &[u8]) -> i64 {
@@ -166,5 +166,5 @@ pub fn finish(cursor: model.Cursor, files: &[u8], tar: &[u8], locks: &[u8]) -> i
     let hex = List.filled(64, model.blank)
     early raw.len() != 32 || hex.len() != 64 || !digest.digest(tar, &var raw[..32]) => 8
     archive.hexes(&raw[..32], &var hex[..64])
-    vetted(cursor, files, tar, &hex[..64], locks)
+    vetted(cursor, model.Pair { left: files, right: tar }, &hex[..64], locks)
 }

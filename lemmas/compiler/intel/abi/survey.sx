@@ -32,13 +32,13 @@ fn modwidth(op: u64, flavor: u64) -> usize {
     winwidth(op)
 }
 
-fn importwidth(meta: &[u64], impidx: usize) -> usize {
+fn importwidth(w: binary.Words, impidx: usize) -> usize {
     let dummy: [u8; 1] = [binary.bytezero; 1]
     let site: [u64; 1] = [binary.wordzero; 1]
-    let spec = signature.readspec(meta, meta[2].as<usize>() + impidx)
-    switch convention(meta[0]) {
-        Convention.system => system.inbound(&var dummy[..0], 0, spec, &var site[..1])
-        Convention.windows => windows.inbound(&var dummy[..0], 0, spec, &var site[..1])
+    let spec = signature.readspec(w.data, w.data[2].as<usize>() + impidx)
+    switch convention(w.data[0]) {
+        Convention.system => system.inbound(encoding.Buffer { bytes: &var dummy[..0], pos: 0 }, spec, &var site[..1])
+        Convention.windows => windows.inbound(encoding.Buffer { bytes: &var dummy[..0], pos: 0 }, spec, &var site[..1])
     }
 }
 
@@ -50,10 +50,10 @@ fn info(heap: bool) -> u64 {
 pub fn exportwidth(meta: &[u64], expidx: usize, heap: bool) -> usize {
     let dummy: [u8; 1] = [binary.bytezero; 1]
     let spec = signature.readspec(meta, expidx)
-    let info: u64 = info(heap)
+    let inf: u64 = info(heap)
     let len = switch convention(meta[0]) {
-        Convention.system => arguments.outbound(&var dummy[..0], 0, spec, info)
-        Convention.windows => wrappers.outbound(&var dummy[..0], 0, spec, info)
+        Convention.system => arguments.outbound(encoding.Buffer { bytes: &var dummy[..0], pos: 0 }, spec, inf)
+        Convention.windows => wrappers.outbound(encoding.Buffer { bytes: &var dummy[..0], pos: 0 }, spec, inf)
     }
     ((len + 15) / 16) * 16
 }
@@ -63,20 +63,13 @@ fn flagopchoice(op: u64) -> u64 {
     0
 }
 
-fn choose(op: u64, arg: u64) -> u64 {
-    early op == instruction.host => 2 | (1 << (arg + 1))
+fn hostbits(inst: encoding.Inst) -> u64 {
+    early inst.op == instruction.host => 2 | (1 << (inst.arg + 1))
     0
 }
 
-fn flagop(flags: u64, op: u64, arg: u64) -> u64 {
-    let h1: u64 = flagopchoice(op)
-    let h2: u64 = choose(op, arg)
-    flags | h1 | h2
-}
-
-fn framewidth(meta: &[u64], imp: usize, nimp: usize) -> usize {
-    early imp < nimp => importwidth(meta, imp)
-    0
+fn flagop(flags: u64, inst: encoding.Inst) -> u64 {
+    flags | flagopchoice(inst.op) | hostbits(inst)
 }
 
 struct Input {
@@ -97,50 +90,49 @@ struct Progress {
 
 Progress : Copy {}
 
-fn surveyirstep(needed: bool, offsets: &var [usize], meta: &[u64], context: Input) -> Progress {
-    let end = context.end
-    let frames = context.frames
-    let room = context.room
-    let skipping = context.skipping
-    let nimp = context.nimp
-    early !needed => Progress { frames, room, skipping }
-    offsets[end / 2 + frames] = room
-    let imp = signature.findimport(meta, frames)
-    skipping = imp < nimp
-    room += framewidth(meta, imp, nimp)
-    frames += 1
-    Progress { frames, room, skipping }
+fn impextra(w: binary.Words, pair: encoding.Pair) -> usize {
+    early pair.first >= pair.second => 0
+    importwidth(w, pair.first)
 }
 
-pub fn surveyir(words: &[u64], meta: &[u64], offsets: &var [usize], end: usize) -> signature.Survey {
+fn surveyirstep(needed: bool, offsets: &var [usize], meta: &[u64], context: Input) -> Progress {
+    early !needed => Progress { frames: context.frames, room: context.room, skipping: context.skipping }
+    offsets[context.end / 2 + context.frames] = context.room
+    let imp = signature.findimport(meta, context.frames)
+    let skipping = imp < context.nimp
+    let extra = impextra(binary.Words { data: meta }, encoding.Pair { first: imp, second: context.nimp })
+    Progress { frames: context.frames + 1, room: context.room + extra, skipping }
+}
+
+pub fn surveyir(w: binary.Words, meta: &[u64], offsets: &var [usize], end: usize) -> signature.Survey {
     let flavor = meta[0]
     let nimp = meta[3].as<usize>()
     let room: usize = 0
     let frames: usize = 0
     let skipping = false
-    let flags: u64 = 0
+    let bits: u64 = 0
     for pair in 0..(end / 2) {
-        let op = words[pair * 2]
-        let arg = words[pair * 2 + 1]
+        let op = w.data[pair * 2]
+        let arg = w.data[pair * 2 + 1]
         offsets[pair] = room
         let change = surveyirstep(op == instruction.frame, offsets, meta, Input { end, frames, room, skipping, nimp })
         frames = change.frames
         room = change.room
         skipping = change.skipping
         early skipping => continue
-        flags = flagop(flags, op, arg)
+        bits = flagop(bits, encoding.Inst { op, arg })
         room += modwidth(op, flavor)
     }
-    signature.Survey { room, flags }
+    signature.Survey { room, flags: bits }
 }
 
-fn flagstep(needed: bool, meta: &[u64], frames: usize, skipping: bool) -> bool {
+fn flagstep(needed: bool, w: binary.Words, frames: usize, skipping: bool) -> bool {
     early !needed => skipping
-    signature.findimport(meta, frames) < meta[3].as<usize>()
+    signature.findimport(w.data, frames) < w.data[3].as<usize>()
 }
 
-fn bump(needed: bool, frames: usize) -> usize {
-    early needed => frames + 1
+fn bumpframe(frames: usize, op: u64) -> usize {
+    early op == instruction.frame => frames + 1
     frames
 }
 
@@ -153,10 +145,10 @@ pub fn flags(words: &[u64], meta: &[u64]) -> u64 {
         let op = words[pair * 2]
         let arg = words[pair * 2 + 1]
         let hit = op == instruction.frame
-        skipping = flagstep(hit, meta, frames, skipping)
-        frames = bump(hit, frames)
+        skipping = flagstep(hit, binary.Words { data: meta }, frames, skipping)
+        frames = bumpframe(frames, op)
         early skipping => continue
-        bits = flagop(bits, op, arg)
+        bits = flagop(bits, encoding.Inst { op, arg })
     }
     bits
 }

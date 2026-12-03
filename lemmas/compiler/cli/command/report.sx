@@ -7,8 +7,10 @@ import cli.site.notice
 import cli.site.output
 import cli.site.paths
 import cli.site.topology
+import cli.store
 import front.lex.directives
 import front.lower.input
+import front.model.frame.lens
 import host
 import ink.render
 import modes
@@ -17,7 +19,7 @@ import spec
 pub fn flag(output: &var [u8], base: spec.Lens) -> spec.Lens {
     let index = base.index + 1
     let total = host.count()
-    early index >= total => buffer.carry(buffer.withskip(base, 2), 2, base.entry, base.output)
+    early index >= total => buffer.carry(buffer.withskip(base, 2), 2, spec.Span { start: base.entry, end: base.output })
     modes.taken(output, base, index)
 }
 
@@ -29,105 +31,106 @@ fn pickplat(token: &[u8], got: i64) -> u64 {
 pub fn named(token: &var [u8], base: spec.Lens, index: i64) -> spec.Lens {
     let got = spec.take(index, token)
     let plat = pickplat(token, got)
-    early plat == 0 || base.build.target != 0 => buffer.carry(buffer.withskip(base, 2), 2, base.entry, base.output)
+    early plat == 0 || base.build.target != 0 => buffer.carry(buffer.withskip(base, 2), 2, spec.Span { start: base.entry, end: base.output })
     spec.Lens { code: 0, index: 0, skip: 2, build: spec.Target { target: plat, ..base.build }, ..base }
 }
 
 pub fn target(token: &var [u8], base: spec.Lens) -> spec.Lens {
     let index = base.index + 1
     let total = host.count()
-    early index >= total => buffer.carry(buffer.withskip(base, 2), 2, base.entry, base.output)
+    early index >= total => buffer.carry(buffer.withskip(base, 2), 2, spec.Span { start: base.entry, end: base.output })
     named(token, base, index)
 }
 
 pub fn place(token: &[u8], entry: &var [u8], base: spec.Lens) -> spec.Lens {
-    early base.entry != 0 || token.len() == 0 || token.len() > entry.len() => buffer.carry(buffer.withskip(base, 1), 2, base.entry, base.output)
+    early base.entry != 0 || token.len() == 0 || token.len() > entry.len() => buffer.carry(buffer.withskip(base, 1), 2, spec.Span { start: base.entry, end: base.output })
     modes.planted(token, entry, base)
 }
 
-pub fn textual(token: &var [u8], entry: &var [u8], base: spec.Lens, count: i64) -> spec.Lens {
-    early spec.dashed(&token[..count.as<usize>()]) => buffer.carry(buffer.withskip(base, 1), 2, base.entry, base.output)
-    place(&token[..count.as<usize>()], entry, base)
+pub fn textual(args: &var spec.Args, base: spec.Lens, count: i64) -> spec.Lens {
+    early spec.dashed(&args.token[..count.as<usize>()]) => buffer.carry(buffer.withskip(base, 1), 2, spec.Span { start: base.entry, end: base.output })
+    place(&args.token[..count.as<usize>()], args.entry, base)
 }
 
 pub fn outputof(output: &var [u8], base: spec.Lens) -> spec.Lens {
-    early base.output != 0 => buffer.carry(buffer.withskip(base, 1), 2, base.entry, base.output)
+    early base.output != 0 => buffer.carry(buffer.withskip(base, 1), 2, spec.Span { start: base.entry, end: base.output })
     flag(output, base)
 }
 
-pub fn rest(handle: i64, used: usize, at: usize) -> spec.Step {
+pub fn rest(handle: i64, span: spec.Span) -> spec.Step {
     let probe: [u8; 1] = [0; 1]
-    modes.poked(handle, &var probe, used, at)
+    modes.poked(handle, store.Buffer { dest: &var probe, at: 0 }, span)
 }
 
-fn fillstep(handle: i64, dest: &var [u8], used: usize, at: usize) -> spec.Step {
-    early used < dest.len() => modes.more(handle, dest, used, at)
-    rest(handle, used, at)
+fn fillstep(handle: i64, buf: store.Buffer, at: usize) -> spec.Step {
+    early buf.at < buf.dest.len() => modes.more(handle, buf, at)
+    rest(handle, spec.Span { start: buf.at, end: at })
 }
 
-pub fn fill(handle: i64, dest: &var [u8], at: usize) -> i64 {
+pub fn fill(handle: i64, buf: store.Buffer) -> i64 {
+    const at = buf.at
     let step = spec.Step { done: false, used: at, code: 0 }
     loop {
         early step.done => break step.code
-        step = fillstep(handle, dest, step.used, at)
+        step = fillstep(handle, store.Buffer { dest: buf.dest, at: step.used }, at)
     }
 }
 
-pub fn deposit(data: &var [u8], at: usize, fs: &[u8], rooted: bool) -> usize {
-    early at > buffer.cap(data.len()) => data.len() + 1
-    modes.layfit(data, at, fs, rooted)
+pub fn deposit(buf: store.Buffer, fs: &[u8], rooted: bool) -> usize {
+    early buf.at > buffer.cap(buf.dest.len()) => buf.dest.len() + 1
+    modes.layfit(buf, fs, rooted)
 }
 
-pub fn known(data: &[u8], table: &[modules.File], cursor: &spec.Cursor, fs: &[u8]) -> bool {
+pub fn known(view: spec.View, fs: &[u8]) -> bool {
     let index: usize = 0
     let found: bool = false
     loop {
-        early found || index == cursor.count => break found
-        found = modes.identity(data, table[index], cursor.rooted, fs)
+        early found || index == view.cursor.count => break found
+        found = modes.identity(store.Pair { left: view.data, right: fs }, view.table[index], view.cursor.rooted)
         index += 1
     }
 }
 
-pub fn opened(data: &var [u8], dir: &[u8], rel: &[u8], scratch: &var [u8]) -> i64 {
-    let total = dir.len() + rel.len()
-    spec.copyinto(dir, scratch)
-    spec.copyinto(rel, &var scratch[dir.len()..])
+pub fn opened(data: &var [u8], pair: store.Pair, scratch: &var [u8]) -> i64 {
+    let total = pair.left.len() + pair.right.len()
+    spec.copyinto(pair.left, scratch)
+    spec.copyinto(pair.right, &var scratch[pair.left.len()..])
     let handle = host.open(&scratch[..total], 0)
     early handle < 0 => 0
-    modes.keptfile(data, scratch, handle, total)
+    modes.keptfile(data, store.Cursor { text: &scratch, index: total }, handle)
 }
 
-pub fn joined(data: &var [u8], dir: &[u8], rel: &[u8]) -> i64 {
+pub fn joined(data: &var [u8], pair: store.Pair) -> i64 {
     let scratch: [u8; 1024] = [spec.blank; 1024]
-    early dir.len() + rel.len() >= 1024 => -8
-    opened(data, dir, rel, &var scratch)
+    early pair.left.len() + pair.right.len() >= 1024 => -8
+    opened(data, pair, &var scratch)
 }
 
-pub fn push(dest: &var [u8], byte: u8, out: usize, index: usize) -> spec.Feed {
-    early byte == 0x20 || byte == 0x09 => buffer.feed(out, index + 1, false)
-    early out + 4 > dest.len() => buffer.feed(out, index, true)
-    modes.written(dest, byte, out, index)
+pub fn push(buf: store.Buffer, byte: u8, index: usize) -> spec.Feed {
+    early byte == 0x20 || byte == 0x09 => buffer.feed(spec.Span { start: buf.at, end: index + 1 }, false)
+    early buf.at + 4 > buf.dest.len() => buffer.feed(spec.Span { start: buf.at, end: index }, true)
+    modes.written(buf, byte, index)
 }
 
-pub fn convert(dotted: &[u8], dest: &var [u8]) -> usize {
+pub fn convert(cur: store.Cursor, dest: &var [u8]) -> usize {
     let index: usize = 0
     let out: usize = 0
     let bad: bool = false
     loop {
-        early bad || index == dotted.len() => break
-        let step = push(dest, dotted[index], out, index)
+        early bad || index == cur.text.len() => break
+        let step = push(store.Buffer { dest, at: out }, cur.text[index], index)
         out = step.out
         index = step.index
         bad = step.bad
     }
-    spec.suffix(dest, out, bad)
+    spec.suffix(store.Buffer { dest, at: out }, bad)
 }
 
-pub fn relay(data: &[u8], table: &[modules.File], cursor: &spec.Cursor, found: input.Mark) {
+pub fn relay(view: spec.View, found: input.Mark) {
     let kind = found.kind
     let at = found.at
     early !notice.shown(kind)
-    modes.blame(data, table, cursor, directives.Edge {
+    modes.blame(view, directives.Edge {
         kind,
         offset: at,
         start: at,
@@ -136,20 +139,12 @@ pub fn relay(data: &[u8], table: &[modules.File], cursor: &spec.Cursor, found: i
     })
 }
 
-pub fn mention(data: &[u8], table: &[modules.File], cursor: &spec.Cursor) -> bool {
-    let file = table[cursor.owner]
-    let source = file.source
-    let end = file.end
-    let found = input.lexical(data, source, end)
+pub fn mention(view: spec.View) -> bool {
+    let file = view.table[view.cursor.owner]
+    let found = input.lexical(view.data, lens.Span { start: file.source, stop: file.end })
     let kind = found.kind
-    relay(data, table, cursor, found)
+    relay(view, found)
     kind != 0
-}
-
-fn topogate(data: &[u8], file: modules.File, rooted: bool) -> i64 {
-    early data[data.len() - 1] == 1 => 0
-    let bounds = buffer.bounds(file, rooted)
-    topology.source(&data[bounds.start..bounds.end], &data[file.source..file.end])
 }
 
 fn topogatebuf(data: &[u8], file: modules.File, rooted: bool, seen: &var [u64]) -> i64 {
@@ -160,49 +155,35 @@ fn topogatebuf(data: &[u8], file: modules.File, rooted: bool, seen: &var [u64]) 
     topology.sourcecached(&data[bounds.start..bounds.end], &data[file.source..file.end], seen)
 }
 
-pub fn gatebuf(data: &[u8], table: &[modules.File], cursor: &spec.Cursor, scratch: &var [u64]) -> i64 {
-    early data[data.len() - 1] == 3 => 0
-    let code = topogatebuf(data, table[cursor.owner], cursor.rooted, &var scratch[..128])
+pub fn gatebuf(view: spec.View, scratch: &var [u64]) -> i64 {
+    early view.data[view.data.len() - 1] == 3 => 0
+    let code = topogatebuf(view.data, view.table[view.cursor.owner], view.cursor.rooted, &var scratch[..128])
     early code != 0 => code
-    let file = table[cursor.owner]
-    let found = input.diagnosebuf(data, file.source, file.end, &var scratch[128..])
-    early found.stage >= 1 && found.stage <= 4 => reportdiag(data, table, cursor, found)
+    let file = view.table[view.cursor.owner]
+    let found = input.diagnosebuf(view.data, lens.Span { start: file.source, stop: file.end }, lens.Slab { mem: &var scratch[128..] })
+    early found.stage >= 1 && found.stage <= 4 => reportdiag(view, found)
     early found.stage == 255 => 8
     0
 }
 
-pub fn gate(data: &[u8], table: &[modules.File], cursor: &spec.Cursor) -> i64 {
-    let code = topogate(data, table[cursor.owner], cursor.rooted)
-    early code != 0 => code
-    syntax(data, table, cursor)
-}
-
-fn reportdiag(data: &[u8], table: &[modules.File], cursor: &spec.Cursor, found: input.Diagnosis) -> i64 {
-    relay(data, table, cursor, input.Mark { kind: found.kind, at: found.at })
+fn reportdiag(view: spec.View, found: input.Diagnosis) -> i64 {
+    relay(view, input.Mark { kind: found.kind, at: found.at })
     7
 }
 
-fn syntax(data: &[u8], table: &[modules.File], cursor: &spec.Cursor) -> i64 {
-    let file = table[cursor.owner]
-    let found = input.diagnose(data, file.source, file.end)
-    early found.stage >= 1 && found.stage <= 4 => reportdiag(data, table, cursor, found)
-    early found.stage == 255 => 8
-    0
-}
-
-pub fn explain(data: &[u8], table: &[modules.File], words: &[u64]) {
+pub fn explain(g: modules.Graph, words: &[u64]) {
     let index = words[5].as<usize>()
-    early index >= table.len()
-    modes.point(data, table[index], words[4].as<usize>(), words[6].as<usize>())
+    early index >= g.files.len()
+    modes.point(g.data, g.files[index], spec.Span { start: words[4].as<usize>(), end: words[6].as<usize>() })
 }
 
-fn optexplain(data: &[u8], table: &[modules.File], words: &[u64]) {
+fn optexplain(g: modules.Graph, words: &[u64]) {
     early !spec.diagnosed(words)
-    explain(data, table, words)
+    explain(g, words)
 }
 
-pub fn refuse(data: &[u8], table: &[modules.File], words: &[u64]) -> i64 {
-    optexplain(data, table, words)
+pub fn refuse(g: modules.Graph, words: &[u64]) -> i64 {
+    optexplain(g, words)
     7
 }
 
@@ -210,36 +191,36 @@ pub fn reflow(source: &[u8]) -> i64 {
     let cap = source.len() * 4 + 128
     let buf = List.filled(cap, spec.blank)
     early buf.len() != cap => 8
-    modes.paint(source, &var buf[..cap])
+    modes.paint(store.Cursor { text: source, index: 0 }, &var buf[..cap])
 }
 
-pub fn reprint(data: &[u8], table: &[modules.File], mode: u64) -> i64 {
-    let file = table[0]
-    early mode == 2 && file.source <= file.end && file.end <= data.len() => reflow(&data[file.source..file.end])
+pub fn reprint(g: modules.Graph, mode: u64) -> i64 {
+    let file = g.files[0]
+    early mode == 2 && file.source <= file.end && file.end <= g.data.len() => reflow(&g.data[file.source..file.end])
     7
 }
 
-fn badformat(path: &[u8], source: &[u8], diag: input.Diagnosis) -> i64 {
-    notice.report(path, source, diag.kind, diag.at)
+fn badformat(pair: store.Pair, diag: input.Diagnosis) -> i64 {
+    notice.report(pair.left, pair.right, diag.kind, diag.at)
     7
 }
 
-pub fn formatloaded(path: &[u8], source: &[u8]) -> i64 {
-    let diag = input.diagnose(source, 0, source.len())
-    early diag.stage >= 1 && diag.stage <= 4 => badformat(path, source, diag)
+pub fn formatloaded(pair: store.Pair) -> i64 {
+    let diag = input.diagnose(pair.right)
+    early diag.stage >= 1 && diag.stage <= 4 => badformat(pair, diag)
     early diag.stage == 255 => 8
-    modes.renderbuf(path, source)
+    modes.renderbuf(pair)
 }
 
-pub fn formatassert(path: &[u8], source: &[u8]) -> i64 {
-    format.formatassert(path, source)
+pub fn formatassert(pair: store.Pair) -> i64 {
+    format.formatassert(pair.left, pair.right)
 }
 
 pub fn settle(entry: &var [u8], choice: spec.Lens) -> spec.Lens {
     let buf: [u8; 1024] = [spec.blank; 1024]
     let len = select.resolve(&entry[..choice.entry], &var buf)
-    early len == 0 || len > entry.len() => buffer.carry(buffer.withskip(choice, 1), 2, choice.entry, choice.output)
-    modes.keepout(entry, choice, &buf, len)
+    early len == 0 || len > entry.len() => buffer.carry(buffer.withskip(choice, 1), 2, spec.Span { start: choice.entry, end: choice.output })
+    modes.keepout(entry, choice, store.Cursor { text: &buf, index: len })
 }
 
 pub fn renamed(entry: &var [u8], choice: spec.Lens) -> spec.Lens {
@@ -251,39 +232,39 @@ fn istoolfile(data: &[u8], file: modules.File) -> bool {
     &data[file.path..file.path + dir] == "/tools/"
 }
 
-fn hastool(data: &[u8], files: &[modules.File], initial: usize) -> bool {
+fn hastool(g: modules.Graph, initial: usize) -> bool {
     let i: usize = 0
     loop {
         early i >= initial => break false
-        early istoolfile(data, files[i]) => break true
+        early istoolfile(g.data, g.files[i]) => break true
         i += 1
     }
 }
 
-fn filetoolhit(data: &[u8], file: modules.File, names: &[u8], spans: &[usize], count: usize) -> bool {
+fn filetoolhit(data: &[u8], file: modules.File, cur: store.Cursor, spans: &[usize]) -> bool {
     early istoolfile(data, file) => false
     let source = &data[file.source..file.end]
     let off: usize = 0
     loop {
         let edge = directives.next(source, off)
         early edge.kind == 0 || edge.next <= off => break false
-        early edge.kind == 1 && query.hasdotted(names, spans, count, &source[edge.start..edge.end]) => break true
+        early edge.kind == 1 && query.hasdotted(cur, spans, &source[edge.start..edge.end]) => break true
         off = edge.next
     }
 }
 
-pub fn toolshadow(data: &[u8], files: &[modules.File], initial: usize) -> bool {
-    early !hastool(data, files, initial) => false
+pub fn toolshadow(g: modules.Graph, initial: usize) -> bool {
+    early !hastool(g, initial) => false
     let dir: [u8; 5] = [0; 5]
     "tools".write(&var dir, 0)
     let names: [u8; 1024] = [spec.blank; 1024]
     let spans: [usize; 64] = [0; 64]
-    let count = select.listdir(&dir, &var names, &var spans)
+    let count = select.listdir(&dir, store.Table { data: &var names, spans: &var spans })
     early count >= 32 => true
     let i: usize = 0
     loop {
-        early i >= files.len() => break false
-        early filetoolhit(data, files[i], &names, &spans, count) => break true
+        early i >= g.files.len() => break false
+        early filetoolhit(g.data, g.files[i], store.Cursor { text: &names, index: count }, &spans) => break true
         i += 1
     }
 }

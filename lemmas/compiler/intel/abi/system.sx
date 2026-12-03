@@ -1,4 +1,5 @@
 import intel.binary
+import intel.encoding
 import intel.startup
 import signature
 
@@ -7,31 +8,36 @@ enum Placement {
     stack
 }
 
-bucket placement(reg: usize, count: usize) -> Placement {
-    count <= 2 && reg + count <= 6 => Placement.registers
+bucket placement(pair: encoding.Pair) -> Placement {
+    pair.second <= 2 && pair.first + pair.second <= 6 => Placement.registers
     _ => Placement.stack
 }
 
-pub fn manyreturn(bytes: &var [u8], pos: usize, spec: signature.Spec, sretbytes: usize) -> usize {
-    let at = signature.put(bytes, pos, &[0x4c, 0x8b, 0x55, 0x00, 0x4c, 0x8b, 0x5d, 0x08])
+view State {
+    bytes: &var [u8]
+    state: &var [usize]
+}
+
+pub fn manyreturn(buf: encoding.Buffer, spec: signature.Spec, sret: usize) -> usize {
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x4c, 0x8b, 0x55, 0x00, 0x4c, 0x8b, 0x5d, 0x08])
     for k in 0..spec.rets {
-        at = signature.put(bytes, at, &[0x48, 0x8b, 0x85])
-        at = signature.putnum(bytes, at, 4, 0 - sretbytes.as<u64>() + (k * 8).as<u64>())
-        at = signature.put(bytes, at, &[0x48, 0x89, 0x85])
+        at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x8b, 0x85])
+        at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, 0 - sret.as<u64>() + (k * 8).as<u64>())
+        at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x89, 0x85])
         let dst = 16 + spec.arity * 8 - (k + 1) * 8
-        at = signature.putnum(bytes, at, 4, dst.as<u64>())
+        at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, dst.as<u64>())
     }
-    at = signature.put(bytes, at, &[0x48, 0x8d, 0xa5])
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x8d, 0xa5])
     let finalsp = 16 + spec.arity * 8 - spec.rets * 8
-    at = signature.putnum(bytes, at, 4, finalsp.as<u64>())
-    signature.put(bytes, at, &[0x4c, 0x89, 0xd5, 0x41, 0xff, 0xe3])
+    at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, finalsp.as<u64>())
+    signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x4c, 0x89, 0xd5, 0x41, 0xff, 0xe3])
 }
 
 fn recordstackstep(w: usize, state: &var [usize], map: &var [usize]) {
     let gp = state[0]
     let off = state[1]
     let count = state[2]
-    switch placement(gp, w) {
+    switch placement(encoding.Pair { first: gp, second: w }) {
         Placement.registers => { state[0] = gp + w }
         Placement.stack => {
             map[count * 2] = off
@@ -48,9 +54,9 @@ fn startgp(spec: signature.Spec) -> usize {
 }
 
 fn recordstack(spec: signature.Spec, map: &var [usize]) -> usize {
-    let startgp: usize = startgp(spec)
+    let gp0: usize = startgp(spec)
     let state: [usize; 3] = [binary.sizezero; 3]
-    state[0] = startgp
+    state[0] = gp0
     for p in 0..8 {
         let w = ((spec.shapes >> (p * 8).as<u64>()) & 127).as<usize>()
         early !(w > 0) => continue
@@ -58,7 +64,7 @@ fn recordstack(spec: signature.Spec, map: &var [usize]) -> usize {
     }
     let seen = state[1]
     let count = state[2]
-    let room = 6 - startgp
+    let room = 6 - gp0
     early !(seen == 0 && spec.arity > room) => count
     map[0] = room
     map[1] = spec.arity - room
@@ -73,28 +79,28 @@ fn countsysvstack(spec: signature.Spec) -> usize {
     swords
 }
 
-fn pushstackspan(bytes: &var [u8], pos: usize, arity: usize, item: &[usize]) -> usize {
-    let at = pos
+fn pushstackspan(buf: encoding.Buffer, arity: usize, item: &[usize]) -> usize {
+    let at = buf.pos
     let start = item[0]
     let lane = item[1]
     loop {
         early lane == 0 => break at
         lane -= 1
         let disp = 16 + (arity - 1 - (start + lane)) * 8
-        at = signature.put(bytes, at, &[0xff, 0xb5])
-        at = signature.putnum(bytes, at, 4, disp.as<u64>())
+        at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0xff, 0xb5])
+        at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, disp.as<u64>())
     }
 }
 
-fn pushsysvstack(bytes: &var [u8], pos: usize, spec: signature.Spec) -> usize {
-    let at = pos
+fn pushsysvstack(buf: encoding.Buffer, spec: signature.Spec) -> usize {
+    let at = buf.pos
     let map: [usize; 18] = [binary.sizezero; 18]
     let count = recordstack(spec, &var map[..18])
     let rev = count
     loop {
         early rev == 0 => break
         rev -= 1
-        at = pushstackspan(bytes, at, spec.arity, &map[rev * 2..rev * 2 + 2])
+        at = pushstackspan(encoding.Buffer { bytes: buf.bytes, pos: at }, spec.arity, &map[rev * 2..rev * 2 + 2])
     }
     at
 }
@@ -109,61 +115,52 @@ struct Input {
 
 Input : Copy {}
 
-fn loadregstepstep(needed: bool, bytes: &var [u8], state: &var [usize], context: Input) -> usize {
-    let spec = context.spec
-    let off = context.off
+fn loadregstepstep(needed: bool, st: &var State, context: Input) -> usize {
     let at = context.at
-    let gp = context.gp
-    let w = context.w
     early !needed => at
-    for lane in 0..w {
-        let disp = 16 + (spec.arity - 1 - (off + lane)) * 8
-        at = startup.loadsysvreg(bytes, at, gp + lane, disp.as<u64>())
+    for lane in 0..context.w {
+        let disp = 16 + (context.spec.arity - 1 - (context.off + lane)) * 8
+        at = startup.loadsysvreg(encoding.Buffer { bytes: st.bytes, pos: at }, context.gp + lane, disp.as<u64>())
     }
-    state[0] = gp + w
+    st.state[0] = context.gp + context.w
     at
 }
 
-fn loadregstep(bytes: &var [u8], pos: usize, spec: signature.Spec, state: &var [usize]) -> usize {
-    let at = pos
-    let gp = state[0]
-    let off = state[1]
-    let w = state[2]
-    at = loadregstepstep(w <= 2 && gp + w <= 6, bytes, state, Input { spec, off, at, gp, w })
-    state[1] = off + w
+fn loadregstep(st: &var State, pos: usize, spec: signature.Spec) -> usize {
+    let gp = st.state[0]
+    let off = st.state[1]
+    let w = st.state[2]
+    let at = loadregstepstep(w <= 2 && gp + w <= 6, st, Input { spec, off, at: pos, gp, w })
+    st.state[1] = off + w
     at
 }
 
-fn loadregfallback(bytes: &var [u8], pos: usize, arity: usize, startgp: usize) -> usize {
-    let at = pos
-    let gp = startgp
-    for idx in 0..arity {
+fn loadregfallback(buf: encoding.Buffer, pair: encoding.Pair) -> usize {
+    let at = buf.pos
+    let gp = pair.second
+    for idx in 0..pair.first {
         early !(gp < 6) => continue
-        let disp = 16 + (arity - 1 - idx) * 8
-        at = startup.loadsysvreg(bytes, at, gp, disp.as<u64>())
+        let disp = 16 + (pair.first - 1 - idx) * 8
+        at = startup.loadsysvreg(encoding.Buffer { bytes: buf.bytes, pos: at }, gp, disp.as<u64>())
         gp += 1
     }
     at
 }
 
-fn loadsysvregschoice(spec: signature.Spec) -> usize {
-    early spec.rets > 2 => 1
-    0
-}
-
-fn loadsysvregs(bytes: &var [u8], pos: usize, spec: signature.Spec) -> usize {
-    let at = pos
-    let startgp: usize = loadsysvregschoice(spec)
+fn loadsysvregs(buf: encoding.Buffer, spec: signature.Spec) -> usize {
+    let at = buf.pos
+    let gp0: usize = startgp(spec)
     let state: [usize; 3] = [binary.sizezero; 3]
-    state[0] = startgp
+    state[0] = gp0
+    let st = State { bytes: buf.bytes, state: &var state[..3] }
     for p in 0..8 {
         let w = ((spec.shapes >> (p * 8).as<u64>()) & 127).as<usize>()
         early !(w > 0) => continue
-        state[2] = w
-        at = loadregstep(bytes, at, spec, &var state[..3])
+        st.state[2] = w
+        at = loadregstep(&var st, at, spec)
     }
-    let seen = state[1]
-    early seen == 0 && spec.arity > 0 => loadregfallback(bytes, at, spec.arity, startgp)
+    let seen = st.state[1]
+    early seen == 0 && spec.arity > 0 => loadregfallback(encoding.Buffer { bytes: st.bytes, pos: at }, encoding.Pair { first: spec.arity, second: gp0 })
     at
 }
 
@@ -172,41 +169,37 @@ fn sretbytes(spec: signature.Spec) -> usize {
     0
 }
 
-fn at(sretbytes: usize, bytes: &var [u8], at: usize) -> usize {
-    early !(sretbytes > 0) => at
-    let at = at
-    at = signature.put(bytes, at, &[0x48, 0x81, 0xec])
-    at = signature.putnum(bytes, at, 4, sretbytes.as<u64>())
-    at
+fn allocsret(buf: encoding.Buffer, sret: usize) -> usize {
+    early !(sret > 0) => buf.pos
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x48, 0x81, 0xec])
+    signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, sret.as<u64>())
 }
 
-fn inboundchoice(swords: usize, bytes: &var [u8], at: usize) -> usize {
-    early swords % 2 == 1 => signature.put(bytes, at, &[0x48, 0x83, 0xec, 0x08])
-    at
+fn inboundchoice(buf: encoding.Buffer, swords: usize) -> usize {
+    early swords % 2 == 1 => signature.put(buf, &[0x48, 0x83, 0xec, 0x08])
+    buf.pos
 }
 
-fn inboundstep(sretbytes: usize, bytes: &var [u8], at: usize) -> usize {
-    early !(sretbytes > 0) => at
-    let at = at
-    at = signature.put(bytes, at, &[0x48, 0x8d, 0xbd])
-    at = signature.putnum(bytes, at, 4, 0 - sretbytes.as<u64>())
-    at
+fn inboundstep(buf: encoding.Buffer, sret: usize) -> usize {
+    early !(sret > 0) => buf.pos
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x48, 0x8d, 0xbd])
+    signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, 0 - sret.as<u64>())
 }
 
-pub fn inbound(bytes: &var [u8], pos: usize, spec: signature.Spec, callsite: &var [u64]) -> usize {
-    let at = signature.put(bytes, pos, &[0x55, 0x48, 0x89, 0xe5])
-    let sretbytes: usize = sretbytes(spec)
-    at = at(sretbytes, bytes, at)
-    at = signature.put(bytes, at, &[0x48, 0x83, 0xe4, 0xf0])
+pub fn inbound(buf: encoding.Buffer, spec: signature.Spec, callsite: &var [u64]) -> usize {
+    let at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: buf.pos }, &[0x55, 0x48, 0x89, 0xe5])
+    let sret: usize = sretbytes(spec)
+    at = allocsret(encoding.Buffer { bytes: buf.bytes, pos: at }, sret)
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0x48, 0x83, 0xe4, 0xf0])
     let swords = countsysvstack(spec)
-    at = inboundchoice(swords, bytes, at)
-    at = pushsysvstack(bytes, at, spec)
-    at = inboundstep(sretbytes, bytes, at)
-    at = loadsysvregs(bytes, at, spec)
-    at = signature.put(bytes, at, &[0xe8])
+    at = inboundchoice(encoding.Buffer { bytes: buf.bytes, pos: at }, swords)
+    at = pushsysvstack(encoding.Buffer { bytes: buf.bytes, pos: at }, spec)
+    at = inboundstep(encoding.Buffer { bytes: buf.bytes, pos: at }, sret)
+    at = loadsysvregs(encoding.Buffer { bytes: buf.bytes, pos: at }, spec)
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0xe8])
     callsite[0] = at.as<u64>()
-    at = signature.putnum(bytes, at, 4, 0)
-    early spec.rets > 2 => manyreturn(bytes, at, spec, sretbytes)
-    at = signature.put(bytes, at, &[0xc9, 0xc2])
-    signature.putnum(bytes, at, 2, (spec.arity * 8).as<u64>())
+    at = signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 4, 0)
+    early spec.rets > 2 => manyreturn(encoding.Buffer { bytes: buf.bytes, pos: at }, spec, sret)
+    at = signature.put(encoding.Buffer { bytes: buf.bytes, pos: at }, &[0xc9, 0xc2])
+    signature.putnum(encoding.Buffer { bytes: buf.bytes, pos: at }, 2, (spec.arity * 8).as<u64>())
 }

@@ -1,7 +1,9 @@
 import names
 import packing
 
-fn swapnode(nodes: &var [u64], i: usize, j: usize) {
+fn swapnode(nodes: &var [u64], pair: packing.Pair) {
+    const i = pair.first
+    const j = pair.second
     early !(nodes[j * 2] < nodes[i * 2])
     let t0 = nodes[i * 2]
     let t1 = nodes[i * 2 + 1]
@@ -11,11 +13,11 @@ fn swapnode(nodes: &var [u64], i: usize, j: usize) {
     nodes[j * 2 + 1] = t1
 }
 
-pub fn collectnodes(geom: &[u64], relocs: &[u64], nodes: &var [u64]) -> usize {
-    let start = geom[1]
-    let segment = geom[3]
-    let payload = geom[4]
-    let nimp = geom[6].as<usize>()
+pub fn collectnodes(geom: packing.Words, relocs: &[u64], nodes: &var [u64]) -> usize {
+    let start = geom.data[1]
+    let segment = geom.data[3]
+    let payload = geom.data[4]
+    let nimp = geom.data[6].as<usize>()
     let count: usize = 0
     for i in 0..nimp {
         nodes[count * 2] = (i * 8).as<u64>()
@@ -30,91 +32,91 @@ pub fn collectnodes(geom: &[u64], relocs: &[u64], nodes: &var [u64]) -> usize {
         count += 1
     }
     for i in 0..count {
-        for j in (i + 1)..count { swapnode(nodes, i, j) }
+        for j in (i + 1)..count { swapnode(nodes, packing.Pair { first: i, second: j }) }
     }
     count
 }
 
-fn next(k: usize, fin: usize, nodes: &[u64], cur: u64) -> u64 {
-    early k + 1 < fin => ((nodes[(k + 1) * 2] - cur) / 4) & 0xfff
+fn next(pair: packing.Pair, nodes: packing.Words, cur: u64) -> u64 {
+    early pair.first + 1 < pair.second => ((nodes.data[(pair.first + 1) * 2] - cur) / 4) & 0xfff
     0
 }
 
-fn chainpage(segbytes: &var [u8], nodes: &[u64], from: usize, fin: usize) {
-    for k in from..fin {
-        let cur = nodes[k * 2]
-        let val = nodes[k * 2 + 1]
-        let next: u64 = next(k, fin, nodes, cur)
-        let encoded = val | (next << 51)
-        packing.quad(segbytes, cur.as<usize>(), encoded)
+fn chainpage(segbytes: &var [u8], nodes: packing.Words, pair: packing.Pair) {
+    for k in pair.first..pair.second {
+        let cur = nodes.data[k * 2]
+        let val = nodes.data[k * 2 + 1]
+        let nxt: u64 = next(packing.Pair { first: k, second: pair.second }, nodes, cur)
+        let encoded = val | (nxt << 51)
+        packing.quad(packing.Buffer { bytes: segbytes, at: cur.as<usize>() }, encoded)
     }
 }
 
-fn pagefin(nodes: &[u64], ncount: usize, idx: usize, pg: u64) -> usize {
-    let fin = idx + 1
+fn pagefin(nodes: packing.Words, pair: packing.Pair, pg: u64) -> usize {
+    let fin = pair.second + 1
     loop {
-        early !(fin < ncount && (nodes[fin * 2] / 16384) == pg) => break fin
+        early !(fin < pair.first && (nodes.data[fin * 2] / 16384) == pg) => break fin
         fin += 1
     }
 }
 
-pub fn writechains(segbytes: &var [u8], nodes: &[u64], ncount: usize, starts: &var [u64]) {
+pub fn writechains(segbytes: &var [u8], nodes: packing.Words, ncount: usize, starts: &var [u64]) {
     for p in 0..starts.len() { starts[p] = 0xffff }
     let idx: usize = 0
     loop {
         early !(idx < ncount) => break
-        let pg = nodes[idx * 2] / 16384
-        starts[pg.as<usize>()] = nodes[idx * 2] % 16384
-        let fin = pagefin(nodes, ncount, idx, pg)
-        chainpage(segbytes, nodes, idx, fin)
+        let pg = nodes.data[idx * 2] / 16384
+        starts[pg.as<usize>()] = nodes.data[idx * 2] % 16384
+        let fin = pagefin(nodes, packing.Pair { first: ncount, second: idx }, pg)
+        chainpage(segbytes, nodes, packing.Pair { first: idx, second: fin })
         idx = fin
     }
 }
 
-fn ptr(active: bool, s: usize, targetseg: usize, prefix: usize) -> usize {
-    early active && s == targetseg => prefix
+fn ptr(active: bool, pair: packing.Pair, prefix: usize) -> usize {
+    early active && pair.first == pair.second => prefix
     0
 }
 
-fn fillchainedmap(ctx: &[u64], out: &var [u8], prefix: usize) {
-    let segments = ctx[0].as<usize>()
-    let targetseg = ctx[1].as<usize>()
-    let segoff = ctx[2]
-    let pages = ctx[3].as<usize>() / packing.page
-    let active = ctx[4] != 0
+fn fillchainedmap(ctx: packing.Words, out: &var [u8], prefix: usize) {
+    let segments = ctx.data[0].as<usize>()
+    let targetseg = ctx.data[1].as<usize>()
+    let segoff = ctx.data[2]
+    let pages = ctx.data[3].as<usize>() / packing.page
+    let active = ctx.data[4] != 0
     packing.word(out, 32, segments)
     for s in 0..segments {
-        let ptr: usize = ptr(active, s, targetseg, prefix)
-        packing.word(out, 36 + s * 4, ptr)
+        let p: usize = ptr(active, packing.Pair { first: s, second: targetseg }, prefix)
+        packing.word(out, 36 + s * 4, p)
     }
     early !active
     let mark = 32 + prefix
-    let swidth = packing.align(22 + pages * 2, 8)
-    packing.word(out, mark, swidth)
-    packing.short(out, mark + 4, packing.page)
-    packing.short(out, mark + 6, 6)
-    packing.quad(out, mark + 8, segoff)
+    let sw = packing.align(packing.Pair { first: 22 + pages * 2, second: 8 })
+    packing.word(out, mark, sw)
+    packing.short(packing.Buffer { bytes: out, at: mark + 4 }, packing.page)
+    packing.short(packing.Buffer { bytes: out, at: mark + 6 }, 6)
+    packing.quad(packing.Buffer { bytes: out, at: mark + 8 }, segoff)
     packing.word(out, mark + 16, 0)
-    packing.short(out, mark + 20, pages)
+    packing.short(packing.Buffer { bytes: out, at: mark + 20 }, pages)
     for p in 0..pages {
-        packing.short(out, mark + 22 + p * 2, ctx[5 + p].as<usize>())
+        packing.short(packing.Buffer { bytes: out, at: mark + 22 + p * 2 }, ctx.data[5 + p].as<usize>())
     }
 }
 
 fn swidth(active: bool, pages: usize) -> usize {
-    early active => packing.align(22 + pages * 2, 8)
+    early active => packing.align(packing.Pair { first: 22 + pages * 2, second: 8 })
     0
 }
 
-fn fillchained(spec: &[u64], blob: &[u8], ctx: &[u64], out: &var [u8]) {
-    let segments = ctx[0].as<usize>()
-    let pages = ctx[3].as<usize>() / packing.page
-    let active = ctx[4] != 0
-    let nimp = spec[6].as<usize>()
-    let prefix = packing.align((1 + segments) * 4, 8)
-    let swidth = swidth(active, pages)
+fn fillchained(s: packing.Spec, ctx: packing.Words, out: &var [u8]) {
+    let segments = ctx.data[0].as<usize>()
+    let pages = ctx.data[3].as<usize>() / packing.page
+    let active = ctx.data[4] != 0
+    let nimp = s.spec[6].as<usize>()
+    let prefix = packing.align(packing.Pair { first: (1 + segments) * 4, second: 8 })
+    let sw = swidth(active, pages)
     let first: usize = 32
-    let second = packing.align(first + prefix + swidth, 8)
+    let second = packing.align(packing.Pair { first: first + prefix + sw, second: 8 })
     let third = second + nimp * 4
     packing.word(out, 4, first)
     packing.word(out, 8, second)
@@ -125,47 +127,42 @@ fn fillchained(spec: &[u64], blob: &[u8], ctx: &[u64], out: &var [u8]) {
     let cur = third + 1
     let ordbase = 5 + pages
     for i in 0..nimp {
-        let ss = spec[8 + i * 4 + 2].as<usize>()
-        let se = spec[8 + i * 4 + 3].as<usize>()
+        let ss = s.spec[8 + i * 4 + 2].as<usize>()
+        let se = s.spec[8 + i * 4 + 3].as<usize>()
         let pos = cur - third
-        let ord = ctx[ordbase + i].as<usize>()
+        let ord = ctx.data[ordbase + i].as<usize>()
         packing.word(out, second + i * 4, ord | (pos << 9))
-        cur = names.copymsym(out, cur, &blob[ss..se])
+        cur = names.copymsym(packing.Buffer { bytes: out, at: cur }, &s.blob[ss..se])
         out[cur] = 0
         cur += 1
     }
 }
 
-fn writechainedchoice(active: bool, pages: usize) -> usize {
-    early active => packing.align(22 + pages * 2, 8)
-    0
-}
-
-fn extra(se: usize, ss: usize, blob: &[u8]) -> usize {
-    early se > ss && blob[ss] == 0x5f => 0
+fn extra(pair: packing.Pair, blob: &[u8]) -> usize {
+    early pair.first > pair.second && blob[pair.second] == 0x5f => 0
     1
 }
 
-pub fn writechained(spec: &[u64], blob: &[u8], ctx: &[u64], out: &var [u8]) -> usize {
-    let segments = ctx[0].as<usize>()
-    let segvol = ctx[3].as<usize>()
-    let active = ctx[4] != 0
-    let nimp = spec[6].as<usize>()
-    let prefix = packing.align((1 + segments) * 4, 8)
+pub fn writechained(s: packing.Spec, ctx: packing.Words, out: &var [u8]) -> usize {
+    let segments = ctx.data[0].as<usize>()
+    let segvol = ctx.data[3].as<usize>()
+    let active = ctx.data[4] != 0
+    let nimp = s.spec[6].as<usize>()
+    let prefix = packing.align(packing.Pair { first: (1 + segments) * 4, second: 8 })
     let pages = segvol / packing.page
-    let swidth = writechainedchoice(active, pages)
+    let sw = swidth(active, pages)
     let first: usize = 32
-    let second = packing.align(first + prefix + swidth, 8)
+    let second = packing.align(packing.Pair { first: first + prefix + sw, second: 8 })
     let third = second + nimp * 4
     let spos: usize = 1
     for i in 0..nimp {
-        let ss = spec[8 + i * 4 + 2].as<usize>()
-        let se = spec[8 + i * 4 + 3].as<usize>()
-        let extra: usize = extra(se, ss, blob)
-        spos += extra + (se - ss) + 1
+        let ss = s.spec[8 + i * 4 + 2].as<usize>()
+        let se = s.spec[8 + i * 4 + 3].as<usize>()
+        let ext: usize = extra(packing.Pair { first: se, second: ss }, s.blob)
+        spos += ext + (se - ss) + 1
     }
-    let total = packing.align(third + spos, 8)
+    let total = packing.align(packing.Pair { first: third + spos, second: 8 })
     early out.len() == 0 => total
-    fillchained(spec, blob, ctx, &var out[..total])
+    fillchained(s, ctx, &var out[..total])
     total
 }

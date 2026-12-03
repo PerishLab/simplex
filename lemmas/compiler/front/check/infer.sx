@@ -1,9 +1,21 @@
 import borrow
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.pool.types
+import lifetime
+import provenance
+
+pub struct Block {
+    pub kind: usize
+    pub span: provenance.Span
+    pub level: usize
+    pub fnexit: bool
+}
+
+Block : Copy {}
 
 struct Step {
     row: usize
@@ -12,189 +24,272 @@ struct Step {
 
 Step : Copy {}
 
-pub fn isslice(mem: &var [u64], kind: usize) -> bool {
+pub fn isslice(mem: &[u64], kind: usize) -> bool {
     kind == 4 || kind == 8 || kind == 10 || (kind >= 32 && (mem[kind - 32] == 11 || mem[kind - 32] == 38))
 }
 
-pub fn borrowret(mem: &var [u64], kind: usize) -> bool {
+pub fn borrowret(mem: &[u64], kind: usize) -> bool {
     (kind >= 32 && (mem[kind - 32] == 10 || mem[kind - 32] == 15 || mem[kind - 32] == 40)) || isslice(mem, kind)
 }
 
-pub fn record(data: &[u8], mem: &var [u64], name: usize, start: usize) {
-    let row = stack.find(data, mem, name)
-    let end = arena.pos(mem)
-    early !(row > 0 && end > start)
-    infer(data, mem, row, start)
+pub fn record(ctx: lens.Analysis, bounds: lens.Bounds) {
+    let mutctx = ctx
+    let row = stack.find(lens.Analysis { data: mutctx.data, mem: mutctx.mem }, bounds.first)
+    let end = arena.pos(mutctx.mem)
+    early !(row > 0 && end > bounds.second)
+    infer(&var mutctx, lens.Bounds { first: row, second: bounds.second })
+    provenance.record(mutctx, row, provenance.Span { start: bounds.second, stop: end })
 }
 
-fn bump(data: &[u8], mem: &var [u64], step: Step, token: usize) -> usize {
-    let kind = arena.kind(mem, step.row)
-    let ref = kind >= 32 && (mem[kind - 32] == 10 || mem[kind - 32] == 15 || mem[kind - 32] == 40)
-    let fib = kind >= 32 && mem[kind - 32] == 21
-    early !(frame.spells(data, mem, token, "&") && (ref || fib || token == step.start)) => token + 1
-    borrow.explicit(data, mem, step.row, token)
-    arena.pos(mem)
+pub fn recordrow(ctx: lens.Analysis, bounds: lens.Bounds) {
+    let end = arena.pos(ctx.mem)
+    early !(bounds.first > 0 && end > bounds.second)
+    provenance.record(ctx, bounds.first, provenance.Span { start: bounds.second, stop: end })
 }
 
-fn linkif(mem: &var [u64], row: usize, root: usize, write: bool) {
-    early !(root > 0 && root != row)
-    borrow.link(mem, row, root, write)
+fn bump(ctx: &var lens.Analysis, step: Step, token: usize) -> usize {
+    let kind = arena.kind(lens.Words { mem: ctx.mem }, step.row)
+    let ref = kind >= 32 && (ctx.mem[kind - 32] == 10 || ctx.mem[kind - 32] == 15 || ctx.mem[kind - 32] == 40)
+    let fib = kind >= 32 && ctx.mem[kind - 32] == 21
+    early !(frame.spells(ctx.data, ctx.mem, token, "&") && (ref || fib || token == step.start)) => token + 1
+    borrow.explicit(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: step.row, second: token })
+    arena.pos(ctx.mem)
 }
 
-fn calltarget(data: &[u8], mem: &var [u64], start: usize) -> usize {
-    early arena.tag(mem, start) != 3 => 0
-    let item = table.lookup(data, mem, start)
-    early item > 0 && arena.cell(mem, item) == 1 && frame.spells(data, mem, start + 1, ".") &&
-        frame.spells(data, mem, start + 3, "(") => stack.resolve(data, mem, arena.Domain { module: arena.valueof(mem, item), parent: 0 }, start + 2)
-    early item > 0 && frame.spells(data, mem, start + 1, "(") => item
+fn linkif(slab: lens.Slab, bounds: lens.Bounds, write: bool) {
+    early !(bounds.second > 0 && bounds.second != bounds.first)
+    borrow.link(slab.mem, bounds, write)
+}
+
+fn calltarget(ctx: &var lens.Analysis, start: usize) -> usize {
+    early arena.tag(ctx.mem, start) != 3 => 0
+    let item = table.lookup(lens.Analysis { data: ctx.data, mem: ctx.mem }, start)
+    early item > 0 && arena.cell(ctx.mem, item) == 1 && frame.spells(ctx.data, ctx.mem, start + 1, ".") &&
+        frame.spells(ctx.data, ctx.mem, start + 3, "(") => stack.resolve(lens.Analysis { data: ctx.data, mem: ctx.mem }, arena.Domain { module: arena.valueof(ctx.mem, item), parent: 0 }, start + 2)
+    early item > 0 && frame.spells(ctx.data, ctx.mem, start + 1, "(") => item
     0
 }
 
-fn borrowroot(data: &[u8], mem: &var [u64], row: usize, tok: usize) -> usize {
-    let found = stack.find(data, mem, tok)
-    early found > 0 && found != row &&
-        (borrow.declared(data, mem, arena.cell(mem, found)) || mem[found + 3] > 0) => found
+fn borrowroot(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    let found = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.second)
+    early found > 0 && found != bounds.first &&
+        (borrow.declared(lens.Analysis { data: ctx.data, mem: ctx.mem }, arena.cell(ctx.mem, found)) || ctx.mem[found + 3] > 0) => found
     0
 }
 
-fn hitroot(data: &[u8], mem: &var [u64], row: usize, tok: usize) -> usize {
-    early frame.spells(data, mem, tok, "&") => borrow.alias(data, mem, tok)
-    early arena.tag(mem, tok) == 3 && !frame.spells(data, mem, tok + 1, "(") => borrowroot(data, mem, row, tok)
+fn hitroot(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early frame.spells(ctx.data, ctx.mem, bounds.second, "&") => borrow.alias(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.second)
+    early arena.tag(ctx.mem, bounds.second) == 3 && !frame.spells(ctx.data, ctx.mem, bounds.second + 1, "(") => borrowroot(ctx, bounds)
     0
 }
 
-fn firstroot(data: &[u8], mem: &var [u64], row: usize, start: usize, write: bool) {
-    let tok = start
-    let stop = arena.pos(mem)
+fn firstroot(ctx: &var lens.Analysis, bounds: lens.Bounds, write: bool) {
+    let tok = bounds.second
+    let stop = arena.pos(ctx.mem)
     loop {
-        early tok >= stop || mem[row + 3] > 0 => break
-        linkif(mem, row, hitroot(data, mem, row, tok), write)
+        early tok >= stop || ctx.mem[bounds.first + 3] > 0 => break
+        let root = hitroot(ctx, lens.Bounds { first: bounds.first, second: tok })
+        linkif(lens.Slab { mem: ctx.mem }, lens.Bounds { first: bounds.first, second: root }, write)
         tok += 1
     }
 }
 
-fn slicecall(data: &[u8], mem: &var [u64], row: usize, start: usize) {
-    let callee = calltarget(data, mem, start)
-    early !(callee > 0 && arena.cell(mem, callee) == 2)
-    let rtok = arena.cell(mem, callee + 10)
-    early !(rtok > 0 && frame.spells(data, mem, rtok, "&"))
-    let write = frame.spells(data, mem, rtok + 1, "var")
-    firstroot(data, mem, row, start + 2, write)
+fn slicecall(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    let callee = calltarget(ctx, bounds.second)
+    early !(callee > 0 && arena.cell(ctx.mem, callee) == 2)
+    let rtok = arena.cell(ctx.mem, callee + 10)
+    early !(rtok > 0 && frame.spells(ctx.data, ctx.mem, rtok, "&"))
+    let write = frame.spells(ctx.data, ctx.mem, rtok + 1, "var")
+    firstroot(ctx, lens.Bounds { first: bounds.first, second: bounds.second + 2 }, write)
 }
 
-fn slicealias(data: &[u8], mem: &var [u64], row: usize, start: usize) -> bool {
-    let root = stack.find(data, mem, start)
-    early !(root > 0 && root != row && (borrow.declared(data, mem, arena.cell(mem, root)) || mem[root + 3] > 0)) => true
-    borrow.link(mem, row, root, borrow.writable(data, mem, root))
+fn slicealias(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    let root = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.second)
+    early !(root > 0 && root != bounds.first && (borrow.declared(lens.Analysis { data: ctx.data, mem: ctx.mem }, arena.cell(ctx.mem, root)) || ctx.mem[root + 3] > 0)) => true
+    let w = borrow.writable(lens.Analysis { data: ctx.data, mem: ctx.mem }, root)
+    borrow.link(ctx.mem, lens.Bounds { first: bounds.first, second: root }, w)
     true
 }
 
-fn linkstart(data: &[u8], mem: &var [u64], row: usize, start: usize) -> bool {
-    linkif(mem, row, stack.find(data, mem, start), false)
+fn linkstart(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    let root = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds.second)
+    linkif(lens.Slab { mem: ctx.mem }, lens.Bounds { first: bounds.first, second: root }, false)
     true
 }
 
-fn sliceinfer(data: &[u8], mem: &var [u64], row: usize, start: usize) {
-    early !(isslice(mem, arena.kind(mem, row)) && mem[row + 3] == 0)
-    early arena.tag(mem, start) == 3 && frame.spells(data, mem, start + 1, "[") && linkstart(data, mem, row, start)
-    early start + 1 == arena.pos(mem) && arena.tag(mem, start) == 3 && slicealias(data, mem, row, start)
-    slicecall(data, mem, row, start)
+fn sliceinfer(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early !(isslice(ctx.mem, arena.kind(lens.Words { mem: ctx.mem }, bounds.first)) && ctx.mem[bounds.first + 3] == 0)
+    early arena.tag(ctx.mem, bounds.second) == 3 && frame.spells(ctx.data, ctx.mem, bounds.second + 1, "[") && linkstart(ctx, bounds)
+    early bounds.second + 1 == arena.pos(ctx.mem) && arena.tag(ctx.mem, bounds.second) == 3 && slicealias(ctx, bounds)
+    slicecall(ctx, bounds)
 }
 
-fn skipif(data: &[u8], mem: &var [u64], at: usize, word: Text) -> usize {
-    early frame.spells(data, mem, at, word) => 1
+fn skipif(ctx: &var lens.Analysis, at: usize, word: Text) -> usize {
+    early frame.spells(ctx.data, ctx.mem, at, word) => 1
     0
 }
 
-fn poolspan(data: &[u8], mem: &var [u64], row: usize, start: usize) {
-    early !isslice(mem, arena.kind(mem, row))
-    let at = start
-    let write = frame.spells(data, mem, at, "&") && frame.spells(data, mem, at + 1, "var")
-    at += skipif(data, mem, at, "&")
-    at += skipif(data, mem, at, "var")
-    early !(arena.tag(mem, at) == 3 && frame.spells(data, mem, at + 1, "["))
-    let root = stack.find(data, mem, at)
-    early !(root > 0 && root != row && types.poolref(mem, arena.kind(mem, root)) > 0)
-    borrow.link(mem, row, root, write)
-    mem[row + 4] = mem[row + 4] | 4
+fn poolspan(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early !isslice(ctx.mem, arena.kind(lens.Words { mem: ctx.mem }, bounds.first))
+    let at = bounds.second
+    let write = frame.spells(ctx.data, ctx.mem, at, "&") && frame.spells(ctx.data, ctx.mem, at + 1, "var")
+    at += skipif(ctx, at, "&")
+    at += skipif(ctx, at, "var")
+    early !(arena.tag(ctx.mem, at) == 3 && frame.spells(ctx.data, ctx.mem, at + 1, "["))
+    let root = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, at)
+    early !(root > 0 && root != bounds.first && types.poolref(lens.Words { mem: ctx.mem }, arena.kind(lens.Words { mem: ctx.mem }, root)) > 0)
+    borrow.link(ctx.mem, lens.Bounds { first: bounds.first, second: root }, write)
+    ctx.mem[bounds.first + 4] = ctx.mem[bounds.first + 4] | 4
 }
 
-pub fn infer(data: &[u8], mem: &var [u64], row: usize, start: usize) {
-    let kind = arena.kind(mem, row)
-    let ref = kind >= 32 && (mem[kind - 32] == 10 || mem[kind - 32] == 15 || mem[kind - 32] == 40)
-    let fib = kind >= 32 && mem[kind - 32] == 21
-    poolspan(data, mem, row, start)
-    early mem[row + 3] > 0
-    let token = start
-    let step = Step { row, start }
+fn infer(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    let kind = arena.kind(lens.Words { mem: ctx.mem }, bounds.first)
+    let ref = kind >= 32 && (ctx.mem[kind - 32] == 10 || ctx.mem[kind - 32] == 15 || ctx.mem[kind - 32] == 40)
+    let fib = kind >= 32 && ctx.mem[kind - 32] == 21
+    poolspan(ctx, bounds)
+    early ctx.mem[bounds.first + 3] > 0
+    let token = bounds.second
+    let step = Step { row: bounds.first, start: bounds.second }
     loop {
-        early token >= arena.pos(mem) => break
-        token = bump(data, mem, step, token)
+        early token >= arena.pos(ctx.mem) => break
+        token = bump(ctx, step, token)
     }
-    sliceinfer(data, mem, row, start)
-    early !((ref || fib) && mem[row + 3] == 0)
-    borrow.indirect(data, mem, row, start, fib)
+    sliceinfer(ctx, bounds)
+    early !((ref || fib) && ctx.mem[bounds.first + 3] == 0)
+    borrow.indirect(lens.Analysis { data: ctx.data, mem: ctx.mem }, bounds, fib)
 }
 
-pub fn pin(data: &[u8], mem: &var [u64], start: usize, stop: usize) -> bool {
+pub fn pin(ctx: lens.Analysis, bounds: lens.Bounds) -> bool {
     let dirty = false
-    let token = start
+    let token = bounds.first
     loop {
-        early token >= stop || !arena.good(mem) => break dirty
-        let step = borrow.pinone(data, mem, token, dirty)
+        early token >= bounds.second || !arena.good(ctx.mem) => break dirty
+        let step = borrow.pinone(lens.Analysis { data: ctx.data, mem: ctx.mem }, token, dirty)
         dirty = step.dirty
         token = step.next
     }
 }
 
-fn rootrow(mem: &var [u64], row: usize) -> usize {
-    early row == 0 || mem[row + 3] == 0 => row
-    let target = mem[row + 3]
-    let cur = mem.len() - arena.scope(mem) * arena.binding
+fn rootrow(words: lens.Words, row: usize) -> usize {
+    early row == 0 || words.mem[row + 3] == 0 => row
+    let target = words.mem[row + 3]
+    const total = lens.wordslen(words)
+    let cur = total - arena.scope(words.mem) * arena.binding
     loop {
-        early cur >= mem.len() => break row
-        early mem[cur] == target => break cur
+        early cur >= total => break row
+        early words.mem[cur] == target => break cur
         cur += arena.binding
     }
 }
 
-pub fn source(data: &[u8], mem: &var [u64], row: usize) -> bool {
-    let root = rootrow(mem, row)
-    root > 0 && borrow.declared(data, mem, arena.cell(mem, root)) && arena.slot(mem, root) >= arena.argument
+fn source(ctx: &var lens.Analysis, row: usize) -> bool {
+    let root = rootrow(lens.Words { mem: ctx.mem }, row)
+    provenance.issource(lens.Analysis { data: ctx.data, mem: ctx.mem }, root)
 }
 
-pub fn sources(data: &[u8], mem: &var [u64]) -> bool {
-    let row = mem.len() - arena.scope(mem) * arena.binding
+fn sources(ctx: &var lens.Analysis) -> bool {
+    const total = lens.wordslen(lens.Words { mem: ctx.mem })
+    let row = total - arena.scope(ctx.mem) * arena.binding
     loop {
-        early row >= mem.len() => break false
-        early source(data, mem, row) => break true
+        early row >= total => break false
+        early provenance.issource(lens.Analysis { data: ctx.data, mem: ctx.mem }, row) => break true
         row += arena.binding
     }
 }
 
-pub fn result(data: &[u8], mem: &var [u64], item: usize) {
-    let token = arena.cell(mem, item + 10)
-    early !(token > 0 && frame.spells(data, mem, token, "&") && !sources(data, mem))
-    frame.diagnose(mem, arena.cell(mem, item + 2) - 1, 52)
+pub fn result(ctx: lens.Analysis, item: usize) {
+    let mutctx = ctx
+    let token = arena.cell(mutctx.mem, item + 10)
+    mutctx.mem[arena.rettok] = token.as<u64>()
+    early !(token > 0 && frame.spells(mutctx.data, mutctx.mem, token, "&") && !sources(&var mutctx))
+    frame.diagnose(mutctx.mem, arena.cell(mutctx.mem, item + 2) - 1, 52)
 }
 
-pub fn escape(data: &[u8], mem: &var [u64], row: usize, token: usize) {
-    let kind = arena.cell(mem, arena.returns)
-    early !(borrowret(mem, kind) && arena.pos(mem) + 1 == arena.cell(mem, arena.stop) && !source(data, mem, row))
-    frame.diagnose(mem, token, 52)
+fn fnretborrow(ctx: &var lens.Analysis, ret: usize) -> bool {
+    let rtok = arena.cell(ctx.mem, arena.rettok)
+    arena.isview(lens.Words { mem: ctx.mem }, ret) || (rtok > 0 && frame.spells(ctx.data, ctx.mem, rtok, "&"))
 }
 
-fn reborrowaccess(data: &[u8], mem: &var [u64], site: borrow.Argument, write: bool) {
-    early frame.spells(data, mem, site.actual, "&")
-    let row = borrow.alias(data, mem, site.actual)
+pub fn escaped(ctx: lens.Analysis, ret: usize, span: provenance.Span) {
+    let mutctx = ctx
+    early !(fnretborrow(&var mutctx, ret) && lifetime.spandies(lens.Analysis { data: mutctx.data, mem: mutctx.mem }, span, lifetime.Exit { boundary: 0, fnexit: true }))
+    frame.diagnose(mutctx.mem, span.start, 52)
+}
+
+fn blockcheck(ctx: &var lens.Analysis, blk: Block) -> bool {
+    early blk.fnexit => fnretborrow(ctx, blk.kind)
+    blk.kind != 0 && provenance.isborrow(lens.Words { mem: ctx.mem }, blk.kind)
+}
+
+pub fn blockescape(data: &[u8], mem: &var [u64], blk: Block) {
+    let bound = mem.len() - blk.level * arena.binding
+    let ctx = lens.Analysis { data, mem }
+    early !(blockcheck(&var ctx, blk) && lifetime.spandies(lens.Analysis { data: ctx.data, mem: ctx.mem }, blk.span, lifetime.Exit { boundary: bound, fnexit: blk.fnexit }))
+    frame.diagnose(ctx.mem, blk.span.start, 52)
+}
+
+pub fn escape(ctx: lens.Analysis, bounds: lens.Bounds) {
+    let mutctx = ctx
+    let kind = arena.cell(mutctx.mem, arena.returns)
+    early !(borrowret(mutctx.mem, kind) && arena.pos(mutctx.mem) + 1 == arena.cell(mutctx.mem, arena.stop) && !source(&var mutctx, bounds.first))
+    frame.diagnose(mutctx.mem, bounds.second, 52)
+}
+
+fn demand(ctx: &var lens.Analysis, site: borrow.Argument, row: usize, write: bool) {
+    let at = borrow.unamp(lens.Analysis { data: ctx.data, mem: ctx.mem }, site.actual)
+    early !(write && row > 0 && !frame.spells(ctx.data, ctx.mem, at + 1, "."))
+    borrow.require(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: site.actual })
+}
+
+fn forbid(ctx: &var lens.Analysis, site: borrow.Argument, write: bool) {
+    early !(write && frame.spells(ctx.data, ctx.mem, site.actual, "&") && !frame.spells(ctx.data, ctx.mem, site.actual + 1, "var"))
+    frame.diagnose(ctx.mem, site.actual, 46)
+}
+
+fn borrowed(ctx: &var lens.Analysis, site: borrow.Argument, write: bool) {
+    let row = borrow.alias(lens.Analysis { data: ctx.data, mem: ctx.mem }, site.actual)
+    demand(ctx, site, row, write)
+    forbid(ctx, site, write)
+    early !(row > 0 && site.begin < site.actual)
+    borrow.overlap(lens.Analysis { data: ctx.data, mem: ctx.mem }, site, row)
+}
+
+fn reborrowaccess(ctx: &var lens.Analysis, site: borrow.Argument, write: bool) {
+    early frame.spells(ctx.data, ctx.mem, site.actual, "&")
+    let row = borrow.alias(lens.Analysis { data: ctx.data, mem: ctx.mem }, site.actual)
     early row == 0
-    borrow.access(data, mem, row, site.actual, write)
+    borrow.access(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: site.actual }, write)
+}
+
+fn viewarg(ctx: &var lens.Analysis, site: borrow.Argument, formal: usize) -> bool {
+    early !(arena.tag(ctx.mem, site.actual) == 3 && (frame.spells(ctx.data, ctx.mem, site.actual + 1, ",") || frame.spells(ctx.data, ctx.mem, site.actual + 1, ")"))) => true
+    let row = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, site.actual)
+    early row == 0 => true
+    let write = !borrow.duplicable(ctx.mem, formal)
+    borrow.access(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: site.actual }, write)
+    early !(site.begin < site.actual) => true
+    borrow.overlap(lens.Analysis { data: ctx.data, mem: ctx.mem }, site, row)
+    true
+}
+
+fn flagmut(slab: lens.Slab, at: usize) -> bool {
+    frame.diagnose(slab.mem, at, 46)
+    true
+}
+
+fn checkrefarg(ctx: &var lens.Analysis, site: borrow.Argument, write: bool) {
+    early write && !provenance.mutableat(lens.Analysis { data: ctx.data, mem: ctx.mem }, site.actual) && flagmut(lens.Slab { mem: ctx.mem }, site.actual)
+    borrowed(ctx, site, write)
+    reborrowaccess(ctx, site, write)
 }
 
 pub fn argument(data: &[u8], mem: &var [u64], site: borrow.Argument) {
-    let name = arena.cell(mem, site.param + 2)
-    early !(site.param > 0 && borrow.declared(data, mem, name))
-    let write = borrow.exclusive(data, mem, name)
-    borrow.borrowed(data, mem, site, write)
-    reborrowaccess(data, mem, site, write)
+    early site.param == 0
+    let ctx = lens.Analysis { data, mem }
+    let formal = arena.typeof(ctx.mem, site.param)
+    early arena.isview(lens.Words { mem: ctx.mem }, formal) && viewarg(&var ctx, site, formal)
+    let name = arena.cell(ctx.mem, site.param + 2)
+    early !borrow.declared(lens.Analysis { data: ctx.data, mem: ctx.mem }, name)
+    let write = borrow.exclusive(lens.Analysis { data: ctx.data, mem: ctx.mem }, name)
+    checkrefarg(&var ctx, site, write)
 }

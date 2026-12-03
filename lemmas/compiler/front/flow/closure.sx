@@ -2,90 +2,105 @@ import front.check.borrow
 import front.fiber.abi
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import ir.instruction
 import lambda
 
-pub fn address(mem: &var [u64], row: usize) {
-    let kind = arena.kind(mem, row)
-    let slot = arena.slot(mem, row)
-    let local = spill(mem, slot, kind)
-    lambda.pointer(mem, local, stack.width(mem, kind))
+fn address(slab: lens.Slab, row: usize) {
+    let kind = arena.kind(lens.Words { mem: slab.mem }, row)
+    let slot = arena.slot(lens.Words { mem: slab.mem }, row)
+    let local = spill(lens.Slab { mem: slab.mem }, lens.Bounds { first: slot, second: kind })
+    let w = stack.width(slab.mem, kind)
+    lambda.pointer(slab.mem, lens.Bounds { first: local, second: w })
 }
 
-pub fn environment(data: &[u8], mem: &var [u64], item: usize, shell: usize) {
-    let count = arena.cell(mem, shell + 8)
-    let base = arena.cell(mem, arena.slots)
-    for lane in 0..count { stack.local(mem, 0, 3) }
-    let at = item + arena.stride
+fn environment(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    const shell = bounds.second
+    let count = arena.cell(ctx.mem, shell + 8)
+    let base = arena.cell(ctx.mem, arena.slots)
+    for lane in 0..count { stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 }) }
+    let at = bounds.first + arena.stride
     loop {
-        early !(at < arena.cell(mem, arena.ceiling)) => break
+        early !(at < arena.cell(ctx.mem, arena.ceiling)) => break
         let field = at
         at += arena.stride
-        early mem[field] != 17 || mem[field + 7] != shell.as<u64>() => continue
-        bind(data, mem, field, base)
+        early ctx.mem[field] != 17 || ctx.mem[field + 7] != shell.as<u64>() => continue
+        bind(ctx, lens.Bounds { first: field, second: base })
     }
-    emit(mem, base, count)
-    frame.emit(mem, instruction.literal, shell.as<u64>())
+    emit(lens.Slab { mem: ctx.mem }, lens.Bounds { first: base, second: count })
+    frame.emit(ctx.mem, instruction.literal, shell.as<u64>())
 }
 
-pub fn bind(data: &[u8], mem: &var [u64], field: usize, base: usize) {
-    let token = arena.cell(mem, field + 2)
-    let root = stack.find(data, mem, token)
-    borrow.access(data, mem, root, token, mem[field + 9] > 0)
-    stack.local(mem, 0, 3)
-    let holder = mem.len() - arena.scope(mem) * arena.binding
-    mem[holder + 3] = mem[root]
-    mem[holder + 4] = mem[field + 9]
-    address(mem, root)
-    stack.store(mem, base + arena.valueof(mem, field), 3)
+fn bind(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    const field = bounds.first
+    let token = arena.cell(ctx.mem, field + 2)
+    let root = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    borrow.access(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: root, second: token }, ctx.mem[field + 9] > 0)
+    stack.local(ctx.mem, lens.Bounds { first: 0, second: 3 })
+    const total = lens.wordslen(lens.Words { mem: ctx.mem })
+    let holder = total - arena.scope(ctx.mem) * arena.binding
+    ctx.mem[holder + 3] = ctx.mem[root]
+    ctx.mem[holder + 4] = ctx.mem[field + 9]
+    address(lens.Slab { mem: ctx.mem }, root)
+    let foff = arena.valueof(ctx.mem, field)
+    stack.store(ctx.mem, lens.Bounds { first: bounds.second + foff, second: 3 })
 }
 
 pub fn literal(data: &[u8], mem: &var [u64], param: usize) -> usize {
-    let formal = arena.typeof(mem, param)
-    let method = lambda.requirement(mem, formal)
-    let write = table.take(data, mem, "&")
-    need(write, data, mem)
-    let delayed = table.take(data, mem, "async")
-    let token = arena.pos(mem)
-    let item = lambda.find(mem, token)
-    signature(mem, method, token, delayed)
-    early !arena.good(mem) => formal
-    early item > 0 => established(data, mem, item, formal)
-    let fresh = lambda.build(data, mem, method, write && lambda.mutable(data, mem, method + arena.stride) && lambda.mutable(data, mem, param), delayed)
-    established(data, mem, fresh, formal)
+    let ctx = lens.Analysis { data, mem }
+    let formal = arena.typeof(ctx.mem, param)
+    let method = lambda.requirement(lens.Slab { mem: ctx.mem }, formal)
+    let write = table.take(ctx.data, ctx.mem, "&")
+    need(&var ctx, write)
+    let delayed = table.take(ctx.data, ctx.mem, "async")
+    let token = arena.pos(ctx.mem)
+    let item = lambda.find(lens.Words { mem: ctx.mem }, token)
+    signature(lens.Slab { mem: ctx.mem }, lens.Bounds { first: method, second: token }, delayed)
+    early !arena.good(ctx.mem) => formal
+    early item > 0 => established(&var ctx, lens.Bounds { first: item, second: formal })
+    let canmut = write && lambda.mutable(lens.Analysis { data: ctx.data, mem: ctx.mem }, method + arena.stride) &&
+        lambda.mutable(lens.Analysis { data: ctx.data, mem: ctx.mem }, param)
+    let fresh = lambda.build(lens.Analysis { data: ctx.data, mem: ctx.mem }, method, canmut, delayed)
+    established(&var ctx, lens.Bounds { first: fresh, second: formal })
 }
 
-pub fn load(mem: &var [u64], field: usize, count: usize) {
-    stack.load(mem, lambda.envbase(mem), 3)
-    frame.emit(mem, instruction.literal, count.as<u64>())
-    frame.emit(mem, instruction.literal, mem[field + 4])
-    frame.emit(mem, instruction.read, 8)
+fn load(slab: lens.Slab, bounds: lens.Bounds) {
+    let env = lambda.envbase(slab.mem)
+    stack.load(slab.mem, lens.Bounds { first: env, second: 3 })
+    frame.emit(slab.mem, instruction.literal, bounds.second.as<u64>())
+    frame.emit(slab.mem, instruction.literal, slab.mem[bounds.first + 4])
+    frame.emit(slab.mem, instruction.read, 8)
 }
 
-pub fn restore(mem: &var [u64], field: usize, count: usize) {
-    let kind = arena.typeof(mem, field)
-    let size = stack.width(mem, kind)
-    let slot = stack.local(mem, arena.cell(mem, field + 10), kind)
+fn restore(slab: lens.Slab, bounds: lens.Bounds) {
+    const field = bounds.first
+    let kind = arena.typeof(slab.mem, field)
+    let size = stack.width(slab.mem, kind)
+    let tok = arena.cell(slab.mem, field + 10)
+    let slot = stack.local(slab.mem, lens.Bounds { first: tok, second: kind })
     for lane in 0..size {
-        load(mem, field, count)
-        frame.emit(mem, instruction.literal, size.as<u64>())
-        frame.emit(mem, instruction.literal, lane.as<u64>())
-        frame.emit(mem, instruction.read, 8)
+        load(lens.Slab { mem: slab.mem }, bounds)
+        frame.emit(slab.mem, instruction.literal, size.as<u64>())
+        frame.emit(slab.mem, instruction.literal, lane.as<u64>())
+        frame.emit(slab.mem, instruction.read, 8)
     }
-    stack.store(mem, slot, kind)
-    mem[field + 5] = slot.as<u64>()
+    stack.store(slab.mem, lens.Bounds { first: slot, second: kind })
+    slab.mem[field + 5] = slot.as<u64>()
 }
 
-pub fn save(mem: &var [u64], field: usize, count: usize) {
-    let size = stack.width(mem, arena.typeof(mem, field))
+fn save(slab: lens.Slab, bounds: lens.Bounds) {
+    const field = bounds.first
+    let kind = arena.typeof(slab.mem, field)
+    let size = stack.width(slab.mem, kind)
     for lane in 0..size {
-        load(mem, field, count)
-        frame.emit(mem, instruction.literal, size.as<u64>())
-        frame.emit(mem, instruction.literal, lane.as<u64>())
-        stack.load(mem, arena.cell(mem, field + 5) + lane, 3)
-        frame.emit(mem, instruction.write, 8)
+        load(lens.Slab { mem: slab.mem }, bounds)
+        frame.emit(slab.mem, instruction.literal, size.as<u64>())
+        frame.emit(slab.mem, instruction.literal, lane.as<u64>())
+        let fslot = arena.cell(slab.mem, field + 5)
+        stack.load(slab.mem, lens.Bounds { first: fslot + lane, second: 3 })
+        frame.emit(slab.mem, instruction.write, 8)
     }
 }
 
@@ -98,67 +113,66 @@ pub fn captures(mem: &var [u64], item: usize, writing: bool) {
         let row = field
         field += arena.stride
         early mem[row] != 17 || mem[row + 7] != shell.as<u64>() => continue
-        transfer(mem, row, count, writing)
+        transfer(lens.Slab { mem }, lens.Bounds { first: row, second: count }, writing)
     }
 }
 
-pub fn transfer(mem: &var [u64], field: usize, count: usize, writing: bool) {
-    const choice = writing
-    backup(choice, mem, field, count)
-    early choice
-    restore(mem, field, count)
+fn transfer(slab: lens.Slab, bounds: lens.Bounds, writing: bool) {
+    backup(lens.Slab { mem: slab.mem }, bounds, writing)
+    early writing
+    restore(slab, bounds)
 }
 
-fn backup(choice: bool, mem: &var [u64], field: usize, count: usize) {
-    early !choice
-    early mem[field + 9] == 0
-    save(mem, field, count)
+fn backup(slab: lens.Slab, bounds: lens.Bounds, choice: bool) {
+    early !choice || slab.mem[bounds.first + 9] == 0
+    save(slab, bounds)
 }
 
-fn check(item: usize, mem: &var [u64], data: &[u8]) {
-    early !(item > 0 && arena.good(mem))
-    arena.seek(mem, arena.cell(mem, item + 6))
-    environment(data, mem, item, arena.cell(mem, item + 7))
+fn check(ctx: &var lens.Analysis, item: usize) {
+    early !(item > 0 && arena.good(ctx.mem))
+    arena.seek(lens.Slab { mem: ctx.mem }, arena.cell(ctx.mem, item + 6))
+    let shell = arena.cell(ctx.mem, item + 7)
+    environment(ctx, lens.Bounds { first: item, second: shell })
 }
 
-fn need(write: bool, data: &[u8], mem: &var [u64]) {
+fn need(ctx: &var lens.Analysis, write: bool) {
     early !write
-    table.need(data, mem, "var")
+    table.need(ctx.data, ctx.mem, "var")
 }
 
-fn spill(mem: &var [u64], slot: usize, kind: usize) -> usize {
-    early slot < arena.argument => slot
-    let local = stack.local(mem, 0, kind)
-    stack.load(mem, slot, kind)
-    stack.store(mem, local, kind)
+fn spill(slab: lens.Slab, bounds: lens.Bounds) -> usize {
+    early bounds.first < arena.argument => bounds.first
+    let local = stack.local(slab.mem, lens.Bounds { first: 0, second: bounds.second })
+    stack.load(slab.mem, bounds)
+    stack.store(slab.mem, lens.Bounds { first: local, second: bounds.second })
     local
 }
 
-fn emit(mem: &var [u64], base: usize, count: usize) {
-    const absent = count == 0
-    null(mem, absent)
+fn emit(slab: lens.Slab, bounds: lens.Bounds) {
+    const absent = bounds.second == 0
+    null(lens.Slab { mem: slab.mem }, absent)
     early absent
-    lambda.pointer(mem, base, count)
+    lambda.pointer(slab.mem, bounds)
 }
 
-fn null(mem: &var [u64], absent: bool) {
+fn null(slab: lens.Slab, absent: bool) {
     early !absent
-    frame.emit(mem, instruction.literal, 0)
+    frame.emit(slab.mem, instruction.literal, 0)
 }
 
-fn signature(mem: &var [u64], method: usize, token: usize, delayed: bool) {
-    const missing = method == 0
-    missing(mem, token, missing)
-    early missing || delayed == abi.isasync(mem, method)
-    frame.diagnose(mem, token, 62)
+fn signature(slab: lens.Slab, bounds: lens.Bounds, delayed: bool) {
+    const miss = bounds.first == 0
+    missing(lens.Slab { mem: slab.mem }, bounds.second, miss)
+    early miss || delayed == abi.isasync(slab.mem, bounds.first)
+    frame.diagnose(slab.mem, bounds.second, 62)
 }
 
-fn missing(mem: &var [u64], token: usize, missing: bool) {
-    early !missing
-    frame.diagnose(mem, token, 54)
+fn missing(slab: lens.Slab, token: usize, miss: bool) {
+    early !miss
+    frame.diagnose(slab.mem, token, 54)
 }
 
-fn established(data: &[u8], mem: &var [u64], item: usize, formal: usize) -> usize {
-    check(item, mem, data)
-    formal
+fn established(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    check(ctx, bounds.first)
+    bounds.second
 }

@@ -27,6 +27,12 @@ enum Legacyop {
 
 Legacyop : Copy {}
 
+view Funcs {
+    items: &[usize]
+}
+
+Funcs : Copy {}
+
 bucket decodelegacy(opcode: u64, operand: u64) -> Legacyop on opcode {
     1 => Legacyop.frame(operand)
     2 => Legacyop.literal(operand)
@@ -46,87 +52,86 @@ bucket decodelegacy(opcode: u64, operand: u64) -> Legacyop on opcode {
     _ => Legacyop.entry
 }
 
-fn legwidth(op: Legacyop, funcs: &[usize]) -> usize {
+fn legwidth(op: Legacyop, funcs: Funcs) -> usize {
     switch op {
         Legacyop.frame(arity) => 8 + arity.as<usize>() * 4
         Legacyop.literal => 20
         Legacyop.argument => 8
         Legacyop.compare => 20
         Legacyop.logic => 16
-        Legacyop.call(ord) => 8 + funcs[ord * 2 + 1] * 4
+        Legacyop.call(ord) => 8 + funcs.items[ord * 2 + 1] * 4
         Legacyop.select => 24
         Legacyop.finish => 12
         Legacyop.entry => 0
     }
 }
 
-fn ordinal(opcode: u64, funcs: &var [usize], offset: usize, ordinal: usize) -> usize {
-    early !(opcode == 1) => ordinal
-    let ordinal = ordinal
-    funcs[ordinal * 2] = offset
-    ordinal += 1
-    ordinal
+fn stepord(opcode: u64, funcs: &var [usize], pair: word.Pair) -> usize {
+    early !(opcode == 1) => pair.second
+    funcs[pair.second * 2] = pair.first
+    pair.second + 1
 }
 
 fn leglayout(words: &[u64], funcs: &var [usize], cap: usize) -> usize {
     let offset: usize = 0
-    let ordinal: usize = 0
+    let ord: usize = 0
     let pair: usize = 0
     loop {
         early pair == words.len() / 2 => break offset
         let opcode = words[pair * 2]
-        ordinal = ordinal(opcode, funcs, offset, ordinal)
-        let size = legwidth(decodelegacy(opcode, words[pair * 2 + 1]), funcs)
+        ord = stepord(opcode, funcs, word.Pair { first: offset, second: ord })
+        let size = legwidth(decodelegacy(opcode, words[pair * 2 + 1]), Funcs { items: funcs })
         early size > cap - offset => break 0
         offset += size
         pair += 1
     }
 }
 
-pub fn leglit(code: &var [u8], at: usize, value: u64) {
-    word.putword(code, at, word.movz64(0, (value & 0xffff).as<usize>(), 0))
-    word.putword(code, at + 4, word.movk64(0, ((value >> 16) & 0xffff).as<usize>(), 1))
-    word.putword(code, at + 8, word.movk64(0, ((value >> 32) & 0xffff).as<usize>(), 2))
-    word.putword(code, at + 12, word.movk64(0, ((value >> 48) & 0xffff).as<usize>(), 3))
-    word.putword(code, at + 16, word.pushx0)
+pub fn leglit(buf: word.Buffer, value: u64) {
+    word.putword(buf.code, buf.at, word.movz64(0, word.Pair { first: (value & 0xffff).as<usize>(), second: 0 }))
+    word.putword(buf.code, buf.at + 4, word.movk64(0, word.Pair { first: ((value >> 16) & 0xffff).as<usize>(), second: 1 }))
+    word.putword(buf.code, buf.at + 8, word.movk64(0, word.Pair { first: ((value >> 32) & 0xffff).as<usize>(), second: 2 }))
+    word.putword(buf.code, buf.at + 12, word.movk64(0, word.Pair { first: ((value >> 48) & 0xffff).as<usize>(), second: 3 }))
+    word.putword(buf.code, buf.at + 16, word.pushx0)
 }
 
-fn legbranchstep(arity: usize, code: &var [u8], at: usize) {
+fn legbranchstep(buf: word.Buffer, arity: usize) {
     early !(arity == 1)
-    word.putword(code, at, word.popx0)
+    word.putword(buf.code, buf.at, word.popx0)
 }
 
-fn legbranch(code: &var [u8], at: usize, offset: usize, arity: usize) -> bool {
-    let site = at + 4 * arity
-    legbranchstep(arity, code, at)
+fn legbranch(buf: word.Buffer, target: word.Pair) -> bool {
+    let site = buf.at + 4 * target.second
+    legbranchstep(word.Buffer { code: buf.code, at: buf.at }, target.second)
+    let offset = target.first
     let oor = (offset >= site && offset - site >= 0x8000000) || (offset < site && site - offset > 0x8000000)
     early oor => false
-    word.putword(code, site, word.blrel(site, offset))
-    word.putword(code, site + 4, word.pushx0)
+    word.putword(buf.code, site, word.blrel(word.Pair { first: site, second: offset }))
+    word.putword(buf.code, site + 4, word.pushx0)
     true
 }
 
-fn legbinfast(cmp: bool, code: &var [u8], at: usize, op: usize) -> bool {
+fn legbinfast(buf: word.Buffer, op: usize, cmp: bool) -> bool {
     early !cmp => false
-    word.putword(code, at + 8, 0xeb01001f)
-    word.putword(code, at + 12, op)
-    word.putword(code, at + 16, word.pushx0)
+    word.putword(buf.code, buf.at + 8, 0xeb01001f)
+    word.putword(buf.code, buf.at + 12, op)
+    word.putword(buf.code, buf.at + 16, word.pushx0)
     true
 }
 
-pub fn legbin(code: &var [u8], at: usize, op: usize, cmp: bool) {
-    word.putword(code, at, word.popx0 + 1)
-    word.putword(code, at + 4, word.popx0)
-    early legbinfast(cmp, code, at, op)
-    word.putword(code, at + 8, op)
-    word.putword(code, at + 12, word.pushx0)
+pub fn legbin(buf: word.Buffer, op: usize, cmp: bool) {
+    word.putword(buf.code, buf.at, word.popx0 + 1)
+    word.putword(buf.code, buf.at + 4, word.popx0)
+    early legbinfast(word.Buffer { code: buf.code, at: buf.at }, op, cmp)
+    word.putword(buf.code, buf.at + 8, op)
+    word.putword(buf.code, buf.at + 12, word.pushx0)
 }
 
-fn legframe(code: &var [u8], at: usize, arity: u64) {
-    word.putword(code, at, 0xa9be7bfd)
-    word.putword(code, at + 4, 0x910003fd)
+fn legframe(buf: word.Buffer, arity: u64) {
+    word.putword(buf.code, buf.at, 0xa9be7bfd)
+    word.putword(buf.code, buf.at + 4, 0x910003fd)
     early !(arity == 1)
-    word.putword(code, at + 8, 0xf9000ba0)
+    word.putword(buf.code, buf.at + 8, 0xf9000ba0)
 }
 
 pub fn flipbit(cond: usize) -> usize {
@@ -136,43 +141,49 @@ pub fn flipbit(cond: usize) -> usize {
     }
 }
 
-fn leginst(code: &var [u8], at: usize, op: Legacyop, funcs: &[usize]) -> bool {
+fn leginst(buf: word.Buffer, op: Legacyop, funcs: Funcs) -> bool {
     let ready = true
     switch op {
-        Legacyop.frame(arity) => legframe(code, at, arity)
-        Legacyop.literal(val) => leglit(code, at, val)
+        Legacyop.frame(arity) => legframe(buf, arity)
+        Legacyop.literal(val) => leglit(buf, val)
         Legacyop.argument => {
-            word.putword(code, at, 0xf9400ba0)
-            word.putword(code, at + 4, word.pushx0)
+            word.putword(buf.code, buf.at, 0xf9400ba0)
+            word.putword(buf.code, buf.at + 4, word.pushx0)
         }
-        Legacyop.compare(cond) => legbin(code, at, 0x9a9f07e0 | (flipbit(cond) << 12), true)
-        Legacyop.logic(oper) => legbin(code, at, oper, false)
-        Legacyop.call(ord) => { ready = legbranch(code, at, funcs[ord * 2], funcs[ord * 2 + 1]) }
+        Legacyop.compare(cond) => legbin(buf, 0x9a9f07e0 | (flipbit(cond) << 12), true)
+        Legacyop.logic(oper) => legbin(buf, oper, false)
+        Legacyop.call(ord) => { ready = legbranch(buf, word.Pair { first: funcs.items[ord * 2], second: funcs.items[ord * 2 + 1] }) }
         Legacyop.select => {
-            word.putword(code, at, word.popx0 + 2)
-            word.putword(code, at + 4, word.popx0 + 1)
-            word.putword(code, at + 8, word.popx0)
-            word.putword(code, at + 12, 0xf100001f)
-            word.putword(code, at + 16, 0x9a821020)
-            word.putword(code, at + 20, word.pushx0)
+            word.putword(buf.code, buf.at, word.popx0 + 2)
+            word.putword(buf.code, buf.at + 4, word.popx0 + 1)
+            word.putword(buf.code, buf.at + 8, word.popx0)
+            word.putword(buf.code, buf.at + 12, 0xf100001f)
+            word.putword(buf.code, buf.at + 16, 0x9a821020)
+            word.putword(buf.code, buf.at + 20, word.pushx0)
         }
         Legacyop.finish => {
-            word.putword(code, at, word.popx0)
-            word.putword(code, at + 4, 0xa8c27bfd)
-            word.putword(code, at + 8, 0xd65f03c0)
+            word.putword(buf.code, buf.at, word.popx0)
+            word.putword(buf.code, buf.at + 4, 0xa8c27bfd)
+            word.putword(buf.code, buf.at + 8, 0xd65f03c0)
         }
         Legacyop.entry => { early ready => true }
     }
     ready
 }
 
-fn legassemble(words: &[u64], funcs: &[usize], code: &var [u8]) -> bool {
+view Stream {
+    words: &[u64]
+}
+
+Stream : Copy {}
+
+fn legassemble(s: Stream, funcs: Funcs, code: &var [u8]) -> bool {
     let at: usize = 0
     let pair: usize = 0
     loop {
-        early pair == words.len() / 2 => break true
-        let op = decodelegacy(words[pair * 2], words[pair * 2 + 1])
-        early !(leginst(code, at, op, funcs)) => break false
+        early pair == s.words.len() / 2 => break true
+        let op = decodelegacy(s.words[pair * 2], s.words[pair * 2 + 1])
+        early !(leginst(word.Buffer { code, at }, op, funcs)) => break false
         at += legwidth(op, funcs)
         pair += 1
     }
@@ -185,38 +196,38 @@ struct Image {
 
 Image : Copy {}
 
-fn assembleimage(words: &[u64], funcs: &[usize], bytes: &var [u8], image: Image) -> usize {
+fn writeimage(ok: bool, code: &[u8], buf: word.Buffer) -> usize {
+    early ok => executable.emit(code, buf.at, buf.code)
+    0
+}
+
+fn assembleimage(s: Stream, funcs: Funcs, bytes: &var [u8], image: Image) -> usize {
     early image.size == 0 => 0
     let code = List.filled(image.size, word.bytezero)
-    let ok = legassemble(words, funcs, &var code[..image.size])
-    writeimage(ok, &code[..image.size], funcs[image.entry.as<usize>() * 2], bytes)
+    let ok = legassemble(s, funcs, &var code[..image.size])
+    writeimage(ok, &code[..image.size], word.Buffer { code: bytes, at: funcs.items[image.entry.as<usize>() * 2] })
 }
 
-fn writeimage(ok: bool, code: &[u8], entry: usize, bytes: &var [u8]) -> usize {
-    early !ok => 0
-    executable.emit(code, entry, bytes)
-}
-
-fn leggenerate(words: &[u64], bytes: &var [u8], entry: u64) -> usize {
+fn leggenerate(s: Stream, bytes: &var [u8], entry: u64) -> usize {
     let count: usize = 0
-    for pair in 0..(words.len() / 2) {
-        early !(words[pair * 2] == 1) => continue
+    for pair in 0..(s.words.len() / 2) {
+        early !(s.words[pair * 2] == 1) => continue
         count += 1
     }
     let fcap = (count + 1) * 2
     let funcs = List.filled(fcap, word.sizezero)
     let ord: usize = 0
-    for pair in 0..(words.len() / 2) {
-        early !(words[pair * 2] == 1) => continue
-        funcs[ord * 2 + 1] = words[pair * 2 + 1].as<usize>()
+    for pair in 0..(s.words.len() / 2) {
+        early !(s.words[pair * 2] == 1) => continue
+        funcs[ord * 2 + 1] = s.words[pair * 2 + 1].as<usize>()
         ord += 1
     }
-    let size = leglayout(words, &var funcs[..fcap], bytes.len())
-    assembleimage(words, &funcs[..fcap], bytes, Image { size, entry })
+    let size = leglayout(s.words, &var funcs[..fcap], bytes.len())
+    assembleimage(s, Funcs { items: &funcs[..fcap] }, bytes, Image { size, entry })
 }
 
 pub dylib fn emit(words: &[u64], bytes: &var [u8]) -> usize {
     const verdict = validation.check(words)
-    early verdict.live && !effect.callable(words) => leggenerate(words, bytes, verdict.entry)
+    early verdict.live && !effect.callable(words) => leggenerate(Stream { words }, bytes, verdict.entry)
     0
 }

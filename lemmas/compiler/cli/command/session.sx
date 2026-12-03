@@ -7,35 +7,18 @@ import cli.site.modules
 import cli.site.output
 import cli.store
 import host
-import loader
 import modes
 import object.dylib.coordinate
-import pack.store.environment
 import spec
-import stage
 import verify
 
-pub fn invoke(token: &var [u8], entry: &var [u8], output: &var [u8]) -> i64 {
-    let parsed = loader.parse(token, entry, output)
-    early parsed.code != 0 => parsed.code
-    resume(entry, output, parsed)
-}
-
-pub fn resume(entry: &var [u8], output: &var [u8], parsed: spec.Lens) -> i64 {
-    early parsed.entry != 0 => verify.launchone(entry, output, parsed)
-    early parsed.build.shared != 0 || parsed.output != 0 => 2
-    every(spec.targetid(parsed.build.target))
-}
-
 pub fn walkdir(dir: &[u8], mode: u64) -> spec.Built {
-    let path = List.filled(spec.limit, spec.blank)
-    early path.len() != spec.limit => modes.built(8, false)
-    verify.walkloop(dir, mode, &var path[..spec.limit])
+    verify.walkloop(store.Cursor { text: dir, index: mode.as<usize>() })
 }
 
-fn dirfor(kind: usize, name: &[u8], path: &var [u8]) -> usize {
-    early kind == 1 => modes.appdir(name, path)
-    modes.lemmadir(name, path)
+fn dirfor(kind: usize, cur: store.Cursor, path: &var [u8]) -> usize {
+    early kind == 1 => modes.appdir(cur, path)
+    modes.lemmadir(cur.text, path)
 }
 
 fn auditmode(kind: usize, mode: u64) -> u64 {
@@ -44,39 +27,41 @@ fn auditmode(kind: usize, mode: u64) -> u64 {
     3
 }
 
-pub fn groupfolder(kind: usize, name: &[u8], path: &var [u8], mode: u64) -> spec.Built {
-    early kind == 1 && mode == 1 && select.app(name, path) == 0 => modes.built(2, true)
-    let dlen = dirfor(kind, name, path)
+pub fn groupfolder(cur: store.Cursor, path: &var [u8], mode: u64) -> spec.Built {
+    const kind = cur.index
+    early kind == 1 && mode == 1 && select.app(store.Cursor { text: cur.text, index: 0 }, path) == 0 => modes.built(2, true)
+    let dlen = dirfor(kind, cur, path)
     let audit = auditmode(kind, mode)
     let sub = walkdir(&path[..dlen], audit)
     early sub.more => modes.built(sub.code, true)
     modes.built(2, true)
 }
 
-pub fn groupunit(kind: usize, name: &[u8], path: &var [u8], mode: u64) -> spec.Built {
-    early kind != 2 => groupfolder(kind, name, path, mode)
-    let plen = select.tool(name, path)
+pub fn groupunit(cur: store.Cursor, path: &var [u8], mode: u64) -> spec.Built {
+    early cur.index != 2 => groupfolder(cur, path, mode)
+    let plen = select.tool(cur.text, path)
     early plen == 0 => modes.built(2, true)
-    modes.built(verify.applyfile(&path[..plen], mode), true)
+    modes.built(verify.applyfile(store.Cursor { text: &path[..plen], index: mode.as<usize>() }), true)
 }
 
-fn runstep(kind: usize, index: usize, name: &var [u8], path: &var [u8], mode: u64) -> spec.Built {
-    let nlen = buffer.groupkey(kind, index, name)
-    early nlen > name.len() => modes.built(8, false)
+fn runstep(span: spec.Span, dest: &var spec.Dest, mode: u64) -> spec.Built {
+    let nlen = buffer.groupkey(span, dest.entry)
+    early nlen > dest.entry.len() => modes.built(8, false)
     early nlen == 0 => modes.built(0, false)
-    groupunit(kind, &name[..nlen], path, mode)
+    groupunit(store.Cursor { text: &dest.entry[..nlen], index: span.start }, dest.output, mode)
 }
 
-fn stepready(ready: bool, kind: usize, index: usize, name: &var [u8], path: &var [u8], mode: u64) -> spec.Built {
+fn stepready(ready: bool, span: spec.Span, dest: &var spec.Dest, mode: u64) -> spec.Built {
     early !ready => modes.built(8, false)
-    runstep(kind, index, name, path, mode)
+    runstep(span, dest, mode)
 }
 
-pub fn stepgroup(kind: usize, index: usize, mode: u64) -> spec.Built {
+pub fn stepgroup(span: spec.Span, mode: u64) -> spec.Built {
     let name: [u8; 128] = [0; 128]
     let path = List.filled(spec.limit, spec.blank)
     let ready = path.len() == spec.limit
-    stepready(ready, kind, index, &var name, &var path[..spec.limit], mode)
+    let dest = spec.Dest { entry: &var name, output: &var path[..spec.limit] }
+    stepready(ready, span, &var dest, mode)
 }
 
 pub fn walkgroup(kind: usize, mode: u64) -> spec.Built {
@@ -85,7 +70,7 @@ pub fn walkgroup(kind: usize, mode: u64) -> spec.Built {
     let more: bool = true
     loop {
         early code != 0 || !more => break
-        let step = stepgroup(kind, index, mode)
+        let step = stepgroup(spec.Span { start: kind, end: index }, mode)
         code = step.code
         more = step.more
         index += 1
@@ -104,80 +89,24 @@ pub fn visitgroups(mode: u64) -> i64 {
     2
 }
 
-fn lemmamode(mode: u64) -> u64 {
-    early mode == 1 => 3
-    mode
-}
-
-pub fn visitlemma(name: &[u8], dir: &var [u8], fallback: i64, mode: u64) -> i64 {
-    let dlen = modes.lemmadir(name, dir)
-    early dlen == 0 || !store.folder(&dir[..dlen]) => fallback
-    let sub = walkdir(&dir[..dlen], lemmamode(mode))
-    early sub.more => sub.code
-    2
-}
-
-fn visitmiss(entry: &[u8], len: usize, fallback: i64, mode: u64) -> i64 {
-    let dir = List.filled(spec.limit, spec.blank)
-    early dir.len() != spec.limit => 8
-    visitlemma(&entry[..len], &var dir[..spec.limit], fallback, mode)
-}
-
-pub fn visitnamed(entry: &var [u8], len: usize, mode: u64) -> i64 {
-    let ready = stage.expand(entry, buffer.kept(0, len, 0, 1))
-    early ready.code == 0 && mode == 5 => stage.checkformat(&entry[..ready.entry])
-    early ready.code == 0 => verify.drive(&entry[..ready.entry], &entry[..0], mode)
-    visitmiss(entry, len, ready.code, mode)
-}
-
-pub fn openvisit(entry: &var [u8], len: usize, mode: u64) -> i64 {
-    early !store.folder(&entry[..len]) && modes.direct(&entry[..len]) && mode == 5 => stage.checkformat(&entry[..len])
-    early !store.folder(&entry[..len]) && modes.direct(&entry[..len]) => verify.drive(&entry[..len], &entry[..0], mode)
-    early !store.folder(&entry[..len]) => visitnamed(entry, len, mode)
-    let sub = walkdir(&entry[..len], mode)
-    early sub.more => sub.code
-    2
-}
-
-pub fn visitarg(entry: &var [u8], index: i64, mode: u64) -> i64 {
-    let count = spec.take(index, entry)
-    early count <= 0 || spec.dashed(&entry[..count.as<usize>()]) => 2
-    openvisit(entry, count.as<usize>(), mode)
-}
-
-fn visitindex(mode: u64) -> i64 {
-    early host.count() == 3 => 2
-    early host.count() == 5 && mode == 1 => environment.checked()
-    0 - 1
-}
-
-pub fn visitone(entry: &var [u8], mode: u64) -> i64 {
-    let index = visitindex(mode)
-    early index < 0 => 2
-    let count = spec.take(index, entry)
-    early count <= 0 => 2
-    early spec.dashed(&entry[..count.as<usize>()]) => 2
-    openvisit(entry, count.as<usize>(), mode)
-}
-
 pub fn walk(text: &[u8], path: &var [u8]) -> i64 {
     let from: usize = 0
     let code: i64 = 0
     let room = path.len()
     loop {
         early code != 0 || from >= text.len() => break code
-        let row = query.item(text, from, &var path[..room])
+        let row = query.item(store.Cursor { text, index: from }, &var path[..room])
         let length = row.length
         from = row.next
         code = verify.decide(row, &path[..length])
     }
 }
 
-fn walklist(ready: bool, list: &[u8], text: &var [u8], path: &var [u8]) -> i64 {
+fn walklist(ready: bool, list: &[u8], dest: &var spec.Dest) -> i64 {
     early !ready => 8
-    let got = manifest.load(list, text)
+    let got = manifest.load(list, dest.entry)
     early got < 0 => 3
-    walk(&text[..got.as<usize>()], path)
+    walk(&dest.entry[..got.as<usize>()], dest.output)
 }
 
 pub fn listed(list: &[u8]) -> i64 {
@@ -185,7 +114,8 @@ pub fn listed(list: &[u8]) -> i64 {
     let text = List.filled(tcap, spec.blank)
     let path = List.filled(spec.limit, spec.blank)
     let ready = text.len() == tcap && path.len() == spec.limit
-    walklist(ready, list, &var text[..tcap], &var path[..spec.limit])
+    let dest = spec.Dest { entry: &var text[..tcap], output: &var path[..spec.limit] }
+    walklist(ready, list, &var dest)
 }
 
 pub fn deflist(list: &[u8], buf: &var [u8]) -> i64 {
@@ -209,7 +139,7 @@ pub fn runexplicit(entry: &var [u8]) -> i64 {
     let count = spec.take(2, entry)
     early host.count() < 3 || count <= 0 => 2
     early spec.dashed(&entry[..count.as<usize>()]) => 2
-    verify.runresolved(entry, count.as<usize>(), 2)
+    verify.runresolved(store.Buffer { dest: entry, at: count.as<usize>() }, 2)
 }
 
 pub fn every(plat: u64) -> i64 {
@@ -260,9 +190,10 @@ pub fn fallbackplan(dir: &[u8]) -> i64 {
     fb
 }
 
-pub fn deliverone(data: &[u8], used: usize, table: &[modules.File], before: usize, rooted: bool, bytes: &[u8], size: usize) -> i64 {
+pub fn deliverone(g: modules.Graph, span: spec.Span, rooted: bool, bytes: &[u8]) -> i64 {
     let home = spec.room + spec.limit * 2
-    let fcode = format.formatbatch(&data[..used], &table[..before], before, rooted, &data[home..home + spec.limit])
+    const before = g.files.len()
+    let fcode = format.formatbatch(modules.Graph { data: &g.data[..span.start], files: g.files }, format.Batch { count: before, rooted }, &g.data[home..home + spec.limit])
     early fcode != 0 => fcode
     let name: [u8; 256] = [0; 256]
     let leaf: [u8; 256] = [0; 256]
@@ -270,5 +201,5 @@ pub fn deliverone(data: &[u8], used: usize, table: &[modules.File], before: usiz
     early nlen == 0 || nlen > name.len() => 2
     let olen = coordinate.defaultout(&name[..nlen], 0, 0, &var leaf)
     early olen == 0 => 2
-    spec.deliver(&leaf[..olen], bytes, size, false)
+    spec.deliver(store.Pair { left: &leaf[..olen], right: bytes }, span.end, false)
 }

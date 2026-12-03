@@ -1,6 +1,8 @@
 import intel.abi.module
 import intel.abi.survey
+import intel.encoding
 import layout
+import object.elf.header
 import object.pe.link
 import runtime
 import tables
@@ -15,23 +17,24 @@ bucket linkage(size: usize) -> Linkage on size {
     _ => Linkage.emitted
 }
 
-fn finish(meta: &[u64], modout: &[u64], blob: &var [u8], out: &var [u8]) -> usize {
-    let shared = meta[1] == 1
-    let nexp = meta[2].as<usize>()
-    let nimp = meta[3].as<usize>()
-    let plan = layout.makeplan(shared, modout[1])
-    let modlen = modout[ocapmark(modout)].as<usize>()
+fn finish(meta: header.Words, modout: header.Words, blob: &var [u8], out: &var [u8]) -> usize {
+    let shared = meta.data[1] == 1
+    let nexp = meta.data[2].as<usize>()
+    let nimp = meta.data[3].as<usize>()
+    let plan = layout.makeplan(shared, modout.data[1])
+    let omark = modout.data.len() - 2
+    let modlen = modout.data[omark].as<usize>()
     let codelen = plan.module + modlen
-    let modentry = plan.module + modout[0].as<usize>()
+    let modentry = plan.module + modout.data[0].as<usize>()
     layout.emitprefix(blob, plan, modentry)
     let osbase = codelen + plan.data
-    runtime.putosnames(blob, osbase)
-    let totalblob = modout[ocapmark(modout) + 1].as<usize>()
+    runtime.putosnames(encoding.Buffer { bytes: blob, pos: osbase })
+    let totalblob = modout.data[omark + 1].as<usize>()
     let scap = 16 + (nimp + 24) * 4 + (nexp + 4) * 3
-    let rcap = (nimp + 48 + modout[2].as<usize>()) * 3
+    let rcap = (nimp + 48 + modout.data[2].as<usize>()) * 3
     let spec = List.filled(scap, runtime.wordzero)
     let relocs = List.filled(rcap, runtime.wordzero)
-    spec[0] = meta[1]
+    spec[0] = meta.data[1]
     spec[1] = 0
     spec[2] = codelen.as<u64>()
     spec[3] = plan.data.as<u64>()
@@ -39,16 +42,8 @@ fn finish(meta: &[u64], modout: &[u64], blob: &var [u8], out: &var [u8]) -> usiz
     link.link(&spec[..scap], &blob[..totalblob], &relocs[..rcount * 3], out)
 }
 
-fn ocapmark(modout: &[u64]) -> usize {
-    modout.len() - 2
-}
-
-fn probeir(words: &[u64], wmeta: &[u64]) -> u64 {
-    survey.flags(words, wmeta)
-}
-
-fn ccap(bytes: &var [u8], plan: layout.Plan) -> usize {
-    early bytes.len() > plan.module => bytes.len() - plan.module
+fn ccap(len: usize, plan: layout.Plan) -> usize {
+    early len > plan.module => len - plan.module
     0
 }
 
@@ -56,15 +51,15 @@ fn refused(shared: bool, flags: u64) -> bool {
     shared && (flags & 2) != 0
 }
 
-fn assemble(words: &[u64], meta: &[u64], names: &[u8], bytes: &var [u8]) -> usize {
-    let shared = meta[1] == 1
-    let nexp = meta[2].as<usize>()
-    let nimp = meta[3].as<usize>()
+fn assemble(w: header.Words, meta: header.Words, names: &[u8], bytes: &var [u8]) -> usize {
+    let shared = meta.data[1] == 1
+    let nexp = meta.data[2].as<usize>()
+    let nimp = meta.data[3].as<usize>()
     let mlen = 16 + (nexp + nimp) * 8
     let wmeta = List.filled(mlen, runtime.wordzero)
-    for k in 0..mlen { wmeta[k] = meta[k] }
+    for k in 0..mlen { wmeta[k] = meta.data[k] }
     wmeta[0] = 1
-    let flags = probeir(words, &wmeta[..mlen])
+    let flags = survey.flags(w.data, &wmeta[..mlen])
     early refused(shared, flags) => 0
     let plan = layout.makeplan(shared, flags)
     layout.filldistances(&var wmeta[..mlen], plan)
@@ -72,22 +67,22 @@ fn assemble(words: &[u64], meta: &[u64], names: &[u8], bytes: &var [u8]) -> usiz
     let blob = List.filled(bcap, runtime.bytezero)
     let ocap = 10 + (nexp + nimp + 8) * 2
     let modout = List.filled(ocap, runtime.wordzero)
-    let ccap = ccap(bytes, plan)
-    let modlen = module.modular(words, &wmeta[..mlen], &var modout[..ocap - 2], &var blob[plan.module..plan.module + ccap])
+    let cap = ccap(bytes.len(), plan)
+    let modlen = module.modular(w.data, &wmeta[..mlen], &var modout[..ocap - 2], &var blob[plan.module..plan.module + cap])
     switch linkage(modlen) {
         Linkage.emitted => {
             let namebase = plan.module + modlen + plan.data + 247
-            tables.copyinto(&var blob[..bcap], namebase, names)
+            tables.copyinto(header.Buffer { bytes: &var blob[..bcap], at: namebase }, names)
             modout[ocap - 2] = modlen.as<u64>()
             modout[ocap - 1] = (namebase + names.len()).as<u64>()
-            finish(meta, &modout[..ocap], &var blob[..bcap], bytes)
+            finish(meta, header.Words { data: &modout[..ocap] }, &var blob[..bcap], bytes)
         }
         Linkage.empty => 0
     }
 }
 
-pub fn build(words: &[u64], meta: &[u64], names: &[u8], bytes: &var [u8]) -> usize {
-    let hostused = meta.len() >= 16 && meta[1] == 1
-    early meta.len() >= 16 && (!hostused || meta[1] == 1) => assemble(words, meta, names, bytes)
+pub fn build(w: header.Words, meta: header.Words, names: &[u8], bytes: &var [u8]) -> usize {
+    let hostused = meta.data.len() >= 16 && meta.data[1] == 1
+    early meta.data.len() >= 16 && (!hostused || meta.data[1] == 1) => assemble(w, meta, names, bytes)
     0
 }

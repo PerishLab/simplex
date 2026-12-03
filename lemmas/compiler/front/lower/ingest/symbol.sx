@@ -2,18 +2,18 @@ import cli.site.modules
 import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.index
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
-import token
 
 fn flag(ok: bool) -> u64 {
     early ok => 1
     0
 }
 
-fn wire(mem: &var [u64], item: usize, target: usize, ok: bool) {
+fn wire(slab: lens.Slab, bounds: lens.Bounds, ok: bool) {
     early !ok
-    mem[item + 4] = target.as<u64>()
+    slab.mem[bounds.first + 4] = bounds.second.as<u64>()
 }
 
 fn deny(mem: &var [u64], ok: bool) {
@@ -21,75 +21,72 @@ fn deny(mem: &var [u64], ok: bool) {
     frame.fail(mem)
 }
 
-fn dottedif(data: &[u8], mem: &var [u64]) {
-    early !(table.take(data, mem, "."))
-    stack.name(mem)
+fn dottedif(ctx: &var lens.Analysis) {
+    early !(table.take(ctx.data, ctx.mem, "."))
+    stack.name(ctx.mem)
 }
 
-fn stepbracket(data: &[u8], mem: &var [u64], tok: usize, depth: usize) -> usize {
-    early arena.tag(mem, tok) == 0 => frame.fail(mem)
-    early frame.spells(data, mem, tok, "[") => depth + 1
-    early frame.spells(data, mem, tok, "]") => depth - 1
-    depth
+fn stepbracket(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early arena.tag(ctx.mem, bounds.first) == 0 => frame.fail(ctx.mem)
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "[") => bounds.second + 1
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "]") => bounds.second - 1
+    bounds.second
 }
 
-fn skipbracket(data: &[u8], mem: &var [u64]) {
+fn skipbracket(ctx: &var lens.Analysis) {
     let depth: usize = 1
     loop {
-        early !(depth > 0 && arena.good(mem)) => break
-        let tok = frame.next(mem)
-        depth = stepbracket(data, mem, tok, depth)
+        early !(depth > 0 && arena.good(ctx.mem)) => break
+        let tok = frame.next(ctx.mem)
+        depth = stepbracket(ctx, lens.Bounds { first: tok, second: depth })
     }
 }
 
-fn sliceif(data: &[u8], mem: &var [u64], open: bool) {
+fn sliceif(ctx: &var lens.Analysis, open: bool) {
     early !open
-    skipbracket(data, mem)
+    skipbracket(ctx)
 }
 
-fn dottedifopen(data: &[u8], mem: &var [u64], open: bool) {
+fn dottedifopen(ctx: &var lens.Analysis, open: bool) {
     early open
-    dotted(data, mem)
+    dotted(ctx)
 }
 
-fn sliceifref(data: &[u8], mem: &var [u64], amp: bool) {
+fn sliceifref(ctx: &var lens.Analysis, amp: bool) {
     early !amp
-    slice(data, mem)
+    slice(ctx)
 }
 
-fn dottedifref(data: &[u8], mem: &var [u64], amp: bool) {
-    early amp
-    dotted(data, mem)
+fn storageif(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early ctx.mem[bounds.first] != 5
+    storage(ctx, bounds)
 }
 
-fn storageif(data: &[u8], mem: &var [u64], item: usize, at: usize) {
-    early mem[item] != 5
-    storage(data, mem, item, at)
+fn detachif(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    const item = bounds.first
+    early !(ctx.mem[item] != 5 && (ctx.mem[item] == 2 || ctx.mem[item] == 13 || ctx.mem[item] == 19))
+    let stop = arena.pos(ctx.mem)
+    detached(ctx, lens.Span { start: bounds.second, stop })
 }
 
-fn detachif(data: &[u8], mem: &var [u64], item: usize, at: usize) {
-    early !(mem[item] != 5 && (mem[item] == 2 || mem[item] == 13 || mem[item] == 19))
-    detached(data, mem, at, arena.pos(mem))
+fn fiberif(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early !(frame.spells(ctx.data, ctx.mem, bounds.first, "Fiber") && frame.spells(ctx.data, ctx.mem, bounds.first + 1, "<"))
+    frame.diagnose(ctx.mem, bounds.second - 1, 58)
 }
 
-fn fiberif(data: &[u8], mem: &var [u64], tok: usize, name: usize) {
-    early !(frame.spells(data, mem, tok, "Fiber") && frame.spells(data, mem, tok + 1, "<"))
-    frame.diagnose(mem, name - 1, 58)
+fn refif(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early !(frame.spells(ctx.data, ctx.mem, bounds.first, "&"))
+    frame.diagnose(ctx.mem, bounds.second - 1, 47)
 }
 
-fn refif(data: &[u8], mem: &var [u64], tok: usize, name: usize) {
-    early !(frame.spells(data, mem, tok, "&"))
-    frame.diagnose(mem, name - 1, 47)
+fn fiberat(ctx: &var lens.Analysis, tok: usize) {
+    early !(frame.spells(ctx.data, ctx.mem, tok, "Fiber") && frame.spells(ctx.data, ctx.mem, tok + 1, "<"))
+    frame.diagnose(ctx.mem, tok, 58)
 }
 
-fn fiberat(data: &[u8], mem: &var [u64], tok: usize) {
-    early !(frame.spells(data, mem, tok, "Fiber") && frame.spells(data, mem, tok + 1, "<"))
-    frame.diagnose(mem, tok, 58)
-}
-
-fn blankif(data: &[u8], mem: &var [u64], name: usize, form: usize) {
-    early !(form == 2 && frame.spells(data, mem, name, "_"))
-    frame.diagnose(mem, name, 65)
+fn blankif(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early !(bounds.second == 2 && frame.spells(ctx.data, ctx.mem, bounds.first, "_"))
+    frame.diagnose(ctx.mem, bounds.first, 65)
 }
 
 fn kindof(form: usize) -> usize {
@@ -97,26 +94,26 @@ fn kindof(form: usize) -> usize {
     5
 }
 
-fn tagged(data: &[u8], mem: &var [u64], item: usize, form: usize) {
-    early form != 3
-    wrap(data, mem, item)
+fn tagged(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early bounds.second != 3
+    wrap(ctx, bounds.first)
 }
 
-fn wrap(data: &[u8], mem: &var [u64], item: usize) {
-    early !(table.take(data, mem, "("))
-    spec(data, mem, item)
-    table.need(data, mem, ")")
+fn wrap(ctx: &var lens.Analysis, item: usize) {
+    early !(table.take(ctx.data, ctx.mem, "("))
+    spec(ctx, item)
+    table.need(ctx.data, ctx.mem, ")")
 }
 
-fn colon(data: &[u8], mem: &var [u64], item: usize, form: usize) {
-    early form == 3
-    table.need(data, mem, ":")
-    spec(data, mem, item)
+fn colon(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    early bounds.second == 3
+    table.need(ctx.data, ctx.mem, ":")
+    spec(ctx, bounds.first)
 }
 
-fn grant(mem: &var [u64], item: usize, free: bool) {
+fn grant(slab: lens.Slab, item: usize, free: bool) {
     early !free
-    mem[arena.exported] = item.as<u64>()
+    slab.mem[arena.exported] = item.as<u64>()
 }
 
 fn busy(mem: &var [u64], free: bool) {
@@ -131,137 +128,138 @@ pub struct Symbol {
     pub exposed: bool
 }
 
-pub fn symbol(form: usize, name: usize, parent: usize, exposed: bool) -> Symbol {
-    Symbol { form, name, parent, exposed }
+fn indexrow(slab: lens.Slab, bounds: lens.Bounds) {
+    early bounds.second == 14
+    index.addresolve(lens.Slab { mem: slab.mem }, bounds.first)
 }
 
-fn indexrow(mem: &var [u64], item: usize, form: usize) {
-    early form == 14
-    index.addresolve(mem, item)
-}
-
-pub fn insert(data: &[u8], mem: &var [u64], row: Symbol) -> usize {
-    const item = mem[arena.ceiling].as<usize>()
-    const owner = mem[arena.owner].as<usize>()
+pub fn insert(ctx: &var lens.Analysis, row: Symbol) -> usize {
+    const item = ctx.mem[arena.ceiling].as<usize>()
+    const owner = ctx.mem[arena.owner].as<usize>()
     let domain = arena.Domain { module: owner, parent: row.parent }
-    let unique = stack.resolve(data, mem, domain, row.name) == 0
-    early !arena.good(mem) || mem.len() - item < arena.stride || !unique => frame.fail(mem)
-    for lane in item..item + arena.stride { mem[lane] = 0 }
-    mem[item] = row.form.as<u64>()
-    mem[item + 1] = owner.as<u64>()
-    mem[item + 2] = row.name.as<u64>()
-    mem[item + 7] = row.parent.as<u64>()
-    mem[item + 11] = mem[arena.source]
-    mem[item + 8] = flag(row.exposed)
-    mem[arena.ceiling] += arena.stride.as<u64>()
-    indexrow(mem, item, row.form)
+    let unique = stack.resolve(lens.Analysis { data: ctx.data, mem: ctx.mem }, domain, row.name) == 0
+    early !arena.good(ctx.mem) || ctx.mem.len() - item < arena.stride || !unique => frame.fail(ctx.mem)
+    for lane in item..item + arena.stride { ctx.mem[lane] = 0 }
+    ctx.mem[item] = row.form.as<u64>()
+    ctx.mem[item + 1] = owner.as<u64>()
+    ctx.mem[item + 2] = row.name.as<u64>()
+    ctx.mem[item + 7] = row.parent.as<u64>()
+    ctx.mem[item + 11] = ctx.mem[arena.source]
+    ctx.mem[item + 8] = flag(row.exposed)
+    ctx.mem[arena.ceiling] += arena.stride.as<u64>()
+    indexrow(lens.Slab { mem: ctx.mem }, lens.Bounds { first: item, second: row.form })
     item
 }
 
-pub fn imported(data: &[u8], files: &[modules.File], mem: &var [u64], entry: usize) {
-    const first = stack.name(mem)
+pub fn imported(ctx: &var lens.Analysis, files: &[modules.File], entry: usize) {
+    const first = stack.name(ctx.mem)
     let last = first
     loop {
-        early !(table.take(data, mem, ".")) => break
-        last = stack.name(mem)
+        early !(table.take(ctx.data, ctx.mem, ".")) => break
+        last = stack.name(ctx.mem)
     }
-    early !(arena.good(mem))
-    link(data, files, mem, token.Span { start: first, end: last }, entry)
+    early !(arena.good(ctx.mem))
+    link(ctx, files, lens.Span { start: first, stop: last }, entry)
 }
 
-fn link(data: &[u8], files: &[modules.File], mem: &var [u64], path: token.Span, entry: usize) {
-    let owner = mem[arena.owner].as<usize>()
-    let start = arena.start(mem, path.start)
-    let end = arena.end(mem, path.end)
-    const target = modules.locate(data, files, modules.Route { owner, entry }, &data[start..end])
-    const item = insert(data, mem, Symbol { form: 1, name: path.end, parent: 0, exposed: false })
+fn link(ctx: &var lens.Analysis, files: &[modules.File], path: lens.Span, entry: usize) {
+    let owner = ctx.mem[arena.owner].as<usize>()
+    let start = arena.start(lens.Words { mem: ctx.mem }, path.start)
+    let end = arena.end(lens.Words { mem: ctx.mem }, path.stop)
+    const target = modules.locate(ctx.data, files, modules.Route { owner, entry }, &ctx.data[start..end])
+    const item = insert(ctx, Symbol { form: 1, name: path.stop, parent: 0, exposed: false })
     let ok = item > 0 && target < files.len()
-    wire(mem, item, target, ok)
-    deny(mem, ok)
+    wire(lens.Slab { mem: ctx.mem }, lens.Bounds { first: item, second: target }, ok)
+    deny(ctx.mem, ok)
 }
 
-fn skimargs(data: &[u8], mem: &var [u64]) {
+fn skimargs(ctx: &var lens.Analysis) {
     let more = true
     loop {
-        early !(more && arena.good(mem) && !stack.at(data, mem, ">")) => break
-        skim(data, mem)
-        more = table.take(data, mem, ",")
+        early !(more && arena.good(ctx.mem) && !stack.at(ctx.data, ctx.mem, ">")) => break
+        skim(ctx)
+        more = table.take(ctx.data, ctx.mem, ",")
     }
-    table.need(data, mem, ">")
+    table.need(ctx.data, ctx.mem, ">")
 }
 
-pub fn angles(data: &[u8], mem: &var [u64]) {
-    early !(table.take(data, mem, "<"))
-    skimargs(data, mem)
+pub fn angles(ctx: &var lens.Analysis) {
+    early !(table.take(ctx.data, ctx.mem, "<"))
+    skimargs(ctx)
 }
 
-fn dotted(data: &[u8], mem: &var [u64]) {
-    stack.name(mem)
-    dottedif(data, mem)
-    angles(data, mem)
+fn dotted(ctx: &var lens.Analysis) {
+    stack.name(ctx.mem)
+    dottedif(ctx)
+    angles(ctx)
 }
 
-fn slice(data: &[u8], mem: &var [u64]) {
-    table.take(data, mem, "var")
-    let open = table.take(data, mem, "[")
-    sliceif(data, mem, open)
-    dottedifopen(data, mem, open)
+fn slice(ctx: &var lens.Analysis) {
+    table.take(ctx.data, ctx.mem, "var")
+    let open = table.take(ctx.data, ctx.mem, "[")
+    sliceif(ctx, open)
+    dottedifopen(ctx, open)
 }
 
-pub fn skim(data: &[u8], mem: &var [u64]) {
-    let amp = table.take(data, mem, "&")
-    sliceifref(data, mem, amp)
+pub fn skim(ctx: &var lens.Analysis) {
+    let amp = table.take(ctx.data, ctx.mem, "&")
+    sliceifref(ctx, amp)
     early amp
-    let open = table.take(data, mem, "[")
-    sliceif(data, mem, open)
-    dottedifopen(data, mem, open)
+    let open = table.take(ctx.data, ctx.mem, "[")
+    sliceif(ctx, open)
+    dottedifopen(ctx, open)
 }
 
-pub fn spec(data: &[u8], mem: &var [u64], item: usize) {
-    let at = arena.pos(mem)
-    skim(data, mem)
-    mem[item + 3] = at.as<u64>()
-    mem[item + 10] = at.as<u64>()
-    storageif(data, mem, item, at)
-    detachif(data, mem, item, at)
+pub fn spec(ctx: &var lens.Analysis, item: usize) {
+    let at = arena.pos(ctx.mem)
+    skim(ctx)
+    ctx.mem[item + 3] = at.as<u64>()
+    ctx.mem[item + 10] = at.as<u64>()
+    const bounds = lens.Bounds { first: item, second: at }
+    storageif(ctx, bounds)
+    detachif(ctx, bounds)
 }
 
-fn detached(data: &[u8], mem: &var [u64], start: usize, stop: usize) {
-    for tok in start..stop {
-        fiberat(data, mem, tok)
+fn detached(ctx: &var lens.Analysis, span: lens.Span) {
+    for tok in span.start..span.stop {
+        fiberat(ctx, tok)
     }
 }
 
-fn storage(data: &[u8], mem: &var [u64], item: usize, start: usize) {
-    let stop = arena.pos(mem)
-    let parent = arena.cell(mem, item + 7)
-    let name = arena.cell(mem, parent + 2)
-    for tok in start..stop {
-        fiberif(data, mem, tok, name)
-        refif(data, mem, tok, name)
+fn storage(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    let stop = arena.pos(ctx.mem)
+    let parent = arena.cell(ctx.mem, bounds.first + 7)
+    let isview = (ctx.mem[parent] == 4 || ctx.mem[parent] == 33) && ctx.mem[parent + 13] == 1
+    let name = arena.cell(ctx.mem, parent + 2)
+    for tok in bounds.second..stop {
+        fiberif(ctx, lens.Bounds { first: tok, second: name })
+        early isview => continue
+        refif(ctx, lens.Bounds { first: tok, second: name })
     }
 }
 
-pub fn part(data: &[u8], mem: &var [u64], parent: usize, form: usize) {
-    let exposed = (form == 3 && mem[parent + 8] > 0) || (form == 4 && table.take(data, mem, "pub"))
-    let name = stack.name(mem)
-    blankif(data, mem, name, form)
+pub fn part(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    const parent = bounds.first
+    const form = bounds.second
+    let exposed = (form == 3 && ctx.mem[parent + 8] > 0) || (form == 4 && table.take(ctx.data, ctx.mem, "pub"))
+    let name = stack.name(ctx.mem)
+    blankif(ctx, lens.Bounds { first: name, second: form })
     let class: usize = kindof(form)
-    const item = insert(data, mem, symbol(class, name, parent, exposed))
+    const item = insert(ctx, Symbol { form: class, name, parent, exposed })
     early item <= 0
-    payload(data, mem, item, form)
+    payload(ctx, lens.Bounds { first: item, second: form })
 }
 
-fn payload(data: &[u8], mem: &var [u64], item: usize, form: usize) {
-    tagged(data, mem, item, form)
-    colon(data, mem, item, form)
+fn payload(ctx: &var lens.Analysis, bounds: lens.Bounds) {
+    tagged(ctx, bounds)
+    colon(ctx, bounds)
 }
 
-pub fn expose(mem: &var [u64], item: usize, dynamic: bool) {
-    early !(dynamic && mem[arena.owner] == 0)
-    let free = mem[arena.exported] == 0
-    grant(mem, item, free)
-    busy(mem, free)
+pub fn expose(slab: lens.Slab, item: usize, dynamic: bool) {
+    early !(dynamic && slab.mem[arena.owner] == 0)
+    let free = slab.mem[arena.exported] == 0
+    grant(lens.Slab { mem: slab.mem }, item, free)
+    busy(slab.mem, free)
 }
 
 pub fn current(mem: &var [u64]) -> usize {

@@ -1,10 +1,12 @@
 import front.check.borrow
+import front.check.provenance
 import front.flow.expr.coerce
 import front.flow.expr.rules
 import front.flow.expr.walk.driver
 import front.flow.policy
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import front.pool.insert
@@ -30,209 +32,260 @@ struct Entry {
 
 Entry : Copy {}
 
+view Track {
+    bases: &var [usize]
+    counts: &var [usize]
+}
+
 fn fieldidx(item: usize, member: usize) -> usize {
     early member > item => (member - item) / arena.stride - 1
     128
 }
 
-fn offsetof(mem: &var [u64], member: usize) -> usize {
+fn offsetof(slab: lens.Slab, member: usize) -> usize {
     early member == 0 => 0
-    arena.valueof(mem, member)
+    arena.valueof(slab.mem, member)
 }
 
-fn typeof(mem: &var [u64], member: usize) -> usize {
+fn typeof(slab: lens.Slab, member: usize) -> usize {
     early member == 0 => 0
-    arena.typeof(mem, member)
+    arena.typeof(slab.mem, member)
 }
 
-fn reject(mem: &var [u64], mask: rules.Mask, same: usize) -> rules.Mask {
-    rules.dropn(mem, same)
-    frame.fail(mem)
+fn reject(slab: lens.Slab, mask: rules.Mask, same: usize) -> rules.Mask {
+    rules.dropn(lens.Slab { mem: slab.mem }, same)
+    frame.fail(slab.mem)
     mask
 }
 
-fn store(mem: &var [u64], mask: rules.Mask, field: Field) -> rules.Mask {
-    early !field.fit => reject(mem, mask, field.same)
-    stack.store(mem, mask.base + field.offset, field.formal)
+fn store(slab: lens.Slab, mask: rules.Mask, field: Field) -> rules.Mask {
+    early !field.fit => reject(slab, mask, field.same)
+    stack.store(slab.mem, lens.Bounds { first: mask.base + field.offset, second: field.formal })
     let next = coerce.stain(mask, field.idx)
     rules.Mask { filled: mask.filled + field.words, ..next }
 }
 
-fn samebase(mem: &var [u64], item: usize, kind: usize) -> bool {
-    early kind == item + 32 => true
-    rules.reference(mem, kind) && arena.valueof(mem, kind - 32) == item && borrow.duplicable(mem, item + 32)
+fn samebase(slab: lens.Slab, bounds: lens.Bounds) -> bool {
+    let item = bounds.first
+    let kind = bounds.second
+    early kind == item + 32 => !arena.isview(lens.Words { mem: slab.mem }, kind) || borrow.duplicable(slab.mem, kind)
+    rules.reference(slab.mem, kind) && arena.valueof(slab.mem, kind - 32) == item && borrow.duplicable(slab.mem, item + 32)
 }
 
-fn seenbase(data: &[u8], mem: &var [u64], bases: &[usize], count: usize, token: usize) -> bool {
+fn seenbase(ctx: &var lens.Analysis, tr: &var Track, bounds: lens.Bounds) -> bool {
+    let count = bounds.first
+    let token = bounds.second
     let at: usize = 0
     loop {
         early at >= count => break false
-        early frame.equal(data, mem, bases[at], token) => break true
+        early frame.equal(lens.Reader { data: ctx.data, words: ctx.mem }, lens.Bounds { first: tr.bases[at], second: token }) => break true
         at += 1
     }
 }
 
-fn trackcopy(data: &[u8], mem: &var [u64], entry: Entry, bases: &var [usize], counts: &var [usize]) {
+fn trackcopy(ctx: &var lens.Analysis, entry: Entry, tr: &var Track) {
     early entry.end != entry.start + 3
-    early !(arena.tag(mem, entry.start) == 3 && frame.spells(data, mem, entry.start + 1, ".") &&
-        arena.tag(mem, entry.start + 2) == 3 && frame.equal(data, mem, entry.name, entry.start + 2))
-    let row = stack.find(data, mem, entry.start)
-    early !(row > 0 && samebase(mem, entry.item, arena.kind(mem, row)))
-    let count = counts[1]
-    let dup = seenbase(data, mem, bases, count, entry.start)
-    recordcopy(mem, entry.start, dup, bases, counts)
+    early !(arena.tag(ctx.mem, entry.start) == 3 && frame.spells(ctx.data, ctx.mem, entry.start + 1, ".") &&
+        arena.tag(ctx.mem, entry.start + 2) == 3 && frame.equal(lens.Reader { data: ctx.data, words: ctx.mem }, lens.Bounds { first: entry.name, second: entry.start + 2 }))
+    let row = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, entry.start)
+    let rkind = arena.kind(lens.Words { mem: ctx.mem }, row)
+    early !(row > 0 && samebase(lens.Slab { mem: ctx.mem }, lens.Bounds { first: entry.item, second: rkind }))
+    let count = tr.counts[1]
+    let dup = seenbase(ctx, tr, lens.Bounds { first: count, second: entry.start })
+    recordcopy(lens.Slab { mem: ctx.mem }, entry.start, dup, tr)
 }
 
-fn faultrecord(mem: &var [u64], token: usize) -> bool {
-    frame.diagnose(mem, token, 85)
+fn faultrecord(slab: lens.Slab, token: usize) -> bool {
+    frame.diagnose(slab.mem, token, 85)
     true
 }
 
-fn recordcopy(mem: &var [u64], token: usize, dup: bool, bases: &var [usize], counts: &var [usize]) {
-    early dup && policy.recordstrict && faultrecord(mem, token)
-    early dup || counts[1] >= bases.len()
-    let at = counts[1]
-    bases[at] = token
-    counts[1] = at + 1
+fn recordcopy(slab: lens.Slab, token: usize, dup: bool, tr: &var Track) {
+    early dup && policy.recordstrict && faultrecord(slab, token)
+    early dup || tr.counts[1] >= tr.bases.len()
+    let at = tr.counts[1]
+    tr.bases[at] = token
+    tr.counts[1] = at + 1
 }
 
-fn checkfull(data: &[u8], mem: &var [u64], entry: Entry, bases: &var [usize], counts: &var [usize]) {
-    let same = entry.end == entry.start + 1 && arena.tag(mem, entry.start) == 3 &&
-        frame.equal(data, mem, entry.name, entry.start)
-    early same && policy.recordstrict && faultrecord(mem, entry.name)
+fn checkfull(ctx: &var lens.Analysis, entry: Entry, tr: &var Track) {
+    let same = entry.end == entry.start + 1 && arena.tag(ctx.mem, entry.start) == 3 &&
+        frame.equal(lens.Reader { data: ctx.data, words: ctx.mem }, lens.Bounds { first: entry.name, second: entry.start })
+    early same && policy.recordstrict && faultrecord(lens.Slab { mem: ctx.mem }, entry.name)
     early same
-    trackcopy(data, mem, entry, bases, counts)
+    trackcopy(ctx, entry, tr)
 }
 
-fn evalshort(eval: &var driver.Eval, mem: &var [u64], name: usize) -> usize {
-    arena.seek(mem, name)
-    let actual = eval.value(mem)
-    rules.require(mem, arena.pos(mem) == name + 1)
+fn evalshort(eval: &var driver.Eval, slab: lens.Slab, name: usize) -> usize {
+    arena.seek(lens.Slab { mem: slab.mem }, name)
+    let actual = eval.value(slab.mem)
+    rules.require(slab.mem, arena.pos(slab.mem) == name + 1)
     actual
 }
 
-fn evalfull(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, name: usize, bases: &var [usize], counts: &var [usize]) -> usize {
-    let start = arena.pos(mem)
-    let actual = eval.value(mem)
-    let stop = arena.pos(mem)
-    checkfull(data, mem, Entry { item, name, start, end: stop }, bases, counts)
+fn evalfull(eval: &var driver.Eval, ctx: &var lens.Analysis, bounds: lens.Bounds, tr: &var Track) -> usize {
+    let start = arena.pos(ctx.mem)
+    let actual = eval.value(ctx.mem)
+    let stop = arena.pos(ctx.mem)
+    checkfull(ctx, Entry { item: bounds.first, name: bounds.second, start, end: stop }, tr)
     actual
 }
 
-fn evalfield(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, name: usize, colon: bool, bases: &var [usize], counts: &var [usize]) -> usize {
-    early colon => evalfull(eval, data, mem, item, name, bases, counts)
-    evalshort(eval, mem, name)
+fn evalfield(eval: &var driver.Eval, ctx: &var lens.Analysis, triple: lens.Triple, tr: &var Track) -> usize {
+    early triple.third > 0 => evalfull(eval, ctx, lens.Bounds { first: triple.first, second: triple.second }, tr)
+    evalshort(eval, lens.Slab { mem: ctx.mem }, triple.second)
 }
 
-fn field(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, mask: rules.Mask, bases: &var [usize], counts: &var [usize]) -> rules.Mask {
-    let name = stack.name(mem)
-    const member = table.variant(data, mem, item + 32, name)
-    let colon = table.take(data, mem, ":")
-    let formal = typeof(mem, member)
-    let prior = mem[arena.hint]
-    mem[arena.hint] = formal.as<u64>()
-    const actual = insert.coerce(mem, formal, evalfield(eval, data, mem, item, name, colon, bases, counts), name)
-    mem[arena.hint] = prior
-    let offset = offsetof(mem, member)
-    let words = stack.width(mem, formal)
-    let same = stack.width(mem, actual)
+fn valtokof(slab: lens.Slab, name: usize, colon: bool) -> usize {
+    early colon => arena.pos(slab.mem)
+    name
+}
+
+fn flagmut(slab: lens.Slab, at: usize) -> bool {
+    frame.diagnose(slab.mem, at, 46)
+    true
+}
+
+fn checkviewfield(ctx: &var lens.Analysis, triple: lens.Triple) {
+    let item = triple.first
+    let member = triple.second
+    let valtok = triple.third
+    early !(arena.isview(lens.Words { mem: ctx.mem }, item + 32) && provenance.isreffield(lens.Analysis { data: ctx.data, mem: ctx.mem }, member))
+    let write = provenance.ismutfield(lens.Analysis { data: ctx.data, mem: ctx.mem }, member)
+    early write && !provenance.mutableat(lens.Analysis { data: ctx.data, mem: ctx.mem }, valtok) && flagmut(lens.Slab { mem: ctx.mem }, valtok)
+    let row = borrow.alias(lens.Analysis { data: ctx.data, mem: ctx.mem }, valtok)
+    early row == 0 || frame.spells(ctx.data, ctx.mem, valtok, "&")
+    borrow.access(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: valtok }, write)
+}
+
+fn colonflag(colon: bool) -> usize {
+    early colon => 1
+    0
+}
+
+fn field(eval: &var driver.Eval, ctx: &var lens.Analysis, mask: rules.Mask, tr: &var Track) -> rules.Mask {
+    let item = tr.counts[2]
+    let name = stack.name(ctx.mem)
+    const member = table.variant(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: item + 32, second: name })
+    let colon = table.take(ctx.data, ctx.mem, ":")
+    let valtok = valtokof(lens.Slab { mem: ctx.mem }, name, colon)
+    checkviewfield(ctx, lens.Triple { first: item, second: member, third: valtok })
+    let formal = typeof(lens.Slab { mem: ctx.mem }, member)
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = formal.as<u64>()
+    let got = evalfield(eval, ctx, lens.Triple { first: item, second: name, third: colonflag(colon) }, tr)
+    const actual = insert.coerce(ctx.mem, lens.Triple { first: formal, second: got, third: name })
+    ctx.mem[arena.hint] = prior
+    let offset = offsetof(lens.Slab { mem: ctx.mem }, member)
+    let words = stack.width(ctx.mem, formal)
+    let same = stack.width(ctx.mem, actual)
     let idx = fieldidx(item, member)
-    let hit = coerce.flagged(mask.low, mask.high, idx)
+    let hit = coerce.flagged(lens.Bounds { first: mask.low, second: mask.high }, idx)
     let fit = member > 0 && arena.compatible(formal, actual) && !hit && same == words
-    let next = store(mem, mask, Field { offset, formal, words, same, fit, idx })
-    counts[0] += 1
-    paint(data, mem)
+    let next = store(lens.Slab { mem: ctx.mem }, mask, Field { offset, formal, words, same, fit, idx })
+    tr.counts[0] += 1
+    paint(ctx)
     next
 }
 
-fn copyfield(mem: &var [u64], src: usize, row: usize, idx: usize, mask: rules.Mask) -> rules.Mask {
-    early coerce.flagged(mask.low, mask.high, idx) => mask
-    let foff = arena.valueof(mem, row)
-    let fkind = arena.typeof(mem, row)
-    let fwords = stack.width(mem, fkind)
-    stack.load(mem, src + foff, fkind)
-    stack.store(mem, mask.base + foff, fkind)
+fn copyfield(slab: lens.Slab, triple: lens.Triple, mask: rules.Mask) -> rules.Mask {
+    let src = triple.first
+    let row = triple.second
+    let idx = triple.third
+    early coerce.flagged(lens.Bounds { first: mask.low, second: mask.high }, idx) => mask
+    let foff = arena.valueof(slab.mem, row)
+    let fkind = arena.typeof(slab.mem, row)
+    let fwords = stack.width(slab.mem, fkind)
+    stack.load(slab.mem, lens.Bounds { first: src + foff, second: fkind })
+    stack.store(slab.mem, lens.Bounds { first: mask.base + foff, second: fkind })
     let next = coerce.stain(mask, idx)
     rules.Mask { filled: mask.filled + fwords, ..next }
 }
 
-fn fillrest(mem: &var [u64], item: usize, src: usize, mask: rules.Mask) -> rules.Mask {
+fn fillrest(slab: lens.Slab, bounds: lens.Bounds, mask: rules.Mask) -> rules.Mask {
+    let item = bounds.first
+    let src = bounds.second
     let cur = mask
     let row = item + arena.stride
-    let ceil = arena.cell(mem, arena.ceiling)
+    let ceil = arena.cell(slab.mem, arena.ceiling)
     loop {
-        early !(row < ceil && arena.cell(mem, row + 7) == item && arena.cell(mem, row) == 5 && arena.good(mem)) => break cur
+        early !(row < ceil && arena.cell(slab.mem, row + 7) == item && arena.cell(slab.mem, row) == 5 && arena.good(slab.mem)) => break cur
         let idx = fieldidx(item, row)
-        cur = copyfield(mem, src, row, idx, cur)
+        cur = copyfield(slab, lens.Triple { first: src, second: row, third: idx }, cur)
         row += arena.stride
     }
 }
 
-fn badempty(mem: &var [u64], mask: rules.Mask, dotdot: usize) -> rules.Mask {
-    frame.diagnose(mem, dotdot, 85)
+fn badempty(slab: lens.Slab, mask: rules.Mask, dotdot: usize) -> rules.Mask {
+    frame.diagnose(slab.mem, dotdot, 85)
     mask
 }
 
-fn spread(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, mask: rules.Mask, dotdot: usize, explicit: usize) -> rules.Mask {
-    early explicit == 0 && policy.recordstrict => badempty(mem, mask, dotdot)
-    let prior = mem[arena.hint]
-    mem[arena.hint] = (item + 32).as<u64>()
-    let got = eval.value(mem)
-    mem[arena.hint] = prior
-    early got != item + 32 => reject(mem, mask, stack.width(mem, got))
-    let src = stack.local(mem, 0, item + 32)
-    stack.store(mem, src, item + 32)
-    let next = fillrest(mem, item, src, mask)
-    table.take(data, mem, ",")
+fn spread(eval: &var driver.Eval, ctx: &var lens.Analysis, mask: rules.Mask, tr: &var Track) -> rules.Mask {
+    let item = tr.counts[2]
+    let dotdot = tr.counts[3]
+    early tr.counts[0] == 0 && policy.recordstrict => badempty(lens.Slab { mem: ctx.mem }, mask, dotdot)
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = (item + 32).as<u64>()
+    let got = eval.value(ctx.mem)
+    ctx.mem[arena.hint] = prior
+    early got != item + 32 => reject(lens.Slab { mem: ctx.mem }, mask, stack.width(ctx.mem, got))
+    let src = stack.local(ctx.mem, lens.Bounds { first: 0, second: item + 32 })
+    stack.store(ctx.mem, lens.Bounds { first: src, second: item + 32 })
+    let next = fillrest(lens.Slab { mem: ctx.mem }, lens.Bounds { first: item, second: src }, mask)
+    table.take(ctx.data, ctx.mem, ",")
     next
 }
 
-fn allset(mem: &var [u64], item: usize, mask: rules.Mask) -> bool {
+fn allset(slab: lens.Slab, item: usize, mask: rules.Mask) -> bool {
     let row = item + arena.stride
-    let ceil = arena.cell(mem, arena.ceiling)
+    let ceil = arena.cell(slab.mem, arena.ceiling)
     loop {
-        early !(row < ceil && arena.cell(mem, row + 7) == item && arena.cell(mem, row) == 5) => break true
-        early !coerce.flagged(mask.low, mask.high, fieldidx(item, row)) => break false
+        early !(row < ceil && arena.cell(slab.mem, row + 7) == item && arena.cell(slab.mem, row) == 5) => break true
+        early !coerce.flagged(lens.Bounds { first: mask.low, second: mask.high }, fieldidx(item, row)) => break false
         row += arena.stride
     }
 }
 
-fn stepbuild(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize, mask: rules.Mask, at: usize, isspread: bool, bases: &var [usize], counts: &var [usize]) -> rules.Mask {
-    early isspread => spread(eval, data, mem, item, mask, at, counts[0])
-    field(eval, data, mem, item, mask, bases, counts)
+fn stepbuild(eval: &var driver.Eval, ctx: &var lens.Analysis, mask: rules.Mask, tr: &var Track) -> rules.Mask {
+    early tr.counts[4] > 0 => spread(eval, ctx, mask, tr)
+    field(eval, ctx, mask, tr)
 }
 
 pub fn build(eval: &var driver.Eval, data: &[u8], mem: &var [u64], item: usize) -> usize {
     table.need(data, mem, "{")
     let level = arena.scope(mem)
-    let base = stack.local(mem, 0, item + 32)
+    let base = stack.local(mem, lens.Bounds { first: 0, second: item + 32 })
     let wide = arena.valueof(mem, item)
     let mask = rules.Mask { low: 0, high: 0, filled: 0, base }
     let bases: [usize; 6] = [0; 6]
-    let counts: [usize; 2] = [0; 2]
+    let counts: [usize; 5] = [0, 0, item, 0, 0]
     let done = false
+    let ctx = lens.Analysis { data, mem }
     loop {
-        early !(arena.good(mem) && !done && !stack.at(data, mem, "}")) => break
-        let at = arena.pos(mem)
-        let isspread = table.take(data, mem, "..")
-        mask = stepbuild(eval, data, mem, item, mask, at, isspread, &var bases, &var counts)
+        early !(arena.good(ctx.mem) && !done && !stack.at(ctx.data, ctx.mem, "}")) => break
+        counts[3] = arena.pos(ctx.mem)
+        let isspread = table.take(ctx.data, ctx.mem, "..")
+        counts[4] = colonflag(isspread)
+        let tr = Track { bases: &var bases, counts: &var counts }
+        mask = stepbuild(eval, &var ctx, mask, &var tr)
         done = isspread
     }
-    table.need(data, mem, "}")
-    let full = mask.filled == wide && allset(mem, item, mask)
-    load(mem, base, item + 32, full)
-    table.restore(mem, level)
+    table.need(ctx.data, ctx.mem, "}")
+    let full = mask.filled == wide && allset(lens.Slab { mem: ctx.mem }, item, mask)
+    load(lens.Slab { mem: ctx.mem }, lens.Bounds { first: base, second: item + 32 }, full)
+    table.restore(ctx.mem, level)
     early full => item + 32
     0
 }
 
-fn paint(data: &[u8], mem: &var [u64]) {
-    early !(!stack.at(data, mem, "}"))
-    table.need(data, mem, ",")
+fn paint(ctx: &var lens.Analysis) {
+    early !(!stack.at(ctx.data, ctx.mem, "}"))
+    table.need(ctx.data, ctx.mem, ",")
 }
 
-fn load(mem: &var [u64], base: usize, kind: usize, full: bool) {
-    rules.require(mem, full)
-    early !arena.good(mem)
-    stack.load(mem, base, kind)
+fn load(slab: lens.Slab, bounds: lens.Bounds, full: bool) {
+    rules.require(slab.mem, full)
+    early !arena.good(slab.mem)
+    stack.load(slab.mem, bounds)
 }

@@ -6,207 +6,212 @@ import front.fiber.fiber
 import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.kinds
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import ir.instruction
 import plan
 
-fn define(data: &[u8], mem: &var [u64], got: plan.Yield, token: usize, kind: usize) -> plan.Yield {
-    early kind == 0 => plan.pass(got.place, 0, false)
-    let slot = stack.local(mem, token, kind)
-    const row = mem.len() - arena.scope(mem) * arena.binding
-    stack.store(mem, slot, kind)
-    cleanup.attach(mem, row)
-    ownership.initialize(mem, token, kind)
-    fiber.registerdrop(data, mem, slot, kind)
+fn define(ctx: &var lens.Analysis, got: plan.Yield, bounds: lens.Bounds) -> plan.Yield {
+    early bounds.second == 0 => plan.pass(got.place, 0, false)
+    let slot = stack.local(ctx.mem, bounds)
+    const row = ctx.mem.len() - arena.scope(ctx.mem) * arena.binding
+    stack.store(ctx.mem, lens.Bounds { first: slot, second: bounds.second })
+    cleanup.attach(lens.Slab { mem: ctx.mem }, row)
+    ownership.initialize(ctx.mem, bounds)
+    fiber.registerdrop(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: slot, second: bounds.second })
     plan.pass(got.place, 0, false)
 }
 
-fn mismatch(mem: &var [u64], token: usize, noted: usize, got: usize) {
-    const choice = plan.integral(noted) && plan.integral(got)
-    incompatible(choice, mem, token)
+fn mismatch(slab: lens.Slab, triple: lens.Triple) {
+    const choice = plan.integral(triple.second) && plan.integral(triple.third)
+    incompatible(choice, lens.Slab { mem: slab.mem }, triple.first)
     early choice
-    frame.fail(mem)
+    frame.fail(slab.mem)
 }
 
-fn introduce(data: &[u8], mem: &var [u64], got: plan.Yield, token: usize, noted: usize) -> plan.Yield {
-    early noted == 0 => define(data, mem, got, token, got.kind)
-    early arena.compatible(noted, got.kind) => define(data, mem, got, token, noted)
-    plan.forget(mem, got.kind)
-    mismatch(mem, token, noted, got.kind)
+fn introduce(ctx: &var lens.Analysis, got: plan.Yield, bounds: lens.Bounds) -> plan.Yield {
+    early bounds.second == 0 => define(ctx, got, lens.Bounds { first: bounds.first, second: got.kind })
+    early arena.compatible(bounds.second, got.kind) => define(ctx, got, bounds)
+    plan.forget(ctx.mem, got.kind)
+    mismatch(lens.Slab { mem: ctx.mem }, lens.Triple { first: bounds.first, second: bounds.second, third: got.kind })
     plan.halt(got.place)
 }
 
-pub fn binding(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    let token = stack.name(mem)
-    diagnose(data, mem, token)
-    let noted = annotation(data, mem)
-    table.need(data, mem, "=")
-    let start = arena.pos(mem)
-    let prior = mem[arena.hint]
-    mem[arena.hint] = noted.as<u64>()
-    let got = plan.evalvalue(driver, mem, form)
-    mem[arena.hint] = prior
+pub fn binding(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    let token = stack.name(ctx.mem)
+    diagnose(ctx, token)
+    let noted = annotation(ctx)
+    table.need(ctx.data, ctx.mem, "=")
+    let start = arena.pos(ctx.mem)
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = noted.as<u64>()
+    let got = plan.evalvalue(driver, ctx.mem, form)
+    ctx.mem[arena.hint] = prior
     early got.stop => plan.halt(got.place)
-    let out = introduce(data, mem, got, token, noted)
-    infer.record(data, mem, token, start)
+    let out = introduce(ctx, got, lens.Bounds { first: token, second: noted })
+    infer.record(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: token, second: start })
     out
 }
 
-fn narrow(mem: &var [u64], at: usize, known: usize) {
-    early !(known == 2 || known == 12 || known == 13)
-    stack.load(mem, at, known)
-    stack.store(mem, at, known)
+fn narrow(slab: lens.Slab, bounds: lens.Bounds) {
+    early !(bounds.second == 2 || bounds.second == 12 || bounds.second == 13)
+    stack.load(slab.mem, bounds)
+    stack.store(slab.mem, bounds)
 }
 
-fn addlocal(mem: &var [u64], at: usize, known: usize) {
-    const choice = arena.cell(mem, arena.asyncbase) > 0
-    combine(choice, mem, at, known)
+fn addlocal(slab: lens.Slab, bounds: lens.Bounds) {
+    const choice = arena.cell(slab.mem, arena.asyncbase) > 0
+    combine(choice, lens.Slab { mem: slab.mem }, bounds)
     early choice
-    frame.emit(mem, instruction.increment, at.as<u64>())
-    narrow(mem, at, known)
+    frame.emit(slab.mem, instruction.increment, bounds.first.as<u64>())
+    narrow(slab, bounds)
 }
 
-pub fn deductat(mem: &var [u64], got: plan.Yield, at: usize, known: usize) -> plan.Yield {
-    early at < arena.argument && stack.width(mem, got.kind) == 1 &&
-        stack.width(mem, known) == 1 && arena.compatible(known, got.kind) => subtract(mem, at, known, got)
-    plan.forget(mem, got.kind)
-    frame.fail(mem)
+pub fn deductat(slab: lens.Slab, got: plan.Yield, bounds: lens.Bounds) -> plan.Yield {
+    early bounds.first < arena.argument && stack.width(slab.mem, got.kind) == 1 &&
+        stack.width(slab.mem, bounds.second) == 1 && arena.compatible(bounds.second, got.kind) => subtract(slab, bounds, got)
+    plan.forget(slab.mem, got.kind)
+    frame.fail(slab.mem)
     plan.halt(got.place)
 }
 
-pub fn revise(mem: &var [u64], got: plan.Yield, at: usize, known: usize) -> plan.Yield {
-    early at < arena.argument && stack.width(mem, got.kind) == 1 &&
-        stack.width(mem, known) == 1 && arena.compatible(known, got.kind) => compatible(mem, at, known, got)
-    plan.forget(mem, got.kind)
-    frame.fail(mem)
+pub fn revise(slab: lens.Slab, got: plan.Yield, bounds: lens.Bounds) -> plan.Yield {
+    early bounds.first < arena.argument && stack.width(slab.mem, got.kind) == 1 &&
+        stack.width(slab.mem, bounds.second) == 1 && arena.compatible(bounds.second, got.kind) => compatible(slab, bounds, got)
+    plan.forget(slab.mem, got.kind)
+    frame.fail(slab.mem)
     plan.halt(got.place)
 }
 
-fn add(mem: &var [u64], got: plan.Yield, row: usize) -> plan.Yield {
-    let slot = plan.rowslot(mem, row)
-    let known = plan.rowkind(mem, row)
-    revise(mem, got, slot, known)
+fn add(slab: lens.Slab, got: plan.Yield, row: usize) -> plan.Yield {
+    let slot = plan.rowslot(lens.Words { mem: slab.mem }, row)
+    let known = plan.rowkind(lens.Words { mem: slab.mem }, row)
+    revise(slab, got, lens.Bounds { first: slot, second: known })
 }
 
-fn increment(driver: &var plan.Driver, mem: &var [u64], form: plan.Form, row: usize) -> plan.Yield {
-    let got = plan.evalvalue(driver, mem, form)
+fn increment(driver: &var plan.Driver, slab: lens.Slab, form: plan.Form, row: usize) -> plan.Yield {
+    let got = plan.evalvalue(driver, slab.mem, form)
     early got.stop => plan.halt(got.place)
-    add(mem, got, row)
+    add(slab, got, row)
 }
 
-fn storedrop(mem: &var [u64], row: usize, slot: usize, known: usize) -> bool {
-    const level = arena.scope(mem)
-    const saved = stack.local(mem, 0, known)
-    stack.store(mem, saved, known)
-    cleanup.droprow(mem, row)
-    stack.load(mem, saved, known)
-    stack.store(mem, slot, known)
-    cleanup.setflag(mem, row, 1)
-    table.restore(mem, level)
+fn storedrop(slab: lens.Slab, triple: lens.Triple) -> bool {
+    const level = arena.scope(slab.mem)
+    const saved = stack.local(slab.mem, lens.Bounds { first: 0, second: triple.third })
+    stack.store(slab.mem, lens.Bounds { first: saved, second: triple.third })
+    cleanup.droprow(lens.Slab { mem: slab.mem }, triple.first)
+    stack.load(slab.mem, lens.Bounds { first: saved, second: triple.third })
+    stack.store(slab.mem, lens.Bounds { first: triple.second, second: triple.third })
+    cleanup.setflag(lens.Slab { mem: slab.mem }, triple.first, 1)
+    table.restore(slab.mem, level)
     true
 }
 
-fn storeover(mem: &var [u64], row: usize, slot: usize, known: usize) {
-    early cleanup.needsdrop(mem, known) && storedrop(mem, row, slot, known)
-    stack.store(mem, slot, known)
+fn storeover(slab: lens.Slab, triple: lens.Triple) {
+    early cleanup.needsdrop(slab.mem, triple.third) && storedrop(lens.Slab { mem: slab.mem }, triple)
+    stack.store(slab.mem, lens.Bounds { first: triple.second, second: triple.third })
 }
 
-fn replace(mem: &var [u64], got: plan.Yield, row: usize) -> plan.Yield {
-    let slot = plan.rowslot(mem, row)
-    let known = plan.rowkind(mem, row)
-    early !(row > 0 && arena.compatible(known, got.kind)) => initialize(mem, got)
-    storeover(mem, row, slot, known)
-    ownership.initialize(mem, arena.cell(mem, row), known)
+fn replace(slab: lens.Slab, got: plan.Yield, row: usize) -> plan.Yield {
+    let slot = plan.rowslot(lens.Words { mem: slab.mem }, row)
+    let known = plan.rowkind(lens.Words { mem: slab.mem }, row)
+    early !(row > 0 && arena.compatible(known, got.kind)) => initialize(slab, got)
+    storeover(lens.Slab { mem: slab.mem }, lens.Triple { first: row, second: slot, third: known })
+    let tok = arena.cell(slab.mem, row)
+    ownership.initialize(slab.mem, lens.Bounds { first: tok, second: known })
     plan.pass(got.place, 0, false)
 }
 
-fn rewrite(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, row: usize) -> plan.Yield {
-    table.need(data, mem, "=")
-    let prior = mem[arena.hint]
-    mem[arena.hint] = plan.rowkind(mem, row).as<u64>()
-    let got = plan.evalvalue(driver, mem, form)
-    mem[arena.hint] = prior
+fn rewrite(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, row: usize) -> plan.Yield {
+    table.need(ctx.data, ctx.mem, "=")
+    let start = arena.pos(ctx.mem)
+    let prior = ctx.mem[arena.hint]
+    ctx.mem[arena.hint] = plan.rowkind(lens.Words { mem: ctx.mem }, row).as<u64>()
+    let got = plan.evalvalue(driver, ctx.mem, form)
+    ctx.mem[arena.hint] = prior
     early got.stop => plan.halt(got.place)
-    replace(mem, got, row)
+    let out = replace(lens.Slab { mem: ctx.mem }, got, row)
+    infer.recordrow(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: start })
+    out
 }
 
-fn deduct(mem: &var [u64], got: plan.Yield, row: usize) -> plan.Yield {
-    let slot = plan.rowslot(mem, row)
-    let known = plan.rowkind(mem, row)
-    early row > 0 && slot < arena.argument && stack.width(mem, got.kind) == 1 &&
-        stack.width(mem, known) == 1 && arena.compatible(known, got.kind) => subtract(mem, slot, known, got)
-    plan.forget(mem, got.kind)
-    frame.fail(mem)
+fn deduct(slab: lens.Slab, got: plan.Yield, row: usize) -> plan.Yield {
+    let slot = plan.rowslot(lens.Words { mem: slab.mem }, row)
+    let known = plan.rowkind(lens.Words { mem: slab.mem }, row)
+    early row > 0 && slot < arena.argument && stack.width(slab.mem, got.kind) == 1 &&
+        stack.width(slab.mem, known) == 1 && arena.compatible(known, got.kind) => subtract(slab, lens.Bounds { first: slot, second: known }, got)
+    plan.forget(slab.mem, got.kind)
+    frame.fail(slab.mem)
     plan.halt(got.place)
 }
 
-fn decrease(driver: &var plan.Driver, mem: &var [u64], form: plan.Form, row: usize) -> plan.Yield {
-    let got = plan.evalvalue(driver, mem, form)
+fn decrease(driver: &var plan.Driver, slab: lens.Slab, form: plan.Form, row: usize) -> plan.Yield {
+    let got = plan.evalvalue(driver, slab.mem, form)
     early got.stop => plan.halt(got.place)
-    deduct(mem, got, row)
+    deduct(slab, got, row)
 }
 
-fn reduce(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form, row: usize) -> plan.Yield {
-    early table.take(data, mem, "-=") => decrease(driver, mem, form, row)
-    rewrite(driver, data, mem, form, row)
+fn reduce(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form, row: usize) -> plan.Yield {
+    early table.take(ctx.data, ctx.mem, "-=") => decrease(driver, lens.Slab { mem: ctx.mem }, form, row)
+    rewrite(driver, ctx, form, row)
 }
 
-pub fn update(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    let token = stack.name(mem)
-    let row = stack.find(data, mem, token)
-    borrow.require(data, mem, row, token)
-    borrow.access(data, mem, row, token, true)
-    early table.take(data, mem, "+=") => increment(driver, mem, form, row)
-    reduce(driver, data, mem, form, row)
+pub fn update(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    let token = stack.name(ctx.mem)
+    let row = stack.find(lens.Analysis { data: ctx.data, mem: ctx.mem }, token)
+    borrow.require(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: token })
+    borrow.access(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: row, second: token }, true)
+    early table.take(ctx.data, ctx.mem, "+=") => increment(driver, lens.Slab { mem: ctx.mem }, form, row)
+    reduce(driver, ctx, form, row)
 }
 
-fn subtract(mem: &var [u64], slot: usize, known: usize, got: plan.Yield) -> plan.Yield {
-    let level = arena.scope(mem)
-    let held = stack.local(mem, 0, 3)
-    stack.store(mem, held, 3)
-    stack.load(mem, slot, known)
-    stack.load(mem, held, 3)
-    frame.emit(mem, instruction.subtract, 0)
-    stack.store(mem, slot, known)
-    table.restore(mem, level)
+fn subtract(slab: lens.Slab, bounds: lens.Bounds, got: plan.Yield) -> plan.Yield {
+    let level = arena.scope(slab.mem)
+    let held = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(slab.mem, lens.Bounds { first: held, second: 3 })
+    stack.load(slab.mem, bounds)
+    stack.load(slab.mem, lens.Bounds { first: held, second: 3 })
+    frame.emit(slab.mem, instruction.subtract, 0)
+    stack.store(slab.mem, bounds)
+    table.restore(slab.mem, level)
     plan.pass(got.place, 0, false)
 }
 
-fn initialize(mem: &var [u64], got: plan.Yield) -> plan.Yield {
-    plan.forget(mem, got.kind)
-    frame.fail(mem)
+fn initialize(slab: lens.Slab, got: plan.Yield) -> plan.Yield {
+    plan.forget(slab.mem, got.kind)
+    frame.fail(slab.mem)
     plan.halt(got.place)
 }
 
-fn compatible(mem: &var [u64], at: usize, known: usize, got: plan.Yield) -> plan.Yield {
-    addlocal(mem, at, known)
+fn compatible(slab: lens.Slab, bounds: lens.Bounds, got: plan.Yield) -> plan.Yield {
+    addlocal(slab, bounds)
     plan.pass(got.place, 0, false)
 }
 
-fn combine(choice: bool, mem: &var [u64], at: usize, known: usize) {
+fn combine(choice: bool, slab: lens.Slab, bounds: lens.Bounds) {
     early !choice
-    let level = arena.scope(mem)
-    let held = stack.local(mem, 0, 3)
-    stack.store(mem, held, 3)
-    stack.load(mem, at, known)
-    stack.load(mem, held, 3)
-    frame.emit(mem, instruction.add, 0)
-    stack.store(mem, at, known)
-    table.restore(mem, level)
+    let level = arena.scope(slab.mem)
+    let held = stack.local(slab.mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(slab.mem, lens.Bounds { first: held, second: 3 })
+    stack.load(slab.mem, bounds)
+    stack.load(slab.mem, lens.Bounds { first: held, second: 3 })
+    frame.emit(slab.mem, instruction.add, 0)
+    stack.store(slab.mem, bounds)
+    table.restore(slab.mem, level)
 }
 
-fn annotation(data: &[u8], mem: &var [u64]) -> usize {
-    early table.take(data, mem, ":") => kinds.annotation(data, mem)
+fn annotation(ctx: &var lens.Analysis) -> usize {
+    early table.take(ctx.data, ctx.mem, ":") => kinds.annotation(ctx.data, ctx.mem)
     0
 }
 
-fn diagnose(data: &[u8], mem: &var [u64], token: usize) {
-    early !(frame.spells(data, mem, token, "_"))
-    frame.diagnose(mem, token, 65)
+fn diagnose(ctx: &var lens.Analysis, token: usize) {
+    early !(frame.spells(ctx.data, ctx.mem, token, "_"))
+    frame.diagnose(ctx.mem, token, 65)
 }
 
-fn incompatible(choice: bool, mem: &var [u64], token: usize) {
+fn incompatible(choice: bool, slab: lens.Slab, token: usize) {
     early !choice
-    frame.diagnose(mem, token, 63)
+    frame.diagnose(slab.mem, token, 63)
 }

@@ -1,19 +1,20 @@
 import front.lex.cursor
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import ir.instruction
 import tables
 
-fn pad(mem: &var [u64], index: usize) {
+fn pad(slab: lens.Slab, index: usize) {
     early index % 8 != 0
-    frame.raw(mem, 0)
+    frame.raw(slab.mem, 0)
 }
 
-fn append(mem: &var [u64], index: usize, byte: u8) {
-    pad(mem, index)
-    early !(arena.good(mem))
-    let tail = mem[arena.origin].as<usize>() + mem[arena.used].as<usize>() - 1
-    mem[tail] = mem[tail] | (byte.as<u64>() << ((index % 8) * 8).as<u64>())
+fn append(slab: lens.Slab, index: usize, byte: u8) {
+    pad(lens.Slab { mem: slab.mem }, index)
+    early !arena.good(slab.mem)
+    let tail = slab.mem[arena.origin].as<usize>() + slab.mem[arena.used].as<usize>() - 1
+    slab.mem[tail] = slab.mem[tail] | (byte.as<u64>() << ((index % 8) * 8).as<u64>())
 }
 
 fn unit(data: &[u8], index: usize, escaped: bool) -> u8 {
@@ -21,32 +22,31 @@ fn unit(data: &[u8], index: usize, escaped: bool) -> u8 {
     data[index]
 }
 
-fn width(escaped: bool) -> usize {
+fn stepwidth(escaped: bool) -> usize {
     early escaped => 2
     1
 }
 
-fn pack(data: &[u8], mem: &var [u64], token: usize, offset: usize) -> usize {
-    let index = arena.start(mem, token) + 1
-    let limit = arena.end(mem, token) - 1
-    let next = offset
+fn pack(ctx: lens.Analysis, bounds: lens.Bounds) -> usize {
+    let index = arena.start(lens.Words { mem: ctx.mem }, bounds.first) + 1
+    let limit = arena.end(lens.Words { mem: ctx.mem }, bounds.first) - 1
+    let next = bounds.second
     loop {
-        early !(index < limit && arena.good(mem)) => break next
-        const escaped = data[index] == 0x5c
-        let byte = unit(data, index, escaped)
-        append(mem, next, byte)
+        early !(index < limit && arena.good(ctx.mem)) => break next
+        const escaped = ctx.data[index] == 0x5c
+        let byte = unit(ctx.data, index, escaped)
+        append(lens.Slab { mem: ctx.mem }, next, byte)
         next += 1
-        index += width(escaped)
+        index += stepwidth(escaped)
     }
 }
 
-fn text(data: &[u8], mem: &var [u64], site: usize, offset: usize) -> usize {
-    let raw = mem[site + 1]
-    early (raw >> 63) == 1 => tables.pack(data, mem, tables.Ref { site, item: (raw & 0x7fffffffffffffff).as<usize>(), offset })
-    early raw & tables.pattern != 0 => tables.regexp(data, mem, tables.Ref { site, item: (raw ^ tables.pattern).as<usize>(), offset })
-    let token = raw.as<usize>()
-    const next = pack(data, mem, token, offset)
-    mem[site + 1] = offset.as<u64>() | ((next - offset).as<u64>() << 32)
+fn text(ctx: lens.Analysis, bounds: lens.Bounds) -> usize {
+    let raw = ctx.mem[bounds.first + 1]
+    early (raw >> 63) == 1 => tables.pack(ctx.data, ctx.mem, tables.Ref { site: bounds.first, item: (raw & 0x7fffffffffffffff).as<usize>(), offset: bounds.second })
+    early raw & tables.pattern != 0 => tables.regexp(ctx.data, ctx.mem, tables.Ref { site: bounds.first, item: (raw ^ tables.pattern).as<usize>(), offset: bounds.second })
+    const next = pack(lens.Analysis { data: ctx.data, mem: ctx.mem }, lens.Bounds { first: raw.as<usize>(), second: bounds.second })
+    ctx.mem[bounds.first + 1] = bounds.second.as<u64>() | ((next - bounds.second).as<u64>() << 32)
     next
 }
 
@@ -55,15 +55,17 @@ struct Pool {
     size: usize
 }
 
-fn gather(data: &[u8], mem: &var [u64], site: usize, pool: &var Pool) {
-    early !(mem[site] == instruction.text && arena.good(mem))
-    pool.tail = head(mem, pool.tail)
-    pool.size = text(data, mem, site, pool.size)
+Pool : Copy {}
+
+fn gather(ctx: lens.Analysis, site: usize, pool: &var Pool) {
+    early !(ctx.mem[site] == instruction.text && arena.good(ctx.mem))
+    pool.tail = head(lens.Slab { mem: ctx.mem }, pool.tail)
+    pool.size = text(ctx, lens.Bounds { first: site, second: pool.size })
 }
 
-fn close(mem: &var [u64], tail: usize, size: usize) {
-    early !(tail > 0)
-    frame.patch(mem, tail, size)
+fn close(slab: lens.Slab, pool: Pool) {
+    early !(pool.tail > 0)
+    frame.patch(slab.mem, pool.tail, pool.size)
 }
 
 pub fn finish(data: &[u8], mem: &var [u64]) -> bool {
@@ -71,15 +73,13 @@ pub fn finish(data: &[u8], mem: &var [u64]) -> bool {
     let pool = Pool { tail: 0, size: 0 }
     for pair in 0..(end / 2) {
         const site = mem[arena.origin].as<usize>() + pair * 2
-        gather(data, mem, site, &var pool)
+        gather(lens.Analysis { data, mem }, site, &var pool)
     }
-    close(mem, pool.tail, pool.size)
+    close(lens.Slab { mem }, pool)
     arena.good(mem)
 }
 
-fn head(mem: &var [u64], tail: usize) -> usize {
+fn head(slab: lens.Slab, tail: usize) -> usize {
     early tail > 0 => tail
-    frame.emit(mem, instruction.pool, 0)
+    frame.emit(slab.mem, instruction.pool, 0)
 }
-
-Pool : Copy {}

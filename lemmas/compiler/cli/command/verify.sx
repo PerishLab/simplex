@@ -17,34 +17,30 @@ pub fn gather(data: &var [u8], table: &var [modules.File], entry: &[u8]) -> spec
     loader.begin(data, table, entry)
 }
 
-pub fn loaded(data: &var [u8], table: &var [modules.File], words: &var [u64], entry: &var [u8]) -> i64 {
-    let elen = words[0].as<usize>()
-    spec.copyinto(&data[spec.room..spec.room + elen], entry)
-    let got = gather(data, table, &entry[..elen])
+pub fn loaded(img: &var spec.Image, entry: &var [u8]) -> i64 {
+    let elen = img.words[0].as<usize>()
+    spec.copyinto(&img.data[spec.room..spec.room + elen], entry)
+    let got = gather(img.data, img.table, &entry[..elen])
     early got.code != 0 || got.count == 0 || got.used > spec.room => got.code
-    buffer.remember(words, got)
+    buffer.remember(img.words, got)
 }
 
-pub fn perform(data: &var [u8], table: &var [modules.File], words: &var [u64], bytes: &var [u8]) -> i64 {
+pub fn perform(img: &var spec.Image, bytes: &var [u8]) -> i64 {
     let entry: [u8; 1024] = [spec.blank; 1024]
-    early words[0].as<usize>() >= 1024 => 8
-    let code = loaded(data, table, words, &var entry)
+    early img.words[0].as<usize>() >= 1024 => 8
+    let code = loaded(img, &var entry)
     early code != 0 => code
-    let used = words[0].as<usize>()
-    let orig = words[2].as<usize>()
-    let mode = words[7]
-    let rooted = words[10] != 0
-    let skipfmt = words[11] != 0
-    const count = stage.stagepatterns(data, table, words)
+    let used = img.words[0].as<usize>()
+    let orig = img.words[2].as<usize>()
+    let mode = img.words[7]
+    let rooted = img.words[10] != 0
+    let skipfmt = img.words[11] != 0
+    const count = stage.stagepatterns(img)
     early count == 0 => 8
-    let out = stage.produce(data, &table[..count], words, bytes)
+    let out = stage.produce(modules.Graph { data: &img.data, files: &img.table[..count] }, img.words, bytes)
     early out != 0 || mode != 0 || skipfmt => out
     let home = spec.room + spec.limit * 2
-    format.formatbatch(&data[..used], &table[..orig], orig, rooted, &data[home..home + spec.limit])
-}
-
-pub fn stagepatterns(data: &var [u8], table: &var [modules.File], words: &var [u64]) -> usize {
-    stage.stagepatterns(data, table, words)
+    format.formatbatch(modules.Graph { data: &img.data[..used], files: &img.table[..orig] }, format.Batch { count: orig, rooted }, &img.data[home..home + spec.limit])
 }
 
 pub fn drive(entry: &[u8], dest: &[u8], cfg: u64) -> i64 {
@@ -100,21 +96,25 @@ pub fn drivehome(entry: &[u8], dest: &[u8], cfg: u64, home: &[u8]) -> i64 {
     words[9] = (cfg >> 16) & 255
     words[10] = wordflag(entry.len() > 0 && entry[0] != 0x2f)
     words[11] = wordflag(verified)
-    perform(&var data[..spec.storage], &var table[..spec.ceiling], &var words[..wcap], &var bytes[..bcap])
+    let img = spec.Image { data: &var data[..spec.storage], table: &var table[..spec.ceiling], words: &var words[..wcap] }
+    perform(&var img, &var bytes[..bcap])
 }
 
-pub fn launchone(entry: &var [u8], output: &var [u8], parsed: spec.Lens) -> i64 {
-    let ready = modes.finish(parsed, entry, output)
-    single(entry, output, ready)
+pub fn launchone(dest: &var spec.Dest, parsed: spec.Lens) -> i64 {
+    let ready = modes.finish(parsed, store.Cursor { text: &dest.entry, index: 0 }, dest.output)
+    single(dest, ready)
 }
 
-pub fn applyfile(path: &[u8], mode: u64) -> i64 {
-    early mode == 2 => stage.formatfile(path)
-    early mode == 5 => stage.checkformat(path)
-    drive(path, &path[..0], mode)
+pub fn applyfile(cur: store.Cursor) -> i64 {
+    const mode = cur.index.as<u64>()
+    early mode == 2 => stage.formatfile(cur.text)
+    early mode == 5 => stage.checkformat(cur.text)
+    drive(cur.text, &cur.text[..0], mode)
 }
 
-fn walkcollected(dir: &[u8], mode: u64, out: &[u8], spans: &[usize], count: usize) -> spec.Built {
+fn walkcollected(pair: store.Pair, info: store.Span, spans: &[usize]) -> spec.Built {
+    const mode = info.first.as<u64>()
+    const count = info.second
     early count == store.overflow => modes.built(8, false)
     let index: usize = 0
     let code: i64 = 0
@@ -122,21 +122,21 @@ fn walkcollected(dir: &[u8], mode: u64, out: &[u8], spans: &[usize], count: usiz
         early code != 0 || index >= count => break modes.built(code, count > 0 || code != 0)
         let start = spans[index * 2]
         let len = spans[index * 2 + 1]
-        let item = &out[start..start + len]
-        code = applyfile(item, buffer.walkmode(dir, item, mode))
+        let item = &pair.right[start..start + len]
+        let fmode = buffer.walkmode(store.Pair { left: pair.left, right: item }, mode)
+        code = applyfile(store.Cursor { text: item, index: fmode.as<usize>() })
         index += 1
     }
 }
 
-pub fn walkloop(dir: &[u8], mode: u64, path: &var [u8]) -> spec.Built {
+pub fn walkloop(cur: store.Cursor) -> spec.Built {
     let ocap: usize = 65536
     let scap: usize = 4096
     let out = List.filled(ocap, spec.blank)
     let spans = List.filled(scap, 0)
-    path
     early out.len() != ocap || spans.len() != scap => modes.built(8, false)
-    let count = query.collect(dir, false, &var out[..ocap], &var spans[..scap])
-    walkcollected(dir, mode, &out[..ocap], &spans[..scap], count)
+    let count = query.collect(cur.text, false, &var out[..ocap], &var spans[..scap])
+    walkcollected(store.Pair { left: cur.text, right: &out[..ocap] }, store.Span { first: cur.index, second: count }, &spans[..scap])
 }
 
 pub fn expectfail(path: &[u8]) -> i64 {
@@ -144,33 +144,33 @@ pub fn expectfail(path: &[u8]) -> i64 {
     7
 }
 
-pub fn grade(mode: usize, kind: usize, at: usize, path: &[u8]) -> i64 {
+pub fn grade(mode: usize, span: store.Span, path: &[u8]) -> i64 {
     early mode == 1 => drive(path, &path[..0], 1)
     early mode == 3 => expectfail(path)
-    select.reject(path, kind, at)
+    select.reject(path, span)
 }
 
 pub fn decide(row: store.Item, path: &[u8]) -> i64 {
     early row.mode == 0 => 0
     early row.mode == 4 => 2
-    grade(row.mode, row.kind, row.at, path)
+    grade(row.mode, store.Span { first: row.kind, second: row.at }, path)
 }
 
-pub fn runbare(name: &[u8], resolved: &var [u8], shift: u64) -> i64 {
-    let rlen = buffer.resolvetoolfirst(name, resolved)
+fn runbare(cur: store.Cursor, resolved: &var [u8], shift: u64) -> i64 {
+    let rlen = buffer.resolvetoolfirst(cur.text, resolved)
     early rlen == 0 => 2
     drive(&resolved[..rlen], &resolved[..0], (spec.targetid(0) << 8) | (10 + shift))
 }
 
-pub fn runalloc(name: &[u8], shift: u64) -> i64 {
+pub fn runalloc(cur: store.Cursor, shift: u64) -> i64 {
     let resolved = List.filled(spec.limit, spec.blank)
     early resolved.len() != spec.limit => 8
-    runbare(name, &var resolved[..spec.limit], shift)
+    runbare(cur, &var resolved[..spec.limit], shift)
 }
 
-pub fn runresolved(entry: &var [u8], len: usize, shift: u64) -> i64 {
-    early modes.direct(&entry[..len]) => drive(&entry[..len], &entry[..0], (spec.targetid(0) << 8) | (10 + shift))
-    runalloc(&entry[..len], shift)
+pub fn runresolved(buf: store.Buffer, shift: u64) -> i64 {
+    early modes.direct(&buf.dest[..buf.at]) => drive(&buf.dest[..buf.at], &buf.dest[..0], (spec.targetid(0) << 8) | (10 + shift))
+    runalloc(store.Cursor { text: &buf.dest[..buf.at], index: 0 }, shift)
 }
 
 pub fn launchtool(name: &[u8], entry: &var [u8]) -> i64 {
@@ -179,48 +179,38 @@ pub fn launchtool(name: &[u8], entry: &var [u8]) -> i64 {
     drive(&entry[..rlen], &entry[..0], (spec.targetid(0) << 8) | 11)
 }
 
-pub fn runimplicit(token: &var [u8], entry: &var [u8]) -> i64 {
-    let count = spec.take(1, token)
-    early count <= 0 => 2
-    let len = count.as<usize>()
-    early spec.dashed(&token[..len]) || modes.direct(&token[..len]) => 2
-    launchtool(&token[..len], entry)
-}
-
-pub fn finishapp(job: spec.App, entry: &[u8], leaf: &[u8], cfg: u64) -> spec.Built {
+pub fn finishapp(job: spec.App, pair: store.Pair, cfg: u64) -> spec.Built {
     early !job.ready => modes.built(8, false)
     early job.nlen == 0 => modes.built(0, false)
     early job.elen == 0 => modes.built(2, true)
-    modes.built(drive(&entry[..job.elen], &leaf[..job.nlen], cfg), true)
+    modes.built(drive(&pair.left[..job.elen], &pair.right[..job.nlen], cfg), true)
 }
 
-fn oneappcfg(index: usize, plat: u64, cfg: u64) -> spec.Built {
+fn oneappcfg(index: usize, span: spec.Span) -> spec.Built {
+    const plat = span.start.as<u64>()
+    const cfg = span.end.as<u64>()
     let name: [u8; 256] = [0; 256]
     let entry: [u8; 1024] = [spec.blank; 1024]
     let leaf: [u8; 256] = [0; 256]
     let nlen = query.each("apps", index, &var name)
     early nlen == 0 || nlen > name.len() => modes.built(0, false)
-    let elen = select.app(name[..nlen], &var entry)
+    let elen = select.app(store.Cursor { text: &name[..nlen], index: 0 }, &var entry)
     early elen == 0 => modes.built(0, false)
-    let olen = coordinate.defaultout(name[..nlen], plat, 0, &var leaf)
-    finishapp(modes.appof(true, olen, elen), &entry, &leaf, cfg)
+    let olen = coordinate.defaultout(&name[..nlen], plat, 0, &var leaf)
+    finishapp(modes.appof(true, spec.Span { start: olen, end: elen }), store.Pair { left: &entry, right: &leaf }, cfg)
 }
 
 pub fn oneapp(index: usize, plat: u64) -> spec.Built {
-    oneappcfg(index, plat, plat << 8)
+    oneappcfg(index, spec.Span { start: plat.as<usize>(), end: (plat << 8).as<usize>() })
 }
 
 pub fn oneappfast(index: usize, plat: u64) -> spec.Built {
-    oneappcfg(index, plat, (plat << 8) | 16777216)
+    oneappcfg(index, spec.Span { start: plat.as<usize>(), end: ((plat << 8) | 16777216).as<usize>() })
 }
 
-pub fn single(entry: &var [u8], output: &var [u8], choice: spec.Lens) -> i64 {
-    let ready = stage.expand(entry, choice)
+pub fn single(dest: &var spec.Dest, choice: spec.Lens) -> i64 {
+    let ready = stage.expand(dest.entry, choice)
     let cfg = (spec.targetid(ready.build.target) << 8) | (ready.build.shared << 16)
     early ready.code != 0 => ready.code
-    drive(&entry[..ready.entry], &output[..ready.output], cfg)
-}
-
-pub fn buildcfg(entry: &[u8], dest: &[u8], cfg: u64) -> i64 {
-    drive(entry, dest, cfg)
+    drive(&dest.entry[..ready.entry], &dest.output[..ready.output], cfg)
 }

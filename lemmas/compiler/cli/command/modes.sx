@@ -2,6 +2,7 @@ import buffer
 import cli.site.modules
 import cli.site.notice
 import cli.site.output
+import cli.store
 import front.lex.directives
 import host
 import ink.render
@@ -10,8 +11,8 @@ import spec
 
 pub fn taken(output: &var [u8], base: spec.Lens, index: i64) -> spec.Lens {
     let got = spec.take(index, output)
-    early got <= 0 => buffer.carry(buffer.withskip(base, 2), 2, base.entry, base.output)
-    buffer.carry(buffer.withskip(base, 2), 0, base.entry, got.as<usize>())
+    early got <= 0 => buffer.carry(buffer.withskip(base, 2), 2, spec.Span { start: base.entry, end: base.output })
+    buffer.carry(buffer.withskip(base, 2), 0, spec.Span { start: base.entry, end: got.as<usize>() })
 }
 
 pub fn parseplat(word: &[u8]) -> u64 {
@@ -23,44 +24,44 @@ pub fn parseplat(word: &[u8]) -> u64 {
 
 pub fn planted(token: &[u8], entry: &var [u8], base: spec.Lens) -> spec.Lens {
     spec.copyinto(token, entry)
-    buffer.carry(buffer.withskip(base, 1), 0, token.len(), base.output)
+    buffer.carry(buffer.withskip(base, 1), 0, spec.Span { start: token.len(), end: base.output })
 }
 
-pub fn isdylibopt(index: i64, token: &var [u8]) -> bool {
-    let got = spec.take(index, token)
+pub fn isdylibopt(index: i64, args: &var spec.Args) -> bool {
+    let got = spec.take(index, args.token)
     early got <= 0 => false
-    &token[..got.as<usize>()] == "--dylib"
+    &args.token[..got.as<usize>()] == "--dylib"
 }
 
 pub fn dylibof(base: spec.Lens) -> spec.Lens {
-    early base.build.shared != 0 => buffer.carry(buffer.withskip(base, 1), 2, base.entry, base.output)
+    early base.build.shared != 0 => buffer.carry(buffer.withskip(base, 1), 2, spec.Span { start: base.entry, end: base.output })
     spec.Lens { code: 0, index: 0, skip: 1, build: spec.Target { shared: 1, ..base.build }, ..base }
 }
 
-fn outlen(choice: spec.Lens, entry: &[u8], plat: u64, output: &var [u8]) -> usize {
-    early choice.code == 0 && choice.entry > 0 && choice.output == 0 => coordinate.defaultout(&entry[..choice.entry], plat, choice.build.shared, output)
+fn outlen(choice: spec.Lens, cur: store.Cursor, plat: u64, output: &var [u8]) -> usize {
+    early choice.code == 0 && choice.entry > 0 && choice.output == 0 => coordinate.defaultout(&cur.text[..choice.entry], plat, choice.build.shared, output)
     choice.output
 }
 
-pub fn finish(choice: spec.Lens, entry: &[u8], output: &var [u8]) -> spec.Lens {
+pub fn finish(choice: spec.Lens, cur: store.Cursor, output: &var [u8]) -> spec.Lens {
     let plat = spec.targetid(choice.build.target)
-    let olen = outlen(choice, entry, plat, output)
-    early choice.code == 0 && (choice.entry == 0 || olen == 0) => buffer.carry(buffer.withskip(choice, 1), 2, choice.entry, olen)
-    buffer.carry(buffer.withskip(choice, 1), choice.code, choice.entry, olen)
+    let olen = outlen(choice, cur, plat, output)
+    early choice.code == 0 && (choice.entry == 0 || olen == 0) => buffer.carry(buffer.withskip(choice, 1), 2, spec.Span { start: choice.entry, end: olen })
+    buffer.carry(buffer.withskip(choice, 1), choice.code, spec.Span { start: choice.entry, end: olen })
 }
 
-pub fn poked(handle: i64, probe: &var [u8], used: usize, at: usize) -> spec.Step {
-    let got = host.read(handle, probe)
-    early got < 0 => buffer.ended(used, -1)
-    early got == 0 => buffer.ended(used, (used - at).as<i64>())
-    buffer.ended(used, -2)
+pub fn poked(handle: i64, buf: store.Buffer, span: spec.Span) -> spec.Step {
+    let got = host.read(handle, buf.dest)
+    early got < 0 => buffer.ended(span.start, -1)
+    early got == 0 => buffer.ended(span.start, (span.start - span.end).as<i64>())
+    buffer.ended(span.start, -2)
 }
 
-pub fn more(handle: i64, dest: &var [u8], used: usize, at: usize) -> spec.Step {
-    let got = host.read(handle, &var dest[used..])
-    early got < 0 => buffer.ended(used, -1)
-    early got == 0 => buffer.ended(used, (used - at).as<i64>())
-    spec.Step { done: false, used: used + got.as<usize>(), code: 0 }
+pub fn more(handle: i64, buf: store.Buffer, at: usize) -> spec.Step {
+    let got = host.read(handle, &var buf.dest[buf.at..])
+    early got < 0 => buffer.ended(buf.at, -1)
+    early got == 0 => buffer.ended(buf.at, (buf.at - at).as<i64>())
+    spec.Step { done: false, used: buf.at + got.as<usize>(), code: 0 }
 }
 
 fn rootextra(rooted: bool) -> usize {
@@ -68,17 +69,17 @@ fn rootextra(rooted: bool) -> usize {
     0
 }
 
-pub fn layfit(data: &var [u8], at: usize, fs: &[u8], rooted: bool) -> usize {
+pub fn layfit(buf: store.Buffer, fs: &[u8], rooted: bool) -> usize {
     let extra = rootextra(rooted)
-    let bound = buffer.cap(data.len())
-    early !spec.fitsin(bound, at, fs, extra) => data.len() + 1
-    buffer.lay(data, at, fs, rooted)
+    let bound = buffer.cap(buf.dest.len())
+    early !spec.fitsin(spec.Span { start: bound, end: buf.at }, store.Cursor { text: fs, index: extra }) => buf.dest.len() + 1
+    buffer.lay(buf, fs, rooted)
 }
 
-pub fn identity(data: &[u8], file: modules.File, rooted: bool, fs: &[u8]) -> bool {
+pub fn identity(pair: store.Pair, file: modules.File, rooted: bool) -> bool {
     let span = buffer.bounds(file, rooted)
-    early span.start > span.end || span.end > data.len() => false
-    spec.same(&data[span.start..span.end], fs)
+    early span.start > span.end || span.end > pair.left.len() => false
+    spec.same(&pair.left[span.start..span.end], pair.right)
 }
 
 pub fn note(table: &var [modules.File], cursor: &var spec.Cursor, got: i64) -> i64 {
@@ -86,18 +87,18 @@ pub fn note(table: &var [modules.File], cursor: &var spec.Cursor, got: i64) -> i
     buffer.record(table, cursor)
 }
 
-pub fn folder(data: &[u8], file: modules.File, rooted: bool, dest: &var [u8]) -> usize {
+pub fn folder(cur: store.Cursor, file: modules.File, rooted: bool, dest: &var [u8]) -> usize {
     let span = buffer.bounds(file, rooted)
-    early span.start > span.end || span.end > data.len() => 0
-    buffer.copied(data, span, dest)
+    early span.start > span.end || span.end > cur.text.len() => 0
+    buffer.copied(store.Cursor { text: cur.text, index: span.start }, span.end, dest)
 }
 
-pub fn keptfile(data: &var [u8], scratch: &[u8], handle: i64, total: usize) -> i64 {
+pub fn keptfile(data: &var [u8], cur: store.Cursor, handle: i64) -> i64 {
     host.close(handle)
     let at = buffer.zone(data.len())
-    early total >= spec.limit || at + total > data.len() => -8
-    spec.copyinto(&scratch[..total], &var data[at..])
-    total.as<i64>()
+    early cur.index >= spec.limit || at + cur.index > data.len() => -8
+    spec.copyinto(&cur.text[..cur.index], &var data[at..])
+    cur.index.as<i64>()
 }
 
 fn pathbyte(byte: u8) -> u8 {
@@ -105,35 +106,35 @@ fn pathbyte(byte: u8) -> u8 {
     byte
 }
 
-pub fn written(dest: &var [u8], byte: u8, out: usize, index: usize) -> spec.Feed {
-    dest[out] = pathbyte(byte)
-    buffer.feed(out + 1, index + 1, false)
+pub fn written(buf: store.Buffer, byte: u8, index: usize) -> spec.Feed {
+    buf.dest[buf.at] = pathbyte(byte)
+    buffer.feed(spec.Span { start: buf.at + 1, end: index + 1 }, false)
 }
 
-pub fn blame(data: &[u8], table: &[modules.File], cursor: &spec.Cursor, edge: directives.Edge) {
-    let file = table[cursor.owner]
+pub fn blame(view: spec.View, edge: directives.Edge) {
+    let file = view.table[view.cursor.owner]
     let source = file.source
     let end = file.end
-    let span = buffer.bounds(file, cursor.rooted)
-    early span.start >= span.end || span.end > data.len() || source > end || end > data.len()
-    notice.report(&data[span.start..span.end], &data[source..end], edge.kind, edge.start)
+    let span = buffer.bounds(file, view.cursor.rooted)
+    early span.start >= span.end || span.end > view.data.len() || source > end || end > view.data.len()
+    notice.report(&view.data[span.start..span.end], &view.data[source..end], edge.kind, edge.start)
 }
 
-pub fn checkdupedge(source: &[u8], seen: &var [usize], count: usize, edge: directives.Edge) -> directives.Edge {
-    let sp = buffer.edgeleaf(source, edge)
-    let dup = buffer.seenleaf(source, seen, count, sp)
-    seen[count * 2] = sp.start
-    seen[count * 2 + 1] = sp.end
+pub fn checkdupedge(cur: store.Cursor, seen: &var [usize], edge: directives.Edge) -> directives.Edge {
+    let sp = buffer.edgeleaf(cur.text, edge)
+    let dup = buffer.seenleaf(cur, seen, sp)
+    seen[cur.index * 2] = sp.start
+    seen[cur.index * 2 + 1] = sp.end
     early dup => directives.Edge { kind: spec.edgecode(edge.kind), start: edge.offset, ..edge }
     directives.Edge { kind: 0, offset: 0, start: 0, end: 0, next: 0 }
 }
 
-pub fn point(data: &[u8], file: modules.File, kind: usize, at: usize) {
+pub fn point(data: &[u8], file: modules.File, span: spec.Span) {
     let source = file.source
     let end = file.end
-    let span = buffer.bounds(file, buffer.relative(data))
-    early span.start >= span.end || span.end > data.len() || source > end || end > data.len()
-    notice.report(&data[span.start..span.end], &data[source..end], kind, at)
+    let b = buffer.bounds(file, buffer.relative(data))
+    early b.start >= b.end || b.end > data.len() || source > end || end > data.len()
+    notice.report(&data[b.start..b.end], &data[source..end], span.start, span.end)
 }
 
 pub fn replay(source: &[u8]) -> i64 {
@@ -151,26 +152,26 @@ pub fn statusline(data: &[u8]) -> i64 {
     replay(&buf[..at + path + 1])
 }
 
-pub fn paint(source: &[u8], dest: &var [u8]) -> i64 {
+pub fn paint(cur: store.Cursor, dest: &var [u8]) -> i64 {
     let count = dest.len()
-    let page = render.render(source, &var dest[..count])
+    let page = render.render(cur.text, &var dest[..count])
     let size = page.size
     early page.code != 0 => page.code
     replay(&dest[..size])
 }
 
-pub fn renderbuf(path: &[u8], source: &[u8]) -> i64 {
-    let cap = source.len() * 4 + 128
+pub fn renderbuf(pair: store.Pair) -> i64 {
+    let cap = pair.right.len() * 4 + 128
     let dest = List.filled(cap, spec.blank)
     early dest.len() != cap => 8
-    buffer.rendersave(path, source, &var dest[..cap])
+    buffer.rendersave(pair, &var dest[..cap])
 }
 
 pub fn checkrender(source: &[u8]) -> i64 {
     let cap = source.len() * 4 + 128
     let dest = List.filled(cap, spec.blank)
     early dest.len() != cap => 8
-    buffer.rendercheck(source, &var dest[..cap])
+    buffer.rendercheck(store.Cursor { text: source, index: 0 }, &var dest[..cap])
 }
 
 pub fn lemmadir(name: &[u8], dest: &var [u8]) -> usize {
@@ -180,11 +181,11 @@ pub fn lemmadir(name: &[u8], dest: &var [u8]) -> usize {
     at + name.len()
 }
 
-pub fn appdir(name: &[u8], dest: &var [u8]) -> usize {
+pub fn appdir(cur: store.Cursor, dest: &var [u8]) -> usize {
     let at = spec.inscribe(dest, 0, "apps/")
-    early at + name.len() > dest.len() => 0
-    spec.copyinto(name, &var dest[at..])
-    at + name.len()
+    early at + cur.text.len() > dest.len() => 0
+    spec.copyinto(cur.text, &var dest[at..])
+    at + cur.text.len()
 }
 
 pub fn fixedlist(dest: &var [u8]) -> usize {
@@ -196,35 +197,35 @@ pub fn direct(path: &[u8]) -> bool {
     spec.sxname(path)
 }
 
-pub fn keepout(entry: &var [u8], choice: spec.Lens, buf: &[u8], len: usize) -> spec.Lens {
-    spec.copyinto(&buf[..len], entry)
-    buffer.carry(buffer.withskip(choice, 1), 0, len, choice.output)
+pub fn keepout(entry: &var [u8], choice: spec.Lens, cur: store.Cursor) -> spec.Lens {
+    spec.copyinto(&cur.text[..cur.index], entry)
+    buffer.carry(buffer.withskip(choice, 1), 0, spec.Span { start: cur.index, end: choice.output })
 }
 
 pub fn built(code: i64, more: bool) -> spec.Built {
     spec.Built { code, more }
 }
 
-pub fn appof(ready: bool, nlen: usize, elen: usize) -> spec.App {
-    spec.App { ready, nlen, elen }
+pub fn appof(ready: bool, span: spec.Span) -> spec.App {
+    spec.App { ready, nlen: span.start, elen: span.end }
 }
 
-pub fn findknown(data: &[u8], table: &[modules.File], limit: usize, rooted: bool, path: &[u8]) -> usize {
+pub fn findknown(g: modules.Graph, rooted: bool, cur: store.Cursor) -> usize {
     let index: usize = 0
     loop {
-        early index >= limit => break limit
-        early identity(data, table[index], rooted, path) => break index
+        early index >= cur.index => break cur.index
+        early identity(store.Pair { left: g.data, right: cur.text }, g.files[index], rooted) => break index
         index += 1
     }
 }
 
-pub fn isappmain(kind: usize, dir: &[u8], path: &[u8]) -> bool {
-    kind == 1 && dir.len() <= path.len() && &path[dir.len()..] == "/main.sx"
+pub fn isappmain(kind: usize, pair: store.Pair) -> bool {
+    kind == 1 && pair.left.len() <= pair.right.len() && &pair.right[pair.left.len()..] == "/main.sx"
 }
 
-pub fn dirpath(kind: usize, name: &[u8], dest: &var [u8]) -> usize {
-    early kind == 1 => appdir(name, dest)
-    lemmadir(name, dest)
+pub fn dirpath(kind: usize, cur: store.Cursor, dest: &var [u8]) -> usize {
+    early kind == 1 => appdir(cur, dest)
+    lemmadir(cur.text, dest)
 }
 
 pub fn sizeflag(ok: bool) -> usize {

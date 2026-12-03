@@ -58,7 +58,7 @@ pub fn buildentry(entry: Text, dest: Text, cfg: u64) -> i64 {
     let dbuf: [u8; 256] = [blank; 256]
     let elen = filltext(&var ebuf[..256], entry)
     let dlen = filljoined(&var dbuf[..256], stageprefix(), dest)
-    verify.buildcfg(&ebuf[..elen], &dbuf[..dlen], cfg)
+    verify.drive(&ebuf[..elen], &dbuf[..dlen], cfg)
 }
 
 pub fn buildpath(entry: Text, dest: Text, cfg: u64) -> i64 {
@@ -66,7 +66,7 @@ pub fn buildpath(entry: Text, dest: Text, cfg: u64) -> i64 {
     let dbuf: [u8; 256] = [blank; 256]
     let elen = filljoined(&var ebuf[..256], stageprefix(), entry)
     let dlen = filljoined(&var dbuf[..256], stageprefix(), dest)
-    verify.buildcfg(&ebuf[..elen], &dbuf[..dlen], cfg)
+    verify.drive(&ebuf[..elen], &dbuf[..dlen], cfg)
 }
 
 pub fn readloop(fd: i64, dest: &var [u8]) -> usize {
@@ -101,6 +101,13 @@ pub fn unlinkleaf(folder: i64, leaf: Text) {
     host.finish(folder, &var lbuf[..128], 0)
 }
 
+pub view Probe {
+    pub img: &[u8]
+    pub off: usize
+}
+
+Probe : Copy {}
+
 pub fn le16(img: &[u8], off: usize) -> u64 {
     early off + 2 <= img.len() => img[off].as<u64>() | (img[off + 1].as<u64>() << 8)
     0
@@ -111,18 +118,10 @@ pub fn le32(img: &[u8], off: usize) -> u64 {
     0
 }
 
-pub fn be32(img: &[u8], off: usize) -> u64 {
-    early off + 4 <= img.len() => (img[off].as<u64>() << 24) | (img[off + 1].as<u64>() << 16) |
-        (img[off + 2].as<u64>() << 8) | img[off + 3].as<u64>()
+pub fn be32(p: Probe) -> u64 {
+    early p.off + 4 <= p.img.len() => (p.img[p.off].as<u64>() << 24) | (p.img[p.off + 1].as<u64>() << 16) |
+        (p.img[p.off + 2].as<u64>() << 8) | p.img[p.off + 3].as<u64>()
     0
-}
-
-pub fn matchat(hay: &[u8], at: usize, needle: Text) -> bool {
-    let buf: [u8; 128] = [blank; 128]
-    let n = needle.write(&var buf[..128], 0)
-    early n == 0 => true
-    early at + n > hay.len() => false
-    &hay[at..at + n] == needle
 }
 
 pub fn hasbytes(hay: &[u8], needle: Text) -> bool {
@@ -150,9 +149,9 @@ pub fn same32(left: &[u8], right: &[u8]) -> bool {
     }
 }
 
-fn choose(img: &[u8], idx: usize, magic: u64) -> usize {
-    early be32(img, idx) == magic => idx
-    img.len()
+fn choose(p: Probe, magic: u64) -> usize {
+    early be32(p) == magic => p.off
+    p.img.len()
 }
 
 pub fn findbe32(img: &[u8], magic: u64) -> usize {
@@ -160,7 +159,7 @@ pub fn findbe32(img: &[u8], magic: u64) -> usize {
     let found = img.len()
     loop {
         early found < img.len() || idx + 4 > img.len() => break found
-        found = choose(img, idx, magic)
+        found = choose(Probe { img, off: idx }, magic)
         idx += 1
     }
 }
@@ -173,15 +172,27 @@ pub fn stagehost() -> bool {
     stagebytes("sxgdhost.sx", &sbuf[..n])
 }
 
-fn revised(out: &var [u8], at: usize) -> usize {
-    let next = putline(out, at, "    scratch[0] = data[1] + 50")
-    putline(out, next, "    pkt.left * 3 + pkt.mid + pkt.right * 2 + scratch[0].as<i64>()")
+view Out {
+    bytes: &var [u8]
+    at: usize
 }
 
-fn codecbody(out: &var [u8], at: usize, revised: bool) -> usize {
-    early revised => revised(out, at)
-    let next = putline(out, at, "    scratch[0] = data[0] + 2")
-    putline(out, next, "    pkt.left + pkt.mid * 2 + pkt.right + scratch[0].as<i64>()")
+struct Bounds {
+    start: usize
+    end: usize
+}
+
+Bounds : Copy {}
+
+fn revised(out: Out) -> usize {
+    let next = putline(out.bytes, out.at, "    scratch[0] = data[1] + 50")
+    putline(out.bytes, next, "    pkt.left * 3 + pkt.mid + pkt.right * 2 + scratch[0].as<i64>()")
+}
+
+fn codecbody(out: Out, v2: bool) -> usize {
+    early v2 => revised(out)
+    let next = putline(out.bytes, out.at, "    scratch[0] = data[0] + 2")
+    putline(out.bytes, next, "    pkt.left + pkt.mid * 2 + pkt.right + scratch[0].as<i64>()")
 }
 
 pub fn stagecodec(v2: bool) -> bool {
@@ -193,7 +204,7 @@ pub fn stagecodec(v2: bool) -> bool {
     n = putline(&var sbuf[..1024], n, "}")
     n = putline(&var sbuf[..1024], n, "")
     n = putline(&var sbuf[..1024], n, "pub dylib fn compute(pkt: &Packet, data: &[u8], scratch: &var [u8]) -> i64 {")
-    n = codecbody(&var sbuf[..1024], n, v2)
+    n = codecbody(Out { bytes: &var sbuf[..1024], at: n }, v2)
     n = putline(&var sbuf[..1024], n, "}")
     stagebytes("sxgdcodec.sx", &sbuf[..n])
 }
@@ -222,19 +233,19 @@ pub fn argument(dest: &var [u8]) -> i64 {
     host.argument(1, dest)
 }
 
-fn attach(data: &var [u8], files: &var [modules.File], start: usize, end: usize) -> usize {
-    early !((&data[start..end]) ~ `\`|~|Regexp`) => 1
-    files[1] = runtime.stage(data, end)
+fn attach(data: &var [u8], files: &var [modules.File], b: Bounds) -> usize {
+    early !((&data[b.start..b.end]) ~ `\`|~|Regexp`) => 1
+    files[1] = runtime.stage(data, b.end)
     2
 }
 
-pub fn execute(data: &var [u8], start: usize, end: usize, expected: i64) -> bool {
+fn execute(data: &var [u8], b: Bounds, expected: i64) -> bool {
     let raw = List.filled(2, zero)
     let files = raw.map((word) {
         word
-        modules.File { path: 0, start, source: start, end }
+        modules.File { path: 0, start: b.start, source: b.start, end: b.end }
     })
-    let count = attach(data, &var files[..2], start, end)
+    let count = attach(data, &var files[..2], b)
     let used = files[count - 1].end
     let words = List.filled(131072, zero)
     let bytes = List.filled(524288, blank)
@@ -243,16 +254,12 @@ pub fn execute(data: &var [u8], start: usize, end: usize, expected: i64) -> bool
     size > 0 && output.execute(&bytes[..size], 0) == expected
 }
 
-fn runspecimen(data: &var [u8], start: usize, size: i64, expected: i64) -> bool {
-    early size > 0 => execute(data, start, start + size.as<usize>(), expected)
-    false
-}
-
 pub fn specimen(path: &[u8], expected: i64) -> bool {
     let data = List.filled(65536, blank)
     data[0] = 0x2f
     for index in 0..path.len() { data[index + 1] = path[index] }
     let start = 1 + path.len()
     let size = manifest.load(path, &var data[start..])
-    runspecimen(&var data, start, size, expected)
+    early size <= 0 => false
+    execute(&var data, Bounds { start, end: start + size.as<usize>() }, expected)
 }

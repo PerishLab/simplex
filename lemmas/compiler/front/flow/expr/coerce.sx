@@ -1,99 +1,97 @@
 import atom
 import front.check.cleanup
-import front.check.infer
 import front.check.ownership
-import front.fiber.abi
-import front.fiber.fiber
 import front.model.frame.arena
 import front.model.frame.array
 import front.model.frame.builtin
 import front.model.frame.frame
 import front.model.frame.kinds
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
-import front.model.generic
 import front.pool.types
 import ir.instruction
 import ir.limits
 import rules
 
-pub fn zero(data: &[u8], mem: &var [u64], count: usize) -> usize {
-    let token = frame.next(mem)
-    early arena.tag(mem, token) == 4 => rules.acceptzero(data, mem, token, count)
-    frame.fail(mem)
+pub fn zero(ctx: lens.Analysis, count: usize) -> usize {
+    let token = frame.next(ctx.mem)
+    early arena.tag(ctx.mem, token) == 4 => rules.acceptzero(ctx, lens.Bounds { first: token, second: count })
+    frame.fail(ctx.mem)
 }
 
-pub fn layer(data: &[u8], mem: &var [u64], depth: usize) -> usize {
-    let token = frame.next(mem)
-    early rules.opened(data, mem, token) => depth + 1
-    early depth > 0 && rules.closed(data, mem, token) => depth - 1
+pub fn layer(ctx: lens.Analysis, depth: usize) -> usize {
+    let token = frame.next(ctx.mem)
+    early rules.opened(lens.Analysis { data: ctx.data, mem: ctx.mem }, token) => depth + 1
+    early depth > 0 && rules.closed(ctx, token) => depth - 1
     depth
 }
 
-pub fn rows(mem: &var [u64], kind: usize) -> bool {
+pub fn rows(mem: &[u64], kind: usize) -> bool {
     early kind == 4 || kind == 5 || kind == 8 || kind == 10 => true
-    rules.recordslice(mem, kind) || array.isplain(mem, kind) || array.islist(mem, kind)
+    rules.recordslice(lens.Words { mem }, kind) || array.isplain(mem, kind) || array.islist(lens.Words { mem }, kind)
 }
 
-pub fn resolvegeneric(data: &[u8], mem: &var [u64], tmpl: usize) -> usize {
-    early table.take(data, mem, "<") => atom.explicitgeneric(data, mem, tmpl)
-    atom.infergeneric(mem, tmpl)
+pub fn resolvegeneric(ctx: lens.Analysis, tmpl: usize) -> usize {
+    early table.take(ctx.data, ctx.mem, "<") => atom.explicitgeneric(ctx, tmpl)
+    atom.infergeneric(lens.Slab { mem: ctx.mem }, tmpl)
 }
 
-fn explicitopt(data: &[u8], mem: &var [u64]) -> usize {
-    let inner = kinds.annotation(data, mem)
-    table.need(data, mem, ">")
-    let kind = builtin.makeoption(mem, inner)
+fn explicitopt(ctx: &var lens.Analysis) -> usize {
+    let inner = kinds.annotation(ctx.data, ctx.mem)
+    table.need(ctx.data, ctx.mem, ">")
+    let kind = builtin.makeoption(ctx.mem, inner)
     early kind >= 32 => kind - 32
     0
 }
 
-fn explicitres(data: &[u8], mem: &var [u64]) -> usize {
-    let ok = kinds.annotation(data, mem)
-    table.need(data, mem, ",")
-    let err = kinds.annotation(data, mem)
-    table.need(data, mem, ">")
-    let kind = builtin.makeresult(mem, ok, err)
+fn explicitres(ctx: &var lens.Analysis) -> usize {
+    let ok = kinds.annotation(ctx.data, ctx.mem)
+    table.need(ctx.data, ctx.mem, ",")
+    let err = kinds.annotation(ctx.data, ctx.mem)
+    table.need(ctx.data, ctx.mem, ">")
+    let kind = builtin.makeresult(ctx.mem, lens.Bounds { first: ok, second: err })
     early kind >= 32 => kind - 32
     0
 }
 
-fn inferbuiltin(mem: &var [u64], btag: usize) -> usize {
-    let hinted = arena.cell(mem, arena.hint)
-    let ret = arena.cell(mem, arena.returns)
-    early hinted >= 32 && arena.cell(mem, hinted - 32) == 3 && arena.cell(mem, hinted - 32 + 12) == btag => hinted - 32
-    early ret >= 32 && arena.cell(mem, ret - 32) == 3 && arena.cell(mem, ret - 32 + 12) == btag => ret - 32
-    frame.fail(mem)
+fn inferbuiltin(slab: lens.Slab, btag: usize) -> usize {
+    let hinted = arena.cell(slab.mem, arena.hint)
+    let ret = arena.cell(slab.mem, arena.returns)
+    early hinted >= 32 && arena.cell(slab.mem, hinted - 32) == 3 && arena.cell(slab.mem, hinted - 32 + 12) == btag => hinted - 32
+    early ret >= 32 && arena.cell(slab.mem, ret - 32) == 3 && arena.cell(slab.mem, ret - 32 + 12) == btag => ret - 32
+    frame.fail(slab.mem)
 }
 
-fn explicitbuiltin(data: &[u8], mem: &var [u64], btag: usize) -> usize {
-    early btag == builtin.optiontag => explicitopt(data, mem)
-    explicitres(data, mem)
+fn explicitbuiltin(ctx: &var lens.Analysis, btag: usize) -> usize {
+    early btag == builtin.optiontag => explicitopt(ctx)
+    explicitres(ctx)
 }
 
-pub fn resolvebuiltin(data: &[u8], mem: &var [u64], token: usize) -> usize {
-    let btag = builtin.tagof(data, mem, token)
-    early btag == 0 => frame.fail(mem)
-    early table.take(data, mem, "<") => explicitbuiltin(data, mem, btag)
-    inferbuiltin(mem, btag)
+pub fn resolvebuiltin(ctx: lens.Analysis, token: usize) -> usize {
+    let mutctx = ctx
+    let btag = builtin.tagof(lens.Analysis { data: mutctx.data, mem: mutctx.mem }, token)
+    early btag == 0 => frame.fail(mutctx.mem)
+    early table.take(mutctx.data, mutctx.mem, "<") => explicitbuiltin(&var mutctx, btag)
+    inferbuiltin(lens.Slab { mem: mutctx.mem }, btag)
 }
 
-pub fn steady(mem: &var [u64], real: usize) -> usize {
-    let bits = arena.valueof(mem, real).as<u64>()
-    let kind = arena.typeof(mem, real)
-    early !(kind == 4 || kind == 5) => rules.literal(mem, bits, kind)
-    frame.emit(mem, instruction.text, bits)
+pub fn steady(slab: lens.Slab, real: usize) -> usize {
+    let bits = arena.valueof(slab.mem, real).as<u64>()
+    let kind = arena.typeof(slab.mem, real)
+    early !(kind == 4 || kind == 5) => rules.literal(slab, bits, kind)
+    frame.emit(slab.mem, instruction.text, bits)
     kind
 }
 
-pub fn maybe(mem: &var [u64], delayed: bool, argsbase: usize, prior: usize, offset: usize) {
-    early !(delayed && offset > prior)
-    atom.spillwords(mem, argsbase + prior, offset - prior)
+pub fn maybe(mem: &var [u64], delayed: bool, triple: lens.Triple) {
+    early !(delayed && triple.third > triple.second)
+    atom.spillwords(mem, lens.Bounds { first: triple.first + triple.second, second: triple.third - triple.second })
 }
 
-pub fn flagged(low: usize, high: usize, index: usize) -> bool {
-    early index < 64 => (low & rules.placebit(index)) != 0
-    early index < 128 => (high & rules.placebit(index - 64)) != 0
+pub fn flagged(bounds: lens.Bounds, index: usize) -> bool {
+    early index < 64 => (bounds.first & rules.placebit(index)) != 0
+    early index < 128 => (bounds.second & rules.placebit(index - 64)) != 0
     true
 }
 
@@ -102,101 +100,103 @@ pub fn stain(mask: rules.Mask, index: usize) -> rules.Mask {
     rules.Mask { high: mask.high | rules.placebit(index - 64), filled: mask.filled + 1, ..mask }
 }
 
-pub fn badbinary(mem: &var [u64], left: usize, right: usize, rank: usize) -> usize {
-    early rank >= 5 => frame.diagnose(mem, arena.pos(mem) - 1, 63)
-    left
-    right
+pub fn badbinary(mem: &var [u64], triple: lens.Triple) -> usize {
+    early triple.third >= 5 => frame.diagnose(mem, arena.pos(mem) - 1, 63)
+    triple.first
+    triple.second
     frame.diagnose(mem, arena.pos(mem) - 1, 63)
 }
 
-pub fn keep(mem: &var [u64], kind: usize, member: usize) -> usize {
-    let offset = arena.valueof(mem, member)
-    let field = arena.typeof(mem, member)
-    rules.spill(mem, kind, offset, field)
+pub fn keep(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    let offset = arena.valueof(mem, bounds.second)
+    let field = arena.typeof(mem, bounds.second)
+    rules.spill(mem, lens.Triple { first: bounds.first, second: offset, third: field })
 }
 
-pub fn cast(data: &[u8], mem: &var [u64], kind: usize) -> usize {
-    table.need(data, mem, "<")
-    const into = kinds.annotation(data, mem)
-    table.need(data, mem, ">")
-    table.need(data, mem, "(")
-    table.need(data, mem, ")")
-    let source = stack.width(mem, kind)
-    let target = stack.width(mem, into)
-    let from = rules.numeric(kind) || rules.enumerated(mem, kind)
-    early !(source == 1 && target == 1 && from && rules.numeric(into)) => frame.diagnose(mem, arena.pos(mem) - 1, 63)
-    stack.clip(mem, into)
+pub fn cast(ctx: lens.Analysis, kind: usize) -> usize {
+    table.need(ctx.data, ctx.mem, "<")
+    const into = kinds.annotation(ctx.data, ctx.mem)
+    table.need(ctx.data, ctx.mem, ">")
+    table.need(ctx.data, ctx.mem, "(")
+    table.need(ctx.data, ctx.mem, ")")
+    let source = stack.width(ctx.mem, kind)
+    let target = stack.width(ctx.mem, into)
+    let from = rules.numeric(kind) || rules.enumerated(lens.Words { mem: ctx.mem }, kind)
+    early !(source == 1 && target == 1 && from && rules.numeric(into)) => frame.diagnose(ctx.mem, arena.pos(ctx.mem) - 1, 63)
+    stack.clip(ctx.mem, into)
     into
 }
 
-pub fn commit(mem: &var [u64], slot: usize, kind: usize, held: usize) {
-    let saved = stack.local(mem, 0, 3)
-    stack.store(mem, saved, 3)
-    stack.load(mem, slot, kind)
-    stack.load(mem, held, 3)
-    stack.load(mem, saved, 3)
-    frame.emit(mem, instruction.write, rules.stride(mem, kind))
+pub fn commit(mem: &var [u64], triple: lens.Triple) {
+    let saved = stack.local(mem, lens.Bounds { first: 0, second: 3 })
+    stack.store(mem, lens.Bounds { first: saved, second: 3 })
+    stack.load(mem, lens.Bounds { first: triple.first, second: triple.second })
+    stack.load(mem, lens.Bounds { first: triple.third, second: 3 })
+    stack.load(mem, lens.Bounds { first: saved, second: 3 })
+    let strd = rules.stride(mem, triple.second)
+    frame.emit(mem, instruction.write, strd)
 }
 
-pub fn itemof(mem: &var [u64], kind: usize) -> usize {
-    array.elemof(mem, kind)
+pub fn itemof(mem: &[u64], kind: usize) -> usize {
+    array.elemof(lens.Words { mem }, kind)
 }
 
 pub fn listof(mem: &var [u64], kind: usize) -> usize {
     array.listof(mem, kind)
 }
 
-pub fn bury(mem: &var [u64], place: rules.Place, saved: usize, elem: usize) -> usize {
+pub fn bury(mem: &var [u64], place: rules.Place, bounds: lens.Bounds) -> usize {
     let slot = place.base
     let held = place.index
-    let words = stack.width(mem, elem)
-    stack.load(mem, slot, 3)
-    stack.load(mem, slot + 1, 3)
-    stack.load(mem, held, 3)
+    let words = stack.width(mem, bounds.second)
+    stack.load(mem, lens.Bounds { first: slot, second: 3 })
+    stack.load(mem, lens.Bounds { first: slot + 1, second: 3 })
+    stack.load(mem, lens.Bounds { first: held, second: 3 })
     let offset: usize = 0
     loop {
         early !(offset < words && arena.good(mem)) => break
-        stack.load(mem, saved + offset, 3)
+        stack.load(mem, lens.Bounds { first: bounds.first + offset, second: 3 })
         offset += 1
     }
     frame.emit(mem, instruction.row, words.as<u64>())
     0
 }
 
-pub fn zeroat(mem: &var [u64], slot: usize, idx: usize, elem: usize) {
-    early !cleanup.needsdrop(mem, elem)
-    const words = stack.width(mem, elem)
-    stack.load(mem, slot, 3)
-    stack.load(mem, slot + 1, 3)
-    stack.load(mem, idx, 3)
+pub fn zeroat(mem: &var [u64], triple: lens.Triple) {
+    early !cleanup.needsdrop(mem, triple.third)
+    const words = stack.width(mem, triple.third)
+    stack.load(mem, lens.Bounds { first: triple.first, second: 3 })
+    stack.load(mem, lens.Bounds { first: triple.first + 1, second: 3 })
+    stack.load(mem, lens.Bounds { first: triple.second, second: 3 })
     for lane in 0..words { frame.emit(mem, instruction.literal, 0) }
     frame.emit(mem, instruction.row, words.as<u64>())
 }
 
-pub fn dropat(mem: &var [u64], slot: usize, idx: usize, elem: usize) {
+pub fn dropat(mem: &var [u64], triple: lens.Triple) {
+    const elem = triple.third
     early !cleanup.needsdrop(mem, elem)
     const level = arena.scope(mem)
-    const old = stack.local(mem, 0, elem)
-    stack.load(mem, slot, 3)
-    stack.load(mem, slot + 1, 3)
-    stack.load(mem, idx, 3)
+    const old = stack.local(mem, lens.Bounds { first: 0, second: elem })
+    stack.load(mem, lens.Bounds { first: triple.first, second: 3 })
+    stack.load(mem, lens.Bounds { first: triple.first + 1, second: 3 })
+    stack.load(mem, lens.Bounds { first: triple.second, second: 3 })
     frame.emit(mem, instruction.record, stack.width(mem, elem).as<u64>())
-    stack.store(mem, old, elem)
-    cleanup.emitvalue(mem, old, elem)
+    stack.store(mem, lens.Bounds { first: old, second: elem })
+    cleanup.emitvalue(mem, lens.Bounds { first: old, second: elem })
     table.restore(mem, level)
 }
 
-pub fn droparrat(mem: &var [u64], ptr: usize, idx: usize, kind: usize) {
-    const elem = array.elemof(mem, kind)
+pub fn droparrat(mem: &var [u64], triple: lens.Triple) {
+    const elem = array.elemof(lens.Words { mem }, triple.third)
     early !cleanup.needsdrop(mem, elem)
     const level = arena.scope(mem)
-    const old = stack.local(mem, 0, elem)
-    stack.load(mem, ptr, 3)
-    frame.emit(mem, instruction.literal, array.lenof(mem, kind).as<u64>())
-    stack.load(mem, idx, 3)
+    const old = stack.local(mem, lens.Bounds { first: 0, second: elem })
+    stack.load(mem, lens.Bounds { first: triple.first, second: 3 })
+    frame.emit(mem, instruction.literal, array.lenof(lens.Words { mem }, triple.third).as<u64>())
+    stack.load(mem, lens.Bounds { first: triple.second, second: 3 })
     frame.emit(mem, instruction.record, stack.width(mem, elem).as<u64>())
-    stack.store(mem, old, elem)
-    cleanup.emitvalue(mem, old, elem)
+    stack.store(mem, lens.Bounds { first: old, second: elem })
+    cleanup.emitvalue(mem, lens.Bounds { first: old, second: elem })
     table.restore(mem, level)
 }
 
@@ -205,95 +205,95 @@ pub fn mapitem(mem: &var [u64], elem: usize) -> usize {
     elem
 }
 
-fn bringowned(mem: &var [u64], idx: usize, elem: usize) -> bool {
-    let wide = stack.width(mem, elem)
-    stack.load(mem, idx, 3)
-    frame.emit(mem, instruction.literal, 1)
-    frame.emit(mem, instruction.add, 0)
-    frame.emit(mem, instruction.span, wide.as<u64>())
-    frame.emit(mem, instruction.drop, 0)
+fn bringowned(slab: lens.Slab, bounds: lens.Bounds) -> bool {
+    let wide = stack.width(slab.mem, bounds.second)
+    stack.load(slab.mem, lens.Bounds { first: bounds.first, second: 3 })
+    frame.emit(slab.mem, instruction.literal, 1)
+    frame.emit(slab.mem, instruction.add, 0)
+    frame.emit(slab.mem, instruction.span, wide.as<u64>())
+    frame.emit(slab.mem, instruction.drop, 0)
     true
 }
 
-fn bringstruct(mem: &var [u64], elem: usize) -> bool {
-    let wide = stack.width(mem, elem)
-    frame.emit(mem, instruction.record, wide.as<u64>())
+fn bringstruct(slab: lens.Slab, elem: usize) -> bool {
+    let wide = stack.width(slab.mem, elem)
+    frame.emit(slab.mem, instruction.record, wide.as<u64>())
     true
 }
 
-pub fn bring(mem: &var [u64], src: usize, idx: usize, elem: usize) {
-    stack.load(mem, src, 3)
-    stack.load(mem, src + 1, 3)
-    stack.load(mem, idx, 3)
-    let isrec = rules.structure(mem, elem)
-    early isrec && ownership.owned(mem, elem) && bringowned(mem, idx, elem)
-    early (isrec || stack.width(mem, elem) > 1) && bringstruct(mem, elem)
-    frame.emit(mem, instruction.read, rules.grain(elem))
+pub fn bring(mem: &var [u64], triple: lens.Triple) {
+    stack.load(mem, lens.Bounds { first: triple.first, second: 3 })
+    stack.load(mem, lens.Bounds { first: triple.first + 1, second: 3 })
+    stack.load(mem, lens.Bounds { first: triple.second, second: 3 })
+    let isrec = rules.structure(mem, triple.third)
+    early isrec && ownership.owned(mem, triple.third) && bringowned(lens.Slab { mem }, lens.Bounds { first: triple.second, second: triple.third })
+    early (isrec || stack.width(mem, triple.third) > 1) && bringstruct(lens.Slab { mem }, triple.third)
+    frame.emit(mem, instruction.read, rules.grain(triple.third))
 }
 
-pub fn reserve(mem: &var [u64], src: usize, listkind: usize, words: usize) -> usize {
-    let slot = stack.local(mem, 0, listkind)
-    stack.load(mem, src + 1, 3)
-    const isbyte = array.elemof(mem, listkind) == 2
-    buffer(mem, slot, listkind, isbyte)
-    allocation(mem, src, slot | (words << 16), listkind)
+pub fn reserve(mem: &var [u64], triple: lens.Triple) -> usize {
+    let slot = stack.local(mem, lens.Bounds { first: 0, second: triple.second })
+    stack.load(mem, lens.Bounds { first: triple.first + 1, second: 3 })
+    const isbyte = array.elemof(lens.Words { mem }, triple.second) == 2
+    buffer(lens.Slab { mem }, lens.Bounds { first: slot, second: triple.second }, isbyte)
+    allocation(lens.Slab { mem }, lens.Triple { first: triple.first, second: slot | (triple.third << 16), third: triple.second })
     slot
 }
 
-pub fn residing(mem: &var [u64], slot: usize, kind: usize) -> usize {
-    let record = rules.structure(mem, kind) || array.isarray(mem, kind) || rules.enumerated(mem, kind) || types.ispool(mem, kind) || types.ishandle(mem, kind)
-    let words = stack.width(mem, kind)
-    early record && slot < arena.argument && words > 0 && words <= limits.parameters.as<usize>() => address(mem, slot, words, kind)
-    early kind < 32 && words > 0 && slot < arena.argument => localaddr(mem, slot, words, kind)
+pub fn residing(mem: &var [u64], bounds: lens.Bounds) -> usize {
+    let record = rules.structure(mem, bounds.second) || array.isarray(mem, bounds.second) || rules.enumerated(lens.Words { mem }, bounds.second) || types.ispool(mem, bounds.second) || types.ishandle(lens.Words { mem }, bounds.second)
+    let words = stack.width(mem, bounds.second)
+    early record && bounds.first < arena.argument && words > 0 && words <= limits.parameters.as<usize>() => address(lens.Slab { mem }, lens.Triple { first: bounds.first, second: words, third: bounds.second })
+    early bounds.second < 32 && words > 0 && bounds.first < arena.argument => localaddr(lens.Slab { mem }, lens.Triple { first: bounds.first, second: words, third: bounds.second })
     frame.fail(mem)
 }
 
-pub fn bounds(mem: &var [u64], base: usize, low: usize, high: usize) {
-    stack.load(mem, low, 3)
-    stack.load(mem, high, 3)
+pub fn bounds(mem: &var [u64], triple: lens.Triple) {
+    stack.load(mem, lens.Bounds { first: triple.second, second: 3 })
+    stack.load(mem, lens.Bounds { first: triple.third, second: 3 })
     frame.emit(mem, instruction.le, 0)
-    stack.load(mem, high, 3)
-    stack.load(mem, base + 1, 3)
+    stack.load(mem, lens.Bounds { first: triple.third, second: 3 })
+    stack.load(mem, lens.Bounds { first: triple.first + 1, second: 3 })
     frame.emit(mem, instruction.le, 0)
     frame.emit(mem, instruction.and, 0)
     let empty = frame.emit(mem, instruction.zero, 0)
-    stack.load(mem, base, 3)
-    stack.load(mem, low, 3)
+    stack.load(mem, lens.Bounds { first: triple.first, second: 3 })
+    stack.load(mem, lens.Bounds { first: triple.second, second: 3 })
     frame.emit(mem, instruction.add, 0)
-    stack.load(mem, high, 3)
-    stack.load(mem, low, 3)
+    stack.load(mem, lens.Bounds { first: triple.third, second: 3 })
+    stack.load(mem, lens.Bounds { first: triple.second, second: 3 })
     frame.emit(mem, instruction.subtract, 0)
     let done = frame.emit(mem, instruction.jump, 0)
-    rules.land(mem, empty)
-    stack.load(mem, base, 3)
+    rules.land(lens.Slab { mem }, empty)
+    stack.load(mem, lens.Bounds { first: triple.first, second: 3 })
     frame.emit(mem, instruction.literal, 0)
-    rules.land(mem, done)
+    rules.land(lens.Slab { mem }, done)
 }
 
-pub fn arithmetic(mem: &var [u64], left: usize, right: usize, op: u64) -> usize {
-    const kind = stack.settle(mem, left, right)
+pub fn arithmetic(mem: &var [u64], pair: lens.Bounds, op: u64) -> usize {
+    const kind = stack.settle(mem, pair)
     early !rules.numeric(kind) => frame.diagnose(mem, arena.pos(mem) - 1, 63)
     frame.emit(mem, op, 0)
     stack.clip(mem, kind)
     kind
 }
 
-fn address(mem: &var [u64], slot: usize, words: usize, kind: usize) -> usize {
-    stack.localaddr(mem, slot, words)
-    table.pointer(mem, kind)
+fn address(slab: lens.Slab, triple: lens.Triple) -> usize {
+    stack.localaddr(slab.mem, lens.Bounds { first: triple.first, second: triple.second })
+    table.pointer(slab.mem, triple.third)
 }
 
-fn localaddr(mem: &var [u64], slot: usize, words: usize, kind: usize) -> usize {
-    stack.localaddr(mem, slot, words)
-    stack.share(mem, 40, kind)
+fn localaddr(slab: lens.Slab, triple: lens.Triple) -> usize {
+    stack.localaddr(slab.mem, lens.Bounds { first: triple.first, second: triple.second })
+    stack.share(slab.mem, lens.Bounds { first: 40, second: triple.third })
 }
 
-fn allocation(mem: &var [u64], src: usize, packed: usize, list: usize) {
-    early array.elemof(mem, list) == 2
-    rules.wordbuf(mem, src, packed, list)
+fn allocation(slab: lens.Slab, triple: lens.Triple) {
+    early array.elemof(lens.Words { mem: slab.mem }, triple.third) == 2
+    rules.wordbuf(slab.mem, triple)
 }
 
-fn buffer(mem: &var [u64], slot: usize, listkind: usize, active: bool) {
+fn buffer(slab: lens.Slab, pair: lens.Bounds, active: bool) {
     early !active
-    rules.bytebuf(mem, slot, listkind)
+    rules.bytebuf(slab.mem, pair)
 }

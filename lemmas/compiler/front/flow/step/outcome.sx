@@ -1,96 +1,97 @@
 import front.check.cleanup
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import ir.instruction
 import plan
 
-fn depart(mem: &var [u64], form: plan.Form, kind: usize) -> plan.Yield {
+fn depart(slab: lens.Slab, form: plan.Form, kind: usize) -> plan.Yield {
     let place = form
-    place.kind = result(place, mem, kind)
-    cleanup.unwind(mem, plan.breakfloor(place.cycle), kind)
-    const change = frame.emit(mem, instruction.jump, place.cycle.breaks.as<u64>())
+    place.kind = result(place, lens.Slab { mem: slab.mem }, kind)
+    cleanup.unwind(slab.mem, lens.Bounds { first: plan.breakfloor(place.cycle), second: kind })
+    const change = frame.emit(slab.mem, instruction.jump, place.cycle.breaks.as<u64>())
     plan.breaking(&var place.cycle, change)
     plan.halt(place)
 }
 
-fn valued(driver: &var plan.Driver, mem: &var [u64], form: plan.Form) -> plan.Yield {
-    let got = plan.evalvalue(driver, mem, form)
+fn valued(driver: &var plan.Driver, slab: lens.Slab, form: plan.Form) -> plan.Yield {
+    let got = plan.evalvalue(driver, slab.mem, form)
     early got.stop => got
-    depart(mem, got.place, got.kind)
+    depart(slab, got.place, got.kind)
 }
 
-fn line(data: &[u8], from: usize, to: usize) -> bool {
-    let index = from
+fn line(data: &[u8], bounds: lens.Bounds) -> bool {
+    let index = bounds.first
     loop {
-        early index >= to || index >= data.len() => break false
+        early index >= bounds.second || index >= data.len() => break false
         early data[index] == 0x0a => break true
         index += 1
     }
 }
 
-pub fn gapline(data: &[u8], mem: &var [u64]) -> bool {
-    let next = arena.pos(mem)
+pub fn gapline(ctx: &var lens.Analysis) -> bool {
+    let next = arena.pos(ctx.mem)
     early next == 0 => false
     let prior = next - 1
-    line(data, arena.end(mem, prior), arena.start(mem, next))
+    line(ctx.data, lens.Bounds { first: arena.end(lens.Words { mem: ctx.mem }, prior), second: arena.start(lens.Words { mem: ctx.mem }, next) })
 }
 
-fn carrying(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    early stack.at(data, mem, "}") || stack.at(data, mem, ",") ||
-        gapline(data, mem) => depart(mem, form, 0)
-    valued(driver, mem, form)
+fn carrying(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    early stack.at(ctx.data, ctx.mem, "}") || stack.at(ctx.data, ctx.mem, ",") ||
+        gapline(ctx) => depart(lens.Slab { mem: ctx.mem }, form, 0)
+    valued(driver, lens.Slab { mem: ctx.mem }, form)
 }
 
-fn rangedbreak(data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    early stack.at(data, mem, "}") || stack.at(data, mem, ",") ||
-        gapline(data, mem) => depart(mem, form, 0)
-    frame.fail(mem)
+fn rangedbreak(ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    early stack.at(ctx.data, ctx.mem, "}") || stack.at(ctx.data, ctx.mem, ",") ||
+        gapline(ctx) => depart(lens.Slab { mem: ctx.mem }, form, 0)
+    frame.fail(ctx.mem)
     plan.halt(form)
 }
 
-pub fn breaker(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    early form.cycle.head == 0 => reject(mem, form)
-    early form.cycle.ranged => rangedbreak(data, mem, form)
-    carrying(driver, data, mem, form)
+pub fn breaker(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    early form.cycle.head == 0 => reject(lens.Slab { mem: ctx.mem }, form)
+    early form.cycle.ranged => rangedbreak(ctx, form)
+    carrying(driver, ctx, form)
 }
 
-fn repeatjump(mem: &var [u64], form: plan.Form) -> plan.Yield {
+fn repeatjump(slab: lens.Slab, form: plan.Form) -> plan.Yield {
     let place = form
-    cleanup.dropscope(mem, plan.contfloor(place.cycle), arena.scope(mem))
-    early place.cycle.ranged => repeat(place, mem)
+    cleanup.dropscope(slab.mem, lens.Bounds { first: plan.contfloor(place.cycle), second: arena.scope(slab.mem) })
+    early place.cycle.ranged => repeat(place, slab)
     plan.backward(&var place.cycle, true)
-    frame.emit(mem, instruction.jump, place.cycle.head.as<u64>())
+    frame.emit(slab.mem, instruction.jump, place.cycle.head.as<u64>())
     plan.halt(place)
 }
 
-pub fn again(mem: &var [u64], form: plan.Form) -> plan.Yield {
-    early !(form.cycle.head == 0) => repeatjump(mem, form)
-    frame.fail(mem)
+pub fn again(slab: lens.Slab, form: plan.Form) -> plan.Yield {
+    early !(form.cycle.head == 0) => repeatjump(slab, form)
+    frame.fail(slab.mem)
     plan.halt(form)
 }
 
-fn onward(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    early table.take(data, mem, "continue") => again(mem, form)
-    brace(driver, data, mem, form)
+fn onward(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    early table.take(ctx.data, ctx.mem, "continue") => again(lens.Slab { mem: ctx.mem }, form)
+    brace(driver, ctx, form)
 }
 
-fn brace(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    early stack.at(data, mem, "{") => plan.evalblock(driver, mem, form)
-    plan.evalvalue(driver, mem, form)
+fn brace(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    early stack.at(ctx.data, ctx.mem, "{") => plan.evalblock(driver, ctx.mem, form)
+    plan.evalvalue(driver, ctx.mem, form)
 }
 
-pub fn outcome(driver: &var plan.Driver, data: &[u8], mem: &var [u64], form: plan.Form) -> plan.Yield {
-    early table.take(data, mem, "break") => breaker(driver, data, mem, form)
-    onward(driver, data, mem, form)
+pub fn outcome(driver: &var plan.Driver, ctx: &var lens.Analysis, form: plan.Form) -> plan.Yield {
+    early table.take(ctx.data, ctx.mem, "break") => breaker(driver, ctx, form)
+    onward(driver, ctx, form)
 }
 
-fn seal(mem: &var [u64], form: plan.Form, kind: usize, join: usize) -> usize {
-    early !(form.kept == 0) => frame.emit(mem, instruction.jump, join.as<u64>())
-    plan.forget(mem, kind)
-    frame.emit(mem, instruction.jump, form.cycle.head.as<u64>())
-    join
+fn seal(slab: lens.Slab, form: plan.Form, bounds: lens.Bounds) -> usize {
+    early !(form.kept == 0) => frame.emit(slab.mem, instruction.jump, bounds.second.as<u64>())
+    plan.forget(slab.mem, bounds.first)
+    frame.emit(slab.mem, instruction.jump, form.cycle.head.as<u64>())
+    bounds.second
 }
 
 fn breadth(wide: usize, size: usize) -> usize {
@@ -98,31 +99,32 @@ fn breadth(wide: usize, size: usize) -> usize {
     wide
 }
 
-fn stash(mem: &var [u64], kind: usize, chain: plan.Park) -> plan.Park {
-    let size = stack.width(mem, kind)
+fn stash(slab: lens.Slab, kind: usize, chain: plan.Park) -> plan.Park {
+    let size = stack.width(slab.mem, kind)
     early chain.wide == 0 || chain.wide == size => plan.Park {
-        join: frame.emit(mem, instruction.jump, chain.join.as<u64>()),
+        join: frame.emit(slab.mem, instruction.jump, chain.join.as<u64>()),
         slot: chain.slot,
         wide: breadth(chain.wide, size),
     }
-    plan.forget(mem, kind)
-    frame.fail(mem)
-    plan.parked(chain.join, frame.emit(mem, instruction.jump, chain.slot.as<u64>()), chain.wide)
+    plan.forget(slab.mem, kind)
+    frame.fail(slab.mem)
+    let jump = frame.emit(slab.mem, instruction.jump, chain.slot.as<u64>())
+    plan.parked(lens.Triple { first: chain.join, second: jump, third: chain.wide })
 }
 
-fn route(mem: &var [u64], kind: usize, chain: plan.Park) -> plan.Park {
-    early kind == 0 => plan.parked(chain.join, frame.emit(mem, instruction.jump, chain.slot.as<u64>()), chain.wide)
-    stash(mem, kind, chain)
+fn route(slab: lens.Slab, kind: usize, chain: plan.Park) -> plan.Park {
+    early kind == 0 => plan.parked(lens.Triple { first: chain.join, second: frame.emit(slab.mem, instruction.jump, chain.slot.as<u64>()), third: chain.wide })
+    stash(slab, kind, chain)
 }
 
-pub fn park(mem: &var [u64], form: plan.Form, kind: usize, chain: plan.Park) -> plan.Park {
-    early form.kept == 0 => plan.parked(seal(mem, form, kind, chain.join), chain.slot, chain.wide)
-    route(mem, kind, chain)
+pub fn park(slab: lens.Slab, form: plan.Form, kind: usize, chain: plan.Park) -> plan.Park {
+    early form.kept == 0 => plan.parked(lens.Triple { first: seal(slab, form, lens.Bounds { first: kind, second: chain.join }), second: chain.slot, third: chain.wide })
+    route(slab, kind, chain)
 }
 
-fn fresh(mem: &var [u64], prior: plan.Yield, kind: usize) -> usize {
+fn fresh(slab: lens.Slab, prior: plan.Yield, kind: usize) -> usize {
     early prior.stop => kind
-    plan.unite(mem, prior.kind, kind)
+    plan.unite(slab, lens.Bounds { first: prior.kind, second: kind })
 }
 
 fn voided(prior: plan.Yield, kind: usize) -> bool {
@@ -130,20 +132,20 @@ fn voided(prior: plan.Yield, kind: usize) -> bool {
     prior.kind == 0 && !prior.stop
 }
 
-fn mixed(mem: &var [u64], prior: plan.Yield, kind: usize) -> usize {
+fn mixed(slab: lens.Slab, prior: plan.Yield, kind: usize) -> usize {
     early voided(prior, kind) => 0
-    fresh(mem, prior, kind)
+    fresh(slab, prior, kind)
 }
 
-fn blended(mem: &var [u64], prior: plan.Yield, out: plan.Yield) -> usize {
+fn blended(slab: lens.Slab, prior: plan.Yield, out: plan.Yield) -> usize {
     early out.stop => prior.kind
-    mixed(mem, prior, out.kind)
+    mixed(slab, prior, out.kind)
 }
 
-pub fn merge(mem: &var [u64], prior: plan.Yield, out: plan.Yield, chain: plan.Park) -> plan.Yield {
+pub fn merge(slab: lens.Slab, prior: plan.Yield, out: plan.Yield, chain: plan.Park) -> plan.Yield {
     plan.Yield {
         place: out.place,
-        kind: blended(mem, prior, out),
+        kind: blended(slab, prior, out),
         stop: prior.stop && out.stop,
         ended: (prior.stop || prior.ended) && (out.stop || out.ended),
         park: chain,
@@ -151,43 +153,43 @@ pub fn merge(mem: &var [u64], prior: plan.Yield, out: plan.Yield, chain: plan.Pa
     }
 }
 
-fn drops(mem: &var [u64], count: usize) {
+fn drops(slab: lens.Slab, count: usize) {
     let index: usize = 0
     loop {
         early !(index < count) => break
-        frame.emit(mem, instruction.drop, 0)
+        frame.emit(slab.mem, instruction.drop, 0)
         index += 1
     }
 }
 
-pub fn drain(mem: &var [u64], prior: plan.Yield) {
+pub fn drain(slab: lens.Slab, prior: plan.Yield) {
     const choice = prior.park.wide > 0 && prior.kind == 0 && prior.place.kept != 0
-    finish(choice, mem, prior)
+    finish(choice, lens.Slab { mem: slab.mem }, prior)
     early choice
-    plan.mend(mem, prior.park.join)
-    plan.mend(mem, prior.park.slot)
+    plan.mend(slab.mem, prior.park.join)
+    plan.mend(slab.mem, prior.park.slot)
 }
 
-fn finish(choice: bool, mem: &var [u64], prior: plan.Yield) {
+fn finish(choice: bool, slab: lens.Slab, prior: plan.Yield) {
     early !choice
-    plan.mend(mem, prior.park.join)
-    drops(mem, prior.park.wide)
-    plan.mend(mem, prior.park.slot)
+    plan.mend(slab.mem, prior.park.join)
+    drops(lens.Slab { mem: slab.mem }, prior.park.wide)
+    plan.mend(slab.mem, prior.park.slot)
 }
 
-fn repeat(place: plan.Form, mem: &var [u64]) -> plan.Yield {
-    let place = place
-    const change = frame.emit(mem, instruction.jump, place.cycle.conts.as<u64>())
-    plan.continuing(&var place.cycle, change)
-    plan.halt(place)
+fn repeat(place: plan.Form, slab: lens.Slab) -> plan.Yield {
+    let next = place
+    const change = frame.emit(slab.mem, instruction.jump, next.cycle.conts.as<u64>())
+    plan.continuing(&var next.cycle, change)
+    plan.halt(next)
 }
 
-fn reject(mem: &var [u64], form: plan.Form) -> plan.Yield {
-    frame.fail(mem)
+fn reject(slab: lens.Slab, form: plan.Form) -> plan.Yield {
+    frame.fail(slab.mem)
     plan.halt(form)
 }
 
-fn result(place: plan.Form, mem: &var [u64], kind: usize) -> usize {
+fn result(place: plan.Form, slab: lens.Slab, kind: usize) -> usize {
     early place.cycle.breaks == 0 => kind
-    plan.unite(mem, place.kind, kind)
+    plan.unite(slab, lens.Bounds { first: place.kind, second: kind })
 }

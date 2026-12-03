@@ -3,119 +3,122 @@ import front.flow.measure
 import front.flow.policy
 import front.model.frame.arena
 import front.model.frame.frame
+import front.model.frame.lens
 import front.model.frame.stack
 import front.model.frame.table
 import routine
 import symbol
 
-fn blame(mem: &var [u64], tok: usize, bad: bool) {
+struct Flag {
+    item: usize
+    ok: bool
+}
+
+Flag : Copy {}
+
+fn blamecode(slab: lens.Slab, bounds: lens.Bounds, bad: bool) {
     early !bad
-    frame.diagnose(mem, tok, 69)
+    frame.diagnose(slab.mem, bounds.first, bounds.second)
 }
 
-fn store(mem: &var [u64], item: usize, tok: usize, bad: bool) {
+fn store(slab: lens.Slab, bounds: lens.Bounds, bad: bool) {
     early bad
-    mem[item + 4] = tok.as<u64>()
-    mem[item + 5] = 4
+    slab.mem[bounds.first + 4] = bounds.second.as<u64>()
+    slab.mem[bounds.first + 5] = 4
 }
 
-fn typed(data: &[u8], mem: &var [u64], item: usize) {
-    early !(table.take(data, mem, ":"))
-    symbol.spec(data, mem, item)
+fn typed(ctx: &var lens.Analysis, item: usize) {
+    early !(table.take(ctx.data, ctx.mem, ":"))
+    symbol.spec(ctx, item)
 }
 
-fn embedif(data: &[u8], mem: &var [u64], item: usize, embed: bool) {
-    early !embed
-    embedded(data, mem, item)
+fn embedif(ctx: &var lens.Analysis, f: Flag) {
+    early !f.ok
+    embedded(ctx, f.item)
 }
 
-fn steparray(data: &[u8], mem: &var [u64], tok: usize, depth: usize) -> usize {
-    early arena.tag(mem, tok) == 0 => frame.fail(mem)
-    early frame.spells(data, mem, tok, "[") => depth + 1
-    early frame.spells(data, mem, tok, "]") => depth - 1
-    depth
+fn steparray(ctx: &var lens.Analysis, bounds: lens.Bounds) -> usize {
+    early arena.tag(ctx.mem, bounds.first) == 0 => frame.fail(ctx.mem)
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "[") => bounds.second + 1
+    early frame.spells(ctx.data, ctx.mem, bounds.first, "]") => bounds.second - 1
+    bounds.second
 }
 
-fn skiparray(data: &[u8], mem: &var [u64]) {
-    table.need(data, mem, "[")
+fn skiparray(ctx: &var lens.Analysis) {
+    table.need(ctx.data, ctx.mem, "[")
     let depth: usize = 1
     loop {
-        early !(depth > 0 && arena.good(mem)) => break
-        let tok = frame.next(mem)
-        depth = steparray(data, mem, tok, depth)
+        early !(depth > 0 && arena.good(ctx.mem)) => break
+        let tok = frame.next(ctx.mem)
+        depth = steparray(ctx, lens.Bounds { first: tok, second: depth })
     }
 }
 
-fn staticif(data: &[u8], mem: &var [u64], item: usize, arr: bool) {
-    early !arr
-    mem[item + 4] = arena.pos(mem).as<u64>()
-    mem[item + 6] = 1
-    skiparray(data, mem)
+fn staticif(ctx: &var lens.Analysis, f: Flag) {
+    early !f.ok
+    ctx.mem[f.item + 4] = arena.pos(ctx.mem).as<u64>()
+    ctx.mem[f.item + 6] = 1
+    skiparray(ctx)
 }
 
-fn pureop(data: &[u8], mem: &var [u64], tok: usize) -> bool {
-    let s = arena.start(mem, tok)
-    let len = arena.end(mem, tok) - s
-    let b = data[s]
+fn pureop(ctx: &var lens.Analysis, tok: usize) -> bool {
+    let s = arena.start(lens.Words { mem: ctx.mem }, tok)
+    let len = arena.end(lens.Words { mem: ctx.mem }, tok) - s
+    let b = ctx.data[s]
     early len == 1 => b != 0x7b && b != 0x7d && b != 0x3b && b != 0x3d && b != 0x2c && b != 0x2e && b != 0x3a
     early len != 2 => false
-    let c = data[s + 1]
+    let c = ctx.data[s + 1]
     (c == 0x3d && (b == 0x3d || b == 0x21 || b == 0x3c || b == 0x3e)) ||
         (b == c && (b == 0x3c || b == 0x3e || b == 0x26 || b == 0x7c))
 }
 
-fn puretok(data: &[u8], mem: &var [u64], tok: usize) -> bool {
-    let tag = arena.tag(mem, tok)
+fn puretok(ctx: &var lens.Analysis, tok: usize) -> bool {
+    let tag = arena.tag(ctx.mem, tok)
     early tag == 4 || tag == 6 || tag == 24 => true
-    early tag == 3 => frame.spells(data, mem, tok, "true") || frame.spells(data, mem, tok, "false")
-    tag == 5 && pureop(data, mem, tok)
+    early tag == 3 => frame.spells(ctx.data, ctx.mem, tok, "true") || frame.spells(ctx.data, ctx.mem, tok, "false")
+    tag == 5 && pureop(ctx, tok)
 }
 
-fn trivial(data: &[u8], mem: &var [u64]) -> bool {
-    let saved = arena.pos(mem)
-    early !stack.at(data, mem, "{") => false
+fn trivial(ctx: &var lens.Analysis) -> bool {
+    let saved = arena.pos(ctx.mem)
+    early !stack.at(ctx.data, ctx.mem, "{") => false
     let tok = saved + 1
     let count: usize = 0
     loop {
-        let tag = arena.tag(mem, tok)
+        let tag = arena.tag(ctx.mem, tok)
         early tag == 0 => break false
-        early frame.spells(data, mem, tok, "}") => break count > 0
-        early !puretok(data, mem, tok) => break false
+        early frame.spells(ctx.data, ctx.mem, tok, "}") => break count > 0
+        early !puretok(ctx, tok) => break false
         count += 1
         tok += 1
     }
 }
 
-fn blameconst(mem: &var [u64], tok: usize, bad: bool) {
-    early !bad
-    frame.diagnose(mem, tok, 88)
-}
-
-fn evalcomptime(data: &[u8], mem: &var [u64], item: usize, ctok: usize) -> bool {
-    let bad = policy.conststrict && trivial(data, mem)
-    blameconst(mem, ctok, bad)
+fn evalcomptime(ctx: &var lens.Analysis, bounds: lens.Bounds) -> bool {
+    let bad = policy.conststrict && trivial(ctx)
+    blamecode(lens.Slab { mem: ctx.mem }, lens.Bounds { first: bounds.second, second: 88 }, bad)
     early bad => true
-    let result = evaluate.block(data, mem)
-    mem[item + 4] = result.bits
-    mem[item + 5] = result.kind.as<u64>()
+    let result = evaluate.block(ctx.data, ctx.mem)
+    ctx.mem[bounds.first + 4] = result.bits
+    ctx.mem[bounds.first + 5] = result.kind.as<u64>()
     true
 }
 
-fn evaldirect(data: &[u8], mem: &var [u64], item: usize) {
-    let result = measure.binary(data, mem, 1)
-    mem[item + 4] = result.bits
-    mem[item + 5] = result.kind.as<u64>()
+fn evaldirect(ctx: &var lens.Analysis, item: usize) {
+    let result = measure.binary(ctx.data, ctx.mem, 1)
+    ctx.mem[item + 4] = result.bits
+    ctx.mem[item + 5] = result.kind.as<u64>()
 }
 
-fn later(data: &[u8], mem: &var [u64], item: usize, done: bool) {
-    early done
-    let ctok = arena.pos(mem)
-    early table.take(data, mem, "comptime") && evalcomptime(data, mem, item, ctok)
-    evaldirect(data, mem, item)
+fn later(ctx: &var lens.Analysis, f: Flag) {
+    early f.ok
+    let ctok = arena.pos(ctx.mem)
+    early table.take(ctx.data, ctx.mem, "comptime") && evalcomptime(ctx, lens.Bounds { first: f.item, second: ctok })
+    evaldirect(ctx, f.item)
 }
 
-fn hostof(data: &[u8], mem: &var [u64], ok: bool) -> usize {
-    early ok => hostid(data, mem)
+fn hostof(ctx: &var lens.Analysis, ok: bool) -> usize {
+    early ok => hostid(ctx)
     0
 }
 
@@ -124,99 +127,98 @@ fn failif(mem: &var [u64], ok: bool) {
     frame.fail(mem)
 }
 
-fn quoted(data: &[u8], mem: &var [u64], spelling: Text) -> bool {
-    let tok = frame.next(mem)
-    arena.tag(mem, tok) == 6 &&
-        frame.spells(data, mem, tok, spelling)
+fn quoted(ctx: &var lens.Analysis, spelling: Text) -> bool {
+    let tok = frame.next(ctx.mem)
+    arena.tag(ctx.mem, tok) == 6 &&
+        frame.spells(ctx.data, ctx.mem, tok, spelling)
 }
 
-pub fn constant(data: &[u8], mem: &var [u64], exposed: bool) {
-    let name = stack.name(mem)
-    let item = symbol.insert(data, mem, symbol.symbol(8, name, 0, exposed))
+pub fn constant(ctx: &var lens.Analysis, exposed: bool) {
+    let name = stack.name(ctx.mem)
+    let item = symbol.insert(ctx, symbol.Symbol { form: 8, name, parent: 0, exposed })
     early item <= 0
-    initialize(data, mem, item)
+    initialize(ctx, item)
 }
 
-fn badpath(data: &[u8], start: usize, end: usize) -> bool {
-    &data[start..end] ~ `^/|\.\.`
+fn badpath(data: &[u8], span: lens.Span) -> bool {
+    &data[span.start..span.stop] ~ `^/|\.\.`
 }
 
-fn embedded(data: &[u8], mem: &var [u64], item: usize) {
-    table.need(data, mem, "(")
-    let tok = frame.next(mem)
-    table.need(data, mem, ")")
-    let start = arena.start(mem, tok) + 1
-    let end = arena.end(mem, tok) - 1
-    let bad = arena.tag(mem, tok) != 6 || badpath(data, start, end)
-    blame(mem, tok, bad)
-    store(mem, item, tok, bad)
+fn embedded(ctx: &var lens.Analysis, item: usize) {
+    table.need(ctx.data, ctx.mem, "(")
+    let tok = frame.next(ctx.mem)
+    table.need(ctx.data, ctx.mem, ")")
+    let start = arena.start(lens.Words { mem: ctx.mem }, tok) + 1
+    let end = arena.end(lens.Words { mem: ctx.mem }, tok) - 1
+    let bad = arena.tag(ctx.mem, tok) != 6 || badpath(ctx.data, lens.Span { start, stop: end })
+    blamecode(lens.Slab { mem: ctx.mem }, lens.Bounds { first: tok, second: 69 }, bad)
+    store(lens.Slab { mem: ctx.mem }, lens.Bounds { first: item, second: tok }, bad)
 }
 
-fn initialize(data: &[u8], mem: &var [u64], item: usize) {
-    typed(data, mem, item)
-    table.need(data, mem, "=")
-    const tag = arena.tag(mem, arena.pos(mem))
-    regexp(mem, item, tag)
+fn initialize(ctx: &var lens.Analysis, item: usize) {
+    typed(ctx, item)
+    table.need(ctx.data, ctx.mem, "=")
+    const tag = arena.tag(ctx.mem, arena.pos(ctx.mem))
+    regexp(lens.Slab { mem: ctx.mem }, lens.Bounds { first: item, second: tag })
     early tag == 24
-    textlit(mem, item, tag)
+    textlit(lens.Slab { mem: ctx.mem }, lens.Bounds { first: item, second: tag })
     early tag == 6
-    let embed = table.take(data, mem, "embed")
-    embedif(data, mem, item, embed)
-    let arr = !embed && stack.at(data, mem, "[")
-    staticif(data, mem, item, arr)
-    later(data, mem, item, embed || arr)
+    let embed = table.take(ctx.data, ctx.mem, "embed")
+    embedif(ctx, Flag { item, ok: embed })
+    let arr = !embed && stack.at(ctx.data, ctx.mem, "[")
+    staticif(ctx, Flag { item, ok: arr })
+    later(ctx, Flag { item, ok: embed || arr })
 }
 
-fn anchor(data: &[u8], mem: &var [u64], exposed: bool, hostsym: usize, symtok: usize) {
-    table.need(data, mem, "fn")
-    let name = stack.name(mem)
-    let item = symbol.insert(data, mem, symbol.symbol(9, name, 0, exposed))
+fn anchor(ctx: &var lens.Analysis, exposed: bool, bounds: lens.Bounds) {
+    table.need(ctx.data, ctx.mem, "fn")
+    let name = stack.name(ctx.mem)
+    let item = symbol.insert(ctx, symbol.Symbol { form: 9, name, parent: 0, exposed })
     early item <= 0
-    routine.signature(data, mem, item)
-    mem[item + 4] = hostsym.as<u64>()
-    mem[item + 5] = symtok.as<u64>()
+    routine.signature(ctx, item)
+    ctx.mem[item + 4] = bounds.first.as<u64>()
+    ctx.mem[item + 5] = bounds.second.as<u64>()
 }
 
-fn reserved(data: &[u8], mem: &var [u64], tok: usize) -> bool {
-    const start = arena.start(mem, tok)
-    const end = arena.end(mem, tok)
-    end - start >= 5 && data[start + 1] == 0x73 && data[start + 2] == 0x78 && data[start + 3] == 0x24
+fn reserved(ctx: &var lens.Analysis, tok: usize) -> bool {
+    const start = arena.start(lens.Words { mem: ctx.mem }, tok)
+    const end = arena.end(lens.Words { mem: ctx.mem }, tok)
+    end - start >= 5 && ctx.data[start + 1] == 0x73 && ctx.data[start + 2] == 0x78 && ctx.data[start + 3] == 0x24
 }
 
-fn runtime(data: &[u8], mem: &var [u64], tok: usize) -> usize {
-    early reserved(data, mem, tok) => frame.diagnose(mem, tok, 82)
-    early frame.spells(data, mem, tok, "\"read\"") => 5
-    early frame.spells(data, mem, tok, "\"write\"") => 6
-    early frame.spells(data, mem, tok, "\"close\"") => 7
+fn runtime(ctx: &var lens.Analysis, tok: usize) -> usize {
+    early reserved(ctx, tok) => frame.diagnose(ctx.mem, tok, 82)
+    early frame.spells(ctx.data, ctx.mem, tok, "\"read\"") => 5
+    early frame.spells(ctx.data, ctx.mem, tok, "\"write\"") => 6
+    early frame.spells(ctx.data, ctx.mem, tok, "\"close\"") => 7
     99
 }
 
-fn hostid(data: &[u8], mem: &var [u64]) -> usize {
-    let tok = frame.next(mem)
-    early arena.tag(mem, tok) == 6 => runtime(data, mem, tok)
-    frame.fail(mem)
+fn hostid(ctx: &var lens.Analysis) -> usize {
+    let tok = frame.next(ctx.mem)
+    early arena.tag(ctx.mem, tok) == 6 => runtime(ctx, tok)
+    frame.fail(ctx.mem)
 }
 
-pub fn external(data: &[u8], mem: &var [u64], exposed: bool) {
-    let hostsym: usize = 0
-    let ok = quoted(data, mem, "\"c\"")
-    let symtok = arena.pos(mem)
-    hostsym = hostof(data, mem, ok)
-    failif(mem, ok)
-    early !(arena.good(mem))
-    anchor(data, mem, exposed, hostsym, symtok)
+pub fn external(ctx: &var lens.Analysis, exposed: bool) {
+    let ok = quoted(ctx, "\"c\"")
+    let symtok = arena.pos(ctx.mem)
+    let hostsym = hostof(ctx, ok)
+    failif(ctx.mem, ok)
+    early !(arena.good(ctx.mem))
+    anchor(ctx, exposed, lens.Bounds { first: hostsym, second: symtok })
 }
 
-fn regexp(mem: &var [u64], item: usize, tag: usize) {
-    early tag != 24
-    mem[item + 4] = frame.next(mem).as<u64>()
-    mem[item + 5] = 19
-    mem[item + 6] = 2
+fn regexp(slab: lens.Slab, bounds: lens.Bounds) {
+    early bounds.second != 24
+    slab.mem[bounds.first + 4] = frame.next(slab.mem).as<u64>()
+    slab.mem[bounds.first + 5] = 19
+    slab.mem[bounds.first + 6] = 2
 }
 
-fn textlit(mem: &var [u64], item: usize, tag: usize) {
-    early tag != 6
-    mem[item + 4] = frame.next(mem).as<u64>()
-    mem[item + 5] = 5
-    mem[item + 6] = 0
+fn textlit(slab: lens.Slab, bounds: lens.Bounds) {
+    early bounds.second != 6
+    slab.mem[bounds.first + 4] = frame.next(slab.mem).as<u64>()
+    slab.mem[bounds.first + 5] = 5
+    slab.mem[bounds.first + 6] = 0
 }

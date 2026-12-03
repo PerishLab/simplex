@@ -1,5 +1,6 @@
 import cli.site.modules
 import front.model.frame.arena
+import front.model.frame.lens
 import front.parse.syntax
 import ingest.order
 import ingest.token
@@ -33,81 +34,75 @@ fn spanof(span: usize) -> usize {
     0
 }
 
-fn capacity(source: usize, end: usize) -> usize {
-    early source <= end => spanof(end - source)
+fn capacity(span: lens.Span) -> usize {
+    early span.start <= span.stop => spanof(span.stop - span.start)
     0
 }
 
-fn judge(data: &[u8], mem: &var [u64], source: usize, end: usize) -> Mark {
-    token.preparemem(mem)
-    token.auditfile(data, mem, source, end)
-    reading(&mem)
+fn judge(ctx: &var lens.Analysis, span: lens.Span) -> Mark {
+    token.preparemem(ctx.mem)
+    token.auditfile(ctx, span)
+    reading(ctx.mem)
 }
 
-fn scanonly(data: &[u8], mem: &var [u64], source: usize, end: usize) -> Mark {
-    let file = modules.File { path: 0, start: source, source, end }
-    token.preparemem(mem)
-    token.lex(data, file, mem, 0)
-    reading(&mem)
+fn scanonly(ctx: &var lens.Analysis, span: lens.Span) -> Mark {
+    let file = modules.File { path: 0, start: span.start, source: span.start, end: span.stop }
+    token.preparemem(ctx.mem)
+    token.lex(ctx, file, 0)
+    reading(ctx.mem)
 }
-
-struct Span {
-    source: usize
-    end: usize
-}
-
-Span : Copy {}
 
 fn empty() -> Mark {
     Mark { kind: 255, at: 0 }
 }
 
-fn probe(data: &[u8], span: Span, full: bool, mem: &var [u64]) -> Mark {
-    early full => judge(data, mem, span.source, span.end)
-    scanonly(data, mem, span.source, span.end)
+fn probe(ctx: &var lens.Analysis, span: lens.Span, full: bool) -> Mark {
+    early full => judge(ctx, span)
+    scanonly(ctx, span)
 }
 
-fn buffer(data: &[u8], source: usize, end: usize, full: bool) -> Mark {
-    let size = capacity(source, end)
+fn buffer(data: &[u8], span: lens.Span, full: bool) -> Mark {
+    let size = capacity(span)
     let buf = List.filled(size, fill)
     early !(size > 0 && buf.len() == size) => empty()
-    probe(data, Span { source, end }, full, &var buf[..size])
+    let ctx = lens.Analysis { data, mem: &var buf[..size] }
+    probe(&var ctx, span, full)
 }
 
-pub fn lexical(data: &[u8], source: usize, end: usize) -> Mark {
-    buffer(data, source, end, false)
+pub fn lexical(data: &[u8], span: lens.Span) -> Mark {
+    buffer(data, span, false)
 }
 
-pub fn screen(data: &[u8], source: usize, end: usize) -> Mark {
-    buffer(data, source, end, true)
+pub fn screen(data: &[u8], span: lens.Span) -> Mark {
+    buffer(data, span, true)
 }
 
-pub fn workspace(data: &[u8], files: &[modules.File], entries: &[usize], mem: &var [u64]) -> bool {
-    order.workspace(data, files, entries, mem)
+pub fn workspace(g: modules.Graph, entries: &[usize], mem: &var [u64]) -> bool {
+    order.workspace(g, entries, mem)
 }
 
-pub fn selectentry(data: &[u8], mem: &var [u64], entry: usize) -> bool {
-    order.selectentry(data, mem, entry)
+pub fn selectentry(ctx: lens.Analysis, entry: usize) -> bool {
+    order.selectentry(ctx, entry)
 }
 
-pub fn libraryfast(data: &[u8], files: &[modules.File], mem: &var [u64]) -> bool {
-    order.libraryfast(data, files, mem)
+pub fn libraryfast(g: modules.Graph, mem: &var [u64]) -> bool {
+    order.libraryfast(g, mem)
 }
 
-pub fn preparefast(data: &[u8], files: &[modules.File], mem: &var [u64]) -> bool {
-    order.preparefast(data, files, mem)
+pub fn preparefast(g: modules.Graph, mem: &var [u64]) -> bool {
+    order.preparefast(g, mem)
 }
 
 pub fn library(data: &[u8], files: &[modules.File], mem: &var [u64]) -> bool {
-    order.library(data, files, mem)
+    order.library(modules.Graph { data, files }, mem)
 }
 
-pub fn survey(data: &[u8], files: &[modules.File], mem: &var [u64]) -> bool {
-    order.survey(data, files, mem)
+pub fn survey(g: modules.Graph, mem: &var [u64]) -> bool {
+    order.survey(g, mem)
 }
 
 pub fn prepare(data: &[u8], files: &[modules.File], mem: &var [u64]) -> bool {
-    order.prepare(data, files, mem)
+    order.prepare(modules.Graph { data, files }, mem)
 }
 
 fn failed() -> Diagnosis {
@@ -118,25 +113,19 @@ fn clear() -> Diagnosis {
     Diagnosis { stage: 0, kind: 0, at: 0 }
 }
 
-fn carry(stage: usize, mark: Mark) -> Diagnosis {
-    early mark.kind == 255 => failed()
-    Diagnosis { stage, kind: mark.kind, at: mark.at }
-}
-
 fn parsed(source: &[u8]) -> Diagnosis {
     let verdict = syntax.inspect(source)
     Diagnosis { stage: verdict.stage, kind: verdict.kind, at: verdict.at }
 }
 
-pub fn diagnosebuf(data: &[u8], start: usize, end: usize, words: &var [u64]) -> Diagnosis {
-    early start > end || end > data.len() => failed()
-    early start == end => clear()
-    let verdict = syntax.inspectbuf(&data[start..end], words)
+pub fn diagnosebuf(data: &[u8], span: lens.Span, slab: lens.Slab) -> Diagnosis {
+    early span.start > span.stop || span.stop > data.len() => failed()
+    early span.start == span.stop => clear()
+    let verdict = syntax.inspectbuf(&data[span.start..span.stop], slab.mem)
     Diagnosis { stage: verdict.stage, kind: verdict.kind, at: verdict.at }
 }
 
-pub fn diagnose(data: &[u8], start: usize, end: usize) -> Diagnosis {
-    early start > end || end > data.len() => failed()
-    early start == end => clear()
-    parsed(&data[start..end])
+pub fn diagnose(source: &[u8]) -> Diagnosis {
+    early source.len() == 0 => clear()
+    parsed(source)
 }
