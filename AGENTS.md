@@ -65,7 +65,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`8a579d529b7f682304ec51bfa7b2a16ca1c98a23fd6829210376f732f9e401a2`.
+`340f2588fc60baabd13de668d36529aaf6f05d33d8da578b7d9650df6acd96a9`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -249,6 +249,16 @@ or reads a data binding across a dylib, reports `module.storage`.
   self-recursion and cross-pool implicit insertion report `model.pool` (`91`);
   growing, writing or moving `pool` while a `pool[span]` slice borrow is live
   reports `borrow.pool` (`92`, exit 7).
+- **Purified lexicon and vocabulary envelope (`#154`)**: The compiler embeds a
+  front-coded purified single-word English lexicon (`lemmas/compiler/front/words`).
+  Declared identifiers and `.sx` stems must be atomic lexicon entries or
+  declared in the owning Bailiwick's `simplex.toml` `terms = [...]` (at most 16
+  lowercase domain acronyms, no compounds). Concatenated compounds, banned
+  English compounds (`filename`, `filepath`, `username`, `worktree`, etc.), and
+  unapproved abbreviations (`idx`, `nimp`, `nexp`, `tmp`, `cnt`, etc.) report
+  `lexical.vocabulary` (`93`, exit 7). Invalid/over-quota `terms` or a Bailiwick
+  whose distinct vocabulary `V` exceeds `V <= 96 + 2 * N / 5` (`5 * V <= 480 + 2 * N`)
+  reports `module.vocabulary` (`94`, exit 7).
 - **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
   x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable

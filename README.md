@@ -13,7 +13,7 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`8a579d529b7f682304ec51bfa7b2a16ca1c98a23fd6829210376f732f9e401a2`.
+`340f2588fc60baabd13de668d36529aaf6f05d33d8da578b7d9650df6acd96a9`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -34,7 +34,7 @@ Repository-private tools such as `tools/guard.sx` still run as `./simplex guard`
 `--target` accepts `linux-x86_64`, `windows-x86_64` and `darwin-aarch64`.
 
 `tools/workspace` is an ordinary workspace with two apps sharing a Lemma.
-From that directory, run `../../simplex build` and `../../simplex args hello`.
+From that directory, run `../../simplex build` and `../../simplex arguments hello`.
 The tool receives one five-byte argument and exits 25.
 
 To reproduce the compiler from disk, run the following commands in this directory.
@@ -87,4 +87,8 @@ introduce `'a`-free lexical `view` declarations (`View : Interface`, read-only
 `View : Copy {}`, `{ field }` shorthand and `..base` updates, `borrow.storage`
 and `borrow.escape` provenance) and enforce `param <= 4` (`module.arity`, `89`)
 and per-file unordered bare basic-parameter pair cap `<= 2` piercing `type`
-aliases (`module.signature`, `90`).
+aliases (`module.signature`, `90`). Issue #154 embeds a purified atomic
+single-word lexicon (`lexical.vocabulary`, `93`), supports at most 16 lowercase
+domain acronyms in `simplex.toml` `terms` (`module.vocabulary`, `94`), and
+bounds each Bailiwick's distinct structural vocabulary inside
+`V <= 96 + 2 * N / 5`.

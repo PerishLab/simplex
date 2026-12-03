@@ -34,7 +34,10 @@ accumulate.
 
 - **`singleword` and 1:1 file-is-module**: Every locally declared identifier is
   a single vocabulary atom (no underscore-joined or camelCase/PascalCase
-  multi-word compounds). Module paths map 1:1 to filesystem paths via
+  multi-word compounds). `#154` embeds a purified single-word lexicon, admits
+  at most 16 `simplex.toml` `terms` domain acronyms, and keeps per-Lemma and
+  per-App distinct vocabulary inside `V <= V0 + alpha * N`. Module paths map
+  1:1 to filesystem paths via
   prologue-only `import path.leaf` and `dylib path.leaf` directives at the top
   of each file (canonically sorted as the `import` group followed by the `dylib`
   group by dotted path, with a single blank line before declarations, zero `as`
@@ -123,7 +126,11 @@ accumulate.
   the same `extern "c"` symbol is declared more than once within one Lemma (in
   one file or across files of the Lemma), and `surface.slice` (`84`) when a
   slice range carries redundant `0` lower, same-base `.len()` upper, or full
-  `[..]` bounds.
+  `[..]` bounds. Non-atomic compounds, banned English compounds such as
+  `filename` / `filepath` / `username`, and unapproved abbreviations report
+  `lexical.vocabulary` (`93`). An invalid `simplex.toml` `terms` entry, a
+  `terms` quota above 16, or a Bailiwick that exceeds `V <= V0 + alpha * N`
+  reports `module.vocabulary` (`94`).
 
 ### 3. Types, abstraction, memory and control
 
@@ -351,6 +358,27 @@ annotations:
   `Id<T>` slots and `Option<Id<T>>` niche tags via tag-first bounds-checked
   reads with mandatory `_ =>` fallback.
 
+#### Purified single-word lexicon and vocabulary envelope (#154)
+
+The compiler embeds a deterministic purified single-word lexicon. Identifiers
+must be atomic entries of that table. Concatenated compounds
+(`filldistancesstep`, `fromnext`), banned English compounds (`filename`,
+`filepath`, `username`), and unapproved abbreviations (`nimp`, `cnt`, `idx`,
+`tmp`) report `lexical.vocabulary` (`93`). Banned compounds decompose through
+module or field structure (`file.name`, `user.name`).
+
+Each Lemma and App `simplex.toml` may declare `terms` with at most 16 domain
+acronyms (`terms = ["elf", "ssa", "abi"]`). Entries are single-word acronyms
+with no English compounds. An invalid entry or a quota greater than 16 reports
+`module.vocabulary` (`94`).
+
+Per Lemma and per App, distinct structural vocabulary size `V` stays inside a
+loose sublinear envelope of source scale `N`: `V <= V0 + alpha * N` with
+`V0 = 96` and `alpha = 2/5` (`5 * V <= 480 + 2 * N`). Excess
+reports `module.vocabulary` (`94`). The baseline `V0` leaves room for precise
+atoms such as `quotient` and `addend`. Developers do not maintain a wholesale
+identifier whitelist file.
+
 ### 4. Metaprogramming, compilation, linking and verification
 
 - **Isomorphic `comptime` and typed `@` decorators (no token macros)**:
@@ -485,7 +513,8 @@ annotations:
      ranking or fallback, leaving channel admission policy to repository guards.
 2. **Lockfile-free manifests (`simplex.lemma/v1`, `simplex.workspace/v1`)**:
    Lemma manifests (`simplex.toml`) declare `[lemma]` (zero `entry` field;
-   directory-is-Lemma) and `[dependencies]` using only complete 4-tuple
+   directory-is-Lemma), optional `terms` (`<= 16` domain acronyms, no compounds;
+   `#154`), and `[dependencies]` using only complete 4-tuple
    coordinates, `{ workspace = "*" }`, or `{ workspace = "pkg.sub" }` workspace
    references, with multi-Lemma workspaces organized under `lemmas/*`. Fuzzy
    version ranges (`^`, `~`, `>=`, `*`), missing `channel` fields, `[library]`,
