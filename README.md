@@ -19,6 +19,15 @@ Windows x86_64 seed SHA-256 is
 macOS ARM64 seed SHA-256 is
 `9f22533ebe9fd91b1f1e048baf0833d0c21f9c0d09d66e875a4dfe1efd12dfa0`.
 
+On Linux, a repeat workspace build keeps a byte-identical executable with its
+original inode and modification time. For a single native app, the compiler
+stores a 160-byte SHA-256 receipt in `.simplex-build` at the workspace root.
+It checks the running compiler, source contents and file boundaries, resolved
+graph and selected entries, and executable contents and mode before reusing
+a successful compilation. Discovery, import resolution, manifest checks and
+formatting run on each build. Removing the receipt or running without a kernel
+SHA-256 socket takes the full build path.
+
 The workspace manifest selects the compiler Lemma, Simplex app and guard
 tool. With a schema-only manifest, the driver discovers Lemmas under
 `lemmas/`, app entries at `apps/*/main.sx` and private tools at `tools/*.sx`.
