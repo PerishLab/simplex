@@ -115,8 +115,9 @@ a sibling `pass/` directory. It then tries that file's Lemma root
 (`lemmas/<name>/`) and `lemmas/` plus the dotted path (`import witness.mark`
 opens `lemmas/witness/mark.sx`). The driver resolves a manifest's
 exact external dependencies from `--home` or `SIMPLEX_HOME` and verifies the
-archive digest before unpacking under `<home>/cache`. Every `build`
-rejection exits 7 with a `path:line:col: rule` diagnostic on stderr (including
+archive digest before unpacking under `<home>/cache`. When the program’s native constant pool exceeds `limits.bytes`,
+`build` exits 7 and prints `emit.pool` with the required and available byte counts.
+Source-located build rejections exit 7 with a `path:line:col: rule` diagnostic on stderr (including
 fallback `model.type` for uncategorized type/borrow failures and `module.capacity`
 for arena or output-buffer overflow). `seal` and `publish` keep the worktree
 read-only and refuse unformatted files with `surface.format` (exit 7).
