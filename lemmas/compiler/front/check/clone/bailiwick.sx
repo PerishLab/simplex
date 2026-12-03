@@ -1,0 +1,226 @@
+import cli.manifest
+import cli.site.modules
+import cli.site.paths
+import cli.store
+import front.lex.operators
+import object.dylib.slices
+
+pub const skipped: u64 = 18446744073709551615
+
+pub view Zone {
+    pub graph: modules.Graph
+    pub root: &[u8]
+    pub owners: &var [u64]
+    pub text: &var [u8]
+}
+
+fn mix(seed: u64, bytes: &[u8]) -> u64 {
+    let value = seed
+    for index in 0..bytes.len() { value = (value ^ bytes[index].as<u64>()) * 1099511628211 }
+    value
+}
+
+fn stamp(tag: u64, first: &[u8], second: &[u8]) -> u64 {
+    let value = mix((14695981039346656037 ^ tag) * 1099511628211, first)
+    value = mix((value ^ 255) * 1099511628211, second)
+    early value == 0 || value == skipped => 1
+    value
+}
+
+fn slash(path: &[u8], from: usize) -> usize {
+    let index = from
+    loop {
+        early index >= path.len() => break path.len()
+        early path[index] == 0x2f || path[index] == 0x5c => break index
+        index += 1
+    }
+}
+
+fn locate(path: &[u8], pattern: Text) -> usize {
+    let needle: [u8; 16] = [0; 16]
+    const size = pattern.write(&var needle, 0)
+    let found = path.len() + 1
+    for index in 0..path.len() {
+        const edge = index == 0 || path[index - 1] == 0x2f || path[index - 1] == 0x5c
+        const hit = edge && index + size <= path.len() && slices.sepal(&path[index..index + size], &needle[..size])
+        found = operators.pick(hit, index, found)
+    }
+    found
+}
+
+fn dots(raw: &[u8]) -> &[u8] {
+    let cursor: usize = 0
+    loop {
+        early cursor + 2 > raw.len() || raw[cursor] != 0x2e || raw[cursor + 1] != 0x2f => break &raw[cursor..]
+        cursor += 2
+    }
+}
+
+pub fn trim(raw: &[u8]) -> &[u8] {
+    early raw.len() >= 2 && raw[0] == 0x2f && raw[1] == 0x2f => &raw[1..]
+    early raw ~ `^/\.\.?/` => dots(&raw[1..])
+    early raw.len() >= 1 && raw[0] == 0x2f && !manifest.exists(raw) && manifest.exists(&raw[1..]) => dots(&raw[1..])
+    dots(raw)
+}
+
+fn join(folder: &[u8], leaf: Text, haven: &var [u8]) -> usize {
+    const mid = slices.cable(slices.Buffer { bytes: haven, at: 0 }, folder)
+    early mid != folder.len() || mid + 16 > haven.len() => 0
+    store.plonk(haven, mid, leaf)
+}
+
+fn sealed(body: &[u8]) -> bool {
+    body ~ `simplex\.seal/v1` && body ~ `\nsource = "[0-9a-f]+"` && body ~ `\napi = "[0-9a-f]+"` && body ~ `\nabi = "[0-9a-f]+"`
+}
+
+fn cached(context: &var Zone, folder: &[u8]) -> bool {
+    early folder.len() == 0 || !(folder ~ `(?:^|/)(?:cache|store)/[^/]+/[^/]+/\d+\.\d+\.\d+/[^/]+$`) => false
+    let path: [u8; 1024] = [0; 1024]
+    const archive = join(folder, "/source.tar", &var path)
+    early archive == 0 || !manifest.exists(&path[..archive]) => false
+    const record = join(folder, "/seal.toml", &var path)
+    early record == 0 => false
+    const got = manifest.load(&path[..record], context.text)
+    got > 0 && sealed(&context.text[..got.as<usize>()])
+}
+
+fn toml(context: &var Zone, folder: &[u8]) -> i64 {
+    early folder.len() == 0 => manifest.lessen(context.text)
+    let path: [u8; 1024] = [0; 1024]
+    const size = join(folder, "/simplex.toml", &var path)
+    early size == 0 => -1
+    manifest.load(&path[..size], context.text)
+}
+
+fn schema(context: &var Zone, folder: &[u8]) -> usize {
+    const got = toml(context, folder)
+    early got <= 0 => 0
+    const body = &context.text[..got.as<usize>()]
+    early body ~ `simplex\.lemma/v1` => 2
+    early body ~ `simplex\.workspace/v1` => 3
+    1
+}
+
+fn member(root: &[u8], suffix: &[u8]) -> u64 {
+    early suffix ~ `^lemmas/[^/]+/` => stamp(2, root, &suffix[..slash(suffix, 7)])
+    early suffix ~ `^apps/[^/]+/` => stamp(3, root, &suffix[..slash(suffix, 5)])
+    early suffix ~ `^tools/corpus/` => stamp(4, root, &suffix[..paths.directory(suffix)])
+    early suffix ~ `^tools/` => stamp(5, root, &suffix[..5])
+    stamp(6, root, &suffix[..slash(suffix, 0)])
+}
+
+fn parents(context: &var Zone, seed: &[u8]) -> u64 {
+    let up: [u8; 128] = [0; 128]
+    let used = slices.cable(slices.Buffer { bytes: &var up, at: 0 }, seed)
+    let depth: usize = 0
+    loop {
+        early depth >= 12 || used + 4 >= up.len() => break 0
+        used = operators.pick(used == 0, store.plonk(&var up, 0, ".."), store.plonk(&var up, used, "/.."))
+        const kind = schema(context, &up[..used])
+        early kind == 2 => break stamp(1, &up[..used], &up[..0])
+        early kind == 3 => break stamp(6, &up[..used], &up[..0])
+        depth += 1
+    }
+}
+
+fn parent(path: &[u8], current: usize) -> usize {
+    early (&path[..current]) ~ `^(?:\.\./)*\.\.$` => path.len() + 2
+    const next = paths.directory(&path[..current])
+    early next > 1 => next - 1
+    early path.len() > 0 && path[0] != 0x2f && current > 0 => 0
+    path.len() + 1
+}
+
+fn package(context: &var Zone, folder: &[u8]) -> u64 {
+    const candidate = stamp(1, folder, &folder[..0])
+    const entry = context.owners[0]
+    early entry != 0 && candidate != entry && cached(context, folder) => skipped
+    candidate
+}
+
+fn start(path: &[u8]) -> usize {
+    const size = paths.directory(path)
+    early size > 1 => size - 1
+    early path.len() > 0 && path[0] != 0x2f => 0
+    path.len() + 1
+}
+
+fn climb(context: &var Zone, path: &[u8]) -> u64 {
+    let current = start(path)
+    let depth: usize = 0
+    loop {
+        early current > path.len() || depth >= 64 => break 0
+        const kind = schema(context, &path[..current])
+        const offset = operators.pick(current == 0, 0, current + 1)
+        const next = parent(path, current)
+        early kind == 2 => break package(context, &path[..current])
+        early kind == 3 && offset <= path.len() => break member(&path[..current], &path[offset..])
+        early current == 0 || next == path.len() + 2 => break parents(context, &path[..current])
+        current = next
+        depth += 1
+    }
+}
+
+fn fallback(context: &Zone, path: &[u8], local: bool) -> u64 {
+    const first = locate(path, "lemmas/")
+    early first <= path.len() => stamp(7, &path[..slash(path, first + 7)], &path[..0])
+    const second = locate(path, "apps/")
+    early second <= path.len() => stamp(8, &path[..slash(path, second + 5)], &path[..0])
+    const third = locate(path, "tools/corpus/")
+    early third <= path.len() => stamp(9, &path[..paths.directory(path)], &path[..0])
+    const fourth = locate(path, "tools/")
+    early fourth <= path.len() => stamp(10, &path[..fourth + 5], &path[..0])
+    early local && path.len() > 0 && path[0] != 0x2f && !(path ~ `^\.\./`) => stamp(11, &path[..0], &path[..0])
+    early context.root.len() > 1 && path.len() >= context.root.len() && slices.sepal(&path[..context.root.len()], context.root) => stamp(11, context.root, &path[..0])
+    stamp(11, &path[..paths.directory(path)], &path[..0])
+}
+
+fn matches(context: &Zone, pair: [usize; 2]) -> bool {
+    const file = context.graph.files[pair[0]]
+    const prior = context.graph.files[pair[1]]
+    early modules.synthetic(context.graph.data, prior) || prior.path >= prior.start => false
+    const path = trim(&context.graph.data[file.path..file.start])
+    const other = trim(&context.graph.data[prior.path..prior.start])
+    slices.sepal(&path[..paths.directory(path)], &other[..paths.directory(other)])
+}
+
+fn reuse(context: &Zone, index: usize) -> u64 {
+    let previous: usize = 1
+    loop {
+        early previous >= index => break 1
+        early matches(context, [index, previous]) => break context.owners[previous]
+        previous += 1
+    }
+}
+
+fn fresh(context: &var Zone, file: modules.File, carry: [u64; 2]) -> u64 {
+    let buffer: [u8; 1024] = [0; 1024]
+    const size = slices.cable(slices.Buffer { bytes: &var buffer, at: 0 }, trim(&context.graph.data[file.path..file.start]))
+    const path = &buffer[..size]
+    const found = climb(context, path)
+    early found == skipped => 0
+    early found != 0 => found
+    fallback(context, path, carry[1] != 0)
+}
+
+pub fn resolve(context: &var Zone, index: usize, carry: [u64; 2]) -> u64 {
+    const file = context.graph.files[index]
+    early modules.synthetic(context.graph.data, file) || file.path >= file.start || file.start > context.graph.data.len() => 0
+    early index == 0 => fresh(context, file, carry)
+    const hit = reuse(context, index)
+    early hit != 1 => hit
+    fresh(context, file, carry)
+}
+
+pub fn root(data: &[u8], files: &[modules.File]) -> &[u8] {
+    early files.len() == 0 || modules.synthetic(data, files[0]) || files[0].path >= files[0].start || files[0].start > data.len() => &data[..0]
+    const path = trim(&data[files[0].path..files[0].start])
+    &path[..paths.directory(path)]
+}
+
+pub fn relative(graph: modules.Graph, folder: &[u8]) -> u64 {
+    early folder.len() != 0 || graph.files.len() == 0 || modules.synthetic(graph.data, graph.files[0]) || graph.files[0].path >= graph.files[0].start || graph.files[0].start > graph.data.len() => 0
+    const path = trim(&graph.data[graph.files[0].path..graph.files[0].start])
+    early path.len() > 0 && path[0] != 0x2f => 1
+    0
+}
