@@ -33,6 +33,10 @@ Unknown subcommands including `check` and `format` return usage exit 2.
 Repository-private tools such as `tools/guard.sx` still run as `./simplex guard`.
 `--target` accepts `linux-x86_64`, `windows-x86_64` and `darwin-aarch64`.
 
+The read-only recovery command `simplex cookbook [--json] [CODE]` lists codes
+and their exit conditions. Run `simplex cookbook lexical.compound` for a
+worked naming prescription, or add `--json` for the same entry as an object.
+
 `tools/workspace` is an ordinary workspace with two apps sharing a Lemma.
 From that directory, run `../../simplex build` and `../../simplex arguments hello`.
 The tool receives one five-byte argument and exits 25.

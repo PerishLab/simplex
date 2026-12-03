@@ -563,6 +563,13 @@ The compiler CLI lives in `apps/simplex/` and consumes compiler modules from
 another application. Each has its own entry and output and may share the same
 Lemma. Changing a worker must allow building and running that worker alone.
 
+The native driver embeds the read-only, code-addressed recovery authority
+`simplex cookbook [--json] [CODE]`. Human and JSON output share one ordered
+catalog. Each code identifies a trigger, a structural repair, evidence to
+collect and a condition for retiring the recovery. Lookup requires no project,
+manifest or store. This follows the organization’s [product guidance
+authorities](https://github.com/PerishLab/.github/blob/main/GOVERNANCE.md#product-guidance-authorities).
+
 In daily development, run `build`, `seal` and `publish` on the selected member
 or the workspace. `build` loads the whole-Bailiwick shared graph
 (`lemmas/*`, `apps/*`, `tools/*.sx`), verifies topology, syntax, types and
