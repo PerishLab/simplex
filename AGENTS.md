@@ -85,6 +85,10 @@ system linker. Daily lifecycle verbs are `build`, `seal` and `publish`.
 Unknown subcommands including `check` and `format` return usage exit 2.
 Repository-private tools such as `tools/guard.sx` still run as `./simplex guard`.
 
+For a structural or vocabulary refusal, `simplex cookbook [--json] [CODE]`
+is the read-only, code-addressed recovery authority. Each entry gives its
+trigger, mechanical repair, evidence to collect and exit condition.
+
 ```
 ./simplex build <target> -o <path>
 ./simplex build
