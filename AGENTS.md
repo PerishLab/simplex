@@ -54,9 +54,11 @@ its members. Root `build` verifies the whole-Bailiwick shared graph
 (`lemmas/*`, `apps/*`, `tools/*.sx`), formats valid sources in place with
 zero redundant writes, leaves parse-failing files unchanged, and emits
 `apps/*` artifacts. A pure Lemma with no `apps/` still exits 0.
-Skeleton stubs (`...`) are planned under `#153`; until implemented, a
-brace-body ellipsis is refused with `control.syntax` and leaves the source
-file untouched.
+When any loaded source contains `{ ... }` skeleton stubs (`fn` or `struct`/`enum`/`view`),
+`build` formats valid sources in place, runs whole-Bailiwick type, borrow,
+contract, vocabulary and clone checks, writes a `path:line:col: skeleton stub`
+notice on stderr without emitting binaries, and exits 4, while `seal` and
+`publish` refuse `{ ... }` stubs with exit 7.
 
 The production members are the compiler Lemma, the Simplex app and the guard
 tool. The isolated workspace under `tools/workspace` contains two programs
@@ -65,7 +67,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`7c1373e9d654c5b5b8a82905f11150458117d58358573f36ff66a2508e30e0d4`.
+`5b3a3812c17af220bc813de542f0f2de18135d3aaa865e2065627f4b12315316`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -115,7 +117,7 @@ a sibling `pass/` directory. It then tries that file's Lemma root
 (`lemmas/<name>/`) and `lemmas/` plus the dotted path (`import witness.mark`
 opens `lemmas/witness/mark.sx`). The driver resolves a manifest's
 exact external dependencies from `--home` or `SIMPLEX_HOME` and verifies the
-archive digest before unpacking under `<home>/cache`. When the program’s native constant pool exceeds `limits.bytes`,
+archive digest before unpacking under `<home>/cache`. When the program's native constant pool exceeds `limits.bytes`,
 `build` exits 7 and prints `emit.pool` with the required and available byte counts.
 Source-located build rejections exit 7 with a `path:line:col: rule` diagnostic on stderr (including
 fallback `model.type` for uncategorized type/borrow failures and `module.capacity`
@@ -276,6 +278,24 @@ or reads a data binding across a dylib, reports `module.storage`.
   references it. An unused declared term fails both with `module.vocabulary` before `source.tar` is written. A Bailiwick whose distinct vocabulary `V` exceeds
   `V <= 96 + 2 * N / 5` (`5 * V <= 480 + 2 * N`) also reports `module.vocabulary`
   (`94`, exit 7).
+- **Domain modeling, slice combinators & SSA clone gate (`#153`)**: Backed scalar
+  `enum Name : Scalar { variant = expr }` enforces unique in-range discriminants
+  (`model.backing`, `98`, exit 7) with `.raw()` and `Name.from(scalar) -> Option<Name>`;
+  `low..high` forms `Range<T>` with `.order(v) -> Order` (`below`, `within`,
+  `above`), `for x in range`, and `[..high]`/`[low..]`. `[pub] refine Name : Base where <pred>`
+  checks compile-time constants (`model.refine`, `99`, exit 7) and exposes
+  `Name.parse(raw) -> Option<Name>` and `.raw()`; `[pub] map Target : Protocol { field => spec }`
+  enforces exhaustive non-invasive field projection (`model.mapping`, `100`, exit 7)
+  with `mapped<T, P>()` and `mapping<T, P>().len()`. Slices provide zero-heap
+  `.find`, `.any`, `.all`, `.fold`, `dest.copy(src)`, and `==`/`!=`. `interface` admits `comptime { assert(...) }`
+  contracts checked at `Target : Name` headers. Block routines and
+  `struct`/`enum`/`view` declarations admit `{ ... }` skeleton stubs (`build`
+  formats valid files idempotently, verifies the Bailiwick, skips binary output,
+  and exits 4; `seal` and `publish` refuse stubs with exit 7). Within each single
+  Bailiwick resolved via nearest `simplex.toml` precedence (skipping only sealed
+  external `<home>/cache` and `<home>/store` dependencies, never cross-Lemma),
+  procedural routines with identical canonical SSA dataflow graphs report `module.clone` (`101`, exit 7) with zero
+  whitelist exemptions.
 - **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
   x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable

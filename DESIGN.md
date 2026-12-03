@@ -140,6 +140,21 @@ accumulate.
   `simplex.toml` `terms` entry, a masked, compound, built-in or unused term, a `terms`
   quota above 20, a member term outside the workspace root, or a Bailiwick that
   exceeds `V <= V0 + alpha * N` reports `module.vocabulary` (`94`).
+  Within each owning Bailiwick — resolved by
+  nearest `simplex.toml` precedence (`simplex.lemma/v1` Lemma roots and
+  `simplex.workspace/v1` `lemmas/<name>` / `apps/<name>` / `tools` members,
+  skipping only sealed external `<home>/cache/<scope>/<name>/<x.y.z>/<channel>`
+  and `<home>/store/<scope>/<name>/<x.y.z>/<channel>` package dependencies, never
+  cross-Lemma) — procedural routines, including single-expression functions
+  such as `x + 1`, are normalized to canonical SSA dataflow graphs (De Bruijn slot numbering,
+  abstracted literal constants, preserved nominal type identities and concrete
+  operators, and commuted independent block effects); duplicate graphs report
+  `module.clone` (`101`, exit 7) with zero path or symbol whitelist exemptions.
+  Block routines and `struct`/`enum`/`view` declarations also admit `{ ... }`
+  skeleton stub bodies during convergence: `build` formats valid `.sx` files in
+  place, runs full whole-Bailiwick type, borrow, contract, vocabulary and clone
+  verification, prints `path:line:col: skeleton stub` on stderr without writing a
+  binary, and exits `4`, while `seal` and `publish` refuse `{ ... }` stubs (`exit 7`).
 
 ### 3. Types, abstraction, memory and control
 
@@ -316,9 +331,9 @@ any unordered pair `{T1, T2}` of bare basic parameter types — primitive scalar
 borrows of primitive scalars, bare slices (`&[T]`, `&var [T]`), and fixed-size
 arrays (`[T; N]`, `&[T; N]`, `&var [T; N]`), piercing `type` aliases while
 excluding named `struct`, `view`, `enum`, `interface`, `Text`, `Regexp`,
-`List<T>`, `Fiber<T>`, `Option<T>`, `Result<T, E>`, `Pool<T>`, `Id<T>`,
-`Span<T>`, and generic type parameters — may appear in at most 2 function or
-`bucket` signatures (`extern`, `Type : Interface` conformance methods, and
+`List<T>`, `Fiber<T>`, `Option<T>`, `Result<T, E>`, `Range<T>`, `Order`,
+`Pool<T>`, `Id<T>`, `Span<T>`, and generic type parameters — may appear in at
+most 2 function or `bucket` signatures (`extern`, `Type : Interface` conformance methods, and
 `@derive` exempt), reporting `module.signature` (`90`) when exceeded.
 
 #### Append-only contiguous pools and compact handles (#150)
@@ -367,6 +382,40 @@ annotations:
   `Id<T>` slots and `Option<Id<T>>` niche tags via tag-first bounds-checked
   reads with mandatory `_ =>` fallback.
 
+#### Domain modeling, slice combinators and interface contracts (#153)
+
+- **Backed scalar `enum` and first-class `Range<T>`**: `enum Name : Scalar { variant = const_expr, ... }`
+  assigns compile-time unique discriminants checked against `Scalar`'s exact bounds,
+  reporting `model.backing` (`98`) on a non-scalar base, payload variant, missing
+  `= expr`, out-of-range constant, or duplicate value. Backed enums provide
+  zero-cost `val.raw() -> Scalar` and `Name.from(scalar) -> Option<Name>` using
+  built-in `Option<T>` (`Option.some(T)`, `Option.none`). `low..high` constructs a
+  first-class `Range<T>` (`low`, `high`) supporting `range.order(value) -> Order`
+  (`Order.below`, `Order.within`, `Order.above`) and `for x in range`, alongside
+  `for i in a..b`, `bucket` range arms, and half-open slice indexing `[..high]` /
+  `[low..]`.
+- **Refinement types (`refine`) and external projections (`map`)**:
+  `[pub] refine Name : Base where <predicate>` binds `self` to a candidate `Base`
+  with zero runtime layout overhead (`Copy` iff `Base : Copy`, `size<Name>() == size<Base>()`).
+  Compile-time constant construction (`Name(expr)`, typed `const` bindings, and
+  literal coercions) evaluates `<predicate>` statically and reports `model.refine`
+  (`99`) on malformed predicates or failing constants; runtime `Name.parse(raw)`
+  validates once at the boundary returning `Option<Name>`, while `val.raw()` and
+  struct field reads project cleanly. `[pub] map Target : Protocol { field => spec }`
+  declares a non-invasive exhaustive field mapping checked at compile time
+  (`model.mapping`, `100` on missing, duplicate, or unknown fields), queryable via
+  `mapped<Target, Protocol>()` and `mapping<Target, Protocol>().len()` in `comptime`.
+- **Zero-allocation slice combinators**: `&[T]` and `&var [T]` (and `[T; N]` /
+  `List<T>` receivers) lower `.find((x) { ... }) -> Option<T>`, `.any((x) { ... }) -> bool`,
+  `.all((x) { ... }) -> bool`, `.fold(init, (acc, x) { ... }) -> U`, checked
+  in-place `dest.copy(src)` (requiring mutable `&var` destination), and
+  element-wise slice `a == b` / `a != b` directly to stack-resident loops without
+  heap allocation.
+- **`interface` compile-time contracts**: `interface Name { comptime { assert(...) } fn ... }`
+  evaluates its `comptime` pre-conditions with `Self` bound to each conforming
+  type at attachment (`Target : Name` and `@derive(Name)`), reporting contract
+  failures directly at the conformance declaration header.
+
 #### Purified single-word lexicon, compounds and roles (#154, #189)
 
 The compiler embeds a deterministic purified single-word lexicon. Identifiers
@@ -412,7 +461,7 @@ atoms such as `quotient` and `addend`. Developers do not maintain a wholesale
 identifier whitelist file.
 
 The matching Linux x86_64 seed SHA-256 is
-`7c1373e9d654c5b5b8a82905f11150458117d58358573f36ff66a2508e30e0d4`.
+`5b3a3812c17af220bc813de542f0f2de18135d3aaa865e2065627f4b12315316`.
 
 ### 4. Metaprogramming, compilation, linking and verification
 
@@ -610,10 +659,11 @@ or the workspace. `build` loads the whole-Bailiwick shared graph
 (`lemmas/*`, `apps/*`, `tools/*.sx`), verifies topology, syntax, types and
 borrows, formats valid sources in place with zero redundant writes, leaves
 parse-failing files unchanged, emits `apps/*` or `--target` artifacts, and
-exits 0 in a pure Lemma with no `apps/`. Once skeleton stubs (`...`, `#153`)
-land, they follow the same verification and formatting path. `seal` and
-`publish` keep the worktree read-only and refuse unformatted files with
-`surface.format` (`81`, exit 7). Unknown subcommands including `check` and `format` return
+exits 0 in a pure Lemma with no `apps/`. When `{ ... }` skeleton stubs (`#153`)
+are present, `build` formats valid files in place, completes whole-Bailiwick
+verification without emitting binaries, and exits 4, whereas `seal` and `publish`
+refuse `{ ... }` stubs with exit 7 (`seal` and `publish` also keep the worktree
+read-only and refuse unformatted files with `surface.format` (`81`, exit 7)). Unknown subcommands including `check` and `format` return
 usage exit 2. Repository-private tools such as `tools/guard.sx` run as
 `./simplex guard`. Repository tools exercise the public commands and resulting
 binaries. The original nine-domain corpus supplies the migration baseline for

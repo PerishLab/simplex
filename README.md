@@ -13,7 +13,7 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`7c1373e9d654c5b5b8a82905f11150458117d58358573f36ff66a2508e30e0d4`.
+`5b3a3812c17af220bc813de542f0f2de18135d3aaa865e2065627f4b12315316`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -35,8 +35,10 @@ Daily lifecycle verbs are `build`, `seal` and `publish`. A root `build`
 verifies the whole-Bailiwick shared graph (`lemmas/*`, `apps/*`, `tools/*.sx`),
 formats valid sources in place with zero redundant writes, leaves parse-failing
 files unchanged, writes each application to the workspace root, and exits 0 in
-a pure Lemma with no `apps/`. Skeleton stubs (`...`) are planned under `#153`
-and currently fail with `control.syntax` without modifying the source. `seal` and `publish` keep the worktree
+a pure Lemma with no `apps/`. When `{ ... }` skeleton stubs (`#153`) are present,
+`build` formats valid files in place, verifies the Bailiwick without emitting
+binaries, and exits 4, while `seal` and `publish` refuse stubs with exit 7.
+`seal` and `publish` keep the worktree
 read-only and refuse unformatted files with `surface.format` (exit 7).
 Unknown subcommands including `check` and `format` return usage exit 2.
 Repository-private tools such as `tools/guard.sx` still run as `./simplex guard`.
@@ -107,4 +109,9 @@ concatenated known stems as `lexical.compound` (`95`), refuses role-masked AST
 shapes as `lexical.role` (`96`), admits at most 20 lowercase domain words in
 `simplex.toml` `terms` (`module.vocabulary`, `94`, including masked, compound,
 unused and workspace-union overflow), and bounds each Bailiwick's distinct
-structural vocabulary inside `V <= 96 + 2 * N / 5`.
+structural vocabulary inside `V <= 96 + 2 * N / 5`. Constant-pool overflow reports `emit.pool` (`97`). Issue #153 adds backed scalar `enum` (`model.backing`,
+`98`), first-class `Range<T>.order`, `refine` (`model.refine`, `99`) and `map`
+(`model.mapping`, `100`), zero-allocation slice `.find`/`.any`/`.all`/`.fold`/`.copy`/`==`
+using built-in `Option<T>`, `interface comptime` pre-condition contracts, `{ ... }`
+skeleton stubs (`build` exit 4; `seal`/`publish` exit 7), and the zero-exemption
+single-Bailiwick canonical SSA clone gate (`module.clone`, `101`).
