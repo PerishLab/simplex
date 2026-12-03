@@ -1,11 +1,12 @@
 import front.lex.scan
+import fuse
 import lexicon
+import masks
 import terms
 
 const blank: u8 = 0
 const prime: u64 = 1099511628211
 const basis: u64 = 14695981039346656037
-
 pub struct Tally {
     pub total: usize
     pub unique: usize
@@ -30,12 +31,12 @@ pub struct Cursor {
 
 Cursor : Copy {}
 
-pub struct Pair {
+pub struct Bounds {
     pub open: u8
     pub close: u8
 }
 
-Pair : Copy {}
+Bounds : Copy {}
 
 pub view Stream {
     pub source: &[u8]
@@ -47,10 +48,11 @@ Stream : Copy {}
 
 pub view Ledger {
     pub store: &[u8]
-    pub count: usize
-    pub mask: usize
+    pub bound: usize
     pub table: &var [u64]
     pub tally: &var Tally
+    pub used: &var u32
+    pub bytes: &var [u8]
 }
 
 fn nonzero(value: u64) -> u64 {
@@ -80,16 +82,64 @@ fn locate(table: &[u64], key: u64, mask: usize) -> usize {
     }
 }
 
-fn allowed(ledger: &Ledger, word: &[u8]) -> bool {
-    early lexicon.known(word) => true
-    terms.has(ledger.store, ledger.count, word)
+view Probe {
+    store: &[u8]
+    count: usize
 }
 
-fn fault(tally: &var Tally, at: usize) -> bool {
+Probe : Copy {}
+
+fn place(probe: Probe, word: &[u8]) -> usize {
+    let cursor: usize = 0
+    loop {
+        early cursor >= probe.count => break probe.count
+        let base = cursor * terms.stride
+        let size = probe.store[base].as<usize>()
+        let at: usize = 0
+        loop {
+            early size != word.len() => break
+            early at >= size => break
+            early probe.store[base + 1 + at] != word[at] => break
+            at += 1
+        }
+        early size == word.len() && at == size => break cursor
+        cursor += 1
+    }
+}
+
+fn allowed(ledger: &var Ledger, word: &[u8], index: usize) -> bool {
+    early word.len() == 1 => true
+    early index < (ledger.bound >> 32) => true
+    let scratch = lexicon.Scratch { word, bytes: ledger.bytes }
+    lexicon.search(&var scratch)
+}
+
+fn fault(tally: &var Tally, at: usize, rule: usize) -> bool {
     early tally.rule != 0 => true
-    tally.rule = 93
+    tally.rule = rule
     tally.at = at
     true
+}
+
+fn miss(word: &[u8]) -> usize {
+    early fuse.compound(word) => 95
+    93
+}
+
+pub fn blend(spent: &var u32, bits: u32) { *spent = *spent | bits }
+
+pub fn read(spent: &var u32) -> u32 { *spent }
+
+fn note(used: &var u32, index: usize, owned: usize) {
+    early index >= owned
+    let bit: u32 = 1
+    let step: usize = 0
+    loop {
+        early step >= index => break
+        bit = bit * 2
+        step += 1
+    }
+    *used = *used | bit
 }
 
 fn bump(tally: &var Tally) {
@@ -106,18 +156,32 @@ fn insert(ledger: &var Ledger, slot: usize, key: u64) {
     count(ledger.tally)
 }
 
-pub fn check(ledger: &var Ledger, word: &[u8], at: usize) {
+pub view Query {
+    pub word: &[u8]
+    pub at: usize
+    pub shape: u32
+}
+
+Query : Copy {}
+
+pub fn check(ledger: &var Ledger, query: Query) {
+    let word = query.word
+    let at = query.at
     early (*ledger.tally).rule != 0 || word.len() == 0
     early word.len() == 1 && word[0] == 0x5f
     let lower: [u8; 32] = [blank; 32]
     let size = lexicon.normalize(word, &var lower)
-    early size == 0 && fault(ledger.tally, at)
-    let key = hash(&lower[..size])
+    early size == 0 && fault(ledger.tally, at, 93)
+    let norm = &lower[..size]
+    early (masks.refused(norm) & query.shape) != 0 && fault(ledger.tally, at, 96)
+    let index = place(Probe { store: ledger.store, count: (ledger.bound >> 32) }, norm)
+    note(ledger.used, index, ledger.bound >> 32)
+    let key = hash(norm)
     bump(ledger.tally)
-    let slot = locate(&ledger.table, key, ledger.mask)
-    early slot < ledger.table.len() && ledger.table[slot] == key
-    early !allowed(ledger, &lower[..size]) && fault(ledger.tally, at)
-    insert(ledger, slot, key)
+    let found = locate(&ledger.table, key, ledger.table.len() - 1)
+    early found < ledger.table.len() && ledger.table[found] == key
+    early !allowed(ledger, norm, index) && fault(ledger.tally, at, miss(norm))
+    insert(ledger, found, key)
 }
 
 pub fn state(stream: &Stream) -> Cursor {
@@ -156,13 +220,13 @@ pub fn pair(source: &[u8], token: Token, first: u8, second: u8) -> bool {
     token.kind == 5 && token.end == token.start + 2 && source[token.start] == first && source[token.start + 1] == second
 }
 
-pub fn adjust(source: &[u8], token: Token, bounds: Pair, depth: usize) -> usize {
+pub fn adjust(source: &[u8], token: Token, bounds: Bounds, depth: usize) -> usize {
     early symbol(source, token, bounds.open) => depth + 1
     early symbol(source, token, bounds.close) && depth > 0 => depth - 1
     depth
 }
 
-pub fn group(stream: &var Stream, bounds: Pair) {
+pub fn group(stream: &var Stream, bounds: Bounds) {
     let depth: usize = 1
     loop {
         let token = step(stream)
@@ -183,9 +247,9 @@ pub fn shape(stream: &var Stream, stop: u8) {
         let flat = angle == 0 && round == 0 && square == 0
         let hit = flat && (token.kind == 2 || symbol(stream.source, token, stop) || symbol(stream.source, token, 0x2c) || symbol(stream.source, token, 0x7d))
         early hit && restore(stream, saved) => break
-        angle = adjust(stream.source, token, Pair { open: 0x3c, close: 0x3e }, angle)
-        round = adjust(stream.source, token, Pair { open: 0x28, close: 0x29 }, round)
-        square = adjust(stream.source, token, Pair { open: 0x5b, close: 0x5d }, square)
+        angle = adjust(stream.source, token, Bounds { open: 0x3c, close: 0x3e }, angle)
+        round = adjust(stream.source, token, Bounds { open: 0x28, close: 0x29 }, round)
+        square = adjust(stream.source, token, Bounds { open: 0x5b, close: 0x5d }, square)
     }
 }
 

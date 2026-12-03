@@ -7,13 +7,13 @@ matching fixed-digest seed as `./simplex` and run the following commands.
 ./simplex build
 ./simplex guard
 ./simplex guard tools/corpus/fault   # expected exit 7
-./simplex seal tools/workspace/lemmas/sealbox
+./simplex seal tools/workspace/lemmas/parcel
 mkdir -p /tmp/simplex-home
-./simplex publish tools/workspace/lemmas/sealbox --home /tmp/simplex-home
+./simplex publish tools/workspace/lemmas/parcel --home /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`340f2588fc60baabd13de668d36529aaf6f05d33d8da578b7d9650df6acd96a9`.
+`7c1373e9d654c5b5b8a82905f11150458117d58358573f36ff66a2508e30e0d4`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -34,8 +34,9 @@ Repository-private tools such as `tools/guard.sx` still run as `./simplex guard`
 `--target` accepts `linux-x86_64`, `windows-x86_64` and `darwin-aarch64`.
 
 The read-only recovery command `simplex cookbook [--json] [CODE]` lists codes
-and their exit conditions. Run `simplex cookbook lexical.compound` for a
-worked naming prescription, or add `--json` for the same entry as an object.
+and their exit conditions, including `surface.bucket` and `module.file`.
+Run `simplex cookbook lexical.compound` for a worked naming prescription, or
+add `--json` for the same entry as an object.
 
 `tools/workspace` is an ordinary workspace with two apps sharing a Lemma.
 From that directory, run `../../simplex build` and `../../simplex arguments hello`.
@@ -92,7 +93,9 @@ introduce `'a`-free lexical `view` declarations (`View : Interface`, read-only
 and `borrow.escape` provenance) and enforce `param <= 4` (`module.arity`, `89`)
 and per-file unordered bare basic-parameter pair cap `<= 2` piercing `type`
 aliases (`module.signature`, `90`). Issue #154 embeds a purified atomic
-single-word lexicon (`lexical.vocabulary`, `93`), supports at most 16 lowercase
-domain acronyms in `simplex.toml` `terms` (`module.vocabulary`, `94`), and
-bounds each Bailiwick's distinct structural vocabulary inside
-`V <= 96 + 2 * N / 5`.
+single-word lexicon (`lexical.vocabulary`, `93`). Issue #189 classifies
+concatenated known stems as `lexical.compound` (`95`), refuses role-masked AST
+shapes as `lexical.role` (`96`), admits at most 20 lowercase domain words in
+`simplex.toml` `terms` (`module.vocabulary`, `94`, including masked, compound,
+unused and workspace-union overflow), and bounds each Bailiwick's distinct
+structural vocabulary inside `V <= 96 + 2 * N / 5`.
