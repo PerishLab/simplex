@@ -1,0 +1,219 @@
+import cursor
+import masks
+
+pub struct Hint {
+    pub bits: u32
+    pub live: bool
+}
+
+Hint : Copy {}
+
+fn raw(source: &[u8], token: cursor.Token) -> bool {
+    cursor.same(source, token, "usize") || cursor.same(source, token, "u64")
+}
+
+fn narrow(source: &[u8], token: cursor.Token) -> bool {
+    cursor.same(source, token, "usize")
+}
+
+fn array(stream: &var cursor.Stream, mode: usize) -> Hint {
+    let name = cursor.step(stream)
+    let stop = cursor.peek(stream)
+    let semi = cursor.symbol(stream.source, stop, 0x3b)
+    let close = cursor.symbol(stream.source, stop, 0x5d)
+    let wide = raw(stream.source, name)
+    early mode == 0 && wide && semi => Hint { bits: masks.raw, live: false }
+    early mode == 1 && narrow(stream.source, name) && close => Hint { bits: masks.raw, live: false }
+    early mode == 2 && wide && (semi || close) => Hint { bits: masks.raw, live: true }
+    early mode == 2 => Hint { bits: 0, live: true }
+    Hint { bits: 0, live: false }
+}
+
+fn mutable(stream: &var cursor.Stream) -> Hint {
+    let next = cursor.step(stream)
+    early cursor.symbol(stream.source, next, 0x5b) => array(stream, 2)
+    Hint { bits: 0, live: true }
+}
+
+fn reference(stream: &var cursor.Stream) -> Hint {
+    let next = cursor.step(stream)
+    early cursor.same(stream.source, next, "var") => mutable(stream)
+    early cursor.symbol(stream.source, next, 0x5b) => array(stream, 1)
+    Hint { bits: 0, live: false }
+}
+
+pub fn hint(stream: &cursor.Stream) -> Hint {
+    let copy = *stream
+    let token = cursor.step(&var copy)
+    early !cursor.symbol(copy.source, token, 0x3a) => Hint { bits: 0, live: false }
+    let name = cursor.step(&var copy)
+    early cursor.same(copy.source, name, "bool") => Hint { bits: masks.flag, live: false }
+    early cursor.symbol(copy.source, name, 0x5b) => array(&var copy, 0)
+    early cursor.symbol(copy.source, name, 0x26) => reference(&var copy)
+    Hint { bits: 0, live: false }
+}
+
+fn generics(stream: &var cursor.Stream) {
+    let saved = cursor.state(stream)
+    let token = cursor.step(stream)
+    early !cursor.symbol(stream.source, token, 0x3c) && cursor.restore(stream, saved)
+    cursor.group(stream, cursor.Bounds { open: 0x3c, close: 0x3e })
+}
+
+fn parameters(stream: &var cursor.Stream) -> bool {
+    let open = cursor.step(stream)
+    early !cursor.symbol(stream.source, open, 0x28) => false
+    let found = false
+    loop {
+        let token = cursor.step(stream)
+        early token.kind == 0 || cursor.symbol(stream.source, token, 0x29) => break found
+        early token.kind != 3 => continue
+        let seen = hint(stream)
+        found = found || seen.live
+        let colon = cursor.peek(stream)
+        early !cursor.symbol(stream.source, colon, 0x3a) => continue
+        cursor.step(stream)
+        cursor.shape(stream, 0x29)
+    }
+}
+
+fn unit(stream: &var cursor.Stream, token: cursor.Token) -> usize {
+    early !cursor.symbol(stream.source, token, 0x28) => 3
+    let close = cursor.step(stream)
+    early cursor.symbol(stream.source, close, 0x29) => 1
+    3
+}
+
+fn arrow(stream: &var cursor.Stream) -> usize {
+    let token = cursor.peek(stream)
+    early !cursor.pair(stream.source, token, 0x2d, 0x3e) => 0
+    cursor.step(stream)
+    let next = cursor.step(stream)
+    early cursor.same(stream.source, next, "bool") => 2
+    unit(stream, next)
+}
+
+pub fn mix(base: u32, flag: bool, extra: u32) -> u32 {
+    early flag => base + extra
+    base
+}
+
+fn paint(exposed: bool, mark: bool, live: bool, kind: usize) -> u32 {
+    let bits = mix(0, mark, masks.bucket)
+    bits = mix(bits, exposed, masks.exposed)
+    bits = mix(bits, live && (kind == 0 || kind == 1), masks.command)
+    bits = mix(bits, !live && kind == 2, masks.flag)
+    early bits == 0 => masks.other
+    bits
+}
+
+pub fn dress(exposed: bool, bits: u32) -> u32 {
+    let shape = mix(bits, exposed, masks.exposed)
+    early shape == 0 => masks.other
+    shape
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+    early left.len() != right.len() => false
+    let index: usize = 0
+    loop {
+        early index >= left.len() => break true
+        early left[index] != right[index] => break false
+        index += 1
+    }
+}
+
+fn region(path: &[u8], needle: Text) -> bool {
+    let raw: [u8; 32] = [0; 32]
+    let size = needle.write(&var raw, 0)
+    early size == 0 || size > path.len() => false
+    let at: usize = 0
+    loop {
+        early at + size > path.len() => break false
+        early same(&path[at..at + size], &raw[..size]) => break true
+        at += 1
+    }
+}
+
+pub fn direct(path: &[u8]) -> bool {
+    let corpus = locate(path, "tools/corpus/")
+    early corpus >= path.len() => false
+    let apps = locate(path, "apps/")
+    early apps < corpus => false
+    let lemmas = locate(path, "lemmas/")
+    lemmas >= corpus
+}
+
+pub fn spared(path: &[u8]) -> bool {
+    early !direct(path) => false
+    early region(path, "tools/corpus/vocabulary/") => false
+    early region(path, "tools/corpus/cookbook/") => false
+    true
+}
+
+fn folder(path: &[u8], start: usize, end: usize, ledger: &var cursor.Ledger) {
+    early end <= start || end >= path.len() || path[end] != 0x2f
+    cursor.check(ledger, cursor.Query { word: &path[start..end], at: 0, shape: masks.path })
+}
+
+fn resume(start: usize, at: usize, path: &[u8]) -> usize {
+    early at < path.len() && path[at] == 0x2f => at + 1
+    start
+}
+
+fn locate(path: &[u8], needle: Text) -> usize {
+    let raw: [u8; 16] = [0; 16]
+    let size = needle.write(&var raw, 0)
+    early size == 0 || size > path.len() => path.len()
+    let at: usize = 0
+    loop {
+        early at + size > path.len() => break path.len()
+        let bound = at == 0 || path[at - 1] == 0x2f
+        early bound && same(&path[at..at + size], &raw[..size]) => break at
+        at += 1
+    }
+}
+
+fn begin(path: &[u8]) -> usize {
+    let lemmas = locate(path, "lemmas/")
+    let apps = locate(path, "apps/")
+    let tools = locate(path, "tools/")
+    early (lemmas <= apps) && (lemmas <= tools) => lemmas
+    early apps <= tools => apps
+    tools
+}
+
+fn folders(path: &[u8], ledger: &var cursor.Ledger) {
+    early direct(path)
+    let start = begin(path)
+    let at = start
+    loop {
+        early at > path.len() => break
+        folder(path, start, at, ledger)
+        start = resume(start, at, path)
+        at += 1
+    }
+}
+
+fn stem(path: &[u8], ledger: &var cursor.Ledger) {
+    early path.len() < 4 || &path[path.len() - 3..] != ".sx"
+    let start = path.len() - 3
+    loop {
+        early start == 0 || path[start - 1] == 0x2f => break
+        start -= 1
+    }
+    cursor.check(ledger, cursor.Query { word: &path[start..path.len() - 3], at: 0, shape: masks.path })
+}
+
+pub fn paths(path: &[u8], ledger: &var cursor.Ledger) {
+    early spared(path)
+    folders(path, ledger)
+    stem(path, ledger)
+}
+
+pub fn signature(stream: &cursor.Stream, exposed: bool, mark: bool) -> u32 {
+    let copy = *stream
+    generics(&var copy)
+    let live = parameters(&var copy)
+    paint(exposed, mark, live, arrow(&var copy))
+}

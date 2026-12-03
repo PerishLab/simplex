@@ -34,9 +34,11 @@ accumulate.
 
 - **`singleword` and 1:1 file-is-module**: Every locally declared identifier is
   a single vocabulary atom (no underscore-joined or camelCase/PascalCase
-  multi-word compounds). `#154` embeds a purified single-word lexicon, admits
-  at most 16 `simplex.toml` `terms` domain acronyms, and keeps per-Lemma and
-  per-App distinct vocabulary inside `V <= V0 + alpha * N`. Module paths map
+  multi-word compounds). `#154` embeds a purified single-word lexicon. `#189`
+  admits at most 20 `simplex.toml` `terms`, classifies concatenated known stems
+  as `lexical.compound`, refuses role-masked AST shapes as `lexical.role`, and
+  keeps per-Lemma and per-App distinct vocabulary inside `V <= V0 + alpha * N`.
+  Module paths map
   1:1 to filesystem paths via
   prologue-only `import path.leaf` and `dylib path.leaf` directives at the top
   of each file (canonically sorted as the `import` group followed by the `dylib`
@@ -115,7 +117,7 @@ accumulate.
   limit is exceeded. Each source directory in `lemmas`, `apps` and `tools`
   admits at most 10 direct non-hidden entries. Workspace builds walk these trees,
   and targeted loads check the source directory and its ancestors within the
-  tree. The `tools/corpus` subtree is exempt from directory checks.
+  tree. The `tools/corpus` subtree is exempt from directory checks. A directory under `apps/` or `lemmas/` stays checked when its path also contains `tools/corpus/`.
   `module.fanout` points to line 1, column 1 of the offending directory.
   Both topology diagnostics exit 7. Every `build` rejection emits a
   `path:line:col: rule` diagnostic on stderr, using `model.type` (`79`) as the
@@ -126,11 +128,15 @@ accumulate.
   the same `extern "c"` symbol is declared more than once within one Lemma (in
   one file or across files of the Lemma), and `surface.slice` (`84`) when a
   slice range carries redundant `0` lower, same-base `.len()` upper, or full
-  `[..]` bounds. Non-atomic compounds, banned English compounds such as
-  `filename` / `filepath` / `username`, and unapproved abbreviations report
-  `lexical.vocabulary` (`93`). An invalid `simplex.toml` `terms` entry, a
-  `terms` quota above 16, or a Bailiwick that exceeds `V <= V0 + alpha * N`
-  reports `module.vocabulary` (`94`).
+  `[..]` bounds. Concatenated known stems report `lexical.compound` (`95`).
+  Other unknown words, banned English compounds such as `filename` /
+  `filepath` / `username`, and unapproved abbreviations report
+  `lexical.vocabulary` (`93`). Role-masked poison words, tuple disguises,
+  scratch abbreviations, state adjectives, mutation verbs, prepositions and
+  quantitative nouns used as `bool` report `lexical.role` (`96`). An invalid
+  `simplex.toml` `terms` entry, a masked, compound, built-in or unused term, a `terms`
+  quota above 20, a member term outside the workspace root, or a Bailiwick that
+  exceeds `V <= V0 + alpha * N` reports `module.vocabulary` (`94`).
 
 ### 3. Types, abstraction, memory and control
 
@@ -358,19 +364,42 @@ annotations:
   `Id<T>` slots and `Option<Id<T>>` niche tags via tag-first bounds-checked
   reads with mandatory `_ =>` fallback.
 
-#### Purified single-word lexicon and vocabulary envelope (#154)
+#### Purified single-word lexicon, compounds and roles (#154, #189)
 
 The compiler embeds a deterministic purified single-word lexicon. Identifiers
-must be atomic entries of that table. Concatenated compounds
-(`filldistancesstep`, `fromnext`), banned English compounds (`filename`,
-`filepath`, `username`), and unapproved abbreviations (`nimp`, `cnt`, `idx`,
-`tmp`) report `lexical.vocabulary` (`93`). Banned compounds decompose through
-module or field structure (`file.name`, `user.name`).
+must be atomic entries of that table or declared Bailiwick terms. A normalized
+word that splits into two or more known stems (each segment at least 2
+characters and at least one at least 3, including programming stems such as
+`dir`, `len`, `buf` and `idx`) reports `lexical.compound` (`95`). Other
+concatenated compounds (`filldistancesstep`), banned English compounds
+(`filename`, `filepath`, `username`), and unapproved abbreviations (`nimp`,
+`cnt`, `idx`, `tmp`) report `lexical.vocabulary` (`93`). Banned compounds
+decompose through module or field structure (`file.name`, `user.name`).
 
-Each Lemma and App `simplex.toml` may declare `terms` with at most 16 domain
-acronyms (`terms = ["elf", "ssa", "abi"]`). Entries are single-word acronyms
-with no English compounds. An invalid entry or a quota greater than 16 reports
-`module.vocabulary` (`94`).
+Orthogonal AST-shape masks refuse a word only in the shapes that carry its
+bit: poison words everywhere, tuple disguises on nominal types, `first` /
+`second` / `third` on data fields, scratch abbreviations on paths, nominals,
+interfaces and published contracts, pure state adjectives on paths, nominals,
+interfaces and mutating void functions, imperative mutation verbs on nominals
+and `bucket` classifiers, prepositions on paths, nominals and interfaces, and
+quantitative nouns on explicit `bool` bindings. The scratch abbreviation `op` is refused on a published contract. `data` is refused when bound to a raw integer array, including a field such as `data: [usize; 4]`. A hit reports `lexical.role`
+(`96`). Zero-derivation nouns such as `span` and `lock`, and `bucket`
+classifiers `classify` and `decode`, stay legal. Corpus specimens outside
+`tools/corpus/vocabulary/` and `tools/corpus/cookbook/` keep their own syntax
+rules and are not role-audited. A path under `apps/` or `lemmas/` is always role-audited, even when it contains `tools/corpus/`.
+
+Each Lemma, App and workspace `simplex.toml` may declare `terms` with at most
+20 domain words. The workspace root is the only pool. Members (`lemmas/*`,
+`apps/*`, `tools/*.sx`, excluding `tools/corpus/*`) inherit it and cannot add a
+word outside it. A root term is used when any member references it; one unused
+root term fails `build` once with `module.vocabulary` (`94`). Entries are
+lowercase single words. A compound, a lexicon stem (including a refusal-masked
+name such as `helper`, `legacy` or `context`), a duplicate, a quota greater
+than 20, or a declared term that the bailiwick never references reports
+`module.vocabulary` (`94`). Acronyms that are not lexicon stems, such as `ssa`
+and `abi`, remain admissible when used. `seal` and `publish` reject a package
+whose declared terms are not all referenced (`module.vocabulary`, before `source.tar`
+is written) and otherwise emit only that consumed list.
 
 Per Lemma and per App, distinct structural vocabulary size `V` stays inside a
 loose sublinear envelope of source scale `N`: `V <= V0 + alpha * N` with
@@ -378,6 +407,9 @@ loose sublinear envelope of source scale `N`: `V <= V0 + alpha * N` with
 reports `module.vocabulary` (`94`). The baseline `V0` leaves room for precise
 atoms such as `quotient` and `addend`. Developers do not maintain a wholesale
 identifier whitelist file.
+
+The matching Linux x86_64 seed SHA-256 is
+`7c1373e9d654c5b5b8a82905f11150458117d58358573f36ff66a2508e30e0d4`.
 
 ### 4. Metaprogramming, compilation, linking and verification
 
@@ -565,7 +597,7 @@ Lemma. Changing a worker must allow building and running that worker alone.
 
 The native driver embeds the read-only, code-addressed recovery authority
 `simplex cookbook [--json] [CODE]`. Human and JSON output share one ordered
-catalog. Each code identifies a trigger, a structural repair, evidence to
+catalog, including `surface.bucket` and `module.file`. Each code identifies a trigger, a structural repair, evidence to
 collect and a condition for retiring the recovery. Lookup requires no project,
 manifest or store. This follows the organization’s [product guidance
 authorities](https://github.com/PerishLab/.github/blob/main/GOVERNANCE.md#product-guidance-authorities).

@@ -65,7 +65,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`340f2588fc60baabd13de668d36529aaf6f05d33d8da578b7d9650df6acd96a9`.
+`7c1373e9d654c5b5b8a82905f11150458117d58358573f36ff66a2508e30e0d4`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -86,8 +86,9 @@ Unknown subcommands including `check` and `format` return usage exit 2.
 Repository-private tools such as `tools/guard.sx` still run as `./simplex guard`.
 
 For a structural or vocabulary refusal, `simplex cookbook [--json] [CODE]`
-is the read-only, code-addressed recovery authority. Each entry gives its
-trigger, mechanical repair, evidence to collect and exit condition.
+is the read-only, code-addressed recovery authority, including `surface.bucket`
+and `module.file`. Each entry gives its trigger, mechanical repair, evidence
+to collect and exit condition.
 
 ```
 ./simplex build <target> -o <path>
@@ -95,8 +96,8 @@ trigger, mechanical repair, evidence to collect and exit condition.
 ./simplex prove
 ./simplex guard
 ./simplex guard tools/corpus/fault
-./simplex seal tools/workspace/lemmas/sealbox
-./simplex publish tools/workspace/lemmas/sealbox --home <existing-dir>
+./simplex seal tools/workspace/lemmas/parcel
+./simplex publish tools/workspace/lemmas/parcel --home <existing-dir>
 ```
 
 `prove` and `./simplex guard` with no argument read `tools/corpus/list`.
@@ -168,7 +169,7 @@ or reads a data binding across a dylib, reports `module.storage`.
   at line 301, column 1 (`file <= 300`). Source directories in `lemmas`, `apps` and `tools`
   admit up to 10 direct non-hidden entries (`fanout <= 10`). A workspace build walks those trees
   and a targeted load checks its source directory and ancestors in the tree.
-  The `tools/corpus` subtree is exempt from directory checks. Excess entries
+  The `tools/corpus` subtree is exempt from directory checks. A directory under `apps/` or `lemmas/` stays checked when its path also contains `tools/corpus/`. Excess entries
   report `module.fanout` at line 1, column 1 of the directory. Both rules exit 7.
 - **Control & pure `bucket` law (`#141`, `#152`)**: `early` is the only
   guard-style exit. `switch` dispatches over named `enum` values only. `inline`
@@ -253,16 +254,27 @@ or reads a data binding across a dylib, reports `module.storage`.
   self-recursion and cross-pool implicit insertion report `model.pool` (`91`);
   growing, writing or moving `pool` while a `pool[span]` slice borrow is live
   reports `borrow.pool` (`92`, exit 7).
-- **Purified lexicon and vocabulary envelope (`#154`)**: The compiler embeds a
+- **Purified lexicon, compounds and roles (`#154`, `#189`)**: The compiler embeds a
   front-coded purified single-word English lexicon (`lemmas/compiler/front/words`).
   Declared identifiers and `.sx` stems must be atomic lexicon entries or
-  declared in the owning Bailiwick's `simplex.toml` `terms = [...]` (at most 16
-  lowercase domain acronyms, no compounds). Concatenated compounds, banned
-  English compounds (`filename`, `filepath`, `username`, `worktree`, etc.), and
-  unapproved abbreviations (`idx`, `nimp`, `nexp`, `tmp`, `cnt`, etc.) report
-  `lexical.vocabulary` (`93`, exit 7). Invalid/over-quota `terms` or a Bailiwick
-  whose distinct vocabulary `V` exceeds `V <= 96 + 2 * N / 5` (`5 * V <= 480 + 2 * N`)
-  reports `module.vocabulary` (`94`, exit 7).
+  declared in the owning Bailiwick's `simplex.toml` `terms = [...]` (at most 20
+  lowercase domain words, no compounds, and no refusal-masked names). A normalized
+  word that is neither a lexicon stem nor a declared term, and that splits into
+  two or more known stems (each segment at least 2 characters, at least one at
+  least 3, including programming stems such as `dir`, `len`, `buf` and `idx`),
+  reports `lexical.compound` (`95`, exit 7). An unsplittable unknown word reports
+  `lexical.vocabulary` (`93`, exit 7). Orthogonal AST-shape masks refuse poison
+  words, tuple disguises, scratch abbreviations, pure state adjectives, imperative
+  mutation verbs, prepositions and quantitative nouns typed as `bool` with
+  `lexical.role` (`96`, exit 7). `op` is refused on a published contract, and `data` is refused on a raw integer array. Paths under `apps/` or `lemmas/` are never spared, even when a later segment is `tools/corpus/`. Real `tools/corpus` specimens outside `vocabulary/` and `cookbook/` keep their syntax diagnostics. A term that exceeds the quota, carries a refusal
+  mask, is a compound, repeats a lexicon stem, or is declared and never referenced reports
+  `module.vocabulary` (`94`, exit 7). Root `simplex.workspace/v1` `terms` are the
+  only pool. Members inherit that list and cannot declare a word outside it. A root
+  term counts as used when any member references it, so one unused root term fails
+  `build` once. `seal` and `publish` keep a declared term only when that package
+  references it. An unused declared term fails both with `module.vocabulary` before `source.tar` is written. A Bailiwick whose distinct vocabulary `V` exceeds
+  `V <= 96 + 2 * N / 5` (`5 * V <= 480 + 2 * N`) also reports `module.vocabulary`
+  (`94`, exit 7).
 - **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
   x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable
@@ -318,7 +330,7 @@ or reads a data binding across a dylib, reports `module.storage`.
 
 Daily Linux verification is `./simplex build`,
 `./simplex prove` or `./simplex guard`, plus `seal` and local
-`publish` on `tools/workspace/lemmas/sealbox`. `./simplex guard tools/corpus/fault` must fail.
+`publish` on `tools/workspace/lemmas/parcel`. `./simplex guard tools/corpus/fault` must fail.
 `plumb doctor .` and `ectropy .` check the native workspace seats. The daily
 path is the native `.sx` driver.
 
