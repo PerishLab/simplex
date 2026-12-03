@@ -119,7 +119,10 @@ accumulate.
   and targeted loads check the source directory and its ancestors within the
   tree. The `tools/corpus` subtree is exempt from directory checks. A directory under `apps/` or `lemmas/` stays checked when its path also contains `tools/corpus/`.
   `module.fanout` points to line 1, column 1 of the offending directory.
-  Both topology diagnostics exit 7. Every `build` rejection emits a
+  Both topology diagnostics exit 7. Executable and dynamic-library emission
+  report program-wide constant-pool overflow as `emit.pool` (97, exit 7). The
+  diagnostic gives the required byte count and the configured `limits.bytes`
+  value. Source-located rejections emit a
   `path:line:col: rule` diagnostic on stderr, using `model.type` (`79`) as the
   semantic fallback, `module.capacity` (`80`) when an arena, IR, or emission
   buffer overflows, `surface.format` (`81`) when read-only `seal` or `publish`
