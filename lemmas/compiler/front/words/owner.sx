@@ -1,0 +1,163 @@
+import cli.manifest
+import cli.site.modules
+import cli.site.paths
+import cli.store
+import terms
+
+const blank: u8 = 0
+const prime: u64 = 1099511628211
+const basis: u64 = 14695981039346656037
+
+pub struct Header {
+    pub valid: bool
+    pub count: usize
+    pub at: usize
+    pub path: usize
+    pub text: usize
+}
+
+Header : Copy {}
+
+pub view Scratch {
+    pub store: &var [u8]
+    pub text: &var [u8]
+    pub path: &var [u8]
+}
+
+view Probe {
+    path: &[u8]
+    at: usize
+}
+
+Probe : Copy {}
+
+struct Hit {
+    kind: usize
+    at: usize
+}
+
+Hit : Copy {}
+
+fn nonzero(value: u64) -> u64 {
+    early value == 0 => 1
+    value
+}
+
+pub fn hash(bytes: &[u8]) -> u64 {
+    let value = basis ^ bytes.len().as<u64>()
+    let index: usize = 0
+    loop {
+        early index >= bytes.len() => break nonzero(value)
+        value = (value ^ bytes[index].as<u64>()) * prime
+        index += 1
+    }
+}
+
+pub fn equal(left: &[u8], right: &[u8]) -> bool {
+    early left.len() != right.len() => false
+    let index: usize = 0
+    loop {
+        early index >= left.len() => break true
+        early left[index] != right[index] => break false
+        index += 1
+    }
+}
+
+fn segment(probe: Probe) -> usize {
+    let at = probe.at
+    loop {
+        early at >= probe.path.len() || probe.path[at] == 0x2f => break at
+        at += 1
+    }
+}
+
+fn marker(probe: Probe) -> usize {
+    early !edge(probe) => 0
+    early probe.at + 7 <= probe.path.len() && &probe.path[probe.at..probe.at + 7] == "lemmas/" => 1
+    early probe.at + 5 <= probe.path.len() && &probe.path[probe.at..probe.at + 5] == "apps/" => 2
+    early probe.at + 6 <= probe.path.len() && &probe.path[probe.at..probe.at + 6] == "tools/" => 3
+    0
+}
+
+fn edge(probe: Probe) -> bool {
+    probe.at == 0 || probe.path[probe.at - 1] == 0x2f
+}
+
+fn pick(best: Hit, kind: usize, at: usize) -> Hit {
+    early kind != 0 => Hit { kind, at }
+    best
+}
+
+fn seek(path: &[u8]) -> Hit {
+    let at: usize = 0
+    let best = Hit { kind: 0, at: 0 }
+    loop {
+        early at >= path.len() => break best
+        best = pick(best, marker(Probe { path, at }), at)
+        at += 1
+    }
+}
+
+fn join(folder: &[u8], target: &var [u8]) -> usize {
+    let leaf: [u8; 16] = [blank; 16]
+    let size = manifest.toml(&var leaf)
+    manifest.jaggy(store.Pair { left: folder, right: &leaf[..size] }, target)
+}
+
+fn present(folder: &[u8]) -> bool {
+    let probe: [u8; 512] = [blank; 512]
+    let size = join(folder, &var probe)
+    size > 0 && manifest.exists(&probe[..size])
+}
+
+fn directory(path: &[u8]) -> usize {
+    let cut = paths.directory(path)
+    early cut <= 1 => path.len()
+    early present(&path[..cut - 1]) => cut - 1
+    path.len()
+}
+
+fn package(probe: Probe) -> usize {
+    let first = segment(probe)
+    early first >= probe.path.len() => probe.path.len()
+    let second = segment(Probe { path: probe.path, at: first + 1 })
+    early second < probe.path.len() && present(&probe.path[..second]) => second
+    first
+}
+
+fn span(path: &[u8]) -> usize {
+    let hit = seek(path)
+    early hit.kind == 1 => package(Probe { path, at: hit.at + 7 })
+    early hit.kind == 2 => segment(Probe { path, at: hit.at + 5 })
+    early hit.kind == 3 && hit.at + 13 <= path.len() && &path[hit.at..hit.at + 13] == "tools/corpus/" => directory(path)
+    early hit.kind == 3 => hit.at + 5
+    directory(path)
+}
+
+pub fn root(path: &[u8], target: &var [u8]) -> usize {
+    let length = span(path)
+    early length > target.len() => 0
+    for index in 0..length { target[index] = path[index] }
+    length
+}
+
+fn origin(data: &[u8], file: modules.File, rooted: bool) -> usize {
+    early rooted && file.path < file.start && data[file.path] == 0x2f => file.path + 1
+    file.path
+}
+
+pub fn trim(data: &[u8], file: modules.File, rooted: bool) -> &[u8] {
+    let start = origin(data, file, rooted)
+    &data[start..file.start]
+}
+
+pub fn header(base: &[u8], scratch: &var Scratch) -> Header {
+    early base.len() >= 3 && &base[base.len() - 3..] == ".sx" => Header { valid: true, count: 0, at: 0, path: 0, text: 0 }
+    let length = join(base, scratch.path)
+    early length == 0 || !manifest.exists(&scratch.path[..length]) => Header { valid: true, count: 0, at: 0, path: 0, text: 0 }
+    let got = manifest.load(&scratch.path[..length], scratch.text)
+    early got <= 0 => Header { valid: true, count: 0, at: 0, path: length, text: 0 }
+    let size = got.as<usize>()
+    let roster = terms.parse(&scratch.text[..size], scratch.store)
+    Header { valid: roster.valid, count: roster.count, at: roster.at, path: length, text: size }
+}
