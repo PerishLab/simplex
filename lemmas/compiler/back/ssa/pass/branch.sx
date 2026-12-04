@@ -1,0 +1,191 @@
+import back.ssa.graph
+
+struct Probe {
+    choice: usize
+    seen: usize
+    queue: usize
+    block: usize
+}
+
+Probe : Copy {}
+
+enum Pick {
+    taken
+    fall
+    both
+}
+
+bucket pick(choice: u64) -> Pick on choice {
+    1 => Pick.taken
+    2 => Pick.fall
+    _ => Pick.both
+}
+
+pub fn select(flag: bool, taken: graph.Branch, fall: graph.Branch) -> graph.Branch {
+    early flag => taken
+    fall
+}
+
+pub fn sources(routine: &var graph.Routine, span: graph.Range, heads: usize, edges: usize) {
+    const blocks = routine.tally.blocks
+    const counts = span.start + blocks
+    for index in 0..(blocks + 1) { routine.arena.scratch[heads + index] = 0 }
+    for index in 0..blocks { routine.arena.scratch[counts + index] = 0 }
+    for index in 0..span.count {
+        const block = routine.arena.scratch[span.start + index].as<usize>()
+        const entry = graph.block(routine.arena.blocks, block)
+        early entry.term.raw() == 0 => continue
+        routine.arena.scratch[counts + entry.taken.target] += 1
+        early entry.term.raw() < 2 => continue
+        routine.arena.scratch[counts + entry.fall.target] += 1
+    }
+    let total: u64 = 0
+    for block in 0..blocks {
+        routine.arena.scratch[heads + block] = total
+        total += routine.arena.scratch[counts + block]
+        routine.arena.scratch[counts + block] = routine.arena.scratch[heads + block]
+    }
+    routine.arena.scratch[heads + blocks] = total
+    for index in 0..span.count {
+        const block = routine.arena.scratch[span.start + index].as<usize>()
+        const entry = graph.block(routine.arena.blocks, block)
+        early entry.term.raw() == 0 => continue
+        const one = entry.taken.target
+        const spot = routine.arena.scratch[counts + one].as<usize>()
+        routine.arena.scratch[counts + one] = (spot + 1).as<u64>()
+        routine.arena.scratch[edges + spot] = block.as<u64>()
+        early entry.term.raw() < 2 => continue
+        const two = entry.fall.target
+        const twin = routine.arena.scratch[counts + two].as<usize>()
+        routine.arena.scratch[counts + two] = (twin + 1).as<u64>()
+        routine.arena.scratch[edges + twin] = block.as<u64>() | (1 << 32)
+    }
+}
+
+fn take(term: graph.Term, value: u64) -> u64 {
+    early term.raw() == 2 && value == 0 => 1
+    early term.raw() == 3 && value != 0 => 1
+    2
+}
+
+fn visit(scratch: &var [u64], probe: Probe, tail: &var usize, target: usize) {
+    early scratch[probe.seen + target] != 0
+    scratch[probe.seen + target] = 1
+    scratch[probe.queue + *tail] = target.as<u64>()
+    *tail = *tail + 1
+}
+
+fn follow(routine: &var graph.Routine, probe: Probe, tail: &var usize) -> bool {
+    const entry = graph.block(routine.arena.blocks, probe.block)
+    switch pick(routine.arena.scratch[probe.choice + probe.block]) {
+        Pick.taken => visit(routine.arena.scratch, probe, tail, entry.taken.target)
+        Pick.fall => visit(routine.arena.scratch, probe, tail, entry.fall.target)
+        Pick.both => {
+            visit(routine.arena.scratch, probe, tail, entry.taken.target)
+            visit(routine.arena.scratch, probe, tail, entry.fall.target)
+        }
+    }
+    false
+}
+
+fn step(routine: &var graph.Routine, probe: Probe, tail: &var usize) -> bool {
+    const entry = graph.block(routine.arena.blocks, probe.block)
+    switch entry.term {
+        graph.Term.leave => true
+        graph.Term.jump => {
+            visit(routine.arena.scratch, probe, tail, entry.taken.target)
+            false
+        }
+        graph.Term.zero | graph.Term.nonzero => follow(routine, probe, tail)
+    }
+}
+
+fn reaches(routine: &var graph.Routine, probe: Probe) -> bool {
+    const blocks = routine.tally.blocks
+    for index in 0..blocks { routine.arena.scratch[probe.seen + index] = 0 }
+    routine.arena.scratch[probe.seen] = 1
+    routine.arena.scratch[probe.queue] = 0
+    let head: usize = 0
+    let tail: usize = 1
+    let leaves = false
+    loop {
+        early head >= tail => break leaves
+        const block = routine.arena.scratch[probe.queue + head].as<usize>()
+        head += 1
+        leaves = step(routine, Probe { block, ..probe }, &var tail) || leaves
+    }
+}
+
+fn compact(routine: &var graph.Routine, base: usize, reached: usize) -> bool {
+    const blocks = routine.tally.blocks
+    const rank = base + blocks
+    const buffer = base + blocks * 3
+    early buffer + reached * graph.stride > routine.arena.scratch.len() => false
+    for index in 0..reached {
+        const old = routine.arena.scratch[base + index].as<usize>()
+        let entry = graph.block(routine.arena.blocks, old)
+        switch entry.term {
+            graph.Term.leave => {}
+            graph.Term.jump => {
+                const one = routine.arena.scratch[rank + entry.taken.target].as<usize>()
+                entry = graph.Block { taken: graph.branch(one, entry.taken.inputs), ..entry }
+            }
+            graph.Term.zero | graph.Term.nonzero => {
+                const one = routine.arena.scratch[rank + entry.taken.target].as<usize>()
+                const two = routine.arena.scratch[rank + entry.fall.target].as<usize>()
+                entry = graph.Block {
+                    taken: graph.branch(one, entry.taken.inputs),
+                    fall: graph.branch(two, entry.fall.inputs),
+                    ..entry
+                }
+            }
+        }
+        graph.store(&var routine.arena.scratch[buffer..], index, entry)
+    }
+    for word in 0..(reached * graph.stride) { routine.arena.blocks[word] = routine.arena.scratch[buffer + word] }
+    routine.tally.blocks = reached
+    true
+}
+
+fn commit(routine: &var graph.Routine, choice: usize) -> bool {
+    const blocks = routine.tally.blocks
+    for block in 0..blocks {
+        const picked = routine.arena.scratch[choice + block]
+        early picked == 0 => continue
+        const entry = graph.block(routine.arena.blocks, block)
+        const target = select(picked == 1, entry.taken, entry.fall)
+        graph.store(routine.arena.blocks, block, graph.Block {
+            term: graph.Term.jump,
+            condition: 0,
+            taken: target,
+            fall: graph.branch(0, graph.empty()),
+            ..entry
+        })
+    }
+    const reached = graph.traverse(routine, 0)
+    early reached < blocks => compact(routine, 0, reached) || true
+    true
+}
+
+pub fn run(routine: &var graph.Routine) -> bool {
+    const values = routine.tally.values
+    const blocks = routine.tally.blocks
+    const choice = values * 2
+    const seen = choice + blocks
+    const queue = seen + blocks
+    early queue + blocks > routine.arena.scratch.len() => false
+    let folded = false
+    for block in 0..blocks {
+        routine.arena.scratch[choice + block] = 0
+        const entry = graph.block(routine.arena.blocks, block)
+        early entry.term.raw() < 2 => continue
+        const condition = entry.condition.as<usize>()
+        early routine.arena.scratch[condition] == 0 => continue
+        routine.arena.scratch[choice + block] = take(entry.term, routine.arena.scratch[values + condition])
+        folded = true
+    }
+    early folded && reaches(routine, Probe { choice, seen, queue, block: 0 }) => commit(routine, choice)
+    const reached = graph.traverse(routine, 0)
+    early reached < blocks => compact(routine, 0, reached)
+    false
+}

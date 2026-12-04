@@ -1,0 +1,93 @@
+import catalog
+import emit.lower
+import graph
+import ir.instruction
+import lift.build
+import lift.frame
+import pass.branch
+import pass.forward
+import pass.sweep
+import verify
+
+pub struct Bundle {
+    pub words: List<u64>
+    pub length: usize
+    pub live: bool
+}
+
+pub fn lift(words: &[u64], table: &var [u64], arena: &var graph.Arena) -> Option<graph.Tally> {
+    const summary = catalog.scan(words, table)
+    early !summary.live => Option.none
+    build.build(frame.Source { words, table, entry: catalog.entry(table, 0) }, arena)
+}
+
+pub fn inspect(routine: &var graph.Routine, table: &[u64]) -> u64 {
+    verify.check(routine, table).fault.raw()
+}
+
+pub fn simplify(routine: &var graph.Routine) {
+    let round: usize = 0
+    loop {
+        early round >= 2 => break
+        const one = forward.run(routine)
+        const two = branch.run(routine)
+        const three = sweep.run(routine)
+        early !(one || two || three) => break
+        round += 1
+    }
+}
+
+fn failed() -> Bundle {
+    const zero: u64 = 0
+    Bundle { words: List.filled(0, zero), length: 0, live: false }
+}
+
+pub fn transform(words: &[u64]) -> Bundle {
+    const count = catalog.count(words)
+    const zero: u64 = 0
+    early count == 0 => failed()
+    let table = List.filled(count * catalog.stride, zero)
+    early table.len() != count * catalog.stride => failed()
+    const summary = catalog.scan(words, &var table)
+    early !summary.live => failed()
+    const blocks = (summary.peak + 2) * graph.stride
+    const nodes = (summary.peak * 2 + 16) * graph.width
+    const inputs = summary.peak * 32 + 4096
+    const pinned = summary.slots + 16
+    const scratch = summary.peak * 64 + summary.slots * 8 + 16384
+    const total = blocks + nodes + inputs + pinned + scratch
+    let pool = List.filled(total, zero)
+    early pool.len() != total => failed()
+    const room = words.len() + words.len() / 2 + 2048
+    let out = List.filled(room, zero)
+    early out.len() != room => failed()
+    let sink = lower.Sink { words: &var out, cursor: 0, floor: 0, live: true }
+    let ordinal: usize = 0
+    const fine = loop {
+        early ordinal >= summary.routines => break true
+        const entry = catalog.entry(&table, ordinal)
+        ordinal += 1
+        let arena = graph.Arena {
+            blocks: &var pool[..blocks],
+            nodes: &var pool[blocks..blocks + nodes],
+            inputs: &var pool[blocks + nodes..blocks + nodes + inputs],
+            pinned: &var pool[blocks + nodes + inputs..blocks + nodes + inputs + pinned],
+            scratch: &var pool[blocks + nodes + inputs + pinned..],
+        }
+        const tally = switch build.build(frame.Source { words, table: &table, entry }, &var arena) {
+            Option.some(built) => built
+            Option.none => break false
+        }
+        let routine = graph.Routine { header: entry.header, tally, arena }
+        simplify(&var routine)
+        early !verify.check(&var routine, &table).live => break false
+        early !lower.run(&var routine, &var sink) => break false
+    }
+    early !fine => failed()
+    lower.put(&var sink, instruction.Code.end.raw(), words[summary.end + 1])
+    const tail = words.len() - (summary.end + 2)
+    early !sink.live || sink.cursor + tail > sink.words.len() => failed()
+    for offset in 0..tail { sink.words[sink.cursor + offset] = words[summary.end + 2 + offset] }
+    const length = sink.cursor + tail
+    Bundle { words: out, length, live: true }
+}

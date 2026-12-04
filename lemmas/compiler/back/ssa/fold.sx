@@ -1,0 +1,281 @@
+import front.lex.operators
+
+pub struct Fact {
+    pub value: u64
+    pub literal: u64
+    pub fixed: bool
+}
+
+Fact : Copy {}
+
+pub struct Action {
+    pub opcode: u64
+    pub operand: u64
+}
+
+Action : Copy {}
+
+pub struct Values {
+    pub left: u64
+    pub right: u64
+}
+
+Values : Copy {}
+
+pub struct Rewrite {
+    pub opcode: u64
+    pub operand: u64
+    pub input: u64
+}
+
+Rewrite : Copy {}
+
+pub enum Outcome {
+    keep
+    constant(u64)
+    alias(u64)
+    rewrite(Rewrite)
+}
+
+Outcome : Copy {}
+
+pub fn extend(values: Values) -> u64 {
+    const low = values.left & ((1 << values.right) - 1)
+    const sign = (values.left >> (values.right - 1)) & 1
+    early sign == 0 => low
+    low | (0xffffffffffffffff << values.right)
+}
+
+pub fn arithmetic(values: Values) -> u64 {
+    const shift = values.right & 63
+    early shift == 0 => values.left
+    const moved = values.left >> shift
+    early (values.left >> 63) == 0 => moved
+    moved | (0xffffffffffffffff << (64 - shift))
+}
+
+enum Operator {
+    equal
+    unequal
+    less
+    latch
+    greater
+    genus
+    and
+    or
+    subtract
+    add
+    multiply
+    right
+    left
+    divide
+    remainder
+    xor
+    arithmetic
+    other
+}
+
+bucket decode(opcode: u64) -> Operator on opcode {
+    4 => Operator.equal
+    5 => Operator.unequal
+    6 => Operator.less
+    7 => Operator.latch
+    8 => Operator.greater
+    9 => Operator.genus
+    10 => Operator.and
+    11 => Operator.or
+    30 => Operator.subtract
+    31 => Operator.add
+    48 => Operator.multiply
+    54 => Operator.right
+    55 => Operator.left
+    56 => Operator.divide
+    57 => Operator.remainder
+    67 => Operator.xor
+    68 => Operator.arithmetic
+    _ => Operator.other
+}
+
+fn evaluate(opcode: u64, values: Values) -> Option<u64> {
+    switch decode(opcode) {
+        Operator.equal => Option.some(operators.widen(values.left == values.right, 1, 0))
+        Operator.unequal => Option.some(operators.widen(values.left != values.right, 1, 0))
+        Operator.less => Option.some(operators.widen(values.left < values.right, 1, 0))
+        Operator.latch => Option.some(operators.widen(values.left <= values.right, 1, 0))
+        Operator.greater => Option.some(operators.widen(values.left > values.right, 1, 0))
+        Operator.genus => Option.some(operators.widen(values.left >= values.right, 1, 0))
+        Operator.and => Option.some(values.left & values.right)
+        Operator.or => Option.some(values.left | values.right)
+        Operator.subtract => Option.some(values.left - values.right)
+        Operator.add => Option.some(values.left + values.right)
+        Operator.multiply => Option.some(values.left * values.right)
+        Operator.right => Option.some(values.left >> (values.right & 63))
+        Operator.left => Option.some(values.left << (values.right & 63))
+        Operator.divide => {
+            early values.right == 0 => Option.none
+            Option.some(values.left / values.right)
+        }
+        Operator.remainder => {
+            early values.right == 0 => Option.none
+            Option.some(values.left % values.right)
+        }
+        Operator.xor => Option.some(values.left ^ values.right)
+        Operator.arithmetic => Option.some(arithmetic(values))
+        Operator.other => Option.none
+    }
+}
+
+fn identity(opcode: u64, fact: Fact) -> Outcome {
+    switch decode(opcode) {
+        Operator.subtract | Operator.xor | Operator.unequal | Operator.less | Operator.greater => Outcome.constant(0)
+        Operator.equal | Operator.latch | Operator.genus => Outcome.constant(1)
+        Operator.and | Operator.or => Outcome.alias(fact.value)
+        Operator.add | Operator.multiply | Operator.right | Operator.left | Operator.divide | Operator.remainder | Operator.arithmetic | Operator.other => Outcome.keep
+    }
+}
+
+fn right(opcode: u64, one: Fact, two: Fact) -> Outcome {
+    const full: u64 = 0xffffffffffffffff
+    const literal = two.literal
+    switch decode(opcode) {
+        Operator.add | Operator.subtract | Operator.or | Operator.xor => {
+            early literal == 0 => Outcome.alias(one.value)
+            early opcode == 11 && literal == full => Outcome.constant(full)
+            Outcome.keep
+        }
+        Operator.multiply => {
+            early literal == 0 => Outcome.constant(0)
+            early literal == 1 => Outcome.alias(one.value)
+            Outcome.keep
+        }
+        Operator.and => {
+            early literal == 0 => Outcome.constant(0)
+            early literal == full => Outcome.alias(one.value)
+            Outcome.rewrite(Rewrite { opcode: 49, operand: literal, input: one.value })
+        }
+        Operator.left | Operator.right | Operator.arithmetic => {
+            early (literal & 63) == 0 => Outcome.alias(one.value)
+            Outcome.keep
+        }
+        Operator.less => {
+            early literal == 0 => Outcome.constant(0)
+            Outcome.keep
+        }
+        Operator.latch => {
+            early literal == full => Outcome.constant(1)
+            Outcome.keep
+        }
+        Operator.greater => {
+            early literal == full => Outcome.constant(0)
+            Outcome.keep
+        }
+        Operator.genus => {
+            early literal == 0 => Outcome.constant(1)
+            Outcome.keep
+        }
+        Operator.divide => {
+            early literal == 1 => Outcome.alias(one.value)
+            Outcome.keep
+        }
+        Operator.remainder => {
+            early literal == 1 => Outcome.constant(0)
+            Outcome.keep
+        }
+        Operator.equal | Operator.unequal | Operator.other => Outcome.keep
+    }
+}
+
+fn left(opcode: u64, one: Fact, two: Fact) -> Outcome {
+    const full: u64 = 0xffffffffffffffff
+    const literal = one.literal
+    switch decode(opcode) {
+        Operator.add | Operator.or | Operator.xor => {
+            early literal == 0 => Outcome.alias(two.value)
+            early opcode == 11 && literal == full => Outcome.constant(full)
+            Outcome.keep
+        }
+        Operator.multiply => {
+            early literal == 0 => Outcome.constant(0)
+            early literal == 1 => Outcome.alias(two.value)
+            Outcome.keep
+        }
+        Operator.and => {
+            early literal == 0 => Outcome.constant(0)
+            early literal == full => Outcome.alias(two.value)
+            Outcome.rewrite(Rewrite { opcode: 49, operand: literal, input: two.value })
+        }
+        Operator.left | Operator.right => {
+            early literal == 0 => Outcome.constant(0)
+            Outcome.keep
+        }
+        Operator.arithmetic => {
+            early literal == 0 => Outcome.constant(0)
+            early literal == full => Outcome.constant(full)
+            Outcome.keep
+        }
+        Operator.latch => {
+            early literal == 0 => Outcome.constant(1)
+            Outcome.keep
+        }
+        Operator.greater => {
+            early literal == 0 => Outcome.constant(0)
+            Outcome.keep
+        }
+        Operator.equal | Operator.unequal | Operator.less | Operator.genus | Operator.subtract | Operator.divide | Operator.remainder | Operator.other => Outcome.keep
+    }
+}
+
+fn constant(opcode: u64, one: Fact, two: Fact) -> Outcome {
+    switch evaluate(opcode, Values { left: one.literal, right: two.literal }) {
+        Option.some(value) => Outcome.constant(value)
+        Option.none => Outcome.keep
+    }
+}
+
+pub fn binary(opcode: u64, one: Fact, two: Fact) -> Outcome {
+    early one.fixed && two.fixed => constant(opcode, one, two)
+    early one.value == two.value => identity(opcode, one)
+    early two.fixed => right(opcode, one, two)
+    early one.fixed => left(opcode, one, two)
+    Outcome.keep
+}
+
+fn fixed(action: Action, input: Fact) -> Outcome {
+    early action.opcode == 32 => Outcome.constant(operators.widen(input.literal == 0, 1, 0))
+    early action.opcode == 49 => Outcome.constant(input.literal & action.operand)
+    early action.opcode == 69 => Outcome.constant(extend(Values { left: input.literal, right: action.operand }))
+    Outcome.keep
+}
+
+fn narrow(operand: u64, input: Fact, origin: Rewrite) -> Outcome {
+    early operand == 0 => Outcome.constant(0)
+    early operand == 0xffffffffffffffff => Outcome.alias(input.value)
+    early origin.opcode != 49 => Outcome.keep
+    const merged = origin.operand & operand
+    early merged == 0 => Outcome.constant(0)
+    early merged == origin.operand => Outcome.alias(input.value)
+    Outcome.rewrite(Rewrite { opcode: 49, operand: merged, input: origin.input })
+}
+
+fn extended(operand: u64, input: Fact, origin: Rewrite) -> Outcome {
+    early origin.operand <= operand => Outcome.alias(input.value)
+    Outcome.rewrite(Rewrite { opcode: 69, operand, input: origin.input })
+}
+
+pub fn unary(action: Action, input: Fact, origin: Rewrite) -> Outcome {
+    early input.fixed => fixed(action, input)
+    early action.opcode == 49 => narrow(action.operand, input, origin)
+    early action.opcode == 69 && origin.opcode == 69 => extended(action.operand, input, origin)
+    Outcome.keep
+}
+
+fn pick(condition: Fact, taken: Fact, fall: Fact) -> Outcome {
+    early condition.literal != 0 => Outcome.alias(taken.value)
+    Outcome.alias(fall.value)
+}
+
+pub fn select(condition: Fact, taken: Fact, fall: Fact) -> Outcome {
+    early condition.fixed => pick(condition, taken, fall)
+    early taken.value == fall.value => Outcome.alias(taken.value)
+    Outcome.keep
+}

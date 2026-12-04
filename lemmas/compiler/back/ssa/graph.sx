@@ -1,0 +1,212 @@
+import front.lex.operators
+
+pub enum Term: u64 {
+    leave = 0
+    jump = 1
+    zero = 2
+    nonzero = 3
+}
+
+pub const stride: usize = 8
+
+pub const width: usize = 4
+
+pub struct Range {
+    pub start: usize
+    pub count: usize
+}
+
+Range : Copy {}
+
+pub struct Branch {
+    pub target: usize
+    pub inputs: Range
+}
+
+Branch : Copy {}
+
+pub struct Header {
+    pub arity: u64
+    pub radio: u64
+    pub slots: u64
+    pub mask: u64
+    pub shaped: bool
+    pub mapped: bool
+}
+
+Header : Copy {}
+
+pub struct Tally {
+    pub blocks: usize
+    pub nodes: usize
+    pub values: usize
+    pub edges: usize
+    pub pinned: usize
+}
+
+Tally : Copy {}
+
+pub struct Node {
+    pub opcode: u64
+    pub operand: u64
+    pub inputs: Range
+    pub outputs: Range
+    pub live: bool
+}
+
+Node : Copy {}
+
+pub struct Block {
+    pub formal: Range
+    pub nodes: Range
+    pub term: Term
+    pub condition: u64
+    pub taken: Branch
+    pub fall: Branch
+}
+
+Block : Copy {}
+
+pub view Arena {
+    pub blocks: &var [u64]
+    pub nodes: &var [u64]
+    pub inputs: &var [u64]
+    pub pinned: &var [u64]
+    pub scratch: &var [u64]
+}
+
+pub view Routine {
+    pub header: Header
+    pub tally: Tally
+    pub arena: Arena
+}
+
+pub fn pack(range: Range) -> u64 {
+    range.start.as<u64>() | (range.count.as<u64>() << 32)
+}
+
+pub fn unpack(word: u64) -> Range {
+    Range { start: (word & 0xffffffff).as<usize>(), count: (word >> 32).as<usize>() }
+}
+
+pub fn empty() -> Range {
+    Range { start: 0, count: 0 }
+}
+
+pub fn branch(target: usize, inputs: Range) -> Branch {
+    Branch { target, inputs }
+}
+
+pub fn block(words: &[u64], index: usize) -> Block {
+    const base = index * stride
+    const kind = switch Term.from(words[base + 2]) {
+        Option.some(found) => found
+        Option.none => Term.leave
+    }
+    Block {
+        formal: unpack(words[base]),
+        nodes: unpack(words[base + 1]),
+        term: kind,
+        condition: words[base + 3],
+        taken: Branch { target: words[base + 4].as<usize>(), inputs: unpack(words[base + 5]) },
+        fall: Branch { target: words[base + 6].as<usize>(), inputs: unpack(words[base + 7]) },
+    }
+}
+
+pub fn store(words: &var [u64], index: usize, item: Block) {
+    const base = index * stride
+    words[base] = pack(item.formal)
+    words[base + 1] = pack(item.nodes)
+    words[base + 2] = item.term.raw()
+    words[base + 3] = item.condition
+    words[base + 4] = item.taken.target.as<u64>()
+    words[base + 5] = pack(item.taken.inputs)
+    words[base + 6] = item.fall.target.as<u64>()
+    words[base + 7] = pack(item.fall.inputs)
+}
+
+pub fn node(words: &[u64], index: usize) -> Node {
+    const base = index * width
+    const opcode = words[base]
+    Node {
+        opcode,
+        operand: words[base + 1],
+        inputs: unpack(words[base + 2]),
+        outputs: unpack(words[base + 3]),
+        live: opcode != 0,
+    }
+}
+
+pub fn write(words: &var [u64], index: usize, item: Node) {
+    const base = index * width
+    words[base] = operators.widen(item.live, item.opcode, 0)
+    words[base + 1] = item.operand
+    words[base + 2] = pack(item.inputs)
+    words[base + 3] = pack(item.outputs)
+}
+
+pub fn locked(pinned: &[u64], slot: u64) -> bool {
+    const index = slot.as<usize>()
+    index < pinned.len() && pinned[index] != 0
+}
+
+enum Stage {
+    first
+    second
+    done
+}
+
+bucket stage(mark: u64) -> Stage on mark {
+    1 => Stage.first
+    2 => Stage.second
+    _ => Stage.done
+}
+
+fn push(routine: &var Routine, slot: Range, next: usize) -> usize {
+    early routine.arena.scratch[slot.start + next] != 0 => 0
+    routine.arena.scratch[slot.start + next] = 1
+    routine.arena.scratch[slot.count] = next.as<u64>()
+    1
+}
+
+pub fn traverse(routine: &var Routine, base: usize) -> usize {
+    const blocks = routine.tally.blocks
+    const rank = base + blocks
+    const stack = base + blocks * 2
+    for index in 0..blocks { routine.arena.scratch[rank + index] = 0 }
+    let height: usize = 1
+    let emitted: usize = 0
+    routine.arena.scratch[stack] = 0
+    routine.arena.scratch[rank] = 1
+    loop {
+        early height == 0 => break
+        const top = routine.arena.scratch[stack + height - 1].as<usize>()
+        const mark = routine.arena.scratch[rank + top]
+        const entry = block(routine.arena.blocks, top)
+        switch stage(mark) {
+            Stage.first => {
+                routine.arena.scratch[rank + top] = 2
+                early entry.term.raw() == 0 => continue
+                height += push(routine, Range { start: rank, count: stack + height }, entry.taken.target)
+            }
+            Stage.second => {
+                routine.arena.scratch[rank + top] = 3
+                early entry.term.raw() < 2 => continue
+                height += push(routine, Range { start: rank, count: stack + height }, entry.fall.target)
+            }
+            Stage.done => {
+                height -= 1
+                routine.arena.scratch[base + emitted] = top.as<u64>()
+                emitted += 1
+            }
+        }
+    }
+    for index in 0..blocks { routine.arena.scratch[rank + index] = 0xffffffff }
+    for index in 0..emitted {
+        const item = routine.arena.scratch[base + emitted - 1 - index].as<usize>()
+        routine.arena.scratch[stack + index] = item.as<u64>()
+        routine.arena.scratch[rank + item] = index.as<u64>()
+    }
+    for index in 0..emitted { routine.arena.scratch[base + index] = routine.arena.scratch[stack + index] }
+    emitted
+}

@@ -1,0 +1,299 @@
+import back.ssa.graph
+import front.lex.operators
+import ir.control
+import slots
+import stack
+
+pub view Sink {
+    pub words: &var [u64]
+    pub cursor: usize
+    pub floor: usize
+    pub live: bool
+}
+
+struct Plan {
+    map: stack.Map
+    plan: slots.Plan
+}
+
+Plan : Copy {}
+
+struct Patch {
+    place: usize
+    sites: usize
+    targets: usize
+    count: usize
+}
+
+Patch : Copy {}
+
+enum Branch {
+    none
+    fall
+    taken
+    both
+}
+
+bucket branch(taken: bool, fall: bool) -> Branch {
+    taken && fall => Branch.both
+    taken => Branch.taken
+    fall => Branch.fall
+    _ => Branch.none
+}
+
+enum Fate {
+    drop
+    stack
+    store
+}
+
+bucket fate(uses: u64, held: u64) -> Fate {
+    uses == 0 => Fate.drop
+    held != 0 => Fate.stack
+    _ => Fate.store
+}
+
+fn mark(sink: &var Sink) -> bool {
+    sink.live = false
+    true
+}
+
+pub fn put(sink: &var Sink, opcode: u64, operand: u64) {
+    early !sink.live
+    early sink.cursor + 2 > sink.words.len() && mark(sink)
+    sink.words[sink.cursor] = opcode
+    sink.words[sink.cursor + 1] = operand
+    sink.cursor += 2
+}
+
+fn reserve(sink: &var Sink, patch: &var Patch, scratch: &var [u64], pair: graph.Range) {
+    const at = sink.cursor
+    put(sink, pair.start.as<u64>(), 0)
+    early patch.targets + patch.count >= scratch.len() && mark(sink)
+    scratch[patch.sites + patch.count] = (at + 1).as<u64>()
+    scratch[patch.targets + patch.count] = pair.count.as<u64>()
+    patch.count += 1
+}
+
+fn mapped(routine: &graph.Routine, pinned: usize, item: graph.Node) -> u64 {
+    early item.opcode == 63 => ((item.operand >> 32) << 32) | routine.arena.scratch[pinned + (item.operand & 0xffffffff).as<usize>()]
+    early item.opcode == 16 || item.opcode == 17 || item.opcode == 18 => routine.arena.scratch[pinned + item.operand.as<usize>()]
+    item.operand
+}
+
+fn cancel(sink: &var Sink, slot: u64) -> bool {
+    early !sink.live || sink.cursor < sink.floor + 2 => false
+    early sink.words[sink.cursor - 2] != 16 || sink.words[sink.cursor - 1] != slot => false
+    sink.cursor -= 2
+    true
+}
+
+fn fold(sink: &var Sink, slot: u64) -> bool {
+    early !sink.live || sink.cursor < sink.floor + 6 || sink.words[sink.cursor - 2] != 31 => false
+    const left = sink.words[sink.cursor - 6] == 17 && sink.words[sink.cursor - 5] == slot && sink.words[sink.cursor - 4] == 2
+    const right = sink.words[sink.cursor - 6] == 2 && sink.words[sink.cursor - 4] == 17 && sink.words[sink.cursor - 3] == slot
+    early !(left || right) => false
+    const delta = operators.widen(left, sink.words[sink.cursor - 3], sink.words[sink.cursor - 5])
+    sink.cursor -= 6
+    put(sink, 2, delta)
+    put(sink, 18, slot)
+    true
+}
+
+fn store(sink: &var Sink, slot: u64) {
+    early fold(sink, slot)
+    put(sink, 16, slot)
+}
+
+fn push(routine: &graph.Routine, plan: Plan, sink: &var Sink, value: u64) {
+    const index = value.as<usize>()
+    const node = routine.arena.scratch[plan.map.direct + index]
+    early node != stack.absent && emit(routine, plan.map.pinned, sink, graph.node(routine.arena.nodes, node.as<usize>()))
+    const slot = routine.arena.scratch[plan.plan.slot + index]
+    early routine.arena.scratch[plan.map.uses + index] == 1 && cancel(sink, slot)
+    put(sink, 17, slot)
+}
+
+fn emit(routine: &graph.Routine, pinned: usize, sink: &var Sink, item: graph.Node) -> bool {
+    put(sink, item.opcode, mapped(routine, pinned, item))
+    true
+}
+
+fn matched(routine: &graph.Routine, plan: Plan, formal: usize, input: usize) -> bool {
+    routine.arena.scratch[plan.map.direct + input] == stack.absent &&
+        routine.arena.scratch[plan.plan.slot + input] == routine.arena.scratch[plan.plan.slot + formal]
+}
+
+fn copies(routine: &graph.Routine, plan: Plan, edge: graph.Branch) -> bool {
+    const target = graph.block(routine.arena.blocks, edge.target)
+    let index: usize = 0
+    loop {
+        early index >= edge.inputs.count => break false
+        early !matched(routine, plan, target.formal.start + index, routine.arena.inputs[edge.inputs.start + index].as<usize>()) => break true
+        index += 1
+    }
+}
+
+fn transfer(routine: &graph.Routine, plan: Plan, sink: &var Sink, edge: graph.Branch) {
+    const target = graph.block(routine.arena.blocks, edge.target)
+    for index in 0..edge.inputs.count {
+        const input = routine.arena.inputs[edge.inputs.start + index]
+        early matched(routine, plan, target.formal.start + index, input.as<usize>()) => continue
+        push(routine, plan, sink, input)
+    }
+    let cursor = edge.inputs.count
+    loop {
+        early cursor == 0 => break
+        cursor -= 1
+        const formal = target.formal.start + cursor
+        const input = routine.arena.inputs[edge.inputs.start + cursor].as<usize>()
+        early matched(routine, plan, formal, input) => continue
+        store(sink, routine.arena.scratch[plan.plan.slot + formal])
+    }
+}
+
+fn inputs(routine: &graph.Routine, plan: Plan, sink: &var Sink, range: graph.Range) {
+    for offset in 0..range.count {
+        const value = routine.arena.inputs[range.start + offset]
+        early routine.arena.scratch[plan.map.stack + value.as<usize>()] != 0 => continue
+        push(routine, plan, sink, value)
+    }
+}
+
+fn header(routine: &graph.Routine, total: usize, sink: &var Sink) {
+    put(sink, 1, routine.header.arity)
+    put(sink, 44, routine.header.radio)
+    put(sink, 45, total.as<u64>())
+    early !routine.header.mapped
+    put(sink, 61, routine.header.mask)
+}
+
+fn patch(sink: &var Sink, spot: usize) {
+    early !sink.live
+    sink.words[spot] = sink.cursor.as<u64>()
+    sink.floor = sink.cursor
+}
+
+fn condition(routine: &graph.Routine, plan: Plan, sink: &var Sink, value: u64) {
+    early routine.arena.scratch[plan.map.stack + value.as<usize>()] != 0
+    push(routine, plan, sink, value)
+}
+
+fn follow(routine: &graph.Routine, order: usize, pair: graph.Range) -> usize {
+    early pair.start + 1 < pair.count => routine.arena.scratch[order + pair.start + 1].as<usize>()
+    pair.count
+}
+
+fn outputs(routine: &graph.Routine, plan: Plan, sink: &var Sink, range: graph.Range) {
+    let out = range.count
+    loop {
+        early out == 0 => break
+        out -= 1
+        const value = range.start + out
+        switch fate(routine.arena.scratch[plan.map.uses + value], routine.arena.scratch[plan.map.stack + value]) {
+            Fate.drop => put(sink, 36, 0)
+            Fate.stack => {}
+            Fate.store => store(sink, routine.arena.scratch[plan.plan.slot + value])
+        }
+    }
+}
+
+fn body(routine: &graph.Routine, plan: Plan, sink: &var Sink, entry: graph.Block) {
+    for item in 0..entry.nodes.count {
+        const node = graph.node(routine.arena.nodes, entry.nodes.start + item)
+        early !node.live || stack.direct(node.opcode) => continue
+        inputs(routine, plan, sink, node.inputs)
+        const ignored = emit(routine, plan.map.pinned, sink, node)
+        outputs(routine, plan, sink, node.outputs)
+    }
+}
+
+fn tail(sink: &var Sink, fix: &var Patch, scratch: &var [u64], pair: graph.Range) {
+    early pair.start == pair.count
+    reserve(sink, fix, scratch, graph.Range { start: 21, count: pair.start })
+}
+
+fn split(routine: &var graph.Routine, plan: Plan, sink: &var Sink, fix: &var Patch) {
+    const block = routine.arena.scratch[plan.map.order + fix.place].as<usize>()
+    const next = follow(routine, plan.map.order, graph.Range { start: fix.place, count: plan.plan.reached })
+    const entry = graph.block(routine.arena.blocks, block)
+    condition(routine, plan, sink, entry.condition)
+    switch branch(copies(routine, plan, entry.taken), copies(routine, plan, entry.fall)) {
+        Branch.none => {
+            reserve(sink, fix, routine.arena.scratch, graph.Range { start: operators.widen(entry.term.raw() == 2, 20, 22).as<usize>(), count: entry.taken.target })
+            tail(sink, fix, routine.arena.scratch, graph.Range { start: entry.fall.target, count: next })
+        }
+        Branch.fall => {
+            reserve(sink, fix, routine.arena.scratch, graph.Range { start: operators.widen(entry.term.raw() == 2, 20, 22).as<usize>(), count: entry.taken.target })
+            transfer(routine, plan, sink, entry.fall)
+            tail(sink, fix, routine.arena.scratch, graph.Range { start: entry.fall.target, count: next })
+        }
+        Branch.taken => {
+            reserve(sink, fix, routine.arena.scratch, graph.Range { start: operators.widen(entry.term.raw() == 2, 22, 20).as<usize>(), count: entry.fall.target })
+            transfer(routine, plan, sink, entry.taken)
+            tail(sink, fix, routine.arena.scratch, graph.Range { start: entry.taken.target, count: next })
+        }
+        Branch.both => {
+            const spot = sink.cursor + 1
+            put(sink, operators.widen(entry.term.raw() == 2, 22, 20), 0)
+            transfer(routine, plan, sink, entry.taken)
+            reserve(sink, fix, routine.arena.scratch, graph.Range { start: 21, count: entry.taken.target })
+            patch(sink, spot)
+            transfer(routine, plan, sink, entry.fall)
+            tail(sink, fix, routine.arena.scratch, graph.Range { start: entry.fall.target, count: next })
+        }
+    }
+}
+
+pub fn run(routine: &var graph.Routine, sink: &var Sink) -> bool {
+    const frame = routine.header.slots.as<usize>()
+    const blocks = routine.tally.blocks
+    const values = routine.tally.values
+    const map = stack.Map { pinned: 0, order: frame, rank: frame + blocks, uses: frame + blocks * 3, direct: frame + blocks * 3 + values, stack: frame + blocks * 3 + values * 2 }
+    const built = switch slots.build(routine, map) {
+        Option.some(item) => item
+        Option.none => slots.Plan { slot: 0, reached: 0, total: 0, tail: 0 }
+    }
+    early built.reached == 0 => false
+    const plan = Plan { map, plan: built }
+    const limit = built.reached * 3 + 2
+    let fix = Patch { place: built.tail, sites: built.tail + blocks, targets: built.tail + blocks + limit, count: 0 }
+    early fix.targets + limit > routine.arena.scratch.len() => false
+    header(routine, built.total, sink)
+    const exit = blocks
+    for index in 0..built.reached {
+        const block = routine.arena.scratch[map.order + index].as<usize>()
+        const next = follow(routine, map.order, graph.Range { start: index, count: built.reached })
+        routine.arena.scratch[fix.place + block] = sink.cursor.as<u64>()
+        sink.floor = sink.cursor
+        const entry = graph.block(routine.arena.blocks, block)
+        body(routine, plan, sink, entry)
+        switch entry.term {
+            graph.Term.leave => {
+                inputs(routine, plan, sink, entry.taken.inputs)
+                early index + 1 >= built.reached => continue
+                reserve(sink, &var fix, routine.arena.scratch, graph.Range { start: 21, count: exit })
+            }
+            graph.Term.jump => {
+                transfer(routine, plan, sink, entry.taken)
+                early entry.taken.target == next => continue
+                reserve(sink, &var fix, routine.arena.scratch, graph.Range { start: 21, count: entry.taken.target })
+            }
+            graph.Term.zero | graph.Term.nonzero => {
+                const saved = fix.place
+                fix.place = index
+                split(routine, plan, sink, &var fix)
+                fix.place = saved
+            }
+        }
+    }
+    const stop = sink.cursor.as<u64>()
+    put(sink, control.terminal(routine.header.radio), 0)
+    early !sink.live => false
+    for index in 0..fix.count {
+        const site = routine.arena.scratch[fix.sites + index].as<usize>()
+        const target = routine.arena.scratch[fix.targets + index].as<usize>()
+        sink.words[site] = operators.widen(target == exit, stop, routine.arena.scratch[fix.place + target])
+    }
+    true
+}
