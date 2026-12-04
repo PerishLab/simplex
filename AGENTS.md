@@ -237,6 +237,12 @@ or reads a data binding across a dylib, reports `module.storage`.
   interoperating with `early`, `#148` scope-exit auto-drop, and `async`
   (`.await?`) and refusing mismatched return or error types (`model.type`,
   exit 7).
+- **Layer-0 I/O currency (`#170`)**: Built-in byte slices and arrays carry
+  bytes through the zero-import `Pull`, `Push`, and `Place` interfaces.
+  Their synchronous methods use `Result<usize, Fault>`. The payload-less
+  `Fault` enum covers `end`, `full`, `denied`, `busy`, `expired`, `alien`,
+  `fault`, and `unknown`. Layer-2 Lemmas compose through the same contracts
+  for both synchronous and asynchronous host adapters.
 - **Lexical `view`, `param <= 4` and signature cohesion (`#143`, `#171`)**:
   `[pub] view Name[<T>] { ... }` (`field <= 6`, `model.field`) bundles lexical
   borrows (`&T`, `&var T`, `&[T]`, `&var [T]`), scalars and nested `view`s
