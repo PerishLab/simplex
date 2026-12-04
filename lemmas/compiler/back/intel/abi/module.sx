@@ -1,0 +1,82 @@
+import arguments
+import back.artifact
+import back.intel.binary
+import back.intel.body
+import back.intel.encoding
+import ir.effect
+import ir.site
+import ir.validation
+import signature
+import survey
+import wrappers
+
+enum Convention {
+    system
+    windows
+}
+
+bucket convention(target: u64) -> Convention on target {
+    0 => Convention.system
+    _ => Convention.windows
+}
+
+fn heap(meta: &[u64], flags: u64) -> u64 {
+    early (flags & 1) == 0 => 0
+    early meta[0] == 0 => 1
+    meta[15]
+}
+
+fn wrap(meta: &[u64], routines: &[usize], output: artifact.Output, cleanup: u64) {
+    let at: usize = 0
+    for index in 0..output.exports.len() {
+        const profile = signature.reads(meta, index)
+        const packed = routines[profile.ordinal].as<u64>() | (cleanup << 32)
+        const stop = switch convention(meta[0]) {
+            Convention.system => arguments.outbound(encoding.Buffer { bytes: output.bytes, panel: at }, profile, packed)
+            Convention.windows => wrappers.outbound(encoding.Buffer { bytes: output.bytes, panel: at }, profile, packed)
+        }
+        const next = ((stop + 15) / 16) * 16
+        for pad in stop..next { output.bytes[pad] = 0x90 }
+        output.exports[index] = artifact.Export { offset: at, size: stop - at }
+        at = next
+    }
+}
+
+fn finish(source: body.Source, output: artifact.Output, offsets: &[usize], info: artifact.Artifact) -> artifact.Artifact {
+    const end = offsets.len()
+    const total = artifact.size(info)
+    early total > output.bytes.len() || total > 0x7fffffff => artifact.empty()
+    const words = binary.Words { data: source.words }
+    binary.pour(words, &var output.bytes[info.code..total], end)
+    wrap(source.meta, &offsets[end / 2..], output, heap(source.meta, info.flags))
+    info
+}
+
+fn render(words: &[u64], meta: &[u64], output: artifact.Output) -> artifact.Artifact {
+    const end = site.mark(words)
+    let offsets = List.filled(end, 0)
+    early offsets.len() != end => artifact.empty()
+    const flags = survey.flags(words, meta)
+    let lead: usize = 0
+    for index in 0..output.exports.len() { lead += survey.enshroud(meta, index, (flags & 1) != 0) }
+    early lead > output.bytes.len() => artifact.empty()
+    const source = body.Source { words, meta, runtime: &meta[4..15] }
+    const emitted = body.lower(source, body.Target { bytes: output.bytes, offsets: &var offsets[..end], imports: output.imports, head: lead })
+    switch emitted {
+        Option.none => artifact.empty()
+        Option.some(code) => {
+            const pool = binary.pleat(binary.Words { data: words }, end).as<usize>()
+            const entry = offsets[end / 2 + words[end + 1].as<usize>()]
+            finish(source, output, &offsets[..end], artifact.Artifact { code, pool, entry, flags, imports: output.imports.len() })
+        }
+    }
+}
+
+pub fn modular(words: &[u64], meta: &[u64], output: artifact.Output) -> artifact.Artifact {
+    const verdict = validation.check(words)
+    early !verdict.live || !effect.callable(words) || meta.len() < 16 || site.mark(words) == 0 => artifact.empty()
+    const exports = meta[2].as<usize>()
+    const imports = meta[3].as<usize>()
+    early exports + imports > (meta.len() - 16) / 8 || exports != output.exports.len() || imports != output.imports.len() => artifact.empty()
+    render(words, meta, output)
+}

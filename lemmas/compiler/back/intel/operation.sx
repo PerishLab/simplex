@@ -1,0 +1,220 @@
+import back.emit.patch
+import encode
+import encoding
+import front.lex.ascii
+import opcodes
+
+pub fn literal(chamber: patch.Stream, value: u64) {
+    early value == 0 && clear(chamber)
+    early value <= 0xffffffff && narrow(chamber, value)
+    early value >= 0xffffffff80000000 && negative(chamber, value)
+    patch.put(chamber, &[0x48, 0xb8])
+    patch.little(chamber, 8, value)
+    patch.byte(chamber, 0x50)
+}
+
+fn clear(chamber: patch.Stream) -> bool {
+    patch.put(chamber, &[0x31, 0xc0, 0x50])
+    true
+}
+
+fn narrow(chamber: patch.Stream, value: u64) -> bool {
+    patch.byte(chamber, 0xb8)
+    patch.little(chamber, 4, value)
+    patch.byte(chamber, 0x50)
+    true
+}
+
+fn negative(chamber: patch.Stream, value: u64) -> bool {
+    patch.put(chamber, &[0x48, 0xc7, 0xc0])
+    patch.little(chamber, 4, value)
+    patch.byte(chamber, 0x50)
+    true
+}
+
+pub fn test(stream: patch.Stream, target: patch.Target, zero: bool) {
+    const condition = ascii.select(zero, [0x84, 0x85])
+    patch.put(stream, &[0x58, 0x48, 0x85, 0xc0, 0x0f, condition])
+    patch.reserve(stream, target)
+}
+
+pub fn transfer(stream: patch.Stream, target: patch.Target, opcode: u8) {
+    patch.byte(stream, opcode)
+    patch.reserve(stream, target)
+}
+
+fn text(stream: patch.Stream, value: u64) {
+    patch.put(stream, &[0x48, 0x8d, 0x05])
+    patch.reserve(stream, patch.Target.pool((value & 0xffffffff).as<usize>()))
+    patch.put(stream, &[0x50, 0xb8])
+    patch.little(stream, 4, value >> 32)
+    patch.byte(stream, 0x50)
+}
+
+enum Reference {
+    call
+    dual
+    invoke
+    jump
+    zero
+    nonzero
+    text
+    direct
+}
+
+bucket reference(opcode: u64) -> Reference on opcode {
+    12 => Reference.call
+    35 => Reference.dual
+    47 => Reference.invoke
+    21 => Reference.jump
+    20 => Reference.zero
+    22 => Reference.nonzero
+    37 => Reference.text
+    _ => Reference.direct
+}
+
+fn call(stream: patch.Stream, ordinal: usize, count: usize) {
+    transfer(stream, patch.Target.routine(ordinal), 0xe8)
+    early count == 0
+    patch.byte(stream, 0x50)
+    early count == 1
+    patch.byte(stream, 0x52)
+}
+
+pub fn plant(stream: patch.Stream, imbue: encoding.Imbue) {
+    const value = imbue.abase.as<usize>()
+    switch reference(imbue.oasis) {
+        Reference.call => call(stream, value, 1)
+        Reference.dual => call(stream, value, 2)
+        Reference.invoke => call(stream, value, 0)
+        Reference.jump => transfer(stream, patch.Target.block(value / 2), 0xe9)
+        Reference.zero => test(stream, patch.Target.block(value / 2), true)
+        Reference.nonzero => test(stream, patch.Target.block(value / 2), false)
+        Reference.text => text(stream, imbue.abase)
+        Reference.direct => direct(stream, imbue)
+    }
+}
+
+enum Operation {
+    frame
+    literal
+    argument
+    store
+    increment
+    index
+    pair
+    pick
+    subtract
+    add
+    invert
+    element
+    drop
+    many
+    multiply
+    mask
+    extend
+    read
+    write
+    slice
+    allocate
+    shift(u8)
+    divide(u8)
+    fill
+    free
+    address
+    record
+    span
+    row
+    local
+    exit
+    common
+}
+
+bucket decode(opcode: u64) -> Operation on opcode {
+    1 => Operation.frame
+    2 => Operation.literal
+    3 | 17 => Operation.argument
+    16 => Operation.store
+    18 => Operation.increment
+    19 => Operation.index
+    27 => Operation.pair
+    28 => Operation.pick
+    30 => Operation.subtract
+    31 => Operation.add
+    32 => Operation.invert
+    33 => Operation.element
+    36 => Operation.drop
+    46 => Operation.many
+    48 => Operation.multiply
+    49 => Operation.mask
+    50 => Operation.read
+    51 => Operation.write
+    52 => Operation.slice
+    53 => Operation.allocate
+    54 => Operation.shift(0xe8)
+    55 => Operation.shift(0xe0)
+    56 => Operation.divide(0x50)
+    57 => Operation.divide(0x52)
+    58 => Operation.fill
+    59 => Operation.free
+    60 => Operation.address
+    62 => Operation.record
+    65 => Operation.span
+    66 => Operation.row
+    63 => Operation.local
+    68 => Operation.shift(0xf8)
+    69 => Operation.extend
+    14 => Operation.exit
+    _ => Operation.common
+}
+
+fn direct(chamber: patch.Stream, imbue: encoding.Imbue) {
+    const value = imbue.abase
+    switch decode(imbue.oasis) {
+        Operation.frame => encode.frame(chamber, value)
+        Operation.literal => literal(chamber, value)
+        Operation.argument => encode.argument(chamber, value)
+        Operation.store => encode.store(chamber, value, 0x89)
+        Operation.local => {
+            patch.put(chamber, &[0x48, 0x8d, 0x85])
+            patch.little(chamber, 4, value)
+            patch.byte(chamber, 0x50)
+        }
+        Operation.increment => encode.store(chamber, value, 0x01)
+        Operation.index => encode.indexed(chamber, value, false)
+        Operation.pair => {
+            patch.put(chamber, &[0x5a, 0x58, 0xc9, 0xc2])
+            patch.little(chamber, 2, value * 8)
+        }
+        Operation.pick => {
+            patch.put(chamber, &[0xff, 0xb4, 0x24])
+            patch.little(chamber, 4, value * 8)
+        }
+        Operation.subtract => patch.put(chamber, &[0x59, 0x58, 0x48, 0x29, 0xc8, 0x50])
+        Operation.add => patch.put(chamber, &[0x59, 0x58, 0x48, 0x01, 0xc8, 0x50])
+        Operation.invert => patch.put(chamber, &[0x58, 0x48, 0x85, 0xc0, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0x50])
+        Operation.element => encode.indexed(chamber, value, true)
+        Operation.many => encode.many(chamber, value)
+        Operation.multiply => patch.put(chamber, &[0x59, 0x58, 0x48, 0x0f, 0xaf, 0xc1, 0x50])
+        Operation.mask => encode.mask(chamber, value)
+        Operation.extend => encode.extend(chamber, value)
+        Operation.read => encode.read(chamber, value, false)
+        Operation.address => encode.read(chamber, value, true)
+        Operation.record => encode.record(chamber, value)
+        Operation.span => encode.stroke(chamber, value)
+        Operation.row => encode.parade(chamber, value)
+        Operation.write => encode.write(chamber, value)
+        Operation.slice => encode.slice(chamber, value)
+        Operation.allocate => encode.allocate(chamber, value)
+        Operation.shift(operator) => patch.put(chamber, &[0x59, 0x58, 0x48, 0xd3, operator, 0x50])
+        Operation.divide(result) => patch.put(chamber, &[0x59, 0x58, 0x31, 0xd2, 0x48, 0xf7, 0xf1, result])
+        Operation.fill => encode.fill(chamber, value)
+        Operation.free => encode.free(chamber)
+        Operation.drop => patch.byte(chamber, 0x58)
+        Operation.exit => {
+            patch.put(chamber, &[0x58, 0xc9, 0xc2])
+            patch.little(chamber, 2, value * 8)
+        }
+        Operation.common => opcodes.common(chamber, imbue.oasis)
+    }
+}

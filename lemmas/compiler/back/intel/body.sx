@@ -1,0 +1,98 @@
+import abi.runtime
+import abi.signature
+import abi.survey
+import back.artifact
+import back.emit.patch
+import encoding
+import ir.instruction
+import operand
+
+pub view Source {
+    pub words: &[u64]
+    pub meta: &[u64]
+    pub runtime: &[u64]
+}
+
+pub view Target {
+    pub bytes: &var [u8]
+    pub offsets: &var [usize]
+    pub imports: &var [artifact.Relocation]
+    pub head: usize
+}
+
+view State {
+    offsets: &var [usize]
+    imports: &var [artifact.Relocation]
+}
+
+struct Frame {
+    cursor: operand.Cursor
+    ordinal: usize
+    slot: usize
+    skipping: bool
+}
+
+fn stub(stream: patch.Stream, source: Source, imports: &var [artifact.Relocation], index: usize) {
+    const profile = signature.reads(source.meta, source.meta[2].as<usize>() + index)
+    const at = stream.cursor[0]
+    let site: [u64; 1] = [0; 1]
+    const end = survey.inbound(encoding.Buffer { bytes: &var stream.bytes[..0], panel: at }, profile, &var site, source.meta[0])
+    early end > stream.bytes.len() && patch.reject(stream)
+    stream.cursor[0] = survey.inbound(encoding.Buffer { bytes: stream.bytes, panel: at }, profile, &var site, source.meta[0])
+    imports[index] = artifact.Relocation { offset: site[0].as<usize>(), ordinal: index }
+}
+
+fn enter(stream: patch.Stream, source: Source, frame: &var Frame, state: State) -> bool {
+    const half = state.offsets.len() / 2
+    const index = frame.ordinal
+    state.offsets[half + index] = stream.cursor[0]
+    frame.ordinal += 1
+    frame.cursor.arity = source.words[frame.slot * 2 + 1]
+    frame.cursor.slots = operand.slots(source.words, frame.slot * 2)
+    const ideal = survey.imported(source.meta, index)
+    frame.skipping = ideal < state.imports.len()
+    early !frame.skipping => false
+    stub(stream, source, state.imports, ideal)
+    true
+}
+
+fn native(meta: &[u64]) -> bool {
+    meta.len() > 0 && meta[0] == 1
+}
+
+fn emit(source: Source, state: State, stream: patch.Stream) {
+    const half = state.offsets.len() / 2
+    let frame = Frame { cursor: operand.Cursor { slots: 0, arity: 0, radio: 0 }, ordinal: 0, slot: 0, skipping: false }
+    for slot in 0..half {
+        frame.slot = slot
+        const oasis = source.words[slot * 2]
+        const abase = source.words[slot * 2 + 1]
+        state.offsets[slot] = stream.cursor[0]
+        early stream.cursor[0] > stream.bytes.len() => break
+        early oasis == instruction.Code.frame.raw() && enter(stream, source, &var frame, state) => continue
+        early oasis == instruction.Code.results.raw() && results(&var frame, abase) => continue
+        early frame.skipping => continue
+        const input = encoding.Imbue { oasis, abase }
+        const value = operand.operand(input, frame.cursor)
+        runtime.emit(stream, encoding.Imbue { oasis, abase: value }, native(source.meta))
+    }
+}
+
+fn results(frame: &var Frame, value: u64) -> bool {
+    frame.cursor.radio = value
+    true
+}
+
+pub fn lower(source: Source, target: Target) -> Option<usize> {
+    const half = target.offsets.len() / 2
+    const needed = patch.capacity(&source.words[..target.offsets.len()])
+    let patches = patch.records(needed)
+    early patches.len() != needed => Option.none
+    let tally: [usize; 1] = [0]
+    let cursor: [usize; 1] = [target.head]
+    emit(source, State { offsets: target.offsets, imports: target.imports }, patch.Stream { bytes: target.bytes, cursor: &var cursor, patches: &var patches[..needed], tally: &var tally })
+    early cursor[0] > target.bytes.len() || cursor[0] > 0x7fffffff => Option.none
+    const labels = patch.Labels { blocks: &target.offsets[..half], routines: &target.offsets[half..], runtime: source.runtime, pool: cursor[0] }
+    const count = patch.apply(&var target.bytes[..cursor[0]], &patches[..tally[0]], labels)?
+    Option.some(cursor[0])
+}
