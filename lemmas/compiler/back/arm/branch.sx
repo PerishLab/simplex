@@ -1,0 +1,168 @@
+import back.arm.emit.encode
+import back.emit.patch
+import back.register.pool
+import back.register.transfer
+import back.ssa.graph
+import front.lex.operators
+import operand
+
+pub struct Mark {
+    pub origin: usize
+    pub next: usize
+    pub spills: usize
+    pub saved: u64
+}
+
+Mark : Copy {}
+
+pub view Edge {
+    pub work: &var [u64]
+    pub blocks: &[u64]
+    pub mark: Mark
+}
+
+fn slot(slots: u64, rank: usize) -> encode.Slot {
+    encode.Slot { base: 29, offset: 0 - (slots + rank.as<u64>() + 1) * 8 }
+}
+
+fn total(saved: u64) -> usize {
+    let count: usize = 0
+    for index in 0..8 { count += ((saved >> index.as<u64>()) & 1).as<usize>() }
+    count
+}
+
+fn preserve(frame: operand.Frame, mark: Mark, load: bool) {
+    let rank = mark.spills
+    for index in 0..8 {
+        early (mark.saved & (1 << index.as<u64>())) == 0 => continue
+        const register = encode.Register { code: 20 + index }
+        const place = slot(frame.header.slots, rank)
+        rank += 1
+        early load && restore(frame.stream, register, place) => continue
+        encode.store(frame.stream, register, place)
+    }
+}
+
+fn restore(stream: patch.Stream, register: encode.Register, place: encode.Slot) -> bool {
+    encode.load(stream, register, place)
+    true
+}
+
+pub fn enter(frame: operand.Frame, mark: Mark) {
+    encode.emit(frame.stream, 0xa9bf7bfd)
+    encode.emit(frame.stream, 0x910003fd)
+    const bytes = (frame.header.slots + mark.spills.as<u64>() + total(mark.saved).as<u64>()) * 8
+    encode.adjust(frame.stream, 0 - ((bytes + 15) & 0xfffffffffffffff0))
+    preserve(frame, mark, false)
+}
+
+fn moves(frame: operand.Frame, edge: Edge, lane: graph.Branch) {
+    const count = lane.inputs.count
+    early count == 0
+    early edge.work.len() < count * 7 + 2 && patch.reject(frame.stream)
+    const formal = graph.block(edge.blocks, lane.target).formal
+    for index in 0..count {
+        edge.work[index] = operand.input(frame, lane.inputs.start + index).owned
+        edge.work[count + index] = frame.homes[formal.start + index]
+    }
+    const steps = transfer.order(edge.work, count)
+    const slots = frame.header.slots
+    for step in 0..steps {
+        const at = count * 3 + step * 2
+        const source = encode.Home { owned: edge.work[at], slots }
+        const target = encode.Home { owned: edge.work[at + 1], slots }
+        encode.glide(frame.stream, target, source)
+    }
+}
+
+fn jump(frame: operand.Frame, edge: Edge, lane: graph.Branch) {
+    moves(frame, edge, lane)
+    early lane.target == edge.mark.next
+    encode.transfer(frame.stream, patch.Target.block(edge.mark.origin + lane.target), 0x14000000)
+}
+
+fn output(frame: operand.Frame, lane: graph.Branch, index: usize) -> encode.Home {
+    operand.input(frame, lane.inputs.start + index)
+}
+
+fn stage(frame: operand.Frame, lane: graph.Branch, count: usize) {
+    const scratch = encode.Register { code: 0 }
+    encode.adjust(frame.stream, 0 - (count * 16).as<u64>())
+    for index in 0..count {
+        const home = output(frame, lane, index)
+        encode.fetch(frame.stream, scratch, home)
+        encode.store(frame.stream, scratch, encode.Slot { base: 31, offset: ((count - 1 - index) * 16).as<u64>() })
+    }
+}
+
+fn many(frame: operand.Frame, lane: graph.Branch, count: usize, mark: Mark) -> bool {
+    stage(frame, lane, count)
+    preserve(frame, mark, true)
+    const top = 16 + frame.header.arity * 16
+    const stream = frame.stream
+    encode.load(stream, encode.Register { code: 16 }, encode.Slot { base: 29, offset: 0 })
+    encode.load(stream, encode.Register { code: 30 }, encode.Slot { base: 29, offset: 8 })
+    const scratch = encode.Register { code: 0 }
+    for index in 0..count {
+        encode.load(stream, scratch, encode.Slot { base: 31, offset: ((count - 1 - index) * 16).as<u64>() })
+        encode.store(stream, scratch, encode.Slot { base: 29, offset: top - ((index + 1) * 16).as<u64>() })
+    }
+    true
+}
+
+fn retire(frame: operand.Frame, lane: graph.Branch, count: usize) {
+    early count == 0
+    const first = output(frame, lane, 0)
+    encode.fetch(frame.stream, encode.Register { code: 0 }, first)
+    early count < 2
+    const second = output(frame, lane, 1)
+    encode.fetch(frame.stream, encode.Register { code: 1 }, second)
+}
+
+fn leave(frame: operand.Frame, lane: graph.Branch, mark: Mark) {
+    const count = frame.header.radio.as<usize>()
+    early count > 2 && wide(frame, lane, count, mark)
+    retire(frame, lane, count)
+    preserve(frame, mark, true)
+    const release = frame.header.arity * 16
+    const stream = frame.stream
+    encode.emit(stream, 0x910003bf)
+    encode.emit(stream, 0xa8c17bfd)
+    encode.adjust(stream, release)
+    encode.emit(stream, 0xd65f03c0)
+}
+
+fn wide(frame: operand.Frame, lane: graph.Branch, count: usize, mark: Mark) -> bool {
+    const top = 16 + frame.header.arity * 16
+    const delta = top - (count * 16).as<u64>()
+    const copied = many(frame, lane, count, mark)
+    const stream = frame.stream
+    encode.address(stream, encode.Register { code: 31 }, encode.Slot { base: 29, offset: delta })
+    encode.move(stream, encode.Register { code: 29 }, encode.Register { code: 16 })
+    encode.emit(stream, 0xd65f03c0)
+    copied
+}
+
+fn fork(frame: operand.Frame, edge: Edge, entry: graph.Block) {
+    const home = operand.home(frame, entry.condition)
+    const code = encode.register(home.owned)
+    const register = operators.pick(code < 32, code, 0)
+    encode.fetch(frame.stream, encode.Register { code: register }, home)
+    const opcode = operators.pick(entry.term == graph.Term.zero, 0xb5000000, 0xb4000000) | register
+    const at = frame.stream.cursor[0]
+    encode.emit(frame.stream, opcode)
+    moves(frame, edge, entry.taken)
+    encode.transfer(frame.stream, patch.Target.block(edge.mark.origin + entry.taken.target), 0x14000000)
+    const delta = frame.stream.cursor[0] - at
+    early frame.stream.cursor[0] > frame.stream.bytes.len() || delta > 0xffffc && patch.reject(frame.stream)
+    patch.write(frame.stream.bytes, at, 4, (opcode | ((delta / 4) << 5)).as<u64>())
+    jump(frame, edge, entry.fall)
+}
+
+pub fn finish(frame: operand.Frame, edge: Edge, entry: graph.Block) {
+    switch entry.term {
+        graph.Term.leave => leave(frame, entry.taken, edge.mark)
+        graph.Term.jump => jump(frame, edge, entry.taken)
+        graph.Term.zero | graph.Term.nonzero => fork(frame, edge, entry)
+    }
+}
