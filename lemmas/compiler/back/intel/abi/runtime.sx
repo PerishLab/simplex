@@ -1,88 +1,118 @@
+import back.artifact
 import back.emit.patch
+import back.intel.encode
 import back.intel.encoding
-import back.intel.operation
-import front.lex.ascii
-import ir.instruction
+import back.intel.slab
+import back.ssa.catalog
+import back.ssa.graph
+import back.ssa.pipeline
+import front.lex.operators
 import ir.memory
+import select
 
-fn system(chamber: patch.Stream, arity: usize) {
-    const trio = arity == 3
-    const pair = arity == 2
-    patch.put(chamber, &[ascii.select(trio, [0x5a, 0x90]), ascii.select(trio || pair, [0x5e, 0x90]), ascii.select(arity > 0, [0x5f, 0x90])])
+pub view Edge {
+    pub stream: patch.Stream
+    pub homes: &[u64]
+    pub inputs: &[u64]
+    pub work: &var [u64]
 }
 
-fn windows(chamber: patch.Stream, arity: usize) {
-    const trio = arity == 3
-    const pair = arity == 2
-    patch.put(chamber, &[
-        ascii.select(trio, [0x41, 0x90]),
-        ascii.select(trio, [0x58, 0x90]),
-        ascii.select(trio || pair, [0x5a, 0x90]),
-        ascii.select(arity == 1 || trio || pair, [0x59, 0x90]),
-    ])
+pub view Pack {
+    pub words: &[u64]
+    pub table: &[u64]
+    pub room: pipeline.Budget
 }
 
-fn slot(index: u64) -> usize {
-    early index >= 9 => index.as<usize>() + 3
-    index.as<usize>() - 1
+pub view Site {
+    pub offsets: &var [usize]
+    pub stubs: &var [usize]
+    pub pack: Pack
+    pub imports: &var [artifact.Relocation]
+    pub base: &var [usize]
+    pub meta: &[u64]
 }
 
-fn host(stream: patch.Stream, index: u64, native: bool) {
-    const arity = memory.henna(index)
-    early index == 0 && patch.reject(stream)
-    switch convention(native) {
-        Convention.system => system(stream, arity)
-        Convention.windows => windows(stream, arity)
+pub struct Mark {
+    pub total: usize
+    pub origin: usize
+    pub index: usize
+    pub spills: usize
+    pub saved: u64
+}
+
+Mark : Copy {}
+
+fn grow(need: usize, count: usize) -> usize {
+    early count > need => count
+    need
+}
+
+fn demand(item: graph.Node, table: &[u64], host: bool) -> usize {
+    early item.opcode == 71 || item.opcode == 72 => item.operand.as<usize>()
+    early item.opcode == 64 => grow(operators.widen(host, 4, 0).as<usize>(), memory.henna(item.operand))
+    early host && (item.opcode == 53 || item.opcode == 58 || item.opcode == 59) => 4
+    early item.opcode != 12 && item.opcode != 35 && item.opcode != 47 => 0
+    const target = catalog.entry(table, item.operand.as<usize>())
+    let arity = target.header.arity.as<usize>()
+    let radio = target.header.radio.as<usize>()
+    early radio > 2 && radio > arity => radio
+    arity
+}
+
+pub fn margin(routine: &graph.Routine, table: &[u64], host: bool) -> usize {
+    let need: usize = 0
+    for index in 0..routine.tally.nodes {
+        const item = graph.node(routine.arena.nodes, index)
+        early !item.live => continue
+        need = grow(need, demand(item, table, host))
     }
-    operation.transfer(stream, patch.Target.runtime(slot(index)), 0xe8)
-    patch.byte(stream, 0x50)
+    need
 }
 
-enum Convention {
-    system
-    windows
+pub fn allocate(frame: select.Frame, item: graph.Node) -> bool {
+    early frame.mode.native => reserved(frame, item, 8)
+    slab.allocate(frame.stream, item.operand, frame.mode.cached)
+    select.keep(frame, 0, item, 0)
+    select.keep(frame, 2, item, 1)
+    true
 }
 
-bucket convention(native: bool) -> Convention {
-    native => Convention.windows
-    _ => Convention.system
+fn reserved(frame: select.Frame, item: graph.Node, slot: usize) -> bool {
+    encode.immediate(frame.stream, encoding.Register { code: 1 }, item.operand)
+    encode.transfer(frame.stream, patch.Target.runtime(slot), 0xe8)
+    select.keep(frame, 0, item, 0)
+    select.keep(frame, 2, item, 1)
+    true
 }
 
-enum Dispatch {
-    host
-    allocate
-    fill
-    free
-    instruction
+pub fn fill(frame: select.Frame, item: graph.Node) -> bool {
+    select.read(frame, 1, item, 0)
+    select.read(frame, 2, item, 1)
+    early frame.mode.native => stuffed(frame, item)
+    slab.fill(frame.stream, item.operand, frame.mode.cached)
+    select.keep(frame, 0, item, 0)
+    select.keep(frame, 2, item, 1)
+    true
 }
 
-bucket dispatch(opcode: u64, native: bool) -> Dispatch {
-    opcode == instruction.Code.host.raw() => Dispatch.host
-    native && opcode == instruction.Code.allocate.raw() => Dispatch.allocate
-    native && opcode == instruction.Code.fill.raw() => Dispatch.fill
-    native && opcode == instruction.Code.free.raw() => Dispatch.free
-    _ => Dispatch.instruction
+fn stuffed(frame: select.Frame, item: graph.Node) -> bool {
+    encode.immediate(frame.stream, encoding.Register { code: 8 }, item.operand)
+    encode.transfer(frame.stream, patch.Target.runtime(9), 0xe8)
+    select.keep(frame, 0, item, 0)
+    select.keep(frame, 2, item, 1)
+    true
 }
 
-pub fn emit(stream: patch.Stream, imbue: encoding.Imbue, native: bool, cached: bool) {
-    switch dispatch(imbue.oasis, native) {
-        Dispatch.host => host(stream, imbue.abase, native)
-        Dispatch.allocate => {
-            patch.byte(stream, 0xb9)
-            patch.little(stream, 4, imbue.abase)
-            operation.transfer(stream, patch.Target.runtime(8), 0xe8)
-            patch.put(stream, &[0x50, 0x52])
-        }
-        Dispatch.fill => {
-            patch.put(stream, &[0x5a, 0x59, 0x41, 0xb8])
-            patch.little(stream, 4, imbue.abase)
-            operation.transfer(stream, patch.Target.runtime(9), 0xe8)
-            patch.put(stream, &[0x50, 0x52])
-        }
-        Dispatch.free => {
-            patch.put(stream, &[0x5a, 0x59])
-            operation.transfer(stream, patch.Target.runtime(10), 0xe8)
-        }
-        Dispatch.instruction => operation.plant(stream, imbue, cached)
-    }
+pub fn free(frame: select.Frame, item: graph.Node) -> bool {
+    early frame.mode.native => freed(frame, item)
+    select.read(frame, 7, item, 0)
+    slab.release(frame.stream, frame.mode.cached)
+    true
+}
+
+fn freed(frame: select.Frame, item: graph.Node) -> bool {
+    select.read(frame, 1, item, 0)
+    select.read(frame, 2, item, 1)
+    encode.transfer(frame.stream, patch.Target.runtime(10), 0xe8)
+    true
 }
