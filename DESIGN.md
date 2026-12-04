@@ -428,6 +428,78 @@ synchronously on slices or the three currency interfaces. Asynchronous host
 adapters await readiness at the boundary and feed those same synchronous
 operations. The language defines one interface family for both uses.
 
+#### Orthogonal built-in host capabilities: `clock`, `entropy`, `env`, `process` (#167)
+
+Under Capability-by-Import (#166), four core OS capabilities are provided as
+built-in compiler-staged modules (`import clock`, `import entropy`, `import env`,
+`import process`) with uniform `Result<T, Fault>` error semantics from #170:
+
+- **Linux zero-`libc.so.6` direct syscall contract**: Every Linux x86_64
+  executable using `clock`, `entropy`, `env`, or `process` lowers exclusively to
+  direct Linux `syscall` instructions (and entry-stack `argc`/`argv`/`envp`
+  inspection), emitting **zero** `libc.so.6` `DT_NEEDED` entries (`readelf -d`).
+- **Windows on-demand PE32+ IAT pruning**: `clock`, `env`, and `process` bind
+  only the referenced `KERNEL32.dll` APIs; `entropy` binds
+  `bcrypt.dll!BCryptGenRandom` only when `entropy` is referenced; `ws2_32.dll`
+  is never emitted unless `net` is referenced.
+- **Darwin on-demand `libSystem.B.dylib` symbols**: `darwin-aarch64` binds only
+  the `libSystem.B.dylib` symbols required by the referenced capability modules
+  (`_clock_gettime`/`_nanosleep`/`___error` for `clock`, `_getentropy` for
+  `entropy`, `__NSGetEnviron` for `env`, and POSIX spawn/pipe/kill/wait symbols
+  for `process`).
+- **`Fault` mapping**: OS error codes map deterministically to `Fault` variants:
+  permission errors (`EACCES`/`EPERM`) -> `Fault.denied`, destination buffer too
+  small (`ERANGE`) -> `Fault.full`, resource busy/contended (`EBUSY`/`EAGAIN`) ->
+  `Fault.busy`, unsupported platform capability (`ENOSYS`/`ENOTSUP`) ->
+  `Fault.alien`, EOF/exhaustion -> `Fault.end`, and deterministic invalid input
+  or syscall failure -> `Fault.fault`.
+
+Module surfaces:
+
+```sx
+// import clock — wall clock, monotonic clock, and sleep (no calendar/timezone/cron)
+pub fn wall() -> Result<u64, Fault>              // UTC epoch nanoseconds
+pub fn steady() -> Result<u64, Fault>            // Monotonic nanoseconds (CLOCK_MONOTONIC / QPC)
+pub fn sleep(delay: u64) -> Result<usize, Fault> // Sleep nanoseconds (EINTR-safe)
+pub fn pause(delay: u64) -> Result<usize, Fault> // Sleep milliseconds
+
+// import entropy — OS CSPRNG fill (full fill or Fault, zero PRNG fallback)
+pub fn fill(target: &var [u8]) -> Result<usize, Fault> // Linux getrandom loop / macOS <=256B getentropy loop / Windows BCryptGenRandom
+pub fn random(target: &var [u8]) -> i64                // Raw byte-count fill compatibility wrapper
+
+// import env — read-only process environment (no global mutable setenv)
+pub fn count() -> usize                                                // Visible entry count (ignores Windows =C: drive entries)
+pub fn find(key: &[u8], target: &var [u8]) -> Result<Option<usize>, Fault>  // Option.none if missing, Option.some(0) if empty, Fault.full if buffer too small; case-insensitive on Windows
+pub fn entry(index: usize, target: &var [u8]) -> Result<Option<usize>, Fault> // KEY=VALUE entry at index
+pub fn known(key: &[u8]) -> bool                                       // True iff key exists (even when value is empty)
+
+// import process — argv, stdio, shell-free spawn, and single vs tree lifecycle
+pub enum Scope { single, tree }       // Unix single pid vs isolated PGID; Windows single process vs Job Object
+pub enum Stream { inherit, discard, pipe }
+pub struct Spec { pub scope: Scope, pub input: Stream, pub output: Stream, pub error: Stream }
+pub struct Child { pub id: i64, pub scope: Scope, pub input: i64, pub output: i64, pub error: i64, pub group: i64 }
+pub struct Status { pub code: i64, pub signal: i64 }
+
+pub fn count() -> usize
+pub fn argument(index: usize, target: &var [u8]) -> Result<Option<usize>, Fault>
+pub fn read(handle: i64, target: &var [u8]) -> Result<usize, Fault>
+pub fn write(handle: i64, source: &[u8]) -> Result<usize, Fault>
+pub fn close(handle: i64) -> Result<usize, Fault>
+pub fn spawn(spec: Spec, command: &[u8], folder: &[u8], environ: &[u8]) -> Result<Child, Fault>
+pub fn signal(child: Child, code: i64) -> Result<usize, Fault>
+pub fn kill(child: Child) -> Result<usize, Fault>
+pub fn wait(child: Child) -> Result<Status, Fault>
+```
+
+`process.spawn` executes `command` (NUL-separated `exe\0arg1\0...`) directly
+without invoking a shell. `folder` sets the child working directory when
+non-empty; `environ` supplies NUL-separated `K=V\0...` pairs when non-empty
+(inheriting the current environment when empty). All newly created pipe handles
+are non-inheritable by default (`O_CLOEXEC` on Unix, `HANDLE_FLAG_INHERIT`
+cleared on Windows). `Scope.tree` isolates the child into a dedicated Unix
+process group (`setpgid(0, 0)`) or Windows Job Object (`KILL_ON_JOB_CLOSE`) so
+`process.signal` and `process.kill` target the entire descendant tree.
+
 #### Append-only contiguous pools and compact handles (#150)
 
 Recursive ASTs, IR graphs, DAGs and cyclic structures live inside built-in
@@ -637,10 +709,14 @@ The matching Linux x86_64 seed SHA-256 is
    - **Host process runtime**: Source-level `extern "c"` is refused at parse
      with `module.extern` (`39`, exit 7). Host access is Capability-by-Import:
      orthogonal namespaces `fs`, `net`, `process`, `clock`, `entropy`, `env`
-     (plus compiler-recognized `Host.*`). `entropy.random(&var buf)` and
-     `Host.entropy` lower to a host opcode that binds `bcrypt.dll!BCryptGenRandom`
-     on Windows, `_getentropy` on Darwin, and `getrandom` on Linux, and only
-     when that primitive is referenced. File `Host.*` operations (`Host.count`,
+     (plus compiler-recognized `Host.*`). `clock`, `entropy`, `env`, and
+     `process` are compiler-staged built-in modules (#167) lowering to
+     dedicated host opcodes (`Host.entropy`, `Host.clock`, `Host.env`,
+     `Host.process`) with strict on-demand backend emission: Linux emits direct
+     syscalls only (zero `libc.so.6` `DT_NEEDED`), Windows emits `KERNEL32.dll`
+     plus `bcrypt.dll!BCryptGenRandom` only when `entropy` is referenced (and
+     never `ws2_32.dll` unless `net` is referenced), and Darwin binds only the
+     referenced `libSystem.B.dylib` symbols. File `Host.*` operations (`Host.count`,
      `Host.span`, `Host.load`, `Host.open`, `Host.read`, `Host.write`,
      `Host.close`, `Host.finish` — never raw `free`) still lower to the local
      host runtime ABI (`sx$rt$*` slots) when an executable uses them. Linux captures
