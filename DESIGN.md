@@ -576,6 +576,46 @@ of 32 wait slots (64 bytes plus leftover buffer space); Unix keeps 64 slots of
 `GetQueuedCompletionStatus`; kqueue keeps remaining nanoseconds on `timespec`.
 `tools/socket` holds the tri-OS reactor sources.
 
+#### Structured OS threads and Futex-family `Lock<T>` (#173)
+
+`import thread` provides Futex-family mutual exclusion (`Lock<T>`, `Guard<T>`)
+and structured OS threads (`Task`, `Handle`, `spawn`, `join`) through the
+compiler-staged `/\0/thread.sx` module and `Host.thread` (slot 18, capability
+bit `65536`):
+
+- **Futex-family `Lock<T>` and `Guard<T>`**: `thread.lock<T>(value)` allocates
+  a heap-stable 64-byte OS lock cell and a 1-element `List<T>` cell so `Lock<T>`
+  can be shared via `&Lock<T>` across OS threads and automatically freed on
+  scope exit. `thread.acquire<T>(&lock)` acquires the lock and returns a linear,
+  lexical `Guard<T>` view exposing `pub slot: &var [T]`. `thread.release<T>(guard)`
+  consumes the guard and unlocks immediately; leaving scope (including `early`,
+  `break`, `continue`, `?`, or loop back-edge) deterministically auto-unlocks
+  any unconsumed `Guard<T>`.
+- **Compile-time forbid `.await` under lock (`async.lock`, rule `105`, exit 7)**:
+  At every `.await` site inside an `async fn`, the compiler scans all live
+  (unmoved) locals in scope; if any local is or contains a `Guard<T>`, compilation
+  is refused with `async.lock` (exit 7). Explicitly consuming the guard via
+  `thread.release(guard)` or letting its lexical scope end before `.await`
+  permits suspension.
+- **Structured OS thread `spawn`/`join`**: `thread.spawn(task: &Task)` spawns a
+  real OS thread executing `task.run() -> i64` and returns `Result<Handle, Fault>`.
+  `thread.join(handle)` waits for completion, reclaims thread resources, and
+  returns `Result<i64, Fault>`. Any unjoined `Handle` leaving scope is
+  deterministically auto-joined before the enclosing stack frame tears down.
+- **Tri-OS native backends (`tools/thread`)**:
+  - **Linux x86_64 (zero-`libc.so.6`)**: 3-state atomic `SYS_futex`
+    (`FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE`) for `Lock<T>`, and direct
+    `SYS_mmap` + `SYS_clone` (`CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID`)
+    + `SYS_exit` + `FUTEX_WAIT` join + `SYS_munmap`, emitting zero `libc.so.6`
+    `DT_NEEDED` entries.
+  - **Windows x86_64 (`KERNEL32.dll` only)**: `SRWLOCK`
+    (`AcquireSRWLockExclusive`/`ReleaseSRWLockExclusive`/`TryAcquireSRWLockExclusive`)
+    and `CreateThread`/`WaitForSingleObject`/`CloseHandle` with on-demand PE32+
+    IAT pruning.
+  - **macOS ARM64 (`libSystem.B.dylib`)**: `os_unfair_lock`
+    (`_os_unfair_lock_lock`/`_os_unfair_lock_unlock`/`_os_unfair_lock_trylock`)
+    and `_pthread_create`/`_pthread_join` with on-demand Mach-O bindings.
+
 #### Append-only contiguous pools and compact handles (#150)
 
 Recursive ASTs, IR graphs, DAGs and cyclic structures live inside built-in
