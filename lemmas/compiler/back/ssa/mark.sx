@@ -1,0 +1,124 @@
+import catalog
+import front.lex.operators
+
+view Input {
+    words: &[u64]
+    meta: &[u64]
+}
+
+Input : Copy {}
+
+enum Body {
+    allowed
+    denied
+}
+
+bucket allowed(opcode: u64) -> Body on opcode {
+    2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 13 => Body.allowed
+    16 | 17 | 18 | 28 | 30 | 31 | 32 | 36 | 37 => Body.allowed
+    48 | 49 | 50 | 51 | 52 | 54 | 55 | 60 | 65 => Body.allowed
+    67 | 68 | 69 | 70 | 73 | 74 => Body.allowed
+    _ => Body.denied
+}
+
+pub fn fast(table: &[u64], ordinal: usize) -> bool {
+    ((table[ordinal * catalog.stride + 4] >> 2) & 1) != 0
+}
+
+pub fn leaf(table: &[u64], ordinal: usize) -> bool {
+    (table[ordinal * catalog.stride + 4] & 8) != 0
+}
+
+fn deny(table: &var [u64], ordinal: usize, count: usize) {
+    early ordinal >= count
+    const spot = ordinal * catalog.stride + 4
+    table[spot] = table[spot] | 16
+}
+
+fn exports(input: Input, summary: catalog.Summary, table: &var [u64]) {
+    const meta = input.meta
+    early meta.len() < 16
+    const total = (meta[2] + meta[3]).as<usize>()
+    for index in 0..total {
+        const at = 16 + index * 8
+        early at >= meta.len() => continue
+        deny(table, meta[at].as<usize>(), summary.routines)
+    }
+}
+
+fn boundary(input: Input, summary: catalog.Summary, table: &var [u64]) {
+    const words = input.words
+    const count = summary.routines
+    for ordinal in 0..count {
+        const spot = ordinal * catalog.stride + 4
+        table[spot] = table[spot] & 3
+    }
+    const entry = operators.widen(summary.end + 1 < words.len(), words[summary.end + 1], count.as<u64>()).as<usize>()
+    deny(table, entry, count)
+    exports(input, summary, table)
+    for ordinal in 0..count {
+        const item = catalog.entry(table, ordinal)
+        const steps = (item.end - item.begin) / 2 + 1
+        for step in 0..steps {
+            const at = item.begin + step * 2
+            early words[at] != 70 => continue
+            deny(table, words[at + 1].as<usize>(), count)
+        }
+    }
+}
+
+fn direct(words: &[u64], item: catalog.Entry) -> bool {
+    const header = item.header
+    early header.arity < 1 || header.arity > 4 || header.radio > 2 => false
+    const steps = (item.end - item.begin) / 2 + 1
+    let step: usize = 0
+    loop {
+        early step >= steps => break true
+        const opcode = words[item.begin + step * 2]
+        early opcode == 19 || opcode == 33 => break false
+        step += 1
+    }
+}
+
+fn terminal(radio: u64, opcode: u64) -> bool {
+    early radio == 1 => opcode == 14
+    early radio == 2 => opcode == 27
+    radio == 0 && (opcode == 14 || opcode == 46)
+}
+
+fn simple(words: &[u64], item: catalog.Entry) -> bool {
+    const header = item.header
+    early !header.shaped || header.arity > 16 || header.radio > 2 || header.slots > 16 => false
+    const steps = (item.end - item.begin) / 2
+    early steps < 1 || steps > 16 || !terminal(header.radio, words[item.end]) => false
+    let step: usize = 0
+    loop {
+        early step >= steps => break true
+        const at = item.begin + step * 2
+        const opcode = words[at]
+        const operand = words[at + 1]
+        const valid = switch allowed(opcode) {
+            Body.allowed => true
+            Body.denied => false
+        }
+        early !valid => break false
+        early opcode == 3 && operand >= header.arity => break false
+        early (opcode == 16 || opcode == 17 || opcode == 18) && operand >= header.slots => break false
+        step += 1
+    }
+}
+
+pub fn mark(words: &[u64], meta: &[u64], summary: catalog.Summary, table: &var [u64]) {
+    boundary(Input { words, meta }, summary, table)
+    for ordinal in 0..summary.routines {
+        const spot = ordinal * catalog.stride + 4
+        const flags = table[spot]
+        const keep = flags & 3
+        table[spot] = keep
+        early (flags & 16) != 0 => continue
+        const item = catalog.entry(table, ordinal)
+        const wide = operators.widen(direct(words, item), 4, 0)
+        const thin = operators.widen(simple(words, item), 8, 0)
+        table[spot] = keep | wide | thin
+    }
+}
