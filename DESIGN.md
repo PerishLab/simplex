@@ -186,6 +186,14 @@ exemption list. Executable and dynamic-library emission
   with type aliases and generics, with zero inheritance hierarchies. When a
   receiver conforms to two or more interfaces declaring the same method name,
   the call is hard-refused (`model.conformance`) rather than picking first-match.
+  Generic `fn`, `bucket`, `struct`, `enum` and `interface` declarations accept
+  up to four distinct interface bounds per type parameter, written
+  `<K: Hash + Equal, V>`. Bounds may name imported interfaces, including
+  `mod.Interface`. A duplicate or fifth bound reports `model.conformance`
+  at that bound. Every instantiation checks each bound against the actual
+  type, including conformances to interfaces in other modules or dylibs.
+  A call on a bounded type parameter reports `model.conformance` at the
+  method name if multiple bounds declare that method.
   Single-method `&Interface` and `&var Interface` targets (including concrete
   generic `Interface<Args>`) admit stack-borrowed SAM closures (`(x) { ... }`,
   `(x) switch ...`, `(x) loop ...`, `async (x) { ... }`) with
