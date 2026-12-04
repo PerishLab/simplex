@@ -319,14 +319,17 @@ or reads a data binding across a dylib, reports `module.storage`.
   `break`/`continue`, loop back-edge, `?`, reassignment, discarded temporaries)
   with runtime drop-flags for conditional moves and zero freeing of borrowed
   slices (`&[T]`/`&var [T]`) or moved-out values. Source-level `extern "c"`
-  symbols starting with `sx$` are refused with `foreign.reserved` (exit 7), and
+  symbols starting with `sx$` are refused with `foreign.reserved` (exit 7),
   duplicate `extern "c"` symbols within one Lemma (same file or across files of
-  the Lemma) are refused with `foreign.duplicate` (exit 7).
+  the Lemma) are refused with `foreign.duplicate` (exit 7), and calling an
+  unrouted `extern "c"` symbol (with zero implicit `"read"`/`"write"`/`"close"`
+  aliases) is refused with `model.foreign` (`104`, exit 7).
 - **Parameterless process entry**: `main` stays `() -> i64`; executables that use
   compiler-recognized `Host.*` operations (exposed via `import host`: `count`,
-  `span`, `argument`, `open`, `read`, `write`, `close`, `finish`) link a local
-  host runtime for the real command line and file bytes, and every other program
-  keeps the existing startup.
+  `span`, `argument`, `open`, `read`, `write`, `close`, `finish`) embed a local
+  host runtime (direct syscalls on Linux with zero `libc.so.6` `DT_NEEDED`) for
+  the real command line and file bytes, and every other program keeps the
+  existing startup.
 - **Orthogonal systems-language scope**: Simplex benchmarks directly against
   C++, Rust and Zig as a systems-grade general-purpose programming language; it
   does not solve markup, layout, styling or other specialized domain-specific

@@ -610,9 +610,10 @@ The matching Linux x86_64 seed SHA-256 is
      `rdi, rsi, rdx, rcx, r8, r9` and eight FP arguments in `xmm0..7`; `9..=16 B`
      pairs and aggregates pass in consecutive registers and return in `rax + rdx`;
      aggregates above `16 B` use a hidden `rdi` `sret` pointer; emits standalone
-     static `ET_EXEC` when dependency-free, dynamic `PT_INTERP` PIE when linking
-     `libc.so.6` or `<stem>.so` (`DT_RUNPATH=$ORIGIN`), and `ET_DYN`
-     `<stem>.so` shared libraries.
+     static `ET_EXEC` when dependency-free (including executables using the host
+     runtime, which emits direct Linux syscalls with zero `libc.so.6`
+     `DT_NEEDED`), dynamic `PT_INTERP` PIE when linking `<stem>.so`
+     (`DT_RUNPATH=$ORIGIN`), and `ET_DYN` `<stem>.so` shared libraries.
    - **`windows-x86_64` (`PE32+` + Microsoft x64)**: Up to four arguments in
      `rcx/xmm0, rdx/xmm1, r8/xmm2, r9/xmm3` with mandatory `32 B` caller shadow
      space and `16 B` stack alignment before every call; `1, 2, 4, 8 B` values
@@ -631,7 +632,10 @@ The matching Linux x86_64 seed SHA-256 is
      built-in SHA-256 `CodeDirectory` (`LC_CODE_SIGNATURE`).
    - **Host process runtime**: Source code cannot bind `extern "c"` symbols
      starting with `sx$` (`foreign.reserved`, `82`) or duplicate an `extern "c"`
-     symbol within the same Lemma (`foreign.duplicate`, `83`). Instead, the
+     symbol within the same Lemma (`foreign.duplicate`, `83`), and calling an
+     unrouted `extern "c"` symbol (including `"read"`, `"write"`, or `"close"`,
+     which are no longer implicitly aliased) fails with `model.foreign` (`104`,
+     exit 7). Instead, the
      compiler recognizes typed `Host.*` operations (`Host.count`, `Host.span`,
      `Host.load`, `Host.open`, `Host.read`, `Host.write`, `Host.close`,
      `Host.finish` — never raw `free`) and lowers them directly to the local
@@ -663,8 +667,7 @@ The matching Linux x86_64 seed SHA-256 is
      length is the caller's capacity. `open` copies the slice into a
      4096-byte routine buffer and appends the NUL; a longer path returns
      `-1`. Darwin passes `open`'s mode on the stack because the libSystem
-     argument is variadic. `sx$rt$open` keeps a frame across its call to
-     `sx$rt$file`; returning without that frame loops on the link register.
+     argument is variadic.
      A shared library that references the runtime is refused.
 
 ## Library identity, mechanical seal and S3 distribution
