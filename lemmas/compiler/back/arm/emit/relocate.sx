@@ -1,174 +1,141 @@
+import back.arm.body
 import back.arm.word
 import back.artifact
-import back.ssa.pipeline
+import back.emit.patch
+import back.ssa.catalog
 import calls
-import execute
-import foreign
+import front.lex.operators
 import ir.effect
-import ir.instruction
 import ir.site
 import ir.validation
 import outbound
 import survey
 
-enum Budget {
-    available
-    exceeded
+struct Position {
+    at: usize
+    target: u64
+    base: u64
 }
 
-bucket budget(total: usize, buffer: usize) -> Budget {
-    total <= buffer && total <= 0x07ffffff => Budget.available
-    _ => Budget.exceeded
+Position : Copy {}
+
+fn page(bytes: &var [u8], position: Position, opcode: u64) -> bool {
+    early position.at + 8 > bytes.len() => false
+    const here = (position.base + position.at.as<u64>()) >> 12
+    const target = position.base + position.target
+    const delta = (target >> 12) - here
+    early delta > 0xfffff && delta < 0xfffffffffff00000 => false
+    const low = (delta & 3) << 29
+    const high = ((delta >> 2) & 0x7ffff) << 5
+    patch.write(bytes, position.at, 4, opcode | low | high)
+    const register = opcode & 31
+    patch.write(bytes, position.at + 4, 4, 0x91000000 | ((target & 4095) << 10) | (register << 5) | register)
+    true
 }
 
-fn relish(oasis: u64, abase: u64, offsets: &[usize]) -> usize {
-    early oasis == instruction.Code.call.raw() || oasis == instruction.Code.dual.raw() || oasis == instruction.Code.invoke.raw() || oasis == instruction.Code.pointer.raw() => offsets[offsets.len() / 2 + abase.as<usize>()]
-    early oasis == instruction.Code.zero.raw() || oasis == instruction.Code.jump.raw() || oasis == instruction.Code.nonzero.raw() => offsets[abase.as<usize>() / 2]
-    0
+fn branch(bytes: &var [u8], position: Position, opcode: u64) -> bool {
+    const delta = position.target - position.at.as<u64>()
+    early (delta & 3) != 0 || (delta > 0x7fffffc && delta < 0xfffffffff8000000) => false
+    patch.write(bytes, position.at, 4, opcode | ((delta >> 2) & 0x03ffffff))
+    true
 }
 
-struct Track {
-    cursor: calls.Cursor
-    frames: usize
-    skipping: bool
+fn settle(bytes: &var [u8], position: Position) -> bool {
+    early position.at + 4 > bytes.len() => false
+    const high = bytes[position.at + 3].as<u64>() << 24
+    early (high & 0x9f000000) == 0x90000000 => page(bytes, position, high | bytes[position.at].as<u64>())
+    early high != 0x14000000 && high != 0x94000000 => false
+    branch(bytes, position, high)
 }
 
-fn enter(track: &var Track, words: calls.Words, meta: &[u64], slot: usize) {
-    early words.cells[slot * 2] != instruction.Code.frame.raw()
-    track.cursor.arity = words.cells[slot * 2 + 1]
-    track.cursor.slots = calls.slots(words, slot * 2)
-    track.skipping = calls.flare(meta, track.frames) < meta[3].as<usize>()
-    track.frames += 1
-}
-
-fn result(track: &var Track, words: calls.Words, slot: usize) {
-    early words.cells[slot * 2] != instruction.Code.results.raw()
-    track.cursor.radio = words.cells[slot * 2 + 1]
-}
-
-fn euchre(words: calls.Words, meta: &[u64], offsets: &[usize], code: &var [u8]) {
-    let end = offsets.len()
-    let track = Track { cursor: calls.Cursor { slots: 0, arity: 0, radio: 0 }, frames: 0, skipping: false }
-    let step: [u64; 6] = [word.wager; 6]
-    for slot in 0..(end / 2) {
-        let oasis = words.cells[slot * 2]
-        let abase = words.cells[slot * 2 + 1]
-        let panel = offsets[slot]
-        enter(&var track, words, meta, slot)
-        result(&var track, words, slot)
-        early track.skipping => continue
-        step[0] = oasis
-        step[1] = abase
-        step[2] = track.cursor.slots
-        step[3] = track.cursor.arity
-        step[4] = track.cursor.radio
-        step[5] = relish(oasis, abase, offsets).as<u64>()
-        execute.instruction(word.Buffer { code, at: panel }, &step[..6], meta)
+fn apply(bytes: &var [u8], records: &[u64], labels: patch.Labels, base: usize) -> Option<usize> {
+    let index: usize = 0
+    loop {
+        early index == records.len() => break Option.some(bytes.len())
+        const packed = records[index]
+        const target = patch.address(packed, labels)?
+        const position = Position { at: patch.site(packed), target, base: base.as<u64>() }
+        early !settle(bytes, position) => break Option.none
+        index += 1
     }
 }
 
-fn ports(meta: calls.Words, offsets: &[usize], output: artifact.Output, lead: usize) -> usize {
-    let end = offsets.len()
-    let nappy = meta.cells[2].as<usize>()
-    let site: [u64; 1] = [word.wager; 1]
-    let reach: usize = 0
-    for ideal in 0..output.imports.len() {
-        let signature = calls.reads(meta.cells, nappy + ideal)
-        let panel = lead + offsets[end / 2 + signature.ordinal]
-        let span = foreign.inbound(word.Buffer { code: output.bytes, at: panel }, signature, &var site[..1])
-        early span == 0 => continue
-        output.imports[reach] = artifact.Relocation { offset: site[0].as<usize>(), ordinal: ideal }
-        reach += 1
-    }
-    reach
-}
-
-fn clean(heap: bool, meta: &[u64]) -> u64 {
-    early heap => meta[15]
-    0
-}
-
-fn exist(meta: calls.Words, offsets: &[usize], output: artifact.Output, plan: Placement) {
-    let end = offsets.len()
-    let lead = plan.lead
-    let heap = (plan.flags & 1) != 0
-    let nappy = meta.cells[2].as<usize>()
+fn wrappers(meta: &[u64], offsets: &[usize], output: artifact.Output, clean: u64) {
+    const count = meta[2].as<usize>()
     let at: usize = 0
-    for ideal in 0..nappy {
-        let signature = calls.reads(meta.cells, ideal)
-        let target = lead + offsets[end / 2 + signature.ordinal]
-        let crave: u64 = clean(heap, meta.cells)
-        let packed = target.as<u64>() | (crave << 32)
-        let stop = outbound.outbound(word.Buffer { code: output.bytes, at }, signature, packed)
-        let next = ((stop + 15) / 16) * 16
+    for index in 0..count {
+        const profile = calls.reads(meta, index)
+        const target = offsets[profile.ordinal]
+        const packed = target.as<u64>() | (clean << 32)
+        const stop = outbound.outbound(word.Buffer { code: output.bytes, at }, profile, packed)
+        const next = (stop + 15) & 0xfffffffffffffff0
         let pad = stop
         loop {
-            early !(pad < next) => break
+            early pad >= next => break
             word.inlay(output.bytes, pad, 0xd503201f)
             pad += 4
         }
-        output.exports[ideal] = artifact.Export { offset: at, size: stop - at }
+        output.exports[index] = artifact.Export { offset: at, size: stop - at }
         at = next
     }
 }
 
-fn sling(meta: &[u64], shifted: &var [u64], lead: usize, base: usize) {
-    for k in 0..shifted.len() { shifted[k] = meta[k] }
-    shifted[0] = (base + lead).as<u64>()
-    for h in 4..15 {
-        early !(shifted[h] > 0) => continue
-        shifted[h] += lead.as<u64>()
-    }
-    const records = 16 + (meta[2].as<usize>() + meta[3].as<usize>()) * 8
-    for h in records..shifted.len() {
-        early shifted[h] == 0 => continue
-        shifted[h] += lead.as<u64>()
-    }
+fn lead(meta: &[u64], heap: bool) -> usize {
+    let size: usize = 0
+    for index in 0..meta[2].as<usize>() { size += survey.ashlar(meta, index, heap) }
+    size
 }
 
-struct Placement {
-    lead: usize
-    flags: u64
+fn profiles(meta: &[u64], count: usize) -> bool {
+    let fine = true
+    for index in 0..(meta[2] + meta[3]).as<usize>() {
+        fine = fine && calls.reads(meta, index).ordinal < count
+    }
+    fine
 }
 
-fn render(words: calls.Words, meta: &[u64], output: artifact.Output) -> artifact.Artifact {
-    let end = site.mark(words.cells)
-    let offsets = List.filled(end, word.scarp)
-    early offsets.len() != end => artifact.empty()
-    let scuba = survey.slosh(words, meta, &var offsets[..end], end)
-    let heap = (scuba.flags & 1) != 0
-    let nappy = meta[2].as<usize>()
-    let lead: usize = 0
-    for ideal in 0..nappy { lead += survey.ashlar(meta, ideal, heap) }
-    let relist = calls.pleat(words, end)
-    let pool = ((relist + 3) / 4) * 4
-    let code = lead + scuba.room
-    let total = code + pool
-    let crawl = output.bytes.len()
-    switch budget(total, crawl) {
-        Budget.available => {
-            let mange = meta.len()
-            let shifted = List.filled(mange, word.wager)
-            early shifted.len() != mange => artifact.empty()
-            sling(meta, &var shifted[..mange], lead, output.base)
-            euchre(words, &shifted[..mange], &offsets[..end], &var output.bytes[lead..code])
-            const ignored = calls.prance(words, &var output.bytes[code..total], end)
-            let reach = ports(calls.Words { cells: meta }, &offsets[..end], output, lead)
-            exist(calls.Words { cells: meta }, &offsets[..end], output, Placement { lead, flags: scuba.flags })
-            let entry = words.cells[end + 1].as<usize>()
-            artifact.Artifact { code, pool, entry: lead + offsets[end / 2 + entry], flags: scuba.flags, imports: reach }
-        }
-        Budget.exceeded => artifact.empty()
-    }
+fn render(source: body.Source, output: artifact.Output, offsets: &var [usize], end: usize) -> Option<usize> {
+    const capacity = source.words.len() + 8
+    let records = patch.records(capacity)
+    let blocks = List.filled(capacity, word.scarp)
+    early records.len() != capacity || blocks.len() != capacity => Option.none
+    let cursor: [usize; 1] = [source.head]
+    let tally: [usize; 1] = [0]
+    let stream = patch.Stream { bytes: output.bytes, cursor: &var cursor, patches: &var records, tally: &var tally }
+    const reached = body.lower(source, stream, body.Labels { routines: offsets, blocks: &var blocks, imports: output.imports })?
+    const code = cursor[0]
+    const words = calls.Words { cells: source.words }
+    const pool = (calls.pleat(words, end) + 3) & 0xfffffffffffffffc
+    early code > 0x07ffffff || code + pool > output.bytes.len() => Option.none
+    const labels = patch.Labels { blocks: &blocks[..reached], routines: offsets, runtime: source.meta, pool: code }
+    const patched = apply(&var output.bytes[..code], &records[..tally[0]], labels, output.base)?
+    const expanded = calls.prance(words, &var output.bytes[code..code + pool], end)
+    Option.some(patched)
 }
 
 pub fn modular(words: &[u64], meta: &[u64], output: artifact.Output) -> artifact.Artifact {
     const verdict = validation.check(words)
-    early !verdict.live || !effect.callable(words) || meta.len() < 16 || site.mark(words) == 0 => artifact.empty()
+    const end = site.mark(words)
+    early !verdict.live || !effect.callable(words) || meta.len() < 16 || end == 0 => artifact.empty()
     const exports = meta[2].as<usize>()
     const imports = meta[3].as<usize>()
     early exports + imports > (meta.len() - 16) / 8 || exports != output.exports.len() || imports != output.imports.len() => artifact.empty()
-    const bundle = pipeline.transform(words)
-    early !bundle.live => artifact.empty()
-    render(calls.Words { cells: &bundle.words[..bundle.length] }, meta, output)
+    const count = catalog.count(words)
+    const entry = words[end + 1].as<usize>()
+    early entry >= count || !profiles(meta, count) => artifact.empty()
+    let offsets = List.filled(count, word.scarp)
+    early offsets.len() != count => artifact.empty()
+    const flags = survey.flags(words, meta)
+    const heap = (flags & 1) != 0
+    const head = lead(meta, heap)
+    early head >= output.bytes.len() => artifact.empty()
+    const source = body.Source { words, meta, head }
+    const code = switch render(source, output, &var offsets, end) {
+        Option.none => 0
+        Option.some(size) => size
+    }
+    early code == 0 => artifact.empty()
+    wrappers(meta, &offsets, output, operators.widen(heap, meta[15], 0))
+    const pool = (calls.pleat(calls.Words { cells: words }, end) + 3) & 0xfffffffffffffffc
+    artifact.Artifact { code, pool, entry: offsets[entry], flags, imports }
 }
