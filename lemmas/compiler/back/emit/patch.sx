@@ -1,0 +1,169 @@
+pub enum Target {
+    block(usize)
+    routine(usize)
+    pool(usize)
+    runtime(usize)
+}
+
+Target : Copy {}
+
+pub view Stream {
+    pub bytes: &var [u8]
+    pub cursor: &var [usize]
+    pub patches: &var [u64]
+    pub tally: &var [usize]
+}
+
+pub view Labels {
+    pub blocks: &[usize]
+    pub routines: &[usize]
+    pub runtime: &[u64]
+    pub pool: usize
+}
+
+Labels : Copy {}
+
+fn kind(target: Target) -> u64 {
+    switch target {
+        Target.block(value) => 0
+        Target.routine(value) => 1
+        Target.pool(value) => 2
+        Target.runtime(value) => 3
+    }
+}
+
+fn payload(target: Target) -> usize {
+    switch target {
+        Target.block(value) => value
+        Target.routine(value) => value
+        Target.pool(value) => value
+        Target.runtime(value) => value
+    }
+}
+
+fn encode(at: usize, target: Target) -> Option<u64> {
+    const value = payload(target)
+    early at > 0x7fffffff || value > 0x7fffffff => Option.none
+    Option.some(at.as<u64>() | (kind(target) << 31) | (value.as<u64>() << 33))
+}
+
+enum Kind {
+    block
+    routine
+    pool
+    runtime
+}
+
+bucket classify(tag: u64) -> Kind on tag {
+    0 => Kind.block
+    1 => Kind.routine
+    2 => Kind.pool
+    _ => Kind.runtime
+}
+
+fn decode(packed: u64) -> Target {
+    const value = (packed >> 33).as<usize>()
+    switch classify((packed >> 31) & 3) {
+        Kind.block => Target.block(value)
+        Kind.routine => Target.routine(value)
+        Kind.pool => Target.pool(value)
+        Kind.runtime => Target.runtime(value)
+    }
+}
+
+pub fn reserve(stream: Stream, target: Target) {
+    const at = stream.cursor[0]
+    little(stream, 4, 0)
+    early stream.tally[0] >= stream.patches.len() && reject(stream)
+    switch encode(at, target) {
+        Option.some(packed) => {
+            stream.patches[stream.tally[0]] = packed
+            stream.tally[0] = stream.tally[0] + 1
+        }
+        Option.none => {
+            const overflow = reject(stream)
+        }
+    }
+}
+
+fn label(offsets: &[usize], index: usize) -> Option<u64> {
+    early index >= offsets.len() => Option.none
+    Option.some(offsets[index].as<u64>())
+}
+
+fn resolve(target: Target, labels: Labels) -> Option<u64> {
+    switch target {
+        Target.block(index) => label(labels.blocks, index)
+        Target.routine(index) => label(labels.routines, index)
+        Target.pool(offset) => Option.some((labels.pool + offset).as<u64>())
+        Target.runtime(index) => {
+            early index >= labels.runtime.len() => Option.none
+            Option.some(0 - labels.runtime[index])
+        }
+    }
+}
+
+fn displacement(packed: u64, labels: Labels, bytes: &var [u8]) -> Option<u64> {
+    const at = (packed & 0x7fffffff).as<usize>()
+    const target = resolve(decode(packed), labels)?
+    early at + 4 > bytes.len() => Option.none
+    const delta = target - (at + 4).as<u64>()
+    early delta > 0x7fffffff && delta < 0xffffffff80000000 => Option.none
+    write(bytes, at, 4, delta)
+    Option.some(delta)
+}
+
+pub fn apply(bytes: &var [u8], patches: &[u64], labels: Labels) -> Option<usize> {
+    for index in 0..patches.len() {
+        const delta = displacement(patches[index], labels, bytes)?
+    }
+    Option.some(patches.len())
+}
+
+fn branch(opcode: u64) -> usize {
+    early opcode == 12 || opcode == 20 || opcode == 21 || opcode == 22 || opcode == 23 => 1
+    early opcode == 35 || opcode == 37 || opcode == 47 || opcode == 53 || opcode == 58 || opcode == 59 => 1
+    0
+}
+
+pub fn capacity(words: &[u64]) -> usize {
+    let total: usize = 1
+    for slot in 0..(words.len() / 2) {
+        total += branch(words[slot * 2])
+    }
+    total
+}
+
+pub fn records(count: usize) -> List<u64> {
+    const zero: u64 = 0
+    List.filled(count, zero)
+}
+
+pub fn reject(stream: Stream) -> bool {
+    stream.cursor[0] = stream.bytes.len() + 1
+    true
+}
+
+pub fn put(stream: Stream, bytes: &[u8]) {
+    const end = stream.cursor[0] + bytes.len()
+    early end > stream.bytes.len() && reject(stream)
+    (&var stream.bytes[stream.cursor[0]..end]).copy(bytes)
+    stream.cursor[0] = end
+}
+
+pub fn byte(stream: Stream, value: u8) {
+    put(stream, &[value])
+}
+
+pub fn write(bytes: &var [u8], at: usize, width: usize, value: u64) {
+    for index in 0..width {
+        bytes[at + index] = (value >> (index * 8).as<u64>()).as<u8>()
+    }
+}
+
+pub fn little(stream: Stream, width: usize, value: u64) {
+    const end = stream.cursor[0] + width
+    early end > stream.bytes.len() && reject(stream)
+    write(stream.bytes, stream.cursor[0], width, value)
+    stream.cursor[0] = end
+}

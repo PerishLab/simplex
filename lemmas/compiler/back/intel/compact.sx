@@ -1,0 +1,140 @@
+import back.artifact
+import back.emit.patch
+import encoding
+import opcodes
+import operation
+
+enum Instruction {
+    frame
+    literal
+    argument
+    call
+    exit
+    bind
+    local
+    increment
+    index
+    zero
+    jump
+    nonzero
+    common
+}
+
+bucket decode(code: u64) -> Instruction on code {
+    1 => Instruction.frame
+    2 => Instruction.literal
+    3 => Instruction.argument
+    12 => Instruction.call
+    14 => Instruction.exit
+    16 => Instruction.bind
+    17 => Instruction.local
+    18 => Instruction.increment
+    19 => Instruction.index
+    20 => Instruction.zero
+    21 => Instruction.jump
+    22 => Instruction.nonzero
+    _ => Instruction.common
+}
+
+fn emit(stream: patch.Stream, step: encoding.Imbue, arity: u64) {
+    const value = step.abase
+    switch decode(step.oasis) {
+        Instruction.frame => patch.put(stream, &[0x55, 0x48, 0x89, 0xe5])
+        Instruction.literal => operation.literal(stream, value)
+        Instruction.argument => patch.put(stream, &[0xff, 0x75, (16 + (arity - 1 - value) * 8).as<u8>()])
+        Instruction.call => {
+            operation.transfer(stream, patch.Target.routine(value.as<usize>()), 0xe8)
+            patch.byte(stream, 0x50)
+        }
+        Instruction.exit => {
+            patch.put(stream, &[0x58, 0x5d, 0xc2])
+            patch.little(stream, 2, arity * 8)
+        }
+        Instruction.bind => patch.byte(stream, 0x90)
+        Instruction.local => patch.put(stream, &[0xff, 0x75, 0xf8])
+        Instruction.increment => patch.put(stream, &[0x58, 0x48, 0x01, 0x45, 0xf8])
+        Instruction.index => {
+            const length = (16 + (arity - 2) * 8).as<u8>()
+            patch.put(stream, &[0x58, 0x48, 0x3b, 0x45, length, 0x72, 0x02, 0x0f, 0x0b])
+            patch.put(stream, &[0x48, 0x8b, 0x4d, length + 8, 0x0f, 0xb6, 0x04, 0x01, 0x50])
+        }
+        Instruction.zero => operation.test(stream, patch.Target.block(value.as<usize>() / 2), true)
+        Instruction.jump => operation.transfer(stream, patch.Target.block(value.as<usize>() / 2), 0xe9)
+        Instruction.nonzero => operation.test(stream, patch.Target.block(value.as<usize>() / 2), false)
+        Instruction.common => opcodes.common(stream, step.oasis)
+    }
+}
+
+struct Frame {
+    arity: u64
+    ordinal: usize
+}
+
+fn mark(labels: &var [usize], frame: &var Frame, step: encoding.Imbue, at: usize) {
+    early step.oasis != 1
+    labels[frame.ordinal] = at
+    frame.arity = step.abase
+    frame.ordinal += 1
+}
+
+fn body(words: &[u64], stream: patch.Stream, labels: &var [usize]) {
+    const half = labels.len() / 2
+    let frame = Frame { arity: 0, ordinal: 0 }
+    for slot in 0..half {
+        const at = stream.cursor[0]
+        early at > stream.bytes.len() => break
+        labels[slot] = at
+        const step = encoding.Imbue { oasis: words[slot * 2], abase: words[slot * 2 + 1] }
+        mark(&var labels[half..], &var frame, step, at)
+        emit(stream, step, frame.arity)
+    }
+}
+
+fn launch(stream: patch.Stream, ordinal: usize) {
+    operation.transfer(stream, patch.Target.routine(ordinal), 0xe8)
+    patch.put(stream, &[0x89, 0xc7, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05])
+}
+
+fn finish(stream: patch.Stream, labels: &[usize], entry: usize) -> Option<artifact.Artifact> {
+    const code = stream.cursor[0]
+    early code > stream.bytes.len() || code > 0x7fffffff => Option.none
+    const half = labels.len() / 2
+    const runtime: [u64; 0] = []
+    const targets = patch.Labels { blocks: &labels[..half], routines: &labels[half..], runtime: &runtime, pool: code }
+    const count = patch.apply(&var stream.bytes[..code], &stream.patches[..stream.tally[0]], targets)?
+    Option.some(artifact.Artifact { code, pool: 0, entry, flags: 0, imports: 0 })
+}
+
+fn start(words: &[u64], stream: patch.Stream, labels: &var [usize], terminal: bool) -> artifact.Artifact {
+    body(words, stream, labels)
+    const ordinal = words[labels.len() + 1].as<usize>()
+    let entry = labels[labels.len() / 2 + ordinal]
+    early stream.cursor[0] > stream.bytes.len() => artifact.empty()
+    early terminal && startup(stream, &var entry, ordinal) => seal(stream, labels, entry)
+    seal(stream, labels, entry)
+}
+
+fn startup(stream: patch.Stream, entry: &var usize, ordinal: usize) -> bool {
+    *entry = stream.cursor[0]
+    launch(stream, ordinal)
+    true
+}
+
+fn seal(stream: patch.Stream, labels: &[usize], entry: usize) -> artifact.Artifact {
+    switch finish(stream, labels, entry) {
+        Option.some(info) => info
+        Option.none => artifact.empty()
+    }
+}
+
+pub fn build(words: &[u64], bytes: &var [u8], terminal: bool) -> artifact.Artifact {
+    const end = words.len() - 2
+    const count = patch.capacity(&words[..end])
+    let offsets = List.filled(end, 0)
+    let patches = patch.records(count)
+    early offsets.len() != end || patches.len() != count => artifact.empty()
+    let cursor: [usize; 1] = [0]
+    let tally: [usize; 1] = [0]
+    let stream = patch.Stream { bytes, cursor: &var cursor, patches: &var patches[..count], tally: &var tally }
+    start(words, stream, &var offsets[..end], terminal)
+}
