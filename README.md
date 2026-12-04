@@ -80,8 +80,9 @@ code generation, shared-graph workspace `build`, and non-silent diagnostics
 rejection. Issue #158 registers `surface.format` (`81`) for read-only
 `seal`/`publish` canonical format refusal. Issue #148 wires deterministic
 auto-drop for `List<T>` and owning aggregates across all exit edges, replaces
-source-level `sx$rt$*` externs with compiler-recognized `Host.*` operations,
-and refuses `sx$*` (`foreign.reserved`) and per-Lemma duplicate `extern "c"`
+source-level `sx$rt$*` externs with compiler-recognized `Host.*` operations
+and Capability-by-Import namespaces (`fs`, `net`, `process`, `clock`, `entropy`,
+`env`), and refuses source-level `extern "c"` (`module.extern`) together with residual `sx$*` (`foreign.reserved`) and per-Lemma duplicate `extern "c"`
 symbols (`foreign.duplicate`). Issue #145 adds half-open `[..end]` / `[start..]`
 slice ranges, refuses redundant `0` lower / same-base `.len()` upper / full
 `[..]` bounds (`surface.slice`, `84`), and enables zero-cost `&buf`/`&var buf`

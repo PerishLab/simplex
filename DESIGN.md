@@ -46,8 +46,9 @@ accumulate.
   aliasing, zero duplicate leaf or top-level name collisions, zero mid-file or
   block-local imports), with strictly binary file-private vs `pub` visibility,
   zero barrel files (`mod.sx`, `index.sx`, `lib.sx`), zero `pub import` or `pub
-  dylib <path>` re-exports, zero cyclic imports and string-quarantined C FFI
-  bindings (`extern "c" "symbol" fn name(...)`).
+  dylib <path>` re-exports, zero cyclic imports, and zero source-level
+  `extern "c"` syntax (Capability-by-Import host namespaces `fs`, `net`,
+  `process`, `clock`, `entropy`, `env` replace C FFI).
 - **`no comment`**: The `.sx` grammar has no line or block comments. Intent that
   cannot be expressed through names, types, exhaustive structure and contracts
   belongs in governed design or Issue records, never inline excuses.
@@ -142,10 +143,9 @@ exemption list. Executable and dynamic-library emission
   `path:line:col: rule` diagnostic on stderr, using `model.type` (`79`) as the
   semantic fallback, `module.capacity` (`80`) when an arena, IR, or emission
   buffer overflows, `surface.format` (`81`) when read-only `seal` or `publish`
-  encounters an unformatted source file, `foreign.reserved` (`82`) when an
-  `extern "c"` symbol starts with `sx$`, `foreign.duplicate` (`83`) when
-  the same `extern "c"` symbol is declared more than once within one Lemma (in
-  one file or across files of the Lemma), and `surface.slice` (`84`) when a
+  encounters an unformatted source file, `module.extern` (`39`) when source
+  writes `extern "c"` (the syntax is retired; `foreign.reserved` (`82`) and
+  `foreign.duplicate` (`83`) remain as residual linkage codes), and `surface.slice` (`84`) when a
   slice range carries redundant `0` lower, same-base `.len()` upper, or full
   `[..]` bounds. Concatenated known stems report `lexical.compound` (`95`).
   Other unknown words, banned English compounds such as `filename` /
@@ -619,8 +619,12 @@ The matching Linux x86_64 seed SHA-256 is
      space and `16 B` stack alignment before every call; `1, 2, 4, 8 B` values
      pass in registers while pairs (`16 B`) and all other aggregates pass via
      caller stack-copy pointers and return via hidden `rcx` `sret` pointer;
-     links `KERNEL32.dll` (`ExitProcess`), `ucrtbase.dll` and `<stem>.dll` with
-     ASCII-sorted `.edata` exports and `.reloc` `DIR64` base relocations.
+     links `KERNEL32.dll` (`ExitProcess`) on every executable, and on demand
+     groups further PE32+ IAT DLLs from referenced host primitives (`msvcrt.dll`
+     / `ucrtbase.dll` for file `Host.*`, `bcrypt.dll!BCryptGenRandom` only when
+     `entropy` is referenced, `ws2_32.dll` only when `net` is referenced) plus
+     `<stem>.dll` with ASCII-sorted `.edata` exports and `.reloc` `DIR64` base
+     relocations.
    - **`darwin-aarch64` (`Mach-O 64` + Apple AAPCS64)**: Up to eight GP
      arguments in `x0..x7` and eight FP arguments in `d0..d7`; `9..=16 B` pairs
      and aggregates pass in consecutive register pairs and return in `x0 + x1`;
@@ -630,15 +634,15 @@ The matching Linux x86_64 seed SHA-256 is
      `LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_EXPORTS_TRIE`
      (`@executable_path/<stem>.dylib`), `/usr/lib/libSystem.B.dylib` and
      built-in SHA-256 `CodeDirectory` (`LC_CODE_SIGNATURE`).
-   - **Host process runtime**: Source code cannot bind `extern "c"` symbols
-     starting with `sx$` (`foreign.reserved`, `82`) or duplicate an `extern "c"`
-     symbol within the same Lemma (`foreign.duplicate`, `83`), and calling an
-     unrouted `extern "c"` symbol (including `"read"`, `"write"`, or `"close"`,
-     which are no longer implicitly aliased) fails with `model.foreign` (`104`,
-     exit 7). Instead, the
-     compiler recognizes typed `Host.*` operations (`Host.count`, `Host.span`,
-     `Host.load`, `Host.open`, `Host.read`, `Host.write`, `Host.close`,
-     `Host.finish` — never raw `free`) and lowers them directly to the local
+   - **Host process runtime**: Source-level `extern "c"` is refused at parse
+     with `module.extern` (`39`, exit 7). Host access is Capability-by-Import:
+     orthogonal namespaces `fs`, `net`, `process`, `clock`, `entropy`, `env`
+     (plus compiler-recognized `Host.*`). `entropy.random(&var buf)` and
+     `Host.entropy` lower to a host opcode that binds `bcrypt.dll!BCryptGenRandom`
+     on Windows, `_getentropy` on Darwin, and `getrandom` on Linux, and only
+     when that primitive is referenced. File `Host.*` operations (`Host.count`,
+     `Host.span`, `Host.load`, `Host.open`, `Host.read`, `Host.write`,
+     `Host.close`, `Host.finish` — never raw `free`) still lower to the local
      host runtime ABI (`sx$rt$*` slots) when an executable uses them. Linux captures
      `argc`/`argv` from the entry stack and performs `openat`/`read`/`write`/
      `close` with raw syscalls, so the image stays standalone. Windows calls

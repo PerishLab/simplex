@@ -255,7 +255,7 @@ or reads a data binding across a dylib, reports `module.storage`.
   function/routine admits at most 4 parameters (`module.arity`, `89`, exit 7),
   and any single `.sx` file admits at most 2 function/`bucket` signatures
   containing the same unordered bare basic-parameter pair `{T1, T2}` piercing
-  `type` aliases (`module.signature`, `90`, exit 7; `extern`,
+  `type` aliases (`module.signature`, `90`, exit 7;
   `Type : Interface` methods and `@derive` exempt).
 - **Contiguous pools and compact handles (`#150`)**: `Pool<T>` (`T: Copy`,
   append-only, $O(1)$ auto-drop on scope exit / overwrite / `early` / `break` /
@@ -313,23 +313,23 @@ or reads a data binding across a dylib, reports `module.storage`.
 - **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable
   zero-stack `Fiber<T>` handles. First-class `dylib` compilation emits
   `<16hex>.{so,dll,dylib}` without a `lib` prefix and refuses hash or output collisions.
-- **List auto-drop & FFI boundary (`#148`)**: `List<T>` and owning
+- **List auto-drop & FFI boundary (`#148`, `#166`)**: `List<T>` and owning
   `struct`/`enum`/`[T; N]`/nested `List<List<U>>` values are deterministically
   auto-dropped across all exit edges (block fallthrough, return, `early`,
   `break`/`continue`, loop back-edge, `?`, reassignment, discarded temporaries)
   with runtime drop-flags for conditional moves and zero freeing of borrowed
-  slices (`&[T]`/`&var [T]`) or moved-out values. Source-level `extern "c"`
-  symbols starting with `sx$` are refused with `foreign.reserved` (exit 7),
-  duplicate `extern "c"` symbols within one Lemma (same file or across files of
-  the Lemma) are refused with `foreign.duplicate` (exit 7), and calling an
-  unrouted `extern "c"` symbol (with zero implicit `"read"`/`"write"`/`"close"`
-  aliases) is refused with `model.foreign` (`104`, exit 7).
+  slices (`&[T]`/`&var [T]`) or moved-out values. Source-level `extern "c"` is
+  refused with `module.extern` (`39`, exit 7). Host capabilities are imported
+  as orthogonal namespaces (`fs`, `net`, `process`, `clock`, `entropy`, `env`).
 - **Parameterless process entry**: `main` stays `() -> i64`; executables that use
   compiler-recognized `Host.*` operations (exposed via `import host`: `count`,
-  `span`, `argument`, `open`, `read`, `write`, `close`, `finish`) embed a local
-  host runtime (direct syscalls on Linux with zero `libc.so.6` `DT_NEEDED`) for
-  the real command line and file bytes, and every other program keeps the
-  existing startup.
+  `span`, `argument`, `open`, `read`, `write`, `close`, `finish`) or
+  Capability-by-Import primitives such as `entropy.random` embed a local host
+  runtime (direct syscalls on Linux with zero `libc.so.6` `DT_NEEDED`; Windows
+  PE32+ IAT grouped on demand: `KERNEL32.dll`, `bcrypt.dll` only for entropy,
+  `ws2_32.dll` only for net; Darwin binds libSystem symbols on demand) for
+  the real command line, file bytes, and referenced host primitives, and every
+  other program keeps the existing startup.
 - **Orthogonal systems-language scope**: Simplex benchmarks directly against
   C++, Rust and Zig as a systems-grade general-purpose programming language; it
   does not solve markup, layout, styling or other specialized domain-specific
