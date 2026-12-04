@@ -285,6 +285,10 @@ exemption list. Executable and dynamic-library emission
   and `List<Fiber<T>>` batches compose via postfix `.await`, `.all().await` and
   cancellation-safe `.race().await`, with compile-time linear settlement
   (forbidding detached fibers) and NLL borrow tracking across suspension points.
+  I/O parks inside a caller-owned 4096-byte per-thread Reactor: Linux `epoll`,
+  Darwin `kqueue`, Windows IOCP. Monotonic `Deadline` values sit in a min-heap.
+  Fiber `Drop` deregisters wait slots before `CLOSE`. `import net` binds
+  `Host.net` (crest 14, flag 32768) only into binaries that import `net`.
 
 
 #### Regexp and byte spans (#142)
@@ -557,6 +561,20 @@ Linux uses direct syscalls with zero libc dependencies. Darwin binds
 `KERNEL32.dll` and uses `ntdll.dll` for directory-relative repair of
 malformed UTF-16 names. Native builds consume the checked-in shim encodings.
 `tools/filing` holds the shim and staged module sources.
+
+#### Network capability (#168)
+
+`import net` provides `Kind` (`stream`, `packet`, `local`) and `Socket` with a
+caller-owned 4096-byte Reactor list. Wrappers park on `Host.net` `WAIT` when a
+call returns `Fault.busy`, and `close` issues `DROP` then `CLOSE`. Combined
+buffers keep the I/O header at offset 3104 and payload at 3136. Linux extras
+are `.text` syscalls with zero libc. Darwin binds `libSystem.B.dylib` kqueue
+entry points. PE32+ binds `ws2_32.dll` and `KERNEL32.dll` only when `import net`
+is present. Windows IOCP stores a persistent `OVERLAPPED` and `WSABUF` in each
+of 32 wait slots (64 bytes plus leftover buffer space); Unix keeps 64 slots of
+32 bytes. Sub-millisecond remainders round up to at least 1 ms for epoll and
+`GetQueuedCompletionStatus`; kqueue keeps remaining nanoseconds on `timespec`.
+`tools/socket` holds the tri-OS reactor sources.
 
 #### Append-only contiguous pools and compact handles (#150)
 
