@@ -1,0 +1,211 @@
+import front.model.frame.arena
+import front.model.frame.lens
+import operators
+
+pub fn floating(text: &[u8]) -> bool {
+    early text.len() < 2 => false
+    early text[0] == 0x30 && (text[1] == 0x78 || text[1] == 0x62 || text[1] == 0x6f) => false
+    let at: usize = 0
+    loop {
+        early at == text.len() => break false
+        early text[at] == 0x2e || text[at] == 0x65 || text[at] == 0x45 => break true
+        at += 1
+    }
+}
+
+struct Digits {
+    count: i64
+    scale: i64
+    sticky: bool
+}
+
+Digits : Copy {}
+
+fn multiply(words: &var [u64], scale: u64, add: u64) {
+    let carry = add
+    for at in 0..words.len() {
+        const value = words[at] * scale + carry
+        words[at] = value & 0xffffffff
+        carry = value >> 32
+    }
+}
+
+fn exponent(text: &[u8], start: usize) -> i64 {
+    early start >= text.len() => 0
+    const minus = text[start] == 0x2d
+    const at = start + operators.pick(minus || text[start] == 0x2b, 1, 0)
+    const value = extent(text, at)
+    early minus => 0 - value
+    value
+}
+
+fn extent(text: &[u8], start: usize) -> i64 {
+    let value: i64 = 0
+    for at in start..text.len() {
+        early value > 100000000 => break
+        value = value * 10 + (text[at] - 0x30).as<i64>()
+    }
+    value
+}
+
+fn accumulate(words: &var [u64], count: i64, digit: u64) {
+    early count >= 800
+    multiply(words, 10, digit)
+}
+
+fn digits(text: &[u8], words: &var [u64]) -> Digits {
+    let count: i64 = 0
+    let scale: i64 = 0
+    let sticky = false
+    let point = false
+    let at: usize = 0
+    loop {
+        early at == text.len() => break Digits { count, scale, sticky }
+        const byte = text[at]
+        at += 1
+        early byte == 0x65 || byte == 0x45 => break Digits { count, scale: scale + exponent(text, at), sticky }
+        point = point || byte == 0x2e
+        early byte == 0x2e => continue
+        const digit = (byte - 0x30).into<u64>()
+        scale -= operators.widen(point, 1, 0).as<i64>()
+        early count == 0 && digit == 0 => continue
+        accumulate(words, count, digit)
+        sticky = sticky || (count >= 800 && digit != 0)
+        count += 1
+    }
+}
+
+enum Order {
+    below
+    equal
+    above
+}
+
+fn order(left: &[u64], right: &[u64]) -> Order {
+    let at = left.len()
+    loop {
+        early at == 0 => break Order.equal
+        at -= 1
+        early left[at] < right[at] => break Order.below
+        early left[at] > right[at] => break Order.above
+    }
+}
+
+fn subtract(left: &var [u64], right: &[u64]) {
+    let carry: u64 = 0
+    for at in 0..left.len() {
+        const value = (1 << 32) + left[at] - right[at] - carry
+        left[at] = value & 0xffffffff
+        carry = 1 - (value >> 32)
+    }
+}
+
+view Ratio {
+    top: &var [u64]
+    base: &var [u64]
+    sticky: bool
+}
+
+fn normalize(ratio: Ratio) -> i64 {
+    let power: i64 = 0
+    loop {
+        early order(ratio.top, ratio.base) != Order.below => break
+        multiply(ratio.top, 2, 0)
+        power -= 1
+    }
+    early power < 0 => power
+    loop {
+        early order(ratio.top, ratio.base) == Order.below => break
+        multiply(ratio.base, 2, 0)
+        power += 1
+    }
+    multiply(ratio.top, 2, 0)
+    power - 1
+}
+
+fn deduct(ratio: Ratio, present: bool) {
+    early !present
+    subtract(ratio.top, ratio.base)
+}
+
+fn rounded(ratio: Ratio, width: i64) -> u64 {
+    let bits: u64 = 0
+    let at: i64 = 0
+    loop {
+        early at >= width => break
+        let present = order(ratio.top, ratio.base) != Order.below
+        deduct(ratio, present)
+        bits = bits * 2 + operators.widen(present, 1, 0)
+        multiply(ratio.top, 2, 0)
+        at += 1
+    }
+    const rest = order(ratio.top, ratio.base)
+    bits + operators.widen(rest == Order.above || (rest == Order.equal && (ratio.sticky || (bits & 1) != 0)), 1, 0)
+}
+
+struct Format {
+    width: i64
+    bias: i64
+}
+
+Format : Copy {}
+
+fn infinity(form: Format) -> u64 {
+    (2 * form.bias + 1).as<u64>() << form.width.as<u64>()
+}
+
+fn encode(ratio: Ratio, form: Format) -> u64 {
+    const power = normalize(ratio)
+    const band = power + form.bias
+    early band > 2 * form.bias => infinity(form)
+    early band < 0 - form.width => 0
+    early band <= 0 => rounded(ratio, form.width + band)
+    ((band - 1).as<u64>() << form.width.as<u64>()) + rounded(ratio, form.width + 1)
+}
+
+fn scaled(ratio: Ratio, scale: i64, form: Format) -> u64 {
+    let at: i64 = 0
+    loop {
+        early at >= scale => break
+        multiply(ratio.top, 10, 0)
+        at += 1
+    }
+    loop {
+        early at <= scale || scale >= 0 => break
+        multiply(ratio.base, 10, 0)
+        at -= 1
+    }
+    encode(ratio, form)
+}
+
+pub fn bits(text: &[u8], narrow: bool) -> u64 {
+    const form = Format { width: operators.widen(narrow, 23, 52).as<i64>(), bias: operators.widen(narrow, 127, 1023).as<i64>() }
+    const zero: u64 = 0
+    let top = List.filled(128, zero)
+    let base = List.filled(128, zero)
+    const written = digits(text, &var top)
+    early written.count == 0 => 0
+    const place = written.count + written.scale
+    early place > 309 => infinity(form)
+    early place < -323 => 0
+    base[0] = 1
+    const retained = operators.widen(written.count < 800, written.count.as<u64>(), 800).as<i64>()
+    scaled(Ratio { top: &var top, base: &var base, sticky: written.sticky }, place - retained, form)
+}
+
+pub struct Literal {
+    pub kind: usize
+    pub bits: u64
+}
+
+Literal : Copy {}
+
+pub fn literal(focus: lens.Charter, token: usize) -> Literal {
+    const at = arena.tape().right.tail.header + 3 * token
+    const start = arena.load(focus.cells, at)
+    const stop = arena.load(focus.cells, at + 1)
+    const kind = operators.pick(lens.hint(focus.left) == 20, 20, 21)
+    const text = &focus.data[start..stop]
+    early !floating(text) => Literal { kind: 0, bits: 0 }
+    Literal { kind, bits: bits(text, kind == 20) }
+}
