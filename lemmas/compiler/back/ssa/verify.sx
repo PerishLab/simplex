@@ -1,0 +1,300 @@
+import catalog
+import graph
+import ir.limits
+
+const absent: u64 = 0xffffffff
+
+pub enum Fault: u64 {
+    none = 0
+    header = 1
+    bounds = 2
+    control = 3
+    arity = 4
+    define = 5
+    scope = 6
+    opcode = 7
+    slot = 8
+}
+
+pub struct Report {
+    pub live: bool
+    pub fault: Fault
+    pub block: usize
+    pub site: usize
+}
+
+Report : Copy {}
+
+struct Layout {
+    place: usize
+    order: usize
+    rank: usize
+    parent: usize
+}
+
+Layout : Copy {}
+
+enum Check {
+    argument
+    pinned
+    local
+    extend
+    size
+    index
+    element
+    other
+}
+
+bucket classify(opcode: u64) -> Check on opcode {
+    3 => Check.argument
+    16 | 17 | 18 => Check.pinned
+    63 => Check.local
+    69 => Check.extend
+    50 | 51 | 52 | 60 => Check.size
+    19 => Check.index
+    33 => Check.element
+    _ => Check.other
+}
+
+fn fail(fault: Fault, block: usize, site: usize) -> Report {
+    Report { live: false, fault, block, site }
+}
+
+fn pass() -> Report {
+    Report { live: true, fault: Fault.none, block: 0, site: 0 }
+}
+
+fn inside(range: graph.Range, ceiling: usize) -> bool {
+    range.start <= ceiling && range.count <= ceiling - range.start
+}
+
+fn banned(opcode: u64) -> bool {
+    early opcode == 1 || opcode == 14 || opcode == 15 || opcode == 26 || opcode == 27 || opcode == 28 => true
+    early opcode == 36 || opcode == 40 || opcode == 44 || opcode == 45 || opcode == 46 || opcode == 61 => true
+    opcode == 20 || opcode == 21 || opcode == 22
+}
+
+fn local(pinned: &[u64], slots: u64, value: u64) -> Fault {
+    const start = value & 0xffffffff
+    const width = value >> 32
+    early width == 0 || width > limits.locals || start + width > slots => Fault.slot
+    let offset: u64 = 0
+    loop {
+        early offset >= width => break Fault.none
+        early !graph.locked(pinned, start + offset) => break Fault.slot
+        offset += 1
+    }
+}
+
+fn require(flag: bool, issue: Fault) -> Fault {
+    early flag => Fault.none
+    issue
+}
+
+fn operand(routine: &graph.Routine, item: graph.Node) -> Fault {
+    const value = item.operand
+    const header = routine.header
+    switch classify(item.opcode) {
+        Check.argument => require(value < header.arity, Fault.opcode)
+        Check.pinned => require(value < header.slots && graph.locked(routine.arena.pinned, value), Fault.slot)
+        Check.local => local(routine.arena.pinned, header.slots, value)
+        Check.extend => require(value == 8 || value == 16 || value == 32, Fault.opcode)
+        Check.size => require(value == 1 || value == 4 || value == 8, Fault.opcode)
+        Check.index => require(value == 0 && header.arity >= 2, Fault.opcode)
+        Check.element => require(value + 1 < header.arity, Fault.opcode)
+        Check.other => Fault.none
+    }
+}
+
+fn register(scratch: &var [u64], place: usize, range: graph.Range, tag: graph.Range) -> bool {
+    let offset: usize = 0
+    loop {
+        early offset >= range.count => break true
+        const value = range.start + offset
+        early scratch[value] != absent => break false
+        scratch[value] = tag.start.as<u64>()
+        scratch[place + value] = tag.count.as<u64>()
+        offset += 1
+    }
+}
+
+fn branch(routine: &graph.Routine, edge: graph.Branch, current: usize) -> Report {
+    early edge.target >= routine.tally.blocks => fail(Fault.control, current, 0)
+    early !inside(edge.inputs, routine.tally.edges) => fail(Fault.bounds, current, 0)
+    const target = graph.block(routine.arena.blocks, edge.target)
+    early edge.inputs.count != target.formal.count => fail(Fault.arity, current, 0)
+    pass()
+}
+
+fn terminal(routine: &graph.Routine, term: graph.Term, entry: graph.Block, current: usize) -> Report {
+    switch term {
+        graph.Term.leave => {
+            early !inside(entry.taken.inputs, routine.tally.edges) => fail(Fault.bounds, current, 0)
+            early entry.taken.inputs.count != routine.header.radio.as<usize>() => fail(Fault.arity, current, 0)
+            pass()
+        }
+        graph.Term.jump => branch(routine, entry.taken, current)
+        graph.Term.zero | graph.Term.nonzero => {
+            const one = branch(routine, entry.taken, current)
+            early !one.live => one
+            branch(routine, entry.fall, current)
+        }
+    }
+}
+
+fn defined(routine: &var graph.Routine, table: &[u64], layout: Layout) -> Report {
+    const tally = routine.tally
+    for value in 0..tally.values {
+        routine.arena.scratch[value] = absent
+        routine.arena.scratch[layout.place + value] = 0
+    }
+    let block: usize = 0
+    loop {
+        early block >= tally.blocks => break pass()
+        const current = block
+        block += 1
+        const term = switch graph.Term.from(routine.arena.blocks[current * graph.stride + 2]) {
+            Option.some(found) => found
+            Option.none => break fail(Fault.control, current, 0)
+        }
+        const entry = graph.block(routine.arena.blocks, current)
+        early !inside(entry.formal, tally.values) || !inside(entry.nodes, tally.nodes) => break fail(Fault.bounds, current, 0)
+        early !register(routine.arena.scratch, layout.place, entry.formal, graph.Range { start: current, count: 0 }) => break fail(Fault.define, current, 0)
+        let step: usize = 0
+        const body = loop {
+            early step >= entry.nodes.count => break pass()
+            const place = step + 1
+            const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+            step += 1
+            early !item.live => continue
+            early banned(item.opcode) => break fail(Fault.opcode, current, place)
+            early !inside(item.inputs, tally.edges) || !inside(item.outputs, tally.values) => break fail(Fault.bounds, current, place)
+            const form = catalog.shape(item.opcode, item.operand, table)
+            early !form.live => break fail(Fault.opcode, current, place)
+            early item.inputs.count != form.pops || item.outputs.count != form.pushes => break fail(Fault.arity, current, place)
+            const issue = operand(routine, item)
+            early issue.raw() != 0 => break fail(issue, current, place)
+            early !register(routine.arena.scratch, layout.place, item.outputs, graph.Range { start: current, count: place }) => break fail(Fault.define, current, place)
+        }
+        early !body.live => break body
+        const checked = terminal(routine, term, entry, current)
+        early !checked.live => break checked
+    }
+}
+
+fn intersect(scratch: &[u64], layout: Layout, pair: graph.Range) -> usize {
+    let left = pair.start
+    let right = pair.count
+    loop {
+        early left == right => break left
+        loop {
+            early scratch[layout.rank + left] <= scratch[layout.rank + right] => break
+            left = scratch[layout.parent + left].as<usize>()
+        }
+        loop {
+            early scratch[layout.rank + right] <= scratch[layout.rank + left] => break
+            right = scratch[layout.parent + right].as<usize>()
+        }
+    }
+}
+
+fn assign(scratch: &var [u64], index: usize, value: u64) -> bool {
+    scratch[index] = value
+    true
+}
+
+fn merge(scratch: &var [u64], layout: Layout, edge: graph.Range) -> bool {
+    const source = edge.start
+    const target = edge.count
+    early target == 0 => false
+    const current = scratch[layout.parent + target]
+    early current == absent => assign(scratch, layout.parent + target, source.as<u64>())
+    const merged = intersect(scratch, layout, graph.Range { start: current.as<usize>(), count: source }).as<u64>()
+    early merged == current => false
+    assign(scratch, layout.parent + target, merged)
+}
+
+fn parents(routine: &var graph.Routine, layout: Layout) -> usize {
+    const reached = graph.traverse(routine, layout.order)
+    for index in 0..routine.tally.blocks { routine.arena.scratch[layout.parent + index] = absent }
+    routine.arena.scratch[layout.parent] = 0
+    loop {
+        let changed = false
+        for index in 0..reached {
+            const source = routine.arena.scratch[layout.order + index].as<usize>()
+            const entry = graph.block(routine.arena.blocks, source)
+            early entry.term.raw() == 0 => continue
+            changed = merge(routine.arena.scratch, layout, graph.Range { start: source, count: entry.taken.target }) || changed
+            early entry.term.raw() < 2 => continue
+            changed = merge(routine.arena.scratch, layout, graph.Range { start: source, count: entry.fall.target }) || changed
+        }
+        early !changed => break reached
+    }
+}
+
+fn covers(routine: &graph.Routine, layout: Layout, value: u64, site: graph.Range) -> bool {
+    const index = value.as<usize>()
+    early index >= routine.tally.values => false
+    const owner = routine.arena.scratch[index]
+    early owner == absent => false
+    const origin = owner.as<usize>()
+    early origin == site.start => routine.arena.scratch[layout.place + index].as<usize>() < site.count
+    early routine.arena.scratch[layout.rank + origin] == absent => false
+    let cursor = site.start
+    loop {
+        early cursor == origin => break true
+        early cursor == 0 || routine.arena.scratch[layout.rank + cursor] < routine.arena.scratch[layout.rank + origin] => break false
+        cursor = routine.arena.scratch[layout.parent + cursor].as<usize>()
+    }
+}
+
+fn span(routine: &graph.Routine, layout: Layout, range: graph.Range, site: graph.Range) -> bool {
+    let offset: usize = 0
+    loop {
+        early offset >= range.count => break true
+        early !covers(routine, layout, routine.arena.inputs[range.start + offset], site) => break false
+        offset += 1
+    }
+}
+
+fn uses(routine: &graph.Routine, layout: Layout, reached: usize) -> Report {
+    let index: usize = 0
+    loop {
+        early index >= reached => break pass()
+        const block = routine.arena.scratch[layout.order + index].as<usize>()
+        index += 1
+        const entry = graph.block(routine.arena.blocks, block)
+        let step: usize = 0
+        const body = loop {
+            early step >= entry.nodes.count => break pass()
+            const place = step + 1
+            const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+            step += 1
+            early !item.live => continue
+            early !span(routine, layout, item.inputs, graph.Range { start: block, count: place }) => break fail(Fault.scope, block, place)
+        }
+        early !body.live => break body
+        const limit = graph.Range { start: block, count: entry.nodes.count + 1 }
+        early entry.term.raw() >= 2 && !covers(routine, layout, entry.condition, limit) => break fail(Fault.scope, block, limit.count)
+        early !span(routine, layout, entry.taken.inputs, limit) => break fail(Fault.scope, block, limit.count)
+        early entry.term.raw() >= 2 && !span(routine, layout, entry.fall.inputs, limit) => break fail(Fault.scope, block, limit.count)
+    }
+}
+
+pub fn check(routine: &var graph.Routine, table: &[u64]) -> Report {
+    const header = routine.header
+    const tally = routine.tally
+    early tally.blocks == 0 || header.arity > limits.parameters || header.radio > limits.parameters || header.slots > limits.locals => fail(Fault.header, 0, 0)
+    early tally.blocks * graph.stride > routine.arena.blocks.len() || tally.nodes * graph.width > routine.arena.nodes.len() || tally.edges > routine.arena.inputs.len() => fail(Fault.bounds, 0, 0)
+    early graph.block(routine.arena.blocks, 0).formal.count != 0 => fail(Fault.arity, 0, 0)
+    early tally.values * 2 + tally.blocks * 4 > routine.arena.scratch.len() => fail(Fault.bounds, 0, 0)
+    const layout = Layout {
+        place: tally.values,
+        order: tally.values * 2,
+        rank: tally.values * 2 + tally.blocks,
+        parent: tally.values * 2 + tally.blocks * 3,
+    }
+    const checked = defined(routine, table, layout)
+    early !checked.live => checked
+    uses(routine, layout, parents(routine, layout))
+}
