@@ -378,6 +378,56 @@ excluding named `struct`, `view`, `enum`, `interface`, `Text`, `Regexp`,
 most 2 function or `bucket` signatures (`extern`, `Type : Interface` conformance methods, and
 `@derive` exempt), reporting `module.signature` (`90`) when exceeded.
 
+#### Layer-0 I/O currency (#170)
+
+Byte exchange uses the built-in read-only slice `&[u8]`, mutable slice
+`&var [u8]`, and fixed-size array `[u8; N]`. The array supplies inline
+storage and borrows as either slice. These types are the shared byte
+representation across the host and independent Lemmas.
+
+`Fault` is a zero-import, payload-less enum. A `switch` can cover all eight
+variants. `Result<T, Fault>` uses the ordinary `Result` and postfix `?`
+rules from #147, preserving the exact variant on propagation.
+
+| Variant | Meaning |
+| --- | --- |
+| `end` | Clean exhaustion, such as EOF or the end of a directory scan. |
+| `full` | The caller's destination buffer is too small. |
+| `denied` | The caller lacks permission. |
+| `busy` | The resource is occupied or a lock is contended. |
+| `expired` | A monotonic deadline has elapsed. |
+| `alien` | The platform or volume lacks the requested capability. |
+| `fault` | A deterministic failure, such as known corruption or an operation known to have had no effect. |
+| `unknown` | A durability barrier failed and the commit outcome is unknown. The caller must surface or reconcile the uncertainty before replaying. |
+
+The three zero-import interfaces use the normal `Type : Interface` conformance
+syntax and existing interface borrows and generic bounds. Parameter names
+follow the single-word vocabulary from #154.
+
+```sx
+interface Pull {
+    fn pull(self: &var Self, target: &var [u8]) -> Result<usize, Fault>
+}
+
+interface Push {
+    fn push(self: &var Self, source: &[u8]) -> Result<usize, Fault>
+}
+
+interface Place {
+    fn load(self: &var Self, offset: u64, target: &var [u8]) -> Result<usize, Fault>
+    fn store(self: &var Self, offset: u64, source: &[u8]) -> Result<usize, Fault>
+}
+```
+
+`Pull` and `Push` provide sequential operations and each supports borrowed
+single-method closures. `Place` operates at explicit byte offsets. Each
+success carries the number of bytes transferred within the supplied slice.
+
+Layer-2 protocol, format, and crypto Lemmas are Sans-I/O. They operate
+synchronously on slices or the three currency interfaces. Asynchronous host
+adapters await readiness at the boundary and feed those same synchronous
+operations. The language defines one interface family for both uses.
+
 #### Append-only contiguous pools and compact handles (#150)
 
 Recursive ASTs, IR graphs, DAGs and cyclic structures live inside built-in
