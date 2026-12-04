@@ -213,6 +213,24 @@ exemption list. Executable and dynamic-library emission
   (into any `Result<U, E>` with the same error type `E`), interoperating with
   `early` and `async` (`.await?`) and refusing mismatched target or error types
   with `model.type`.
+- **IEEE-754 scalars (`f32`, `f64`)**: Binary32 and binary64 are built-in
+  `Copy` types with respective sizes and alignments of 4 and 8 bytes.
+  Decimal literals with a point or exponent use the contextual float type when
+  available and otherwise use `f64`. Literal encoding rounds the decimal value
+  directly to that width using round-to-nearest, ties-to-even. Unary minus flips
+  the sign bit, including for zero. Arithmetic uses the scalar width, and
+  comparisons follow IEEE-754 ordering. NaNs compare unequal and match no
+  ordered comparison or `bucket` range. Float values cannot serve as indices
+  or operands of bitwise operations.
+- **Numeric conversion and representation**: Use `value.as<T>()` or
+  `value.into<T>()` for numeric conversions between integers and floats or
+  between float widths. These conversions require explicit syntax.
+  Use `value.bits<T>()` for lossless reinterpretation between `f32` and
+  `u32` or between `f64` and `u64`. This preserves every bit, including the
+  sign of zero, infinity encodings and NaN payloads. Scalar parameters and
+  results use the target's native floating-point registers across external
+  calls. Published signatures and field types distinguish float widths in
+  the `simplex.seal/v1` ABI fingerprint.
 - **Zero-heap fixed-length arrays (`[T; N]`)**: Fixed-length arrays use `[T; N]`
   type syntax (where `N` is a compile-time `usize` constant, valid in bindings,
   parameters, returns, `struct` fields, `enum` payloads, generic arguments,
