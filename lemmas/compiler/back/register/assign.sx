@@ -1,0 +1,195 @@
+import back.ssa.graph
+import front.lex.operators
+import pool
+import span
+
+struct Active {
+    owned: [u64; 16]
+    until: [u64; 16]
+    bound: [u64; 16]
+    used: usize
+}
+
+struct Spills {
+    until: [u64; 128]
+    used: usize
+}
+
+struct Window {
+    value: usize
+    open: u64
+    stop: u64
+}
+
+Window : Copy {}
+
+fn empty() -> Active {
+    Active { owned: [pool.absent; 16], until: [0; 16], bound: [0; 16], used: 0 }
+}
+
+fn expire(active: &var Active, start: u64) {
+    let next: usize = 0
+    let owned: [u64; 16] = [pool.absent; 16]
+    let until: [u64; 16] = [0; 16]
+    let bound: [u64; 16] = [0; 16]
+    for index in 0..active.used {
+        early active.until[index] < start => continue
+        owned[next] = active.owned[index]
+        until[next] = active.until[index]
+        bound[next] = active.bound[index]
+        next += 1
+    }
+    active.used = next
+    for index in 0..next {
+        active.owned[index] = owned[index]
+        active.until[index] = until[index]
+        active.bound[index] = bound[index]
+    }
+}
+
+fn taken(active: &Active, slot: usize) -> bool {
+    let found = false
+    for index in 0..active.used {
+        early found || active.owned[index] != slot.as<u64>() => continue
+        found = true
+    }
+    found
+}
+
+fn search(active: &Active, mask: u64, count: usize) -> usize {
+    let found = count
+    for index in 0..count {
+        early found < count || (mask & (1 << index.as<u64>())) == 0 || taken(active, index) => continue
+        found = index
+    }
+    found
+}
+
+fn choose(active: &Active, kind: pool.Pool, across: bool) -> usize {
+    early across => search(active, kind.callee, kind.count)
+    let found = search(active, kind.caller, kind.count)
+    early found < kind.count => found
+    search(active, kind.callee, kind.count)
+}
+
+fn prefer(active: &Active, pick: usize, index: usize) -> usize {
+    early pick == active.used => index
+    let longer = active.until[index] > active.until[pick]
+    let tie = active.until[index] == active.until[pick] && active.bound[index] > active.bound[pick]
+    early longer || tie => index
+    pick
+}
+
+fn evict(active: &Active, mask: u64) -> usize {
+    let pick = active.used
+    for index in 0..active.used {
+        early (mask & (1 << active.owned[index])) == 0 => continue
+        pick = prefer(active, pick, index)
+    }
+    pick
+}
+
+fn insert(active: &var Active, slot: usize, stop: u64, value: usize) {
+    active.owned[active.used] = slot.as<u64>()
+    active.until[active.used] = stop
+    active.bound[active.used] = value.as<u64>()
+    active.used += 1
+}
+
+fn reuse(spills: &var Spills, window: Window) -> usize {
+    let limit = operators.widen(spills.used > 128, 128, spills.used.as<u64>()).as<usize>()
+    let found = limit
+    for index in 0..limit {
+        early found < limit || spills.until[index] >= window.open => continue
+        found = index
+    }
+    early found < limit => update(spills, found, window)
+    let fresh = spills.used
+    spills.used += 1
+    early fresh < 128 => update(spills, fresh, window)
+    fresh
+}
+
+fn update(spills: &var Spills, index: usize, window: Window) -> usize {
+    spills.until[index] = window.stop
+    index
+}
+
+fn spill(spills: &var Spills, home: &var [u64], window: Window) -> usize {
+    let slot = reuse(spills, window)
+    home[window.value] = 256 + slot.as<u64>()
+    spills.used
+}
+
+struct Seat {
+    saved: u64
+    value: usize
+    open: u64
+    stop: u64
+    across: bool
+    slot: usize
+}
+
+Seat : Copy {}
+
+struct State {
+    active: Active
+    spills: Spills
+    kind: pool.Pool
+}
+
+fn claim(state: &var State, home: &var [u64], seat: Seat) -> u64 {
+    home[seat.value] = seat.slot.as<u64>()
+    insert(&var state.active, seat.slot, seat.stop, seat.value)
+    early (state.kind.callee & (1 << seat.slot.as<u64>())) == 0 => seat.saved
+    seat.saved | (1 << seat.slot.as<u64>())
+}
+
+fn place(state: &var State, home: &var [u64], tape: span.Tape, seat: Seat) -> pool.Outcome {
+    let slot = choose(&state.active, state.kind, seat.across)
+    let found = Seat { slot, ..seat }
+    early slot < state.kind.count => pool.Outcome { spills: state.spills.used, saved: claim(state, home, found), live: true }
+    let mask = operators.widen(seat.across, state.kind.callee, state.kind.callee | state.kind.caller)
+    let old = evict(&state.active, mask)
+    early old >= state.active.used || state.active.until[old] <= seat.stop => pool.Outcome { spills: spill(&var state.spills, home, Window { value: seat.value, open: seat.open, stop: seat.stop }), saved: seat.saved, live: true }
+    let freed = state.active.owned[old].as<usize>()
+    let prior = state.active.bound[old].as<usize>()
+    let stop = state.active.until[old]
+    let next = spill(&var state.spills, home, Window { value: prior, open: span.opening(tape, prior), stop })
+    state.active.owned[old] = freed.as<u64>()
+    state.active.until[old] = seat.stop
+    state.active.bound[old] = seat.value.as<u64>()
+    home[seat.value] = freed.as<u64>()
+    let kept = operators.widen((state.kind.callee & (1 << freed.as<u64>())) != 0, seat.saved | (1 << freed.as<u64>()), seat.saved)
+    pool.Outcome { spills: next, saved: kept, live: true }
+}
+
+pub view Band {
+    pub homes: &var [u64]
+    pub scratch: &var [u64]
+}
+
+pub fn assign(routine: &var graph.Routine, kind: pool.Pool, band: &var Band) -> pool.Outcome {
+    let values = routine.tally.values
+    let blocks = routine.tally.blocks
+    let nodes = routine.tally.nodes
+    let homes = band.homes
+    let scratch = band.scratch
+    early kind.count == 0 || kind.count > 16 || values > homes.len() => pool.failed()
+    early !span.build(routine, scratch) => pool.failed()
+    for index in 0..values { homes[index] = pool.absent }
+    let state = State { active: empty(), spills: Spills { until: [0; 128], used: 0 }, kind }
+    let saved: u64 = 0
+    for index in 0..values {
+        let tape = span.Tape { scratch, values, blocks, nodes }
+        let value = span.ordered(tape, index)
+        let open = span.opening(tape, value)
+        early open == pool.absent => continue
+        expire(&var state.active, open)
+        let stop = span.closing(tape, value)
+        let across = span.crosses(tape, open, stop)
+        let step = place(&var state, homes, tape, Seat { saved, value, open, stop, across, slot: 0 })
+        saved = step.saved
+    }
+    pool.Outcome { spills: state.spills.used, saved, live: true }
+}

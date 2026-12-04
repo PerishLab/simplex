@@ -1,8 +1,8 @@
 import back.artifact
 import back.emit.patch
+import encode
 import encoding
-import opcodes
-import operation
+import front.lex.ascii
 
 enum Instruction {
     frame
@@ -36,14 +36,73 @@ bucket decode(code: u64) -> Instruction on code {
     _ => Instruction.common
 }
 
+fn cleared(stream: patch.Stream, value: u64) -> bool {
+    early value != 0 => false
+    patch.put(stream, &[0x31, 0xc0, 0x50])
+    true
+}
+fn literal(stream: patch.Stream, value: u64) {
+    early cleared(stream, value)
+    patch.put(stream, &[0x48, 0xb8])
+    patch.little(stream, 8, value)
+    patch.byte(stream, 0x50)
+}
+
+fn predicate(opcode: u64) -> u8 {
+    early opcode == 4 => 0x94
+    early opcode == 5 => 0x95
+    early opcode == 6 => 0x92
+    early opcode == 7 => 0x96
+    early opcode == 8 => 0x97
+    0x93
+}
+
+fn logic(stream: patch.Stream, opcode: u8) {
+    patch.put(stream, &[0x59, 0x58, 0x48, opcode, 0xc8, 0x50])
+}
+
+fn choice(stream: patch.Stream, opcode: u64) -> bool {
+    early opcode != 13 => false
+    patch.put(stream, &[0x5a, 0x59, 0x58, 0x48, 0x85, 0xc0, 0x48, 0x0f, 0x45, 0xd1, 0x52])
+    true
+}
+fn overlap(stream: patch.Stream, opcode: u64) -> bool {
+    early opcode != 10 => false
+    logic(stream, 0x21)
+    true
+}
+fn union(stream: patch.Stream, opcode: u64) -> bool {
+    early opcode != 11 => false
+    logic(stream, 0x09)
+    true
+}
+fn differ(stream: patch.Stream, opcode: u64) -> bool {
+    early opcode != 67 => false
+    logic(stream, 0x31)
+    true
+}
+fn common(stream: patch.Stream, opcode: u64) {
+    early choice(stream, opcode)
+    early overlap(stream, opcode)
+    early union(stream, opcode)
+    early differ(stream, opcode)
+    early opcode < 4 || opcode > 9
+    patch.put(stream, &[0x59, 0x58, 0x48, 0x39, 0xc8, 0x0f, predicate(opcode), 0xc0, 0x0f, 0xb6, 0xc0, 0x50])
+}
+
+fn test(stream: patch.Stream, target: patch.Target, zero: bool) {
+    patch.put(stream, &[0x58, 0x48, 0x85, 0xc0, 0x0f, ascii.select(zero, [0x84, 0x85])])
+    patch.reserve(stream, target)
+}
+
 fn emit(stream: patch.Stream, step: encoding.Imbue, arity: u64) {
     const value = step.abase
     switch decode(step.oasis) {
         Instruction.frame => patch.put(stream, &[0x55, 0x48, 0x89, 0xe5])
-        Instruction.literal => operation.literal(stream, value)
+        Instruction.literal => literal(stream, value)
         Instruction.argument => patch.put(stream, &[0xff, 0x75, (16 + (arity - 1 - value) * 8).as<u8>()])
         Instruction.call => {
-            operation.transfer(stream, patch.Target.routine(value.as<usize>()), 0xe8)
+            encode.transfer(stream, patch.Target.routine(value.as<usize>()), 0xe8)
             patch.byte(stream, 0x50)
         }
         Instruction.exit => {
@@ -58,10 +117,10 @@ fn emit(stream: patch.Stream, step: encoding.Imbue, arity: u64) {
             patch.put(stream, &[0x58, 0x48, 0x3b, 0x45, length, 0x72, 0x02, 0x0f, 0x0b])
             patch.put(stream, &[0x48, 0x8b, 0x4d, length + 8, 0x0f, 0xb6, 0x04, 0x01, 0x50])
         }
-        Instruction.zero => operation.test(stream, patch.Target.block(value.as<usize>() / 2), true)
-        Instruction.jump => operation.transfer(stream, patch.Target.block(value.as<usize>() / 2), 0xe9)
-        Instruction.nonzero => operation.test(stream, patch.Target.block(value.as<usize>() / 2), false)
-        Instruction.common => opcodes.common(stream, step.oasis)
+        Instruction.zero => test(stream, patch.Target.block(value.as<usize>() / 2), true)
+        Instruction.jump => encode.transfer(stream, patch.Target.block(value.as<usize>() / 2), 0xe9)
+        Instruction.nonzero => test(stream, patch.Target.block(value.as<usize>() / 2), false)
+        Instruction.common => common(stream, step.oasis)
     }
 }
 
@@ -91,7 +150,7 @@ fn body(words: &[u64], stream: patch.Stream, labels: &var [usize]) {
 }
 
 fn launch(stream: patch.Stream, ordinal: usize) {
-    operation.transfer(stream, patch.Target.routine(ordinal), 0xe8)
+    encode.transfer(stream, patch.Target.routine(ordinal), 0xe8)
     patch.put(stream, &[0x89, 0xc7, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05])
 }
 
