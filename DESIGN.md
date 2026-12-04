@@ -101,7 +101,10 @@ accumulate.
   literal or constant expression in `comptime { ... }` on a module-level `const`
   is refused with `surface.constant` (`88`), while genuine multi-statement or
   computed `comptime { ... }` blocks remain valid. Inside a function its
-  initializer may depend on runtime inputs. A `let` binding permits reassignment.
+  initializer may depend on runtime inputs. A single `.sx` file admits at most
+  6 module-level `const` declarations (`#149`); a seventh reports
+  `module.constant` (`102`, exit 7) at that `const` keyword. `const` inside a
+  function does not count. A `let` binding permits reassignment.
   Both accept an optional type annotation. `comptime` selects compile-time
   evaluation, and `&var` denotes a mutable borrow.
 - **Bounded topology and canonical form**: Compiler limits cap block nesting
@@ -119,7 +122,20 @@ accumulate.
   and targeted loads check the source directory and its ancestors within the
   tree. The `tools/corpus` subtree is exempt from directory checks. A directory under `apps/` or `lemmas/` stays checked when its path also contains `tools/corpus/`.
   `module.fanout` points to line 1, column 1 of the offending directory.
-  Both topology diagnostics exit 7. Executable and dynamic-library emission
+  Both topology diagnostics exit 7. A seventh module-level `const` in one
+  `.sx` file reports `module.constant` (`102`, exit 7) at that keyword;
+  `const` nested in a function does not count.
+
+#### Module-level const cap (#149)
+
+Each `.sx` file admits at most 6 module-level `const` declarations. The
+seventh reports `module.constant` (`102`) and exits 7. Homogeneous lookup
+tables collapse to one `[T; N]` constant, discrete instruction and system
+codes become named backed `enum` values, and arena slot indexes become
+`struct` fields. Local `const` inside functions remains unrestricted. The
+cap is not waived by splitting a module into fragments, by substituting bare
+literals, by constant-false branches, by throwaway functions, or by an
+exemption list. Executable and dynamic-library emission
   report program-wide constant-pool overflow as `emit.pool` (97, exit 7). The
   diagnostic gives the required byte count and the configured `limits.bytes`
   value. Source-located rejections emit a
@@ -461,7 +477,7 @@ atoms such as `quotient` and `addend`. Developers do not maintain a wholesale
 identifier whitelist file.
 
 The matching Linux x86_64 seed SHA-256 is
-`5b3a3812c17af220bc813de542f0f2de18135d3aaa865e2065627f4b12315316`.
+`21804d24cabcf8827b5e82763ffead612abbea88483bd5e1dbada36479307d88`.
 
 ### 4. Metaprogramming, compilation, linking and verification
 

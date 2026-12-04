@@ -67,7 +67,7 @@ The native compiler entry is `lemmas/compiler/cli/process.sx`.
 
 From a clean checkout the matching fixed-digest native seed builds the first
 driver. Linux x86_64 seed SHA-256 is
-`5b3a3812c17af220bc813de542f0f2de18135d3aaa865e2065627f4b12315316`.
+`21804d24cabcf8827b5e82763ffead612abbea88483bd5e1dbada36479307d88`.
 Windows x86_64 seed SHA-256 is
 `5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
 macOS ARM64 seed SHA-256 is
@@ -219,6 +219,12 @@ or reads a data binding across a dylib, reports `module.storage`.
   `&var T` when `T : Copy` (refusing non-`Copy` with `borrow.copy`), and
   `*slot = value` writes a complete `T` through `&var T` under existing
   mutability, borrow-conflict and move checks.
+- **Module-level const cap (`#149`)**: Each `.sx` file admits at most 6
+  module-level `const` declarations. A seventh reports `module.constant`
+  (`102`, exit 7) at that `const` keyword. `const` inside a function does not
+  count. Homogeneous tables are one `[T; N]`, discrete codes are backed enums,
+  and arena slots are struct fields. No file split, literal substitution,
+  constant-false branch, throwaway function, or exemption waives the cap.
 - **Direct module `const`, built-in `Option`/`Result` and `?` (`#147`)**:
   Module-level `const` directly accepts compile-time literals and pure constant
   expressions without `comptime { ... }` wrappers; redundant `comptime { <lit> }`
