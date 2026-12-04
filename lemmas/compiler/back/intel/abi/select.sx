@@ -4,6 +4,7 @@ import back.intel.encoding
 import back.register.pool
 import back.ssa.catalog
 import back.ssa.graph
+import back.ssa.mark
 import front.lex.ascii
 import front.lex.operators
 import ir.memory
@@ -13,6 +14,7 @@ pub struct Mode {
     pub arity: u64
     pub native: bool
     pub cached: bool
+    pub fast: bool
 }
 Mode : Copy {}
 pub view Frame {
@@ -81,7 +83,20 @@ fn results(frame: Frame, item: graph.Node, arity: usize, radio: usize) {
     copied(frame, item, radio)
     encode.bump(frame.stream, 0 - arity.as<u64>() * 8)
 }
+pub fn lane(index: usize) -> u8 {
+    early index < 3 => index.as<u8>()
+    11
+}
+fn direct(frame: Frame, item: graph.Node, ordinal: usize) -> bool {
+    const target = catalog.entry(frame.table, ordinal)
+    const arity = target.header.arity.as<usize>()
+    for index in 0..arity { read(frame, lane(index), item, index) }
+    encode.transfer(frame.stream, patch.Target.routine(ordinal), 0xe8)
+    copied(frame, item, target.header.radio.as<usize>())
+    true
+}
 pub fn invoke(frame: Frame, item: graph.Node, ordinal: usize) -> bool {
+    early mark.fast(frame.table, ordinal) => direct(frame, item, ordinal)
     const target = catalog.entry(frame.table, ordinal)
     let arity = target.header.arity.as<usize>()
     let radio = target.header.radio.as<usize>()
@@ -136,7 +151,15 @@ fn checked(frame: Frame, item: graph.Node) {
     read(frame, 0, item, 0)
     read(frame, 1, item, 1)
     read(frame, 2, item, 2)
+    early (item.operand >> 32) != 0
     patch.put(frame.stream, &[0x48, 0x39, 0xca])
+    let skip = encode.open(frame.stream, 0x72)
+    encode.fault(frame.stream)
+    encode.tie(frame.stream, skip, frame.stream.cursor[0])
+}
+fn verify(frame: Frame, item: graph.Node) {
+    early (item.operand >> 32) != 0
+    patch.put(frame.stream, &[0x48, 0x39, 0xd1])
     let skip = encode.open(frame.stream, 0x72)
     encode.fault(frame.stream)
     encode.tie(frame.stream, skip, frame.stream.cursor[0])
@@ -147,11 +170,12 @@ fn scale(size: u64) -> u8 {
     0x08
 }
 pub fn record(frame: Frame, item: graph.Node) {
+    const width = item.operand & 0xffffffff
     checked(frame, item)
     patch.put(frame.stream, &[0x48, 0x69, 0xd2])
-    patch.little(frame.stream, 4, item.operand)
+    patch.little(frame.stream, 4, width)
     patch.put(frame.stream, &[0x4c, 0x8d, 0x1c, 0xd0])
-    for index in 0..item.operand.as<usize>() {
+    for index in 0..width.as<usize>() {
         patch.put(frame.stream, &[0x49, 0x8b, 0x03, 0x49, 0x83, 0xc3, 0x08])
         keep(frame, 0, item, index)
     }
@@ -185,29 +209,27 @@ fn span(frame: Frame, item: graph.Node) -> bool {
     true
 }
 pub fn row(frame: Frame, item: graph.Node) {
-    let width = item.operand.as<usize>()
+    const width = item.operand & 0xffffffff
     checked(frame, item)
     patch.put(frame.stream, &[0x48, 0x69, 0xd2])
-    patch.little(frame.stream, 4, item.operand)
+    patch.little(frame.stream, 4, width)
     patch.put(frame.stream, &[0x4c, 0x8d, 0x1c, 0xd0])
-    for index in 0..width {
+    for index in 0..width.as<usize>() {
         let source = pull(frame, encoding.Register { code: 0 }, item, 3 + index)
         patch.put(frame.stream, &[ascii.select(source >= 8, [0x4d, 0x49]), 0x89, 0x03 + ((source & 7) << 3), 0x49, 0x83, 0xc3, 0x08])
     }
 }
 pub fn reach(frame: Frame, item: graph.Node, addressed: bool) -> bool {
+    const width = item.operand & 0xffffffff
     read(frame, 0, item, 0)
     read(frame, 2, item, 1)
     read(frame, 1, item, 2)
-    patch.put(frame.stream, &[0x48, 0x39, 0xd1])
-    let skip = encode.open(frame.stream, 0x72)
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, skip, frame.stream.cursor[0])
+    verify(frame, item)
     early addressed => address(frame, item)
-    early item.operand == 1 => narrow(frame, item)
-    early item.operand == 4 => whole(frame, item)
+    early width == 1 => narrow(frame, item)
+    early width == 4 => whole(frame, item)
     let target = goal(frame, encoding.Register { code: 0 }, item, 0)
-    patch.put(frame.stream, &[ascii.select(target >= 8, [0x4c, 0x48]), 0x8b, 0x04 + ((target & 7) << 3), scale(item.operand)])
+    patch.put(frame.stream, &[ascii.select(target >= 8, [0x4c, 0x48]), 0x8b, 0x04 + ((target & 7) << 3), scale(width)])
     flush(frame, encoding.Register { code: target }, item, 0)
     true
 }
@@ -223,21 +245,19 @@ fn whole(frame: Frame, item: graph.Node) -> bool {
 }
 fn address(frame: Frame, item: graph.Node) -> bool {
     let target = goal(frame, encoding.Register { code: 0 }, item, 0)
-    patch.put(frame.stream, &[ascii.select(target >= 8, [0x4c, 0x48]), 0x8d, 0x04 + ((target & 7) << 3), scale(item.operand)])
+    patch.put(frame.stream, &[ascii.select(target >= 8, [0x4c, 0x48]), 0x8d, 0x04 + ((target & 7) << 3), scale(item.operand & 0xffffffff)])
     flush(frame, encoding.Register { code: target }, item, 0)
     true
 }
 pub fn write(frame: Frame, item: graph.Node) {
+    const width = item.operand & 0xffffffff
     read(frame, 0, item, 0)
     read(frame, 2, item, 1)
     read(frame, 1, item, 2)
     read(frame, 11, item, 3)
-    patch.put(frame.stream, &[0x48, 0x39, 0xd1])
-    let skip = encode.open(frame.stream, 0x72)
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, skip, frame.stream.cursor[0])
-    early item.operand == 8 && plant(frame, &[0x4c, 0x89, 0x1c, 0xc8])
-    early item.operand == 4 && plant(frame, &[0x44, 0x89, 0x1c, 0x88])
+    verify(frame, item)
+    early width == 8 && plant(frame, &[0x4c, 0x89, 0x1c, 0xc8])
+    early width == 4 && plant(frame, &[0x44, 0x89, 0x1c, 0x88])
     patch.put(frame.stream, &[0x44, 0x88, 0x1c, 0x08])
 }
 fn plant(frame: Frame, bytes: &[u8]) -> bool {
