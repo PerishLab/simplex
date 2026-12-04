@@ -13,11 +13,11 @@ mkdir -p /tmp/simplex-home
 ```
 
 Linux x86_64 seed SHA-256 is
-`21804d24cabcf8827b5e82763ffead612abbea88483bd5e1dbada36479307d88`.
+`eda21d42ab63c1326b30c80d311051ca4dbc530ec6d140c5dfb38e818da52fed`.
 Windows x86_64 seed SHA-256 is
-`5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
+`0e539bd1ff270867fde3aa818066c550d88601eefd919809370d163facb71cbc`.
 macOS ARM64 seed SHA-256 is
-`9f22533ebe9fd91b1f1e048baf0833d0c21f9c0d09d66e875a4dfe1efd12dfa0`.
+`7c3bdaddcd8760d60e5b8932dd666b636d9dd075bcfa00053863fd4e4cd1d31a`.
 
 On Linux, a repeat workspace build keeps a byte-identical executable with its
 original inode and modification time. For a single native app, the compiler
