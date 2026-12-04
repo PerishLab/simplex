@@ -3,13 +3,18 @@ import compiler.back.artifact
 import compiler.back.intel.abi.module
 import compiler.back.intel.binary
 import compiler.cli.command.spec
+import compiler.cli.command.verify
 import compiler.cli.site.modules
 import compiler.cli.site.notice
+import compiler.cli.site.platform
 import compiler.cli.site.rules
 import compiler.front.lower.bundle
 import compiler.ir.instruction
 import compiler.ir.validation
 import compiler.object.linux.program
+import probe
+import runner
+import scratch
 
 fn magic(target: u64, bytes: &[u8]) -> bool {
     early bytes.len() < 4 => false
@@ -134,6 +139,73 @@ fn patches() -> bool {
         &bytes[75..80] == &[0xe8, 6, 0, 0, 0]
 }
 
+fn worker(revised: bool) -> Text {
+    early revised => "interface Drop {\n    fn drop(self: &var Self)\n}\n\nstruct Guard {\n    tag: i64\n}\n\nGuard : Drop {\n    fn drop(self: &var Guard) {\n        self.tag = 0\n    }\n}\n\npub dylib interface Runner {\n    async fn run(self: &Self, amount: i64) -> i64\n    async fn stall(self: &Self, extra: i64) -> i64\n}\n\npub dylib struct Engine {\n    pub scale: i64\n}\n\nEngine : Runner {\n    async fn run(self: &Engine, amount: i64) -> i64 {\n        yield()\n        self.scale * amount\n    }\n    async fn stall(self: &Engine, extra: i64) -> i64 {\n        let guard = Guard { tag: extra }\n        let pool: Pool<i64> = Pool.empty()\n        let slot = pool <- extra\n        yield()\n        yield()\n        self.scale + guard.tag + pool[slot]\n    }\n}\n\nasync fn inner(value: i64) -> i64 {\n    let guard = Guard { tag: value }\n    yield()\n    yield()\n    guard.tag + 1\n}\n\npub dylib async fn slow(extra: i64) -> i64 {\n    let guard = Guard { tag: extra }\n    let nested = inner(extra).await\n    guard.tag + nested\n}\n\npub dylib async fn fast(value: i64) -> i64 {\n    value + 15\n}\n\npub dylib async fn scale(seed: i64) -> i64 {\n    yield()\n    seed * 3\n}\n"
+    "interface Drop {\n    fn drop(self: &var Self)\n}\n\nstruct Guard {\n    tag: i64\n}\n\nGuard : Drop {\n    fn drop(self: &var Guard) {\n        self.tag = 0\n    }\n}\n\npub dylib interface Runner {\n    async fn run(self: &Self, amount: i64) -> i64\n    async fn stall(self: &Self, extra: i64) -> i64\n}\n\npub dylib struct Engine {\n    pub scale: i64\n}\n\nEngine : Runner {\n    async fn run(self: &Engine, amount: i64) -> i64 {\n        yield()\n        self.scale * amount\n    }\n    async fn stall(self: &Engine, extra: i64) -> i64 {\n        let guard = Guard { tag: extra }\n        let pool: Pool<i64> = Pool.empty()\n        let slot = pool <- extra\n        yield()\n        yield()\n        self.scale + guard.tag + pool[slot]\n    }\n}\n\nasync fn inner(value: i64) -> i64 {\n    let guard = Guard { tag: value }\n    yield()\n    yield()\n    guard.tag + 1\n}\n\npub dylib async fn slow(extra: i64) -> i64 {\n    let guard = Guard { tag: extra }\n    let nested = inner(extra).await\n    guard.tag + nested\n}\n\npub dylib async fn fast(value: i64) -> i64 {\n    value + 5\n}\n\npub dylib async fn scale(seed: i64) -> i64 {\n    yield()\n    seed * 3\n}\n"
+}
+
+fn driver() -> Text {
+    "dylib worker\n\nextern \"c\" \"write\" fn emit(handle: i32, buffer: &u8, count: usize) -> isize\n\ninterface Drop {\n    fn drop(self: &var Self)\n}\n\nstruct Trace {\n    tag: u8\n}\n\nTrace : Drop {\n    fn drop(self: &var Trace) {\n        emit(2, &self.tag, 1)\n    }\n}\n\nasync fn generic<T: worker.Runner>(item: &T, amount: i64) -> i64 {\n    item.run(amount).await\n}\n\nasync fn dynamic(item: &worker.Runner, amount: i64) -> i64 {\n    item.run(amount).await\n}\n\nasync fn wrapped(item: &worker.Runner, tag: u8) -> i64 {\n    let trace = Trace { tag }\n    let got = item.stall(9).await\n    got + trace.tag.as<i64>()\n}\n\npub async fn main() -> i64 {\n    let engine = worker.Engine { scale: 4 }\n    const direct = engine.run(3).await\n    const bound = generic(&engine, 2).await\n    const routed = dynamic(&engine, 5).await\n    const pair = [engine.run(2), worker.scale(3)].all().await\n    const won = [wrapped(&engine, 0x41), worker.slow(10), engine.stall(20), worker.fast(7)].race().await\n    direct + bound + routed + pair[0] + pair[1] + won\n}\n"
+}
+
+struct Build {
+    source: Text
+    out: Text
+    mode: u64
+}
+
+Build : Copy {}
+
+fn compile(root: &[u8], job: Build) -> bool {
+    let input: [u8; 512] = [spec.blank; 512]
+    let output: [u8; 512] = [spec.blank; 512]
+    const n = scratch.text(root, job.source, &var input[..512])
+    const m = scratch.text(root, job.out, &var output[..512])
+    n > 0 && m > 0 && verify.drive(&input[..n], &output[..m], job.mode) == 0
+}
+
+fn exported(root: &[u8], leaf: Text, first: Text, second: Text) -> bool {
+    let bytes = List.filled(runner.instep, spec.blank)
+    early bytes.len() != runner.instep => false
+    let size = scratch.read(root, leaf, &var bytes[..runner.instep])
+    size > 0 && runner.hatch(&bytes[..size.as<usize>()], first) && runner.hatch(&bytes[..size.as<usize>()], second)
+}
+
+fn live(root: &[u8]) -> bool {
+    early !(scratch.write(root, "worker.sx", worker(false)) && scratch.write(root, "driver.sx", driver())) => false
+    let built = compile(root, Build { source: "worker.sx", out: "worker.so", mode: 65536 }) &&
+        compile(root, Build { source: "worker.sx", out: "worker.dll", mode: 65792 }) &&
+        compile(root, Build { source: "worker.sx", out: "worker.dylib", mode: 66048 }) &&
+        compile(root, Build { source: "driver.sx", out: "driver", mode: 0 }) &&
+        compile(root, Build { source: "driver.sx", out: "driver.exe", mode: 256 }) &&
+        compile(root, Build { source: "driver.sx", out: "driver.mach", mode: 512 })
+    let symbols = built &&
+        exported(root, "worker.so", "sx$app$worker$fast", "sx$app$worker$Engine$Runner$run") &&
+        exported(root, "worker.dll", "sx$app$worker$fast", "sx$app$worker$Engine$Runner$run") &&
+        exported(root, "worker.dylib", "_sx$app$worker$fast", "_sx$app$worker$Engine$Runner$run")
+    early !symbols => false
+    early platform.native() != 0 => true
+    let first = probe.belay(root, "drop1.log")
+    let status = scratch.run(root, "driver")
+    probe.erode(first)
+    let swapped = status == 69 && probe.heist(root, "drop1.log", "A") &&
+        scratch.write(root, "worker.sx", worker(true)) &&
+        compile(root, Build { source: "worker.sx", out: "worker.so", mode: 65536 })
+    early !swapped => false
+    let second = probe.belay(root, "drop2.log")
+    let updated = scratch.run(root, "driver")
+    probe.erode(second)
+    updated == 79 && probe.heist(root, "drop2.log", "A")
+}
+
+fn fibers() -> bool {
+    let root: [u8; 512] = [spec.blank; 512]
+    let size = scratch.make(&var root[..512])
+    early size == 0 => false
+    let ok = live(&root[..size])
+    scratch.clean(&var root[..512]) && ok
+}
+
 pub fn check() -> bool {
-    wide(0) && wide(1) && wide(2) && narrow(0) && narrow(1) && narrow(2) && rejected() && patches()
+    wide(0) && wide(1) && wide(2) && narrow(0) && narrow(1) && narrow(2) && rejected() && patches() && fibers()
 }
