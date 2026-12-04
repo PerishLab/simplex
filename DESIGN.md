@@ -500,6 +500,64 @@ cleared on Windows). `Scope.tree` isolates the child into a dedicated Unix
 process group (`setpgid(0, 0)`) or Windows Job Object (`KILL_ON_JOB_CLOSE`) so
 `process.signal` and `process.kill` target the entire descendant tree.
 
+#### Filesystem capability (#169)
+
+`import fs` provides opaque `File`, `Directory`, `Cursor`, and `Lock`
+handles with explicit consuming operations `close`, `shut`, `stop`, and
+`release`. All native handles default to non-inheritance. All path inputs are
+byte slices holding nonempty, strictly valid UTF-8 without NUL, up to 4095
+bytes. Windows converts to UTF-16 in native stack storage and uses wide
+filesystem APIs. Normal paths retain each host filesystem's case and volume
+semantics.
+
+`fs.open(path, Access.read | Access.write | Access.create)` opens a regular
+file. `Access.write` opens an existing file read/write. `Access.create`
+opens or creates it read/write while preserving existing contents.
+`fs.read(&file, offset, &var bytes)` and `fs.write(&file, offset, &bytes)`
+transfer up to 8192 bytes per call and return the actual count, with a zero
+read count at EOF. Offsets and lengths are explicit `u64` values bounded by
+the signed 64-bit file range. Calls use Unix `pread` and `pwrite` on
+descriptors opened without append mode, and a separate `OVERLAPPED` with
+its own event for each Windows request. `fs.size` reads the byte length,
+and `fs.truncate` sets it through `ftruncate` or `FileEndOfFileInfo`.
+Page access uses explicit I/O with no memory mapping.
+
+| Barrier | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| `fs.flush(&file)` | `fdatasync` | `fsync` | `FlushFileBuffers` |
+| `fs.sync(&file)` | `fsync` | `fcntl(F_FULLFSYNC)` | `FlushFileBuffers` |
+| `fs.persist(&directory)` | Directory `fsync` | Directory `fsync` | `Fault.alien` |
+
+The directory barrier covers the containing directory. A cross-directory
+rename can require barriers on both directories. Unsupported operations
+return `Fault.alien` and failed barriers with uncertain durability return
+`Fault.unknown`. `fs.rename(source, target)` atomically renames on one
+volume using native replacement rules and refuses a cross-volume move.
+Rename alone conveys no durability guarantee.
+
+`fs.cursor(path)` opens an independent scan. `fs.next(&var cursor, &var
+bytes)` returns the UTF-8 name length as `Entry.name`, reports a malformed
+native name as `Entry.alien`, or reports exhaustion as `Entry.end`. A host
+enumeration failure is returned as a `Fault` and remains the terminal state.
+Use storage for up to 4095 name bytes to avoid `Fault.full` after advancing.
+While positioned at `Entry.alien`, the caller may `fs.remove` the current
+entry or `fs.repair` it to a valid UTF-8 leaf in the same directory. These
+operations use the open directory and its current native name internally.
+The next advance or successful rescue clears the current rescue reference.
+
+`fs.lock(path, Lease.shared | Lease.exclusive)` acquires a nonblocking
+process lock on a caller-chosen sidecar file. A competing acquisition
+returns `Fault.busy`. Contenders use the same stable sidecar path and keep
+it in place while acquiring or holding locks. Explicit release and process
+exit release the lock. Unix uses `flock`, and Windows locks the first byte
+with `LockFileEx`.
+
+Linux uses direct syscalls with zero libc dependencies. Darwin binds
+`libSystem.B.dylib`. PE32+ binds the wide file and I/O APIs from
+`KERNEL32.dll` and uses `ntdll.dll` for directory-relative repair of
+malformed UTF-16 names. Native builds consume the checked-in shim encodings.
+`tools/filing` holds the shim and staged module sources.
+
 #### Append-only contiguous pools and compact handles (#150)
 
 Recursive ASTs, IR graphs, DAGs and cyclic structures live inside built-in
