@@ -3,22 +3,16 @@ import front.lex.operators
 import front.model.frame.arena
 import front.model.frame.frame
 import front.model.frame.lens
+import ink
 import ir.instruction
 import tables
-
-fn amass(slab: lens.Slab, index: usize, byte: u8) {
-    tables.pad(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, index)
-    early !arena.good(slab.left)
-    let tail = lens.origin(slab.left).as<usize>() + lens.used(slab.left).as<usize>() - 1
-    slab.cells[tail] = slab.cells[tail] | (byte.as<u64>() << ((index % 8) * 8).as<u64>())
-}
 
 fn unit(data: &[u8], index: usize, escaped: bool) -> u8 {
     early escaped => cursor.slash(data[index + 1])
     data[index]
 }
 
-fn pack(focus: lens.Charter, bounds: lens.Bounds) -> usize {
+fn pack(focus: lens.Charter, bounds: lens.Bounds, sink: &var ink.Sink) -> usize {
     let index = arena.load(focus.cells, arena.tape().right.tail.header + 3 * (bounds.low)) + 1
     let limit = arena.load(focus.cells, arena.tape().right.tail.header + 3 * (bounds.low) + 1) - 1
     let next = bounds.high
@@ -26,17 +20,17 @@ fn pack(focus: lens.Charter, bounds: lens.Bounds) -> usize {
         early !(index < limit && arena.good(focus.left)) => break next
         const escaped = focus.data[index] == 0x5c
         let byte = unit(focus.data, index, escaped)
-        amass(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, next, byte)
+        ink.byte(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, sink, byte)
         next += 1
         index += operators.pick(escaped, 2, 1)
     }
 }
 
-fn text(focus: lens.Charter, bounds: lens.Bounds) -> usize {
+fn text(focus: lens.Charter, bounds: lens.Bounds, sink: &var ink.Sink) -> usize {
     let raw = focus.cells[bounds.low + 1]
-    early (raw >> 63) == 1 => tables.pack(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, tables.Refit { site: bounds.low, item: (raw & 0x7fffffffffffffff).as<usize>(), offset: bounds.high })
-    early raw & tables.pattern != 0 => tables.regexp(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, tables.Refit { site: bounds.low, item: (raw ^ tables.pattern).as<usize>(), offset: bounds.high })
-    const next = pack(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: raw.as<usize>(), high: bounds.high })
+    early (raw >> 63) == 1 => tables.pack(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, tables.Refit { site: bounds.low, item: (raw & 0x7fffffffffffffff).as<usize>(), offset: bounds.high }, sink)
+    early raw & tables.pattern != 0 => tables.regexp(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, tables.Refit { site: bounds.low, item: (raw ^ tables.pattern).as<usize>(), offset: bounds.high }, sink)
+    const next = pack(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: raw.as<usize>(), high: bounds.high }, sink)
     focus.cells[bounds.low + 1] = bounds.high.as<u64>() | ((next - bounds.high).as<u64>() << 32)
     next
 }
@@ -44,29 +38,28 @@ fn text(focus: lens.Charter, bounds: lens.Bounds) -> usize {
 struct Pool {
     tail: usize
     size: usize
+    sink: ink.Sink
 }
-
-Pool : Copy {}
 
 fn gather(focus: lens.Charter, site: usize, pool: &var Pool) {
     early !(focus.cells[site] == instruction.Code.text.raw() && arena.good(focus.left))
     pool.tail = head(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, pool.tail)
-    pool.size = text(focus, lens.Bounds { low: site, high: pool.size })
+    pool.size = text(focus, lens.Bounds { low: site, high: pool.size }, &var pool.sink)
 }
 
-fn close(slab: lens.Slab, pool: Pool) {
+fn close(slab: lens.Slab, pool: &Pool) {
     early !(pool.tail > 0)
     frame.patch(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, pool.tail, pool.size)
 }
 
 pub fn finish(data: &[u8], cells: lens.Slab) -> bool {
     let end = lens.used(cells.left).as<usize>()
-    let pool = Pool { tail: 0, size: 0 }
+    let pool = Pool { tail: 0, size: 0, sink: ink.Sink { head: 0, depth: 0 } }
     for pair in 0..(end / 2) {
         const site = lens.origin(cells.left).as<usize>() + pair * 2
         gather(lens.Charter { data, cells: cells.cells, left: cells.left, edge: cells.edge }, site, &var pool)
     }
-    close(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, pool)
+    close(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, &pool)
     arena.good(cells.left)
 }
 

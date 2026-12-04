@@ -1,0 +1,105 @@
+import compiler.cli.command.spec
+import compiler.cli.site.modules
+import compiler.cli.site.output
+import compiler.cli.site.platform
+import compiler.front.lower.bundle
+import compiler.ir.effect
+import compiler.ir.instruction
+import compiler.ir.segment
+import scratch
+
+struct Expect {
+    bytes: u64
+    code: u64
+    status: i64
+}
+
+Expect : Copy {}
+
+fn bad(words: &[u64]) -> bool {
+    !effect.callable(words) && effect.excess(words) == 0
+}
+
+fn segments() -> bool {
+    const end = instruction.Code.end.raw()
+    const pool = instruction.Code.pool.raw()
+    const raw = segment.Kind.raw.raw()
+    const repeat = segment.Kind.repeat.raw()
+    let words: [u64; 12] = [end, 0, pool, 11, raw, 3, 0xabcdef, repeat, 8, 1, 1, 0]
+    early !effect.callable(&words[..11]) || !bad(&words[..6]) || !bad(&words[..10]) || !bad(&words) => false
+    words[7] = 2
+    early !bad(&words[..11]) => false
+    words[7] = repeat
+    words[8] = 3
+    early !bad(&words[..11]) => false
+    words[8] = 8
+    words[9] = 0x2000000000000000
+    early !bad(&words[..11]) => false
+    words[9] = 32769
+    words[3] = 262155
+    early effect.callable(&words[..11]) || effect.excess(&words[..11]) != 262155 => false
+    words[3] = 262156
+    bad(&words[..11])
+}
+
+fn artifact(root: &[u8], bytes: &[u8], status: i64) -> bool {
+    early platform.native() != 0 => true
+    let path: [u8; 512] = [spec.blank; 512]
+    const size = scratch.text(root, "pool", &var path)
+    size > 0 && output.store(&path[..size], bytes, 3) == 0 && scratch.run(root, "pool") == status
+}
+
+fn ruled(words: &[u64], expect: Expect) -> bool {
+    spec.diagnosed(words) && words[4] == expect.code && (expect.code != 97 || words[6] == expect.bytes)
+}
+
+fn compare(root: &[u8], g: modules.Graph, expect: Expect) -> bool {
+    let left: [u64; 512] = [spec.zero; 512]
+    let right: [u64; 512] = [spec.zero; 512]
+    let first = List.filled(524288, spec.blank)
+    let second = List.filled(524288, spec.blank)
+    early first.len() != 524288 || second.len() != 524288 => false
+    const entries: [usize; 3] = [1, 0, 0]
+    right[7] = 1
+    const target = spec.emit(g, &var left, &var first)
+    const workspace = bundle.works(g, &entries, bundle.Out { words: &var right, bytes: &var second })
+    early expect.code != 0 => target == 0 && workspace == 0 && ruled(&left, expect) && ruled(&right, expect)
+    target > 0 && workspace == target && &first[..target] == &second[..workspace] && artifact(root, &first[..target], expect.status)
+}
+
+fn specimen(root: &[u8], source: Text, expect: Expect) -> bool {
+    let bytes: [u8; 512] = [spec.blank; 512]
+    const start = "/apps/trial/main.sx".write(&var bytes, 0)
+    const end = source.write(&var bytes, start)
+    const files: [modules.File; 1] = [modules.File { path: 0, start, source: start, end }]
+    compare(root, modules.Graph { data: &bytes[..end], files: &files }, expect)
+}
+
+fn limits(root: &[u8]) -> bool {
+    const fit = Expect { bytes: 0, code: 0, status: 1 }
+    specimen(root, "const table: [i64; 8192] = [1; 8192]\n\npub fn main() -> i64 { table[8191] }\n", fit) &&
+        specimen(root, "const table: [i64; 32767] = [1; 32767]\n\npub fn main() -> i64 { table[32766] }\n", fit) &&
+        specimen(root, "const table: [i64; 32768] = [1; 32768]\n\npub fn main() -> i64 { table[32767] }\n", fit) &&
+        specimen(root, "const table: [i64; 32769] = [1; 32769]\n\npub fn main() -> i64 { table[32768] }\n", Expect { bytes: 262152, code: 97, status: 0 }) &&
+        specimen(root, "const table: [i64; 65536] = [1; 65536]\n\npub fn main() -> i64 { table[65535] }\n", Expect { bytes: 524288, code: 97, status: 0 })
+}
+
+fn mixed(root: &[u8]) -> bool {
+    const source = "const table: [i64; 8192] = [1; 8192]\n\npub fn main() -> i64 {\n    let bytes: [u8; 3] = [0; 3]\n    \"red\".write(&var bytes, 0)\n    const first = bytes[0].into<i64>()\n    const middle = table[0] + table[8191]\n    \"oak\".write(&var bytes, 0)\n    first + middle + bytes[0].into<i64>()\n}\n"
+    const nested = "const table: [[u8; 3]; 2] = [[3; 3]; 2]\n\npub fn main() -> i64 { table[0][2].into<i64>() + table[1][1].into<i64>() }\n"
+    const bytes = "const table: [u8; 9] = [161; 9]\n\npub fn main() -> i64 { table[8].into<i64>() }\n"
+    specimen(root, source, Expect { bytes: 0, code: 0, status: 227 }) &&
+        specimen(root, nested, Expect { bytes: 0, code: 0, status: 6 }) &&
+        specimen(root, bytes, Expect { bytes: 0, code: 0, status: 161 })
+}
+
+fn mismatches(root: &[u8]) -> bool {
+    const count = "const table: [i64; 4] = [1; 3]\n\npub fn main() -> i64 { table[0] }\n"
+    const kind = "const table: [u8; 3] = [256; 3]\n\npub fn main() -> i64 { table[0].into<i64>() }\n"
+    const expect = Expect { bytes: 0, code: 79, status: 0 }
+    specimen(root, count, expect) && specimen(root, kind, expect)
+}
+
+pub fn check(root: &[u8]) -> bool {
+    segments() && limits(root) && mixed(root) && mismatches(root)
+}
