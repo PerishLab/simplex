@@ -4,20 +4,15 @@ import back.arm.emit.foreign
 import back.arm.operand
 import back.arm.word
 import back.artifact
+import back.drive.module
+import back.drive.space
+import back.drive.unit
 import back.emit.patch
-import back.register.assign
 import back.register.pool
-import back.register.span
 import back.ssa.catalog
 import back.ssa.graph
-import back.ssa.lift.build
-import back.ssa.lift.frame
-import back.ssa.mark
 import back.ssa.pipeline
-import back.ssa.verify
 import branch
-import front.lex.operators
-import ir.limits
 
 pub view Source {
     pub words: &[u64]
@@ -33,35 +28,20 @@ pub view Labels {
     pub imports: &var [artifact.Relocation]
 }
 
-view Pack {
-    source: Source
-    table: &[u64]
-    room: pipeline.Budget
-}
-
 view Site {
     labels: Labels
-    pack: Pack
+    meta: &[u64]
+    state: unit.State
+    cursor: &var [usize]
     work: &var [u64]
-    position: &var [usize]
 }
-
-struct Draw {
-    ordinal: usize
-    origin: usize
-    reached: usize
-    spills: usize
-    saved: u64
-}
-
-Draw : Copy {}
 
 pub fn registers() -> pool.Pool {
     pool.Pool { callee: 255, caller: 32512, count: 15 }
 }
 
 fn stub(site: Site, stream: patch.Stream, index: usize) -> bool {
-    const meta = site.pack.source.meta
+    const meta = site.meta
     const profile = calls.reads(meta, meta[2].as<usize>() + index)
     const at = stream.cursor[0]
     let spot: [u64; 1] = [0]
@@ -72,14 +52,14 @@ fn stub(site: Site, stream: patch.Stream, index: usize) -> bool {
     true
 }
 
-fn blocks(site: Site, frame: operand.Frame, routine: &graph.Routine, ready: Draw) {
+fn blocks(site: Site, frame: operand.Frame, routine: &graph.Routine, ready: unit.Score) {
     for index in 0..ready.reached {
         const block = routine.arena.scratch[index].as<usize>()
         const next = graph.following(routine, index, ready.reached)
         site.labels.blocks[ready.origin + block] = frame.stream.cursor[0]
         const entry = graph.block(routine.arena.blocks, block)
         for cursor in 0..entry.nodes.count {
-            let abi = calls.Abi { table: site.pack.table, meta: site.pack.source.meta }
+            let abi = calls.Abi { table: site.state.table, meta: site.meta }
             execute.lower(frame, graph.node(routine.arena.nodes, entry.nodes.start + cursor), abi)
         }
         const mark = branch.Mark { origin: ready.origin, next, spills: ready.spills, saved: ready.saved }
@@ -88,66 +68,31 @@ fn blocks(site: Site, frame: operand.Frame, routine: &graph.Routine, ready: Draw
     }
 }
 
-fn draw(site: Site, frame: operand.Frame, routine: &graph.Routine, ready: Draw) -> bool {
+fn draw(site: Site, stream: patch.Stream, current: unit.Unit) -> bool {
+    const ready = current.score
+    const routine = current.routine
     early ready.origin + routine.tally.blocks > site.labels.blocks.len() => false
+    let chamber = patch.Stream { bytes: stream.bytes, cursor: stream.cursor, patches: stream.patches, tally: stream.tally }
+    let frame = operand.Frame {
+        stream: chamber,
+        homes: current.homes,
+        inputs: routine.arena.inputs,
+        header: routine.header,
+        fast: ready.fast,
+    }
     const mark = branch.Mark { origin: ready.origin, next: 0, spills: ready.spills, saved: ready.saved }
     branch.enter(frame, mark)
     blocks(site, frame, routine, ready)
     frame.stream.cursor[0] <= frame.stream.bytes.len()
 }
 
-view Allocation {
-    pads: &var [u64]
-    ready: Draw
-}
-
-fn place(site: Site, stream: patch.Stream, routine: &var graph.Routine, allocation: Allocation) -> bool {
-    const values = routine.tally.values
-    const drawn = allocation.ready
-    let pads = allocation.pads
-    let band = assign.Band { homes: &var pads[..values], scratch: &var pads[values..] }
-    const outcome = assign.assign(routine, registers(), &var band)
-    early !outcome.live => false
-    const reached = graph.traverse(routine, 0)
-    early reached == 0 => false
-    const ready = Draw { reached, spills: outcome.spills, saved: outcome.saved, ..drawn }
-    const fast = mark.fast(site.pack.table, drawn.ordinal)
-    let chamber = patch.Stream { bytes: stream.bytes, cursor: stream.cursor, patches: stream.patches, tally: stream.tally }
-    let frame = operand.Frame { stream: chamber, homes: &pads[..values], inputs: routine.arena.inputs, header: routine.header, fast }
-    draw(site, frame, routine, ready)
-}
-
-fn routine(site: Site, stream: patch.Stream, storage: &var [u64], pads: &var [u64]) -> Option<usize> {
-    const ordinal = site.position[1]
-    const ready = Draw { ordinal, origin: site.position[0], reached: 0, spills: 0, saved: 0 }
-    site.labels.routines[ordinal] = stream.cursor[0]
-    const index = calls.flare(site.pack.source.meta, ordinal)
-    early index < site.labels.imports.len() => imported(site, stream, index)
-    let arena = pipeline.space(storage, site.pack.room)
-    const source = frame.Source { words: site.pack.source.words, table: site.pack.table, entry: catalog.entry(site.pack.table, ready.ordinal) }
-    const tally = build.build(source, &var arena)?
-    let routine = graph.Routine { header: source.entry.header, tally, arena }
-    pipeline.simplify(&var routine)
-    early !verify.check(&var routine, site.pack.table).live => Option.none
-    const values = routine.tally.values
-    const need = values + span.demand(values, routine.tally.blocks, routine.tally.nodes)
-    const live = allocate(site, stream, &var routine, Demand { pads, need, ready })
-    early !live => Option.none
-    Option.some(routine.tally.blocks)
-}
-
-view Demand {
-    pads: &var [u64]
-    need: usize
-    ready: Draw
-}
-
-fn allocate(site: Site, stream: patch.Stream, routine: &var graph.Routine, demand: Demand) -> bool {
-    const ready = demand.ready
-    early demand.need <= demand.pads.len() => place(site, stream, routine, Allocation { pads: demand.pads, ready })
-    let fresh = List.filled(demand.need, word.wager)
-    early fresh.len() != demand.need => false
-    place(site, stream, routine, Allocation { pads: &var fresh, ready })
+fn place(site: Site, stream: patch.Stream, routine: &var graph.Routine, pads: &var [u64]) -> Option<usize> {
+    const cursor = graph.Range { start: site.cursor[1], count: site.cursor[0] }
+    const score = unit.allocate(site.state, routine, pads, cursor)?
+    const tally = routine.tally
+    const current = unit.Unit { routine, homes: &pads[..tally.values], score }
+    early !draw(site, stream, current) => Option.none
+    Option.some(tally.blocks)
 }
 
 fn imported(site: Site, stream: patch.Stream, index: usize) -> Option<usize> {
@@ -155,33 +100,47 @@ fn imported(site: Site, stream: patch.Stream, index: usize) -> Option<usize> {
     Option.some(0)
 }
 
-fn visit(site: Site, stream: patch.Stream, storage: &var [u64], pads: &var [u64]) -> Option<usize> {
-    for ordinal in 0..site.labels.routines.len() {
-        site.position[1] = ordinal
-        const used = routine(site, stream, storage, pads)?
-        site.position[0] += used
-    }
-    Option.some(site.position[0])
+fn step(site: Site, stream: patch.Stream, storage: &var [u64], pads: &var [u64]) -> Option<usize> {
+    const ordinal = site.cursor[1]
+    site.labels.routines[ordinal] = stream.cursor[0]
+    const index = calls.flare(site.meta, ordinal)
+    early index < site.labels.imports.len() => imported(site, stream, index)
+    const state = site.state
+    const entry = catalog.entry(state.table, ordinal)
+    let arena = pipeline.space(storage, state.room)
+    const tally = unit.lift(state, &var arena, entry)?
+    early tally.blocks == 0 => Option.none
+    let routine = graph.Routine { header: entry.header, tally, arena }
+    const need = unit.demand(routine.tally)
+    early need <= pads.len() => place(site, stream, &var routine, pads)
+    let fresh = List.filled(need, word.wager)
+    early fresh.len() != need => Option.none
+    place(site, stream, &var routine, &var fresh)
 }
 
-pub fn lower(source: Source, stream: patch.Stream, labels: Labels) -> Option<usize> {
+pub view Module {
+    pub source: Source
+    pub table: &[u64]
+    pub plan: module.Plan
+}
+
+pub fn lower(input: Module, stream: patch.Stream, labels: Labels) -> Option<usize> {
+    const source = input.source
+    const plan = input.plan
     const count = labels.routines.len()
-    let table = List.filled(count * catalog.stride, word.wager)
-    early table.len() != count * catalog.stride => Option.none
-    const summary = catalog.scan(source.words, &var table)
-    early !summary.live => Option.none
-    mark.mark(source.words, source.meta, summary, &var table)
-    const room = pipeline.budget(summary.peak, summary.slots)
-    const total = room.blocks + room.nodes + room.inputs + room.pinned + room.scratch
-    let storage = List.filled(total, word.wager)
-    let pads = List.filled(65536, word.wager)
-    const edge = limits.depth + summary.slots
-    const bound = operators.pick(edge < room.inputs, edge, room.inputs) * 7 + 2
-    let work = List.filled(bound, word.wager)
-    early storage.len() != total || pads.len() != 65536 || work.len() != bound => Option.none
-    let pack = Pack { source, table: &table, room }
-    let offsets = Labels { routines: labels.routines, blocks: labels.blocks, imports: labels.imports }
+    early plan.measure.routines != count => Option.none
+    let storage = List.filled(plan.storage, word.wager)
+    let pads = List.filled(space.floor, word.wager)
+    let work = List.filled(plan.transfer, word.wager)
+    early storage.len() != plan.storage || pads.len() != space.floor || work.len() != plan.transfer => Option.none
     let position: [usize; 2] = [0; 2]
-    let site = Site { labels: offsets, pack, work: &var work, position: &var position }
-    visit(site, stream, &var storage, &var pads)
+    let state = unit.State { words: source.words, table: input.table, room: plan.room, pool: registers() }
+    let offsets = Labels { routines: labels.routines, blocks: labels.blocks, imports: labels.imports }
+    let site = Site { labels: offsets, meta: source.meta, state, cursor: &var position, work: &var work }
+    for ordinal in 0..count {
+        site.cursor[1] = ordinal
+        const used = step(site, stream, &var storage, &var pads)?
+        site.cursor[0] += used
+    }
+    Option.some(site.cursor[0])
 }
