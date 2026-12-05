@@ -1,0 +1,143 @@
+import back.machine.code
+import back.machine.operand
+import back.machine.tape
+import front.lex.operators
+import pool
+
+pub struct Size {
+    pub values: usize
+    pub steps: usize
+}
+
+Size : Copy {}
+
+pub view Ranges {
+    pub opens: &var [u64]
+    pub stops: &var [u64]
+    pub heads: &var [u64]
+    pub links: &var [u64]
+    pub masks: &var [u64]
+}
+
+pub struct Range {
+    pub start: usize
+    pub stop: usize
+}
+
+Range : Copy {}
+
+pub fn demand(size: Size) -> usize {
+    size.values * 3 + size.steps * 9
+}
+
+pub fn split(scratch: &var [u64], size: Size) -> Ranges {
+    const opens = size.values
+    const stops = opens + size.values
+    const heads = stops + size.steps * 3
+    const links = heads + size.values
+    Ranges {
+        opens: &var scratch[..opens],
+        stops: &var scratch[opens..stops],
+        heads: &var scratch[stops..heads],
+        links: &var scratch[heads..links],
+        masks: &var scratch[links..links + size.steps * 6],
+    }
+}
+
+fn valid(item: operand.Operand, count: usize) -> bool {
+    early item.kind == operand.Kind.fixed => item.word < 64
+    early item.kind == operand.Kind.virtual => item.word >= 256 && operand.index(item) < count
+    true
+}
+
+fn touch(ranges: &var Ranges, item: operand.Operand, point: u64) {
+    early item.kind != operand.Kind.virtual
+    const value = operand.index(item)
+    ranges.opens[value] = operators.widen(point < ranges.opens[value], point, ranges.opens[value])
+    ranges.stops[value] = operators.widen(point > ranges.stops[value], point, ranges.stops[value])
+}
+
+fn observe(ranges: &var Ranges, item: code.Code, point: usize) -> bool {
+    const count = ranges.opens.len()
+    early !valid(item.target, count) || !valid(item.left, count) || !valid(item.right, count) || !valid(item.extra, count) => false
+    touch(ranges, item.left, point.as<u64>())
+    touch(ranges, item.right, point.as<u64>())
+    touch(ranges, item.extra, point.as<u64>())
+    touch(ranges, item.target, (point + 2).as<u64>())
+    true
+}
+
+fn chain(ranges: &var Ranges) {
+    for point in 0..ranges.heads.len() { ranges.heads[point] = pool.absent }
+    let value = ranges.opens.len()
+    loop {
+        early value == 0 => break
+        value -= 1
+        const start = ranges.opens[value]
+        early start == pool.absent => continue
+        const at = start.as<usize>()
+        ranges.links[value] = ranges.heads[at]
+        ranges.heads[at] = value.as<u64>()
+    }
+}
+
+fn fold(ranges: &var Ranges) {
+    let at = ranges.heads.len()
+    loop {
+        early at <= 1 => break
+        at -= 1
+        ranges.masks[at] = ranges.masks[at * 2] | ranges.masks[at * 2 + 1]
+    }
+}
+
+pub fn measure(ranges: &var Ranges, program: &tape.Tape) -> Option<u64> {
+    for index in 0..ranges.opens.len() {
+        ranges.opens[index] = pool.absent
+        ranges.stops[index] = 0
+    }
+    let needed: u64 = 0
+    let changed: u64 = 0
+    let step = tape.count(program)
+    const base = ranges.heads.len()
+    let fine = true
+    loop {
+        early step == 0 => break
+        step -= 1
+        const point = step * 3
+        const item = code.read(program.words, step)
+        fine = observe(ranges, item, point)
+        early !fine => break
+        const writes = code.writes(item)
+        const hazard = item.effect.hazard
+        ranges.masks[base + point + 2] = needed | writes
+        needed = (needed & ((writes | hazard) ^ 0xffffffffffffffff)) | code.reads(item)
+        ranges.masks[base + point] = needed
+        ranges.masks[base + point + 1] = hazard
+        changed = changed | writes | hazard
+    }
+    early !fine => Option.none
+    chain(ranges)
+    fold(ranges)
+    Option.some(changed)
+}
+
+fn odd(point: usize) -> bool {
+    (point & 1) != 0
+}
+
+pub fn blocked(ranges: &Ranges, span: Range) -> u64 {
+    const base = ranges.heads.len()
+    let left = base + span.start
+    let right = base + span.stop + 1
+    let mask: u64 = 0
+    loop {
+        early left >= right => break
+        const low = odd(left)
+        const high = odd(right)
+        mask = mask | operators.widen(low, ranges.masks[left], 0)
+        mask = mask | operators.widen(high, ranges.masks[right - 1], 0)
+        left = (left + operators.pick(low, 1, 0)) / 2
+        right = right / 2
+    }
+    mask
+}
