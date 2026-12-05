@@ -1,4 +1,5 @@
 import catalog
+import front.lex.operators
 import graph
 import ir.limits
 
@@ -74,9 +75,9 @@ fn banned(opcode: u64) -> bool {
     opcode == 20 || opcode == 21 || opcode == 22
 }
 
-fn local(pinned: &[u64], slots: u64, value: u64) -> Fault {
-    const start = value & 0xffffffff
-    const width = value >> 32
+fn local(pinned: &[u64], slots: u64, item: graph.Node) -> Fault {
+    const start = item.operand
+    const width = item.extra
     early width == 0 || width > limits.locals || start + width > slots => Fault.slot
     let offset: u64 = 0
     loop {
@@ -91,15 +92,20 @@ fn require(flag: bool, issue: Fault) -> Fault {
     issue
 }
 
+fn size(item: graph.Node) -> Fault {
+    const width = operators.widen(item.opcode == 50, item.operand, item.extra)
+    require(width == 1 || width == 4 || width == 8, Fault.opcode)
+}
+
 fn operand(routine: &graph.Routine, item: graph.Node) -> Fault {
     const value = item.operand
     const header = routine.header
     switch classify(item.opcode) {
         Check.argument => require(value < header.arity, Fault.opcode)
         Check.pinned => require(value < header.slots && graph.locked(routine.arena.pinned, value), Fault.slot)
-        Check.local => local(routine.arena.pinned, header.slots, value)
+        Check.local => local(routine.arena.pinned, header.slots, item)
         Check.extend => require(value == 8 || value == 16 || value == 32, Fault.opcode)
-        Check.size => require(((value >> 32) == 0 || item.opcode != 52) && (value >> 32) <= 1 && ((value & 0xffffffff) == 1 || (value & 0xffffffff) == 4 || (value & 0xffffffff) == 8), Fault.opcode)
+        Check.size => size(item)
         Check.index => require(value == 0 && header.arity >= 2, Fault.opcode)
         Check.element => require(value + 1 < header.arity, Fault.opcode)
         Check.other => Fault.none
@@ -134,7 +140,10 @@ fn terminal(routine: &graph.Routine, term: graph.Term, entry: graph.Block, curre
             pass()
         }
         graph.Term.jump => branch(routine, entry.taken, current)
-        graph.Term.zero | graph.Term.nonzero => {
+        graph.Term.zero | graph.Term.nonzero | graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => {
+            const pair = graph.unpack(entry.condition)
+            const values = routine.tally.values
+            early term.raw() >= 4 && (pair.start >= values || pair.count >= values) => fail(Fault.scope, current, 0)
             const one = branch(routine, entry.taken, current)
             early !one.live => one
             branch(routine, entry.fall, current)
@@ -166,10 +175,10 @@ fn defined(routine: &var graph.Routine, table: &[u64], layout: Layout) -> Report
             const place = step + 1
             const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
             step += 1
-            early !item.live => continue
+            early item.opcode == 0 => continue
             early banned(item.opcode) => break fail(Fault.opcode, current, place)
             early !inside(item.inputs, tally.edges) || !inside(item.outputs, tally.values) => break fail(Fault.bounds, current, place)
-            const form = catalog.shape(item.opcode, item.operand, table)
+            const form = catalog.form(item, table)
             early !form.live => break fail(Fault.opcode, current, place)
             early item.inputs.count != form.pops || item.outputs.count != form.pushes => break fail(Fault.arity, current, place)
             const issue = operand(routine, item)
@@ -207,6 +216,13 @@ fn span(routine: &graph.Routine, layout: Layout, range: graph.Range, site: graph
     }
 }
 
+fn condition(routine: &graph.Routine, layout: Layout, entry: graph.Block, site: graph.Range) -> bool {
+    early entry.term.raw() < 2 => true
+    early entry.term.raw() < 4 => covers(routine, layout, entry.condition, site)
+    const pair = graph.unpack(entry.condition)
+    covers(routine, layout, pair.start.as<u64>(), site) && covers(routine, layout, pair.count.as<u64>(), site)
+}
+
 fn uses(routine: &graph.Routine, layout: Layout, reached: usize) -> Report {
     let index: usize = 0
     loop {
@@ -220,12 +236,12 @@ fn uses(routine: &graph.Routine, layout: Layout, reached: usize) -> Report {
             const place = step + 1
             const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
             step += 1
-            early !item.live => continue
+            early item.opcode == 0 => continue
             early !span(routine, layout, item.inputs, graph.Range { start: block, count: place }) => break fail(Fault.scope, block, place)
         }
         early !body.live => break body
         const limit = graph.Range { start: block, count: entry.nodes.count + 1 }
-        early entry.term.raw() >= 2 && !covers(routine, layout, entry.condition, limit) => break fail(Fault.scope, block, limit.count)
+        early !condition(routine, layout, entry, limit) => break fail(Fault.scope, block, limit.count)
         early !span(routine, layout, entry.taken.inputs, limit) => break fail(Fault.scope, block, limit.count)
         early entry.term.raw() >= 2 && !span(routine, layout, entry.fall.inputs, limit) => break fail(Fault.scope, block, limit.count)
     }

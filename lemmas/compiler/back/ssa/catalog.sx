@@ -216,10 +216,50 @@ fn call(table: &[u64], pair: graph.Range) -> Arity {
     Arity { pops, pushes, live: pushes == 0 || pushes > 2 }
 }
 
+enum Layout {
+    offset
+    checked
+    read
+    width
+    plain
+}
+
+bucket layout(opcode: u64) -> Layout on opcode {
+    37 | 63 => Layout.offset
+    51 | 60 | 62 | 66 => Layout.checked
+    50 => Layout.read
+    52 | 65 => Layout.width
+    _ => Layout.plain
+}
+
+pub fn decode(opcode: u64, operand: u64, arity: Arity) -> graph.Node {
+    const item = graph.Node { opcode, operand, flags: 0, extra: 0, inputs: graph.Range { start: 0, count: arity.pops }, outputs: graph.Range { start: 0, count: arity.pushes } }
+    switch layout(opcode) {
+        Layout.offset => graph.Node { operand: operand & 0xffffffff, extra: operand >> 32, ..item }
+        Layout.checked => graph.Node { operand: 0, flags: operand >> 32, extra: operand & 0xffffffff, ..item }
+        Layout.read => graph.Node { operand: operand & 0xffffffff, flags: operand >> 32, ..item }
+        Layout.width => graph.Node { operand: 0, extra: operand, ..item }
+        Layout.plain => item
+    }
+}
+
 pub fn shape(opcode: u64, operand: u64, table: &[u64]) -> Arity {
-    const low = operand & 0xffffffff
-    const valid = (operand >> 32) <= 1
-    switch classify(opcode) {
+    const item = decode(opcode, operand, Arity { pops: 0, pushes: 0, live: true })
+    form(item, table)
+}
+
+pub fn form(item: graph.Node, table: &[u64]) -> Arity {
+    const operand = item.operand
+    const size = item.extra
+    const valid = switch layout(item.opcode) {
+        Layout.checked => operand == 0 && item.flags <= graph.safe
+        Layout.read => size == 0 && item.flags <= graph.safe
+        Layout.width => operand == 0 && item.flags == 0 && size <= 0xffffffff
+        Layout.offset => item.flags == 0 && operand <= 0xffffffff
+        Layout.plain => item.flags == 0 && size == 0
+    }
+    early !valid => Arity { pops: 0, pushes: 0, live: false }
+    switch classify(item.opcode) {
         Flavor.zero => Arity { pops: 0, pushes: 1, live: true }
         Flavor.text => Arity { pops: 0, pushes: 2, live: true }
         Flavor.allocate => Arity { pops: 0, pushes: 2, live: operand <= limits.words.as<u64>() }
@@ -229,10 +269,10 @@ pub fn shape(opcode: u64, operand: u64, table: &[u64]) -> Arity {
         Flavor.fill => Arity { pops: 2, pushes: 2, live: operand == 1 || operand == 8 }
         Flavor.free => Arity { pops: 2, pushes: 0, live: operand == 0 }
         Flavor.ternary => Arity { pops: 3, pushes: 1, live: true }
-        Flavor.record => Arity { pops: 3, pushes: low.as<usize>(), live: valid && low > 0 && low <= limits.parameters }
-        Flavor.write => Arity { pops: 4, pushes: 0, live: valid && (low == 1 || low == 4 || low == 8) }
+        Flavor.record => Arity { pops: 3, pushes: size.as<usize>(), live: size > 0 && size <= limits.parameters }
+        Flavor.write => Arity { pops: 4, pushes: 0, live: size == 1 || size == 4 || size == 8 }
         Flavor.slice => Arity { pops: 4, pushes: 2, live: true }
-        Flavor.row => Arity { pops: 3 + low.as<usize>(), pushes: 0, live: valid && low > 0 && low <= limits.parameters }
+        Flavor.row => Arity { pops: 3 + size.as<usize>(), pushes: 0, live: size > 0 && size <= limits.parameters }
         Flavor.pick => Arity { pops: 0, pushes: 1, live: true }
         Flavor.jump => Arity { pops: 0, pushes: 0, live: true }
         Flavor.host => Arity { pops: memory.henna(operand), pushes: 1, live: operand >= 1 && operand <= 15 }
