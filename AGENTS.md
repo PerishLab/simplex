@@ -1,99 +1,84 @@
 # Simplex
 
-Read the canonical [PerishLab delivery governance](https://github.com/PerishLab/.github/blob/main/GOVERNANCE.md)
-at work start and again before delivery or Issue closure. That document owns
-organization-wide Issue, pull-request, acceptance, version and release policy;
-this file keeps repository-specific charter and constraints without copying it.
+开工与交付或关闭 Issue 前须阅读 [PerishLab 交付治理](https://github.com/PerishLab/.github/blob/main/GOVERNANCE.md)。该文件拥有组织级 Issue、pull request、验收、版本与发布政策；本文件仅保留本封域章程与硬约束，不复写组织法源。
 
-## Standing
+## Question
 
-`simplex` is a **candidate bailiwick** with completed 9-domain cold-start
-specification, `Cycle 2` (`Substrate`) target-neutral zero-stack `Fiber<T>` +
-tri-OS native backends, `Cycle 3` (`Package`) Create-Only S3 & 3-tier seal,
-and `Cycle 4` (`Lemma`, `Project #13 · Simplex · Native`): the native `.sx`
-compiler and Lemma system (`Coordinate` two-level `scope/package[.subpackage]` identity,
-lockfile-free `simplex.lemma/v1` `[lemma]` & `simplex.workspace/v1` `lemmas/*`
-manifests, `{ workspace = "pkg.sub" }`, directory-wide `surface::extract`,
-mechanical `simplex.seal/v1` 3-tier `x.y.z` API/ABI gate, Create-Only S3 SigV4
-distribution, cross-Lemma `import alias.mod` & `<16hex>.{so,dll,dylib}` zero-`lib`-prefix
-compilation with hash/output collision guards, and
-`simplex {build, seal, publish}`) are live and hardware-verified
-across Linux, Windows 11, and Apple Silicon (`M4`); a released Depot `SKILL.md`
-promise remains `unknown` until formal release. The Rust crates workspace is
-retired. Daily compilation, guard, seal and publish run through the
-native `.sx` driver.
-
-## Explored question
-
-How a general-purpose programming language and native compiler built directly
-around structural clarity, ownership memory safety, fast non-LLVM machine-code
-generation and first-class dynamic libraries (`dylib`) can make every program
-that passes compilation inherently clean to read and sub-second to verify under
-high-density human-agent collaboration. Previously, PerishLab carried that cost
-externally through host-language syntax projections (`Ectropy`), heavy LLVM
-rebuild serialization (`Plumb Guard` leases and cache parcels), and manual
-discipline against host-language escape hatches.
+一门围绕结构清澈度、所有权内存安全、无 LLVM 快速机器码生成与一等动态库（`dylib`）原生构建的系统级通用编程语言与编译器，如何让每一份通过编译的程序在高密度人机协作下天然易读，并实现亚秒级确定性核验？此前，PerishLab 只能通过宿主语言外部语法投影（`Ectropy`）、沉重的 LLVM 串行重编译租约与缓存包裹（`Plumb Guard`），以及抵御宿主语言逃生口的人工纪律在外部承担这笔代价。
 
 ## Responsibility
 
-Simplex owns the `.sx` general-purpose language specification, the native workspace under `simplex.toml`, grammar, type and borrow checker, `comptime`/`meta` evaluator, 4-tuple library manifest/seal/audit and Create-Only S3 SigV4 store (`simplex-package`), standalone and cross-package `HIR -> LIR` and zero-stack `Fiber<T>` lowering (`simplex-hir`, `simplex-ir`), non-LLVM `x86_64`/`aarch64` native code generator (`simplex-target`), and zero-linker `ELF64`/`PE32+`/`Mach-O 64` binary emitter (`simplex-object`).
+Simplex（候选封域，`Project #13 · Simplex · Native`）拥有 `.sx` 系统级通用语言规范、`simplex.toml` 原生工作区、词法/语法、类型与借用检查器、`comptime`/`meta` 求值器、四元组 Lemma 清单/印章/审计与 Create-Only S3 SigV4 分发（`simplex-package`）、单包及跨包 `HIR -> LIR` 与零栈协程 `Fiber<T>` 降级（`simplex-hir`、`simplex-ir`）、无 LLVM 的 `x86_64`/`aarch64` 原生机器码生成器（`simplex-target`），以及无系统链接器的 `ELF64`/`PE32+`/`Mach-O 64` 二进制发射器（`simplex-object`）。早期 Rust crates 工作区已退役，日常编译、守卫、封印与本地发布统一经原生 `.sx` 驱动执行；Depot `SKILL.md` 承诺在正式发版前保持 `unknown`。
 
-## Workspace topology
+### 工作区拓扑与原生自举
 
-Root `simplex.toml` (`schema = "simplex.workspace/v1"`) names the workspace.
-`lemmas/<name>/` is a reusable package with its own `simplex.toml`.
-`apps/<name>/main.sx` is one program that can be built, run, and
-delivered on its own. `tools/<name>.sx` is a repository-private tool, run by
-name, and it may import Lemmas. A workspace build does not emit tools.
-An ordinary repository uses the same discovery. A bare name opens
-`apps/<name>/main.sx` when that file exists, otherwise `tools/<name>.sx`.
-A path that contains `/` or ends in `.sx` is a file. `build` with no entry
-writes one executable per app at the workspace root. The workspace schema
-alone enables directory discovery. An explicit list for a category selects
-its members. Root `build` verifies the whole-Bailiwick shared graph
-(`lemmas/*`, `apps/*`, `tools/*.sx`), formats valid sources in place with
-zero redundant writes, leaves parse-failing files unchanged, and emits
-`apps/*` artifacts. A pure Lemma with no `apps/` still exits 0.
-When any loaded source contains `{ ... }` skeleton stubs (`fn` or `struct`/`enum`/`view`),
-`build` formats valid sources in place, runs whole-Bailiwick type, borrow,
-contract, vocabulary and clone checks, writes a `path:line:col: skeleton stub`
-notice on stderr without emitting binaries, and exits 4, while `seal` and
-`publish` refuse `{ ... }` stubs with exit 7.
+- 根 `simplex.toml`（`schema = "simplex.workspace/v1"`）命名工作区：`lemmas/<name>/` 为带自身 `simplex.toml` 的可复用包；`apps/<name>/main.sx` 为可独立构建、运行与交付的程序；`tools/<name>.sx` 为按名运行、可导入 Lemma 的仓内私有工具（工作区 `build` 不发射 `tools` 产物）。
+- 裸名在 `apps/<name>/main.sx` 存在时打开它，否则打开 `tools/<name>.sx`；含 `/` 或以 `.sx` 结尾的路径视为文件。无入口参数的 `build` 在工作区根目录为每个 `app` 写出可执行体，并核验整封域共享图（`lemmas/*`、`apps/*`、`tools/*.sx`），对合法源码原地零冗余格式化（解析失败文件保持原样）；无 `apps/` 的纯 Lemma 工作区仍以退出码 `0` 完成。
+- 当加载源码含 `{ ... }` 骨架桩（`fn` 或 `struct`/`enum`/`view`）时，`build` 原地格式化合法源码，执行整封域类型、借用、契约、词法与克隆检查，在 `stderr` 输出 `path:line:col: skeleton stub` 且不发射二进制，以退出码 `4` 结束；`seal` 与 `publish` 以退出码 `7` 拒绝 `{ ... }` 骨架桩。
+- 生产成员为编译器 Lemma（入口 `lemmas/compiler/cli/process.sx`）、`simplex` 应用与 `guard` 工具；`tools/workspace` 下含共享 `witness.mark` 的双程序、参数计数工具与私有封印夹具。
+- 干净检出由固定摘要原生种子构建首代驱动（Linux x86_64 种子 SHA-256：`21804d24cabcf8827b5e82763ffead612abbea88483bd5e1dbada36479307d88`；Windows x86_64 种子 SHA-256：`5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`；macOS ARM64 种子 SHA-256：`9f22533ebe9fd91b1f1e048baf0833d0c21f9c0d09d66e875a4dfe1efd12dfa0`）：
+  ```sh
+  <seed> build lemmas/compiler/cli/process.sx -o ./sxc
+  ./sxc build simplex -o ./simplex
+  ./simplex build simplex -o ./simplex2
+  ```
+  同一源码连续构建字节级完全一致，可观测源码变动则产物随之变化。驱动默认取宿主机目标，支持显式 `--target`（`linux-x86_64`、`windows-x86_64`、`darwin-aarch64`），三端均零系统链接器直出二进制。日常生命周期动词为 `build`、`seal`、`publish`（未知子命令含 `check`、`format` 返回用法退出码 `2`；仓内工具如 `tools/guard.sx` 仍按 `./simplex guard` 运行）。
+- 导入搜索依次尝试导入文件所在目录、入口目录、同级 `pass/` 目录、所属 Lemma 根（`lemmas/<name>/`）及 `lemmas/` 加点分路径（如 `import witness.mark` 打开 `lemmas/witness/mark.sx`）；外部依赖从 `--home` 或 `SIMPLEX_HOME` 解析并在解包至 `<home>/cache` 前校验归档摘要。常量池超 `limits.bytes` 时 `build` 打印 `emit.pool` 及所需/可用字节数并退出 `7`；源码定位的编译拒绝输出 `path:line:col: rule` 并退出 `7`（含未归类类型/借用回退码 `model.type` 与内存池/输出缓冲溢出 `module.capacity`）；`seal` 与 `publish` 保持工作树只读并以 `surface.format`（退出 `7`）拒绝未格式化文件；未解析导入退出 `9`；字节缓冲的 `List.filled` 须传 `u8` 填充值，裸整数 `0` 不是 `[u8]` 切片。
 
-The production members are the compiler Lemma, the Simplex app and the guard
-tool. The isolated workspace under `tools/workspace` contains two programs
-sharing `witness.mark`, an argument-counting tool and a private sealing fixture.
-The native compiler entry is `lemmas/compiler/cli/process.sx`.
+### 核心对象
 
-From a clean checkout the matching fixed-digest native seed builds the first
-driver. Linux x86_64 seed SHA-256 is
-`21804d24cabcf8827b5e82763ffead612abbea88483bd5e1dbada36479307d88`.
-Windows x86_64 seed SHA-256 is
-`5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`.
-macOS ARM64 seed SHA-256 is
-`9f22533ebe9fd91b1f1e048baf0833d0c21f9c0d09d66e875a4dfe1efd12dfa0`.
+- **Token**：无回溯、无注释通道切分出的 `.sx` 词法片段。
+- **Code**：拒绝非法 `.sx` 标本的确定性语法或语义法则标识；`simplex cookbook [--json] [CODE]` 提供触发条件、机械修复、留证要求与退出判据的只读恢复权威。
+- **Suite**：位于 `tools/corpus`、由 `tools/corpus/list` 编目并经 `simplex prove` 或 `./simplex guard` 执行的原生语料集。
+- **Coordinate**：强制四元组 Lemma 身份 `(scope, name, x.y.z, channel)`（`name` 为一级 `package` 或二级 `package.subpackage`），寻址不可变 `<scope>/<name>/<x.y.z>/<channel>/{source.tar, seal.toml}` 对象、`<16hex>` HIR 命名空间与零 `lib` 前缀的 `<16hex>.{so,dll,dylib}` 动态库。
+- **Module**：经 `prepare` 降级为纯同步例程的目标无关 `simplex-ir` Block-Arg SSA 编译单元。
+- **Artifact**：面向 `Elf`、`Portable` 或 `Mach` 的统一 `simplex-object` 代码、数据、符号、导入与 `Fixup` 重定位束。
 
+## Invariants
+
+具名声明均以其种类关键字起始：单次绑定用 `const`，可重赋绑定用 `let`；局部初始化允许运行期值，种子跨静态导入解析整型模块常量；需要可变或运行期初始化模块存储、或跨 `dylib` 读取数据绑定的函数报 `module.storage`。
+
+- **实装真值优先**：`AGENTS.md` 仅记录已实装真值；目标架构与在途演化归入 [DESIGN.md](DESIGN.md) 与原生 GitHub Issues。
+- **纯 `.sx` 标本集**：原生验收位于 `tools/corpus`，期望行存于 `tools/corpus/list` 而非标本源码内；`./simplex guard tools/corpus/fault` 必须以退出码 `7` 失败。
+- **无锁文件 Create-Only S3 与机械 `x.y.z` 印章**：`simplex.toml`（`simplex.lemma/v1`，`[lemma]`，禁设 `entry`）仅接纳完整四元组坐标、`{ workspace = "*" }` 或 `{ workspace = "pkg.sub" }`（`publish` 时机械重写并核验），禁止 `simplex.lock`；由 `simplex.seal/v1`（含 API、ABI 与归档哈希）门控 `x`（`--epoch`）、`y`（破坏性 `pub` API/ABI）与 `z`（兼容）演进；S3 写入严守 `If-None-Match: "*"`，本地驱动 `publish --home <existing-dir>` 按 Create-Only 写入 `<home>/store/<scope>/<name>/<version>/<channel>/{source.tar, seal.toml}` 而不自启 S3 客户端；依赖拉取强制 SHA-256 校验且零回退。
+- **编译期文件与目录拓扑（`#139`）**：每个加载 `.sx` 文件换行字节数上限 `file <= 300`，超出在第 301 行第 1 列报 `module.file`；`lemmas`、`apps`、`tools` 下源码目录直接非隐藏条目上限 `fanout <= 10`（`tools/corpus` 子树豁免，但 `apps/` 或 `lemmas/` 下即便路径后段含 `tools/corpus/` 仍受检），超出报 `module.fanout`；二者均退出 `7`。
+- **控制流与纯 `bucket` 法则（`#141`, `#152`）**：`early` 为唯一守卫式提前退出；`switch` 仅分派具名 `enum`；`inline` 已退役（`surface.inline`, `86`）。`bucket` 严格为顶层纯 `enum` 分类器声明（`[pub] [dylib] bucket name(params) -> Enum [on <subject>] { ... }`），必须显式标注具名 `-> Enum` 返回类型与末尾 `_ => expr` 分支，禁止匿名表达式 `bucket`、`loop bucket`、`&var` 可变参数/借用、`{ ... }` 块分支及方法/`async` 形态（`surface.bucket`, `87`）。`switch <bool>`、`loop switch`、对 `bool`/`enum` 做 `bucket ... on` 以及无可达回边的 `loop` 均被拒绝（`model.switch`、`control.switch`、`model.bucket`、`control.loop`）。
+- **定长数组与结构体宽度（`#140`）**：`[T; N]` 为一等栈上定长值数组（`Copy` 当且仅当 `T : Copy`，零堆分配借用为 `&[T]`/`&var [T]`）；字面量 `[e1, e2, ...]` 与 `[v; N]` 恒生成 `[T; N]`（从不生成 `List<T>`），`N > 1` 的 `[v; N]` 要求 `T : Copy`（`borrow.copy`）。每个 `struct` 最多 6 个字段（`field <= 6`），超出报 `model.field`（退出 `7`）。
+- **正则与字节跨度（`#142`）**：反引号字面量编译为 `.rodata` 线性时间 Thompson NFA `Regexp`（状态预算 96，重复上限 64；语法错误、反向引用或超预算报 `lexical.regexp`）。以 `subject ~ pattern`、`bucket` 正则分支、`.prefix`、`.prefixat`、`.find`、`.strip`、`.capture<K>`、`.spans<K>`、`Text.write` 与 `&[u8] == Text` 替代逐字节字符串循环；单引号字符字面量报 `lexical.character`；对 `Text` 做下标、切片、`.len()` 或与 `""` 判等/不等报 `model.text`（退出 `7`）。
+- **半开切片与跨模块 `&var` 重借用（`#145`）**：切片支持半开 `[..end]`（默认 `0`）与 `[start..]`（默认 `base.len()`，`base` 只求值一次），而 `for i in 0..n` 保持显式双界；显式下界 `0`（`x[0..end]`）、同基 `.len()` 上界（`x[start..x.len()]`）及全切片（`x[..]`、`x[0..x.len()]`）报 `surface.slice`（`84`，退出 `7`）。`List<T>` 与 `[T; N]` 的 `&buf`/`&var buf` 零开销借用为 `&[T]`/`&var [T]`，按名传递 `&var [T]`/`&var T` 可跨本地、静态导入与 `dylib` 边界安全重借用并保留重叠、来源与逃逸检查。
+- **结构体简写、`..base` 更新与借用解引用（`#146`）**：结构体字面量支持同名简写 `Type { field }` 与尾部函数式更新 `Type { changed: expr, ..base }`（精确名义类型匹配，`base` 求值一次）；手写 `field: field`、空 `Type { ..base }` 或对同类型 `base` 手写两处及以上 `f: base.f` 报 `surface.record`（`85`，退出 `7`）。`T : Copy` 时 `*ref` 可经 `&T`/`&var T` 复制完整 `T`（非 `Copy` 报 `borrow.copy`），`*slot = value` 在既有可变性、借用冲突与移动检查下经 `&var T` 写入完整 `T`。
+- **模块级常量上限（`#149`）**：每个 `.sx` 文件最多 6 个模块级 `const`，第 7 个报 `module.constant`（`102`，退出 `7`）；函数内 `const` 不计入。同质表用单一 `[T; N]`，离散码用带底标量 `enum`，内存槽用 `struct` 字段，严禁靠拆文件、字面量替换、恒假分支或一次性函数绕过上限。
+- **直接模块 `const`、内建 `Option`/`Result` 与 `?`（`#147`）**：模块级 `const` 直接接受编译期字面量与纯常量表达式，冗余 `comptime { <lit> }` 外壳报 `surface.constant`（`88`，退出 `7`），真正的多语句或计算型 `comptime { ... }` 保持合法。`Option<T>`（`Option.none`、`Option.some(T)`）与 `Result<T, E>`（`Result.ok(T)`、`Result.err(E)`）为零导入一等内建类型（载荷 `Copy` 则自身 `Copy`），通过后缀 `?` 贯通 `Option<T> -> Option<U>` 与同 `E` 的 `Result<T, E> -> Result<U, E>`，与 `early`、作用域退出自动析构及 `.await?` 协同，不匹配返回或错误类型报 `model.type`（退出 `7`）。
+- **第 0 层 I/O 货币（`#170`）**：内建字节切片与数组通过零导入 `Pull`、`Push`、`Place` 接口流转字节，同步方法统一返回 `Result<usize, Fault>`；无载荷 `Fault` 覆盖 `end`、`full`、`denied`、`busy`、`expired`、`alien`、`fault`、`unknown`，第 2 层 Lemma 在同步与异步宿主适配器上复用同一契约。
+- **词法 `view`、`param <= 4` 与签名内聚（`#143`, `#171`）**：`[pub] view Name[<T>] { ... }`（`field <= 6`，`model.field`）无需 `'a` 生命周期标注即可打包词法借用（`&T`、`&var T`、`&[T]`、`&var [T]`）、标量与嵌套 `view`，支持简写、`..base`（`surface.record`）、`View : Interface` 与只读 `View : Copy {}`（含 `&var` 报 `borrow.copy`），禁止存入 `struct`、`enum`、`[V; N]`、`List<V>`、`&[V]`（`borrow.storage`）或跨 `pub dylib`，执行 NLL 来源与局部逃逸封禁（`borrow.escape`）并允许派生自参数的 `view` 返回。每个函数/例程最多 4 个参数（`module.arity`, `89`，退出 `7`）；单 `.sx` 文件内穿透 `type` 别名后含相同无序裸基础参数对 `{T1, T2}` 的函数/`bucket` 签名最多 2 个（`module.signature`, `90`，退出 `7`；`Type : Interface` 方法与 `@derive` 豁免）。
+- **连续内存池与紧凑句柄（`#150`）**：`Pool<T>`（`T : Copy`，仅追加，在作用域退出/覆写/`early`/`break`/`continue`/`?`/`Fiber` 取消时 $O(1)$ 自动释放）、4 字节 `Id<T>`（`u32`）、8 字节 `Span<T>`（`(start, len)`）与 4 字节空位优化 `Option<Id<T>>`（`0xffff_ffff == none`）支撑跨原生二进制与 `pub dylib` 的无指针递归结构、DAG 与环。`pool <- expr` 自底向上后序降级嵌套子值，`switch pool[id]` 在分支变更前先复制读出，顶层 `bucket ... on pool[id]` 按标签优先读取匹配嵌套 `Id<T>` 链。非 `Copy` 元素、按值直接自递归与跨池隐式插入报 `model.pool`（`91`）；在 `pool[span]` 切片借用存活期间扩容、写入或移动 `pool` 报 `borrow.pool`（`92`，退出 `7`）。
+- **净化词表、复合词拒绝与词法预算（`#154`, `#189`）**：编译器内嵌前缀编码单字英文净化词表（`lemmas/compiler/front/words`）。声明标识符与 `.sx` 文件名词干必须属于词表或所属封域根 `simplex.toml` 的 `terms = [...]`（最多 20 个小写领域单字，禁复合词与掩码禁用词）。既非词表词干亦非声明 `terms` 的词，若可切分为两段及以上已知词干（每段 `>= 2` 字符且至少一段 `>= 3` 字符，含 `dir`、`len`、`buf`、`idx` 等编程词干）报 `lexical.compound`（`95`，退出 `7`），不可切分未知词报 `lexical.vocabulary`（`93`，退出 `7`）。正交 AST 角色掩码对毒词、元组伪装、临时缩写、纯状态形容词、祈使变更动词、介词及标为 `bool` 的数量名词报 `lexical.role`（`96`，退出 `7`）；公开契约禁 `op`，原始整型数组禁 `data`；`apps/` 与 `lemmas/` 下永不豁免。根 `simplex.workspace/v1` 的 `terms` 为唯一词池，成员继承且不得越池声明；任一未使用词或超额/违规词在写出 `source.tar` 前报 `module.vocabulary`（`94`，退出 `7`）；单封域不同词汇量 `V` 超出 `V <= 96 + 2 * N / 5`（`5 * V <= 480 + 2 * N`）同样报 `module.vocabulary`（`94`，退出 `7`）。
+- **领域建模、切片组合子与 SSA 克隆门禁（`#153`）**：带底标量 `enum Name : Scalar { variant = expr }` 强制判别值唯一且在界内（`model.backing`, `98`，退出 `7`）并提供 `.raw()` 与 `Name.from(scalar) -> Option<Name>`；`low..high` 构成 `Range<T>` 并提供 `.order(v) -> Order`（`below`/`within`/`above`）；`[pub] refine Name : Base where <pred>` 校验编译期常量（`model.refine`, `99`，退出 `7`）并提供 `Name.parse` 与 `.raw()`；`[pub] map Target : Protocol { field => spec }` 强制穷尽非侵入字段投影（`model.mapping`, `100`，退出 `7`）并提供 `mapped<T, P>()` 与 `mapping<T, P>().len()`；切片提供零堆分配 `.find`、`.any`、`.all`、`.fold`、`dest.copy(src)` 与 `==`/`!=`；`interface` 支持在 `Target : Name` 头部核验 `comptime { assert(...) }` 契约。单封域内（按最近 `simplex.toml` 定界，仅跳过已封印外部 `<home>/cache` 与 `<home>/store` 依赖）具有相同规范化 SSA 数据流图的过程例程报 `module.clone`（`101`，退出 `7`），零白名单豁免。
+- **三端原生发射、零栈协程与一等 `dylib`**：驱动默认面向当前宿主直出静态 Linux x86_64 ELF、Windows x86_64 PE32+ 或 Apple Silicon Mach-O；异步计算降级为地址稳定的零栈 `Fiber<T>` 句柄；一等 `dylib` 编译发射无 `lib` 前缀的 `<16hex>.{so,dll,dylib}` 并拒绝哈希或输出碰撞。
+- **`List` 自动析构、FFI 封禁与无参 `main` 宿主运行时（`#148`, `#166`）**：`List<T>` 及持有所有权的复合值在全部退出边（块自然结束、`return`、`early`、`break`/`continue`、循环回边、`?`、重赋值、丢弃临时值）确定性自动释放，条件移动使用运行期 drop-flag，绝不释放借用切片或已移出值。源码级 `extern "c"` 报 `module.extern`（`39`，退出 `7`），宿主能力按正交命名空间（`fs`、`net`、`process`、`clock`、`entropy`、`env`）导入。`main` 固定为 `() -> i64`；调用编译器识别的 `Host.*`（经 `import host` 暴露 `count`、`span`、`argument`、`open`、`read`、`write`、`close`、`finish`）或按导入赋权原语（如 `entropy.random`）的可执行体按需内嵌本地宿主运行时（Linux 直接走系统调用且零 `libc.so.6` `DT_NEEDED`；Windows PE32+ 按需分组 IAT：`KERNEL32.dll`、仅熵源引入 `bcrypt.dll`、仅网络引入 `ws2_32.dll`；Darwin 按需绑定 `libSystem` 符号），其余程序保持极简启动序列。
+- **正交系统语言边界与零静默弱化**：Simplex 直接对标 C++、Rust 与 Zig，绝不吞并标记、布局、样式或其他领域专用语言（DSL）问题；全部 `.sx` 源码无豁免遵守单字词法、禁注释、`file <= 300`、`fanout <= 10` 等结构铁律。
+
+## Non-goals
+
+- 不解决或吞并标记、布局、样式（如视觉交互层语言）或其他专用领域语言（DSL）。
+- 不依赖 LLVM、Cranelift 或外部系统链接器/SDK 后端。
+- 不引入追踪式垃圾回收器（GC）或类/结构体继承层级。
+- 不在 `.sx` 源码内内建白盒单测语法（`test`、`@test`）或条件编译分叉（`@cfg`）。
+- 不允许源码注释、`if` 语句（严守 `only-switch`）、隐式类型转换或多词局部标识符。
+- 不引入 `simplex.lock` 锁文件、模糊版本范围、远端预编译 `dylib` 制品或跨版本/跨频道隐式回退。
+- 不替代域内交付、结构规范、黑盒海试或分发控制面（`Concord`、`Plumb`、`Ectropy`、`Seatrial`、`Wharf`）。
+
+## Authorities
+
+- [DESIGN.md](DESIGN.md)：Simplex 语言设计基线、美学法则、目标无关 LIR/`Fiber` 架构、三端二进制 ABI 契约与 S3 包分发规格。
+- [README.md](README.md)：原生三端工作区原型自举、构建与运行导览。
+- [plumb.toml](plumb.toml) 与 `simplex.toml`：仓库骨架席位声明、封域身份（`ns = "simplex"`）及原生工作区/词池清单。
+- 原生编译器活跃规划归于 [Project #13 (`Simplex · Native`)](https://github.com/orgs/PerishLab/projects/13)，冷启动归档见 [Project #12 (`Simplex · Cold-start`)](https://github.com/orgs/PerishLab/projects/12)；设计决策、标本审查、边界变更与验收统一记录于 `PerishLab/simplex` GitHub Issues 与 pull requests；本仓不携带工作流副本、静态 Skill 源或发布手记。
+
+## Verification
+
+日常 Linux 验证通过原生 `.sx` 驱动执行：
 ```sh
-<seed> build lemmas/compiler/cli/process.sx -o ./sxc
-./sxc build simplex -o ./simplex
-./simplex build simplex -o ./simplex2
-```
-
-Successive builds from the same sources are byte-identical. Changing one
-observable source changes the result. The driver defaults to its host target
-and accepts explicit `--target` values `linux-x86_64`, `windows-x86_64` and
-`darwin-aarch64`. All three backends emit their binaries directly without a
-system linker. Daily lifecycle verbs are `build`, `seal` and `publish`.
-Unknown subcommands including `check` and `format` return usage exit 2.
-Repository-private tools such as `tools/guard.sx` still run as `./simplex guard`.
-
-For a structural or vocabulary refusal, `simplex cookbook [--json] [CODE]`
-is the read-only, code-addressed recovery authority, including `surface.bucket`
-and `module.file`. Each entry gives its trigger, mechanical repair, evidence
-to collect and exit condition.
-
-```
-./simplex build <target> -o <path>
 ./simplex build
 ./simplex prove
 ./simplex guard
@@ -101,280 +86,9 @@ to collect and exit condition.
 ./simplex seal tools/workspace/lemmas/parcel
 ./simplex publish tools/workspace/lemmas/parcel --home <existing-dir>
 ```
+其中 `./simplex guard tools/corpus/fault` 必须以退出码 `7` 失败；同时运行 `plumb doctor .` 与 `ectropy .` 核验原生工作区骨架席位，提交须经 `plumb guard` 附带 `Plumb-Guard-Proof`。
 
-`prove` and `./simplex guard` with no argument read `tools/corpus/list`.
-Guard also runs the executable, target, topology and package specimens.
-`./simplex guard tools/corpus/fault` exits 7. The native package path
-accepts a `simplex.lemma/v1` manifest. It audits an optional `--base` and
-`--epoch` and writes `source.tar` and `seal.toml` under
-`<home>/store/<scope>/<name>/<version>/<channel>/` with Create-Only semantics.
-The seal includes API, ABI and archive hashes. Workspace dependencies are
-resolved to published coordinates and recorded in the seal. `publish` writes
-into an existing local `--home` and opens no S3 client from this driver.
+## Exit
 
-Import search tries the importing file's directory, the entry directory, and
-a sibling `pass/` directory. It then tries that file's Lemma root
-(`lemmas/<name>/`) and `lemmas/` plus the dotted path (`import witness.mark`
-opens `lemmas/witness/mark.sx`). The driver resolves a manifest's
-exact external dependencies from `--home` or `SIMPLEX_HOME` and verifies the
-archive digest before unpacking under `<home>/cache`. When the program's native constant pool exceeds `limits.bytes`,
-`build` exits 7 and prints `emit.pool` with the required and available byte counts.
-Source-located build rejections exit 7 with a `path:line:col: rule` diagnostic on stderr (including
-fallback `model.type` for uncategorized type/borrow failures and `module.capacity`
-for arena or output-buffer overflow). `seal` and `publish` keep the worktree
-read-only and refuse unformatted files with `surface.format` (exit 7).
-An unresolved import exits 9. Usage exits 2. Unknown subcommands including
-`check` and `format` return that usage exit.
-`List.filled` of a byte buffer needs a `u8` fill value. A bare integer `0`
-is not a `[u8]` slice.
-
-## Core objects
-
-- **Token**: One lexically classified `.sx` source span produced without
-  backtracking or comment channels.
-- **Code**: A deterministic law identifier naming the exact syntactic or
-  semantic rule that refuses an invalid `.sx` specimen.
-- **Suite**: The native corpus in `tools/corpus`, listed by `tools/corpus/list`
-  and executed by `simplex prove` or `./simplex guard`.
-- **Coordinate**: One mandatory 4-tuple Lemma identity `(scope, name, x.y.z, channel)`
-  with 1- or 2-level `name` (`package` or `package.subpackage`) addressing
-  immutable `<scope>/<name>/<x.y.z>/<channel>/{source.tar, seal.toml}` objects,
-  `<16hex>` HIR namespaces, and `<16hex>.{so,dll,dylib}` dynamic libraries.
-- **Module**: One target-neutral `simplex-ir` Block-Arg SSA compilation unit
-  lowered to pure synchronous routines after `prepare`.
-- **Artifact**: One unified `simplex-object` code, data, symbol, import and
-  `Fixup` relocation bundle targeting `Elf`, `Portable`, or `Mach`.
-
-## Invariants
-
-Named declarations begin with their kind. Use `const` for a binding assigned
-once and `let` for one that can be reassigned. Local initializers may use
-runtime values. The seed resolves integral module constants across static
-imports. A function that needs mutable or runtime-initialized module storage,
-or reads a data binding across a dylib, reports `module.storage`.
-
-- **Truth over intention**: Keep implemented truth in `AGENTS.md` and target
-  architecture in [DESIGN.md](DESIGN.md) and native Issues.
-- **Pure `.sx` specimens**: native acceptance lives in `tools/corpus` and
-  runs through `simplex prove` or `./simplex guard`. Expectation lines live in
-  `tools/corpus/list`, not in the specimen sources. `tools/corpus/fault`
-  must fail.
-- **Lockfile-free Create-Only S3 & mechanical `x.y.z` law**: `simplex.toml`
-  (`simplex.lemma/v1`, `[lemma]`, zero `entry` field) admits only complete
-  4-tuple coordinates, `{ workspace = "*" }`, or `{ workspace = "pkg.sub" }`
-  (mechanically rewritten and S3-verified on `publish`), forbids `simplex.lock`,
-  gates `x` (`--epoch`), `y` (breaking `pub` API/ABI) and `z` (compatible)
-  transitions via `simplex.seal/v1`, writes S3 objects strictly with
-  `If-None-Match: "*"`, and fetches dependencies with SHA-256 verification and
-  zero fallback.
-- **Compiler topology (`#139`)**: `build` counts newline bytes in every loaded
-  `.sx` source, including imported modules. More than 300 reports `module.file`
-  at line 301, column 1 (`file <= 300`). Source directories in `lemmas`, `apps` and `tools`
-  admit up to 10 direct non-hidden entries (`fanout <= 10`). A workspace build walks those trees
-  and a targeted load checks its source directory and ancestors in the tree.
-  The `tools/corpus` subtree is exempt from directory checks. A directory under `apps/` or `lemmas/` stays checked when its path also contains `tools/corpus/`. Excess entries
-  report `module.fanout` at line 1, column 1 of the directory. Both rules exit 7.
-- **Control & pure `bucket` law (`#141`, `#152`)**: `early` is the only
-  guard-style exit. `switch` dispatches over named `enum` values only. `inline`
-  is retired (`surface.inline`, `86`). `bucket` is strictly a top-level pure
-  `enum` classifier declaration (`[pub] [dylib] bucket name(params) -> Enum [on <subject>] { ... }`)
-  requiring an explicit named `-> Enum` return type and final `_ => expr` arm,
-  and forbidding anonymous expression `bucket`, `loop bucket`, `&var` mutable
-  parameters/borrows, `{ ... }` block arms, and method/async `bucket` forms
-  (`surface.bucket`, `87`). `switch <bool>`, `loop switch`, `bucket ... on` of
-  `bool` or `enum`, and a `loop` with no reachable back-edge are refused
-  (`model.switch`, `control.switch`, `model.bucket`, `control.loop`).
-- **Fixed-size arrays & struct width (`#140`)**: `[T; N]` is a first-class
-  fixed-size inline value array (stack-resident, `Copy` iff `T : Copy`,
-  borrowing as `&[T]`/`&var [T]` and indexing without heap allocation). Array
-  literals `[e1, e2, ...]` and `[v; N]` unconditionally produce `[T; N]`
-  (never `List<T>`), and `[v; N]` with `N > 1` requires `T : Copy`
-  (`borrow.copy`). Every `struct` declaration admits at most 6 fields
-  (`field <= 6`); excess fields are refused with `model.field` (exit 7).
-- **Regexp and byte spans (`#142`)**: Backtick literals compile to `.rodata`
-  linear-time Thompson NFA `Regexp` values (state budget 96, repeat cap 64;
-  malformed syntax, backreferences or over-budget patterns report
-  `lexical.regexp`). `subject ~ pattern`, `bucket` regex arms, `.prefix`,
-  `.prefixat`, `.find`, `.strip`, `.capture<K>`, `.spans<K>`, `Text.write`,
-  and `&[u8] == Text` replace byte-by-byte string loops. Single-quoted
-  character literals are refused with `lexical.character`; `Text` indexing,
-  slicing, `.len()`, and equality/inequality with `""` are refused with
-  `model.text` (exit 7).
-- **Half-open slices and cross-module `&var` reborrowing (`#145`)**: Slice
-  ranges support half-open `[..end]` (default `0`) and `[start..]` (default
-  `base.len()`, evaluating `base` once), while `for i in 0..n` remains explicit
-  dual-bound. Explicit `0` lower bounds (`x[0..end]`), same-base `.len()` upper
-  bounds (`x[start..x.len()]`), and full slices (`x[..]`, `x[0..x.len()]`) are
-  refused with `surface.slice` (`84`, exit 7). `&buf` and `&var buf` on
-  `List<T>` and `[T; N]` borrow zero-cost as `&[T]` / `&var [T]`, and passing
-  `&var [T]` / `&var T` by name reborrows cleanly across local, static-import,
-  and `dylib` module boundaries with overlap, provenance, and escape checks
-  preserved.
-- **Struct shorthand, `..base` update & borrowed deref (`#146`)**: Struct
-  literals accept same-name shorthand `Type { field }` and trailing functional
-  update `Type { changed: expr, ..base }` (evaluating `base` once with exact
-  nominal type match). Writing `field: field`, empty `Type { ..base }`, or two
-  or more manual `f: base.f` copies from the same same-type base reports
-  `surface.record` (`85`, exit 7). `*ref` copies a complete `T` through `&T` or
-  `&var T` when `T : Copy` (refusing non-`Copy` with `borrow.copy`), and
-  `*slot = value` writes a complete `T` through `&var T` under existing
-  mutability, borrow-conflict and move checks.
-- **Module-level const cap (`#149`)**: Each `.sx` file admits at most 6
-  module-level `const` declarations. A seventh reports `module.constant`
-  (`102`, exit 7) at that `const` keyword. `const` inside a function does not
-  count. Homogeneous tables are one `[T; N]`, discrete codes are backed enums,
-  and arena slots are struct fields. No file split, literal substitution,
-  constant-false branch, throwaway function, or exemption waives the cap.
-- **Direct module `const`, built-in `Option`/`Result` and `?` (`#147`)**:
-  Module-level `const` directly accepts compile-time literals and pure constant
-  expressions without `comptime { ... }` wrappers; redundant `comptime { <lit> }`
-  shells on module-level `const` are refused with `surface.constant` (`88`,
-  exit 7) while genuine multi-statement or computed `comptime { ... }` blocks
-  remain legal. `Option<T>` (`Option.none`, `Option.some(T)`) and
-  `Result<T, E>` (`Result.ok(T)`, `Result.err(E)`) are zero-import first-class
-  built-ins (`Copy` iff payloads are `Copy`), wired through postfix `?` across
-  `Option<T> -> Option<U>` and `Result<T, E> -> Result<U, E>` (same `E`),
-  interoperating with `early`, `#148` scope-exit auto-drop, and `async`
-  (`.await?`) and refusing mismatched return or error types (`model.type`,
-  exit 7).
-- **Layer-0 I/O currency (`#170`)**: Built-in byte slices and arrays carry
-  bytes through the zero-import `Pull`, `Push`, and `Place` interfaces.
-  Their synchronous methods use `Result<usize, Fault>`. The payload-less
-  `Fault` enum covers `end`, `full`, `denied`, `busy`, `expired`, `alien`,
-  `fault`, and `unknown`. Layer-2 Lemmas compose through the same contracts
-  for both synchronous and asynchronous host adapters.
-- **Lexical `view`, `param <= 4` and signature cohesion (`#143`, `#171`)**:
-  `[pub] view Name[<T>] { ... }` (`field <= 6`, `model.field`) bundles lexical
-  borrows (`&T`, `&var T`, `&[T]`, `&var [T]`), scalars and nested `view`s
-  without `'a` lifetime annotations, supports `{ field }` shorthand and `..base`
-  updates (`surface.record`), `View : Interface` and read-only `View : Copy {}`
-  (`borrow.copy` when containing `&var`), forbids storing a `view` in `struct`,
-  `enum`, `[V; N]`, `List<V>`, or `&[V]` (`borrow.storage`) or across
-  `pub dylib`, and enforces NLL provenance and local-escape bans
-  (`borrow.escape`) while permitting parameter-derived `view` returns. Every
-  function/routine admits at most 4 parameters (`module.arity`, `89`, exit 7),
-  and any single `.sx` file admits at most 2 function/`bucket` signatures
-  containing the same unordered bare basic-parameter pair `{T1, T2}` piercing
-  `type` aliases (`module.signature`, `90`, exit 7;
-  `Type : Interface` methods and `@derive` exempt).
-- **Contiguous pools and compact handles (`#150`)**: `Pool<T>` (`T: Copy`,
-  append-only, $O(1)$ auto-drop on scope exit / overwrite / `early` / `break` /
-  `continue` / `?` / `Fiber` cancel), `Id<T>` (4-byte `u32`), `Span<T>` (8-byte
-  `(start, len)`), and 4-byte niche `Option<Id<T>>` (`0xffff_ffff == none`)
-  enable pointer-free recursive types, DAGs and cycles across native binaries
-  and `pub dylib` boundaries. `pool <- expr` lowers nested `Id<T>`/`Span<T>`
-  sub-values in bottom-up post-order, `switch pool[id]` copies out before arm
-  mutation, and top-level `bucket name(...) -> Enum on pool[id]` matches nested
-  `Id<T>` chains with tag-first reads. Non-`Copy` pool elements, direct by-value
-  self-recursion and cross-pool implicit insertion report `model.pool` (`91`);
-  growing, writing or moving `pool` while a `pool[span]` slice borrow is live
-  reports `borrow.pool` (`92`, exit 7).
-- **Purified lexicon, compounds and roles (`#154`, `#189`)**: The compiler embeds a
-  front-coded purified single-word English lexicon (`lemmas/compiler/front/words`).
-  Declared identifiers and `.sx` stems must be atomic lexicon entries or
-  declared in the owning Bailiwick's `simplex.toml` `terms = [...]` (at most 20
-  lowercase domain words, no compounds, and no refusal-masked names). A normalized
-  word that is neither a lexicon stem nor a declared term, and that splits into
-  two or more known stems (each segment at least 2 characters, at least one at
-  least 3, including programming stems such as `dir`, `len`, `buf` and `idx`),
-  reports `lexical.compound` (`95`, exit 7). An unsplittable unknown word reports
-  `lexical.vocabulary` (`93`, exit 7). Orthogonal AST-shape masks refuse poison
-  words, tuple disguises, scratch abbreviations, pure state adjectives, imperative
-  mutation verbs, prepositions and quantitative nouns typed as `bool` with
-  `lexical.role` (`96`, exit 7). `op` is refused on a published contract, and `data` is refused on a raw integer array. Paths under `apps/` or `lemmas/` are never spared, even when a later segment is `tools/corpus/`. Real `tools/corpus` specimens outside `vocabulary/` and `cookbook/` keep their syntax diagnostics. A term that exceeds the quota, carries a refusal
-  mask, is a compound, repeats a lexicon stem, or is declared and never referenced reports
-  `module.vocabulary` (`94`, exit 7). Root `simplex.workspace/v1` `terms` are the
-  only pool. Members inherit that list and cannot declare a word outside it. A root
-  term counts as used when any member references it, so one unused root term fails
-  `build` once. `seal` and `publish` keep a declared term only when that package
-  references it. An unused declared term fails both with `module.vocabulary` before `source.tar` is written. A Bailiwick whose distinct vocabulary `V` exceeds
-  `V <= 96 + 2 * N / 5` (`5 * V <= 480 + 2 * N`) also reports `module.vocabulary`
-  (`94`, exit 7).
-- **Domain modeling, slice combinators & SSA clone gate (`#153`)**: Backed scalar
-  `enum Name : Scalar { variant = expr }` enforces unique in-range discriminants
-  (`model.backing`, `98`, exit 7) with `.raw()` and `Name.from(scalar) -> Option<Name>`;
-  `low..high` forms `Range<T>` with `.order(v) -> Order` (`below`, `within`,
-  `above`), `for x in range`, and `[..high]`/`[low..]`. `[pub] refine Name : Base where <pred>`
-  checks compile-time constants (`model.refine`, `99`, exit 7) and exposes
-  `Name.parse(raw) -> Option<Name>` and `.raw()`; `[pub] map Target : Protocol { field => spec }`
-  enforces exhaustive non-invasive field projection (`model.mapping`, `100`, exit 7)
-  with `mapped<T, P>()` and `mapping<T, P>().len()`. Slices provide zero-heap
-  `.find`, `.any`, `.all`, `.fold`, `dest.copy(src)`, and `==`/`!=`. `interface` admits `comptime { assert(...) }`
-  contracts checked at `Target : Name` headers. Block routines and
-  `struct`/`enum`/`view` declarations admit `{ ... }` skeleton stubs (`build`
-  formats valid files idempotently, verifies the Bailiwick, skips binary output,
-  and exits 4; `seal` and `publish` refuse stubs with exit 7). Within each single
-  Bailiwick resolved via nearest `simplex.toml` precedence (skipping only sealed
-  external `<home>/cache` and `<home>/store` dependencies, never cross-Lemma),
-  procedural routines with identical canonical SSA dataflow graphs report `module.clone` (`101`, exit 7) with zero
-  whitelist exemptions.
-- **Native targets**: The `.sx` driver emits a static Linux x86_64 ELF, Windows
-  x86_64 PE32+ or Apple Silicon Mach-O and defaults to the running host.
-- **Zero-stack `Fiber<T>` and `dylib`**: Asynchronous work lowers to address-stable
-  zero-stack `Fiber<T>` handles. First-class `dylib` compilation emits
-  `<16hex>.{so,dll,dylib}` without a `lib` prefix and refuses hash or output collisions.
-- **List auto-drop & FFI boundary (`#148`, `#166`)**: `List<T>` and owning
-  `struct`/`enum`/`[T; N]`/nested `List<List<U>>` values are deterministically
-  auto-dropped across all exit edges (block fallthrough, return, `early`,
-  `break`/`continue`, loop back-edge, `?`, reassignment, discarded temporaries)
-  with runtime drop-flags for conditional moves and zero freeing of borrowed
-  slices (`&[T]`/`&var [T]`) or moved-out values. Source-level `extern "c"` is
-  refused with `module.extern` (`39`, exit 7). Host capabilities are imported
-  as orthogonal namespaces (`fs`, `net`, `process`, `clock`, `entropy`, `env`).
-- **Parameterless process entry**: `main` stays `() -> i64`; executables that use
-  compiler-recognized `Host.*` operations (exposed via `import host`: `count`,
-  `span`, `argument`, `open`, `read`, `write`, `close`, `finish`) or
-  Capability-by-Import primitives such as `entropy.random` embed a local host
-  runtime (direct syscalls on Linux with zero `libc.so.6` `DT_NEEDED`; Windows
-  PE32+ IAT grouped on demand: `KERNEL32.dll`, `bcrypt.dll` only for entropy,
-  `ws2_32.dll` only for net; Darwin binds libSystem symbols on demand) for
-  the real command line, file bytes, and referenced host primitives, and every
-  other program keeps the existing startup.
-- **Orthogonal systems-language scope**: Simplex benchmarks directly against
-  C++, Rust and Zig as a systems-grade general-purpose programming language; it
-  does not solve markup, layout, styling or other specialized domain-specific
-  language (DSL) problems and refuses kitchen-sink scope expansion.
-- **Zero silent weakening**: All `.sx` source obeys domain `singleword`,
-  comment-ban, `file <= 300`, `fanout <= 10` and the remaining structural
-  limits without exemptions.
-
-## Non-goals
-
-- Solving or absorbing markup, layout, styling or other specialized/future
-  domain-specific languages (DSLs).
-- No LLVM, Cranelift or external system linker/SDK backend dependency.
-- No tracing garbage collector.
-- No class or struct inheritance hierarchy.
-- No built-in white-box unit-test syntax (`test`, `@test`) or conditional
-  compilation split (`@cfg`) in `.sx` source.
-- No source comments, `if` statements (`only-switch`), implicit type coercions
-  or multi-word local identifiers in `.sx` source.
-- No `simplex.lock` lockfile, fuzzy version ranges, prebuilt remote `dylib`
-  artifacts or implicit cross-version/cross-channel fallback.
-- No replacement for domain delivery, norm, black-box trial or distribution
-  authorities (`Concord`, `Plumb`, `Ectropy`, `Seatrial`, `Wharf`).
-
-## Native records
-
-- Active native-compiler planning lives in [Project #13 (`Simplex · Native`)](https://github.com/orgs/PerishLab/projects/13);
-  closed cold-start history is archived in [Project #12 (`Simplex · Cold-start`)](https://github.com/orgs/PerishLab/projects/12).
-- Decisions, specimen reviews, boundary changes, progress and acceptance live
-  only in `PerishLab/simplex` GitHub Issues and pull requests.
-- The repository carries no workflow, no skill source and no release notes.
-
-## Verification
-
-Daily Linux verification is `./simplex build`,
-`./simplex prove` or `./simplex guard`, plus `seal` and local
-`publish` on `tools/workspace/lemmas/parcel`. `./simplex guard tools/corpus/fault` must fail.
-`plumb doctor .` and `ectropy .` check the native workspace seats. The daily
-path is the native `.sx` driver.
-
-## Exit condition
-
-- **Retirement**: Retire if host languages combined with `Ectropy` and `Plumb`
-  satisfy PerishLab's structural clarity, capability isolation and build/link
-  latency needs at lower long-term cost than maintaining a dedicated compiler.
-- **Split**: If Simplex's non-LLVM backend or `dylib` ABI substrate becomes
-  independently consumed outside `.sx` compilation, extract that substrate into
-  its own bailiwick.
+- **退役（Retire）**：若宿主语言配合 `Ectropy` 与 `Plumb` 能以低于长期维护专用编译器的综合成本满足 PerishLab 的结构清澈度、能力隔离及编译链接延迟要求，则按治理程序冻结并退役本封域。
+- **拆分（Split）**：若 Simplex 的无 LLVM 原生机器码后端或 `dylib` ABI 底座在 `.sx` 编译之外出现独立异构消费方，则将该底座拆分为独立封域并移交对应权威与核验集。
