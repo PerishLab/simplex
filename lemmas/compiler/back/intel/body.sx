@@ -7,7 +7,9 @@ import back.call.plan
 import back.drive.module
 import back.drive.space
 import back.drive.unit
+import back.emit.panic
 import back.emit.patch
+import back.emit.trap
 import back.register.pool
 import back.ssa.catalog
 import back.ssa.graph
@@ -163,25 +165,42 @@ fn layout(edge: runtime.Edge, site: runtime.Site, routine: &graph.Routine, code:
     const mode = select.Mode { slots: routine.header.slots, arity: routine.header.arity, native: site.meta.len() > 0 && site.meta[0] == 1, fast: (code & 3) != 0 }
     select.Frame { stream: edge.stream, homes: edge.homes, inputs: routine.arena.inputs, literals: edge.literals, table: site.state.table, mode }
 }
-fn settle(edge: runtime.Edge, site: runtime.Site, routine: &graph.Routine, mark: runtime.Mark) -> bool {
-    early mark.origin + mark.index >= site.stubs.len() => deny(edge.stream)
-    site.stubs[mark.origin + mark.index] = edge.stream.cursor[0]
-    let built = layout(edge, site, routine, mark.fast)
-    const entry = graph.block(routine.arena.blocks, mark.index)
-    transfer.lower(built, routine.arena.nodes, entry.nodes)
-    close(edge, routine, mark)
+view Step {
+    mark: runtime.Mark
+    pad: trap.Trap
+}
+
+fn settle(edge: runtime.Edge, site: runtime.Site, routine: &graph.Routine, step: Step) -> bool {
+    early step.mark.origin + step.mark.index >= site.stubs.len() => deny(edge.stream)
+    site.stubs[step.mark.origin + step.mark.index] = edge.stream.cursor[0]
+    let built = layout(edge, site, routine, step.mark.fast)
+    const entry = graph.block(routine.arena.blocks, step.mark.index)
+    transfer.lower(built, routine.arena.nodes, entry.nodes, step.pad)
+    close(edge, routine, step.mark)
 }
 fn blocks(edge: runtime.Edge, site: runtime.Site, current: unit.Unit) -> bool {
-    let fine = true
-    const ready = current.score
-    const routine = current.routine
-    for index in 0..ready.reached {
-        early !fine => continue
-        let total = graph.following(routine, index, ready.reached)
-        let mark = runtime.Mark { total, origin: ready.origin, index: routine.arena.scratch[index].as<usize>(), spills: ready.spills, saved: ready.saved, fast: ready.pact.mode.raw() + operators.widen(ready.pact.leaf, 4, 0) }
-        fine = settle(edge, site, routine, mark)
+    let sites: [u64; 256] = [0; 256]
+    let tally: [usize; 1] = [0]
+    let origin: [usize; 5] = [0, 0, 0, 0, 0]
+    let pad = trap.Trap { sites: &var sites, tally: &var tally, origin: &var origin }
+    let kept: [usize; 2] = [edge.stream.cursor[0], 0]
+    let noted = edge.stream.tally[0]
+    let routine = current.routine
+    let ready = current.score
+    loop {
+        trap.reset(pad)
+        let fine = true
+        for index in 0..ready.reached {
+            early !fine => continue
+            let point = runtime.Mark { total: graph.following(routine, index, ready.reached), origin: ready.origin, index: routine.arena.scratch[index].as<usize>(), spills: ready.spills, saved: ready.saved, fast: ready.pact.mode.raw() + operators.widen(ready.pact.leaf, 4, 0) }
+            fine = settle(edge, site, routine, Step { mark: point, pad })
+        }
+        early fine && trap.seal(pad, edge.stream, false, site.base[2]) => break true
+        early kept[1] == 256 => break false
+        edge.stream.cursor[0] = kept[0]
+        edge.stream.tally[0] = noted
+        kept[1] = kept[1] + 1
     }
-    fine
 }
 
 fn foreign(stream: patch.Stream, site: runtime.Site, ordinal: usize) -> bool {
@@ -253,11 +272,12 @@ pub fn lower(source: Source, bytes: &var [u8], offsets: &var [usize], imports: &
     let work = List.filled(plan.transfer, zero)
     let blocks = List.filled(plan.measure.blocks, 0)
     let patches = patch.records(plan.measure.patches)
-    early storage.len() != plan.storage || pads.len() != space.floor || work.len() != plan.transfer => Option.none
-    early blocks.len() != plan.measure.blocks || patches.len() != plan.measure.patches => Option.none
-    let position: [usize; 2] = [0; 2]
+    early storage.len() != plan.storage || pads.len() != space.floor || work.len() != plan.transfer || blocks.len() != plan.measure.blocks || patches.len() != plan.measure.patches => Option.none
+    let position: [usize; 3] = [0, 0, source.head]
     let cursor: [usize; 1] = [source.head]
     let tally: [usize; 1] = [0]
+    let planted = panic.plant(bytes, source.head, panic.mode(source.meta))
+    cursor[0] = source.head + planted
     let stream = patch.Stream { bytes, cursor: &var cursor, patches: &var patches, tally: &var tally }
     let outlines: [usize; 64] = [0; 64]
     frame.build(stream, &var outlines, count)
