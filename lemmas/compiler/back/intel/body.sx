@@ -9,14 +9,17 @@ import back.drive.space
 import back.drive.unit
 import back.emit.patch
 import back.register.pool
-import back.register.transfer
 import back.ssa.catalog
 import back.ssa.graph
-import back.ssa.pipeline
 import encode
 import encoding
 import front.lex.operators
+import machine.cache
+import machine.execute
+import machine.frame
+import machine.transfer
 import operation
+import slab
 
 pub view Source {
     pub words: &[u64]
@@ -35,68 +38,68 @@ fn stub(stream: patch.Stream, meta: &[u64], imports: &var [artifact.Relocation],
     imports[index] = artifact.Relocation { offset: site[0].as<usize>(), ordinal: index }
 }
 
-fn preserve(stream: patch.Stream, saved: u64, slots: u64, spills: usize) {
-    for slot in 0..4 {
-        early (saved & (1 << slot.as<u64>())) == 0 => continue
-        encode.store(stream, encoding.Register { code: encode.machine(slot) }, 0 - (slots + spills.as<u64>() + slot.as<u64>() + 1) * 8)
-    }
-}
-
-fn restore(stream: patch.Stream, saved: u64, slots: u64, spills: usize) {
-    for slot in 0..4 {
-        early (saved & (1 << slot.as<u64>())) == 0 => continue
-        encode.load(stream, encoding.Register { code: encode.machine(slot) }, 0 - (slots + spills.as<u64>() + slot.as<u64>() + 1) * 8)
-    }
-}
-
 fn copies(edge: runtime.Edge, lane: graph.Branch, formal: usize, header: graph.Header) {
     let count = lane.inputs.count
-    early count == 0
-    early edge.work.len() < count * 7 + 2
+    early count == 0 || edge.work.len() < count * 3
+    let used: usize = 0
     for index in 0..count {
-        edge.work[index] = edge.homes[edge.inputs[lane.inputs.start + index].as<usize>()]
-        edge.work[count + index] = edge.homes[formal + index]
+        const source = edge.inputs[lane.inputs.start + index].as<usize>()
+        early edge.literals[source] != pool.bridge => continue
+        edge.work[used] = edge.homes[source]
+        edge.work[count + used] = edge.homes[formal + index]
+        used += 1
     }
-    let steps = transfer.order(edge.work, count)
-    for step in 0..steps {
-        let from = encoding.Word { owned: edge.work[count * 3 + step * 2], slots: header.slots }
-        let into = encoding.Word { owned: edge.work[count * 3 + step * 2 + 1], slots: header.slots }
-        encode.glide(edge.stream, into, from)
+    for index in 0..used { edge.work[used + index] = edge.work[count + index] }
+    slab.parallel(edge.stream, edge.work, used, header.slots)
+    for index in 0..count {
+        const source = edge.inputs[lane.inputs.start + index].as<usize>()
+        early edge.literals[source] == pool.bridge => continue
+        operation.constant(edge.stream, encoding.Word { owned: edge.homes[formal + index], slots: header.slots }, edge.literals[source])
     }
 }
 
 fn retire(edge: runtime.Edge, lane: graph.Branch, header: graph.Header) {
-    early header.radio == 0
-    encode.fetch(edge.stream, encoding.Register { code: 0 }, encoding.Word { owned: edge.homes[edge.inputs[lane.inputs.start].as<usize>()], slots: header.slots })
-    early header.radio < 2
-    encode.fetch(edge.stream, encoding.Register { code: 2 }, encoding.Word { owned: edge.homes[edge.inputs[lane.inputs.start + 1].as<usize>()], slots: header.slots })
+    const codes: [u8; 4] = [0, 2, 1, 8]
+    let count = operators.pick(header.radio.as<usize>() > 4, 4, header.radio.as<usize>())
+    let used: usize = 0
+    for index in 0..count {
+        const source = edge.inputs[lane.inputs.start + index].as<usize>()
+        early edge.literals[source] != pool.bridge => continue
+        edge.work[used] = edge.homes[source]
+        edge.work[count + used] = encoding.index(codes[index])
+        used += 1
+    }
+    for index in 0..used { edge.work[used + index] = edge.work[count + index] }
+    slab.parallel(edge.stream, edge.work, used, header.slots)
+    for index in 0..count {
+        const source = edge.inputs[lane.inputs.start + index].as<usize>()
+        early edge.literals[source] == pool.bridge => continue
+        encode.immediate(edge.stream, encoding.Register { code: codes[index] }, edge.literals[source])
+    }
 }
 
 fn many(edge: runtime.Edge, lane: graph.Branch, header: graph.Header, mark: runtime.Mark) -> bool {
-    let radio = header.radio.as<usize>()
-    patch.put(edge.stream, &[0x48, 0x81, 0xec])
-    patch.little(edge.stream, 4, header.radio * 16)
-    for index in 0..radio {
-        encode.fetch(edge.stream, encoding.Register { code: 0 }, encoding.Word { owned: edge.homes[edge.inputs[lane.inputs.start + index].as<usize>()], slots: header.slots })
-        encode.plant(edge.stream, encoding.Register { code: 0 }, (index * 8).as<u64>())
-    }
-    restore(edge.stream, mark.saved, header.slots, mark.spills)
-    patch.put(edge.stream, &[0x4c, 0x8b, 0x5d, 0x08, 0x4c, 0x8b, 0x55, 0x00, 0x48, 0x8d, 0x8d])
-    patch.little(edge.stream, 4, 16 + (header.arity - header.radio) * 8)
-    for index in 0..radio {
-        encode.recall(edge.stream, encoding.Register { code: 0 }, (index * 8).as<u64>())
-        patch.put(edge.stream, &[0x48, 0x89, 0x81])
-        patch.little(edge.stream, 4, ((radio - 1 - index) * 8).as<u64>())
-    }
-    patch.put(edge.stream, &[0x48, 0x89, 0xcc, 0x4c, 0x89, 0xd5, 0x41, 0xff, 0xe3])
+    const start = lane.inputs.start
+    slab.arguments(edge.stream, slab.Stack { homes: edge.homes, values: &edge.inputs[start..start + header.radio.as<usize>()], slots: header.slots })
+    frame.reload(edge.stream, frame.Save { mask: mark.saved, offset: 0 - (header.slots + mark.spills.as<u64>() + 1) * 8 })
+    patch.put(edge.stream, &[0x4c, 0x8b, 0x75, 0x08, 0x4c, 0x8b, 0x5d, 0x10, 0x4c, 0x8b, 0x55, 0x00])
+    encode.stack(edge.stream, encode.Access { opcode: 0x8d, code: 6 }, (header.radio - 1) * 8)
+    const offset = 24 + (header.arity - header.radio) * 8
+    encode.frame(edge.stream, encode.Access { opcode: 0x8d, code: 7 }, 24 + (header.arity - 1) * 8)
+    encoding.immediate(edge.stream, encoding.Register { code: 1 }, header.radio)
+    patch.put(edge.stream, &[0xfd, 0xf3, 0x48, 0xa5, 0xfc])
+    encode.frame(edge.stream, encode.Access { opcode: 0x8d, code: 4 }, offset)
+    patch.put(edge.stream, &[0x4c, 0x89, 0xd5, 0x41, 0xff, 0xe3])
     true
 }
 
 fn finish(edge: runtime.Edge, lane: graph.Branch, header: graph.Header, mark: runtime.Mark) -> bool {
-    early header.radio > 2 => many(edge, lane, header, mark)
+    early (mark.fast & 3) == 0 && header.radio > 2 => many(edge, lane, header, mark)
+    early (mark.fast & 2) != 0 => runtime.release(edge, lane, header, mark)
     retire(edge, lane, header)
-    restore(edge.stream, mark.saved, header.slots, mark.spills)
-    encode.leave(edge.stream, operators.widen(mark.fast, 0, header.arity))
+    early mark.fast >= 4 => encode.done(edge.stream)
+    frame.restore(frame.Outline { stream: edge.stream, offsets: edge.outlines }, frame.Save { mask: mark.saved, offset: 0 - (header.slots + mark.spills.as<u64>() + 1) * 8 })
+    encode.leave(edge.stream, operators.widen((mark.fast & 3) != 0, 0, header.arity))
     true
 }
 
@@ -104,6 +107,8 @@ fn condition(edge: runtime.Edge, entry: graph.Block, header: graph.Header) -> u8
     const pair = graph.unpack(entry.condition)
     const left = encoding.Word { owned: edge.homes[pair.start], slots: header.slots }
     early entry.term.raw() < 4 => encode.condition(edge.stream, entry.term, [left, left])
+    const value = edge.literals[pair.count]
+    early value != pool.bridge => runtime.condition(edge.stream, entry.term, left, value)
     const right = encoding.Word { owned: edge.homes[pair.count], slots: header.slots }
     encode.condition(edge.stream, entry.term, [left, right])
 }
@@ -154,34 +159,18 @@ fn deny(stream: patch.Stream) -> bool {
     true
 }
 
-fn layout(edge: runtime.Edge, site: runtime.Site, routine: &graph.Routine, fast: bool) -> select.Frame {
-    const state = site.state
-    select.Frame {
-        stream: edge.stream,
-        homes: edge.homes,
-        inputs: routine.arena.inputs,
-        table: state.table,
-        mode: select.Mode {
-            slots: routine.header.slots,
-            arity: routine.header.arity,
-            native: site.meta.len() > 0 && site.meta[0] == 1,
-            cached: site.meta.len() == 0,
-            fast,
-        },
-    }
+fn layout(edge: runtime.Edge, site: runtime.Site, routine: &graph.Routine, code: u64) -> select.Frame {
+    const mode = select.Mode { slots: routine.header.slots, arity: routine.header.arity, native: site.meta.len() > 0 && site.meta[0] == 1, fast: (code & 3) != 0 }
+    select.Frame { stream: edge.stream, homes: edge.homes, inputs: routine.arena.inputs, literals: edge.literals, table: site.state.table, mode }
 }
-
 fn settle(edge: runtime.Edge, site: runtime.Site, routine: &graph.Routine, mark: runtime.Mark) -> bool {
     early mark.origin + mark.index >= site.stubs.len() => deny(edge.stream)
     site.stubs[mark.origin + mark.index] = edge.stream.cursor[0]
     let built = layout(edge, site, routine, mark.fast)
     const entry = graph.block(routine.arena.blocks, mark.index)
-    for cursor in 0..entry.nodes.count {
-        operation.lower(built, graph.node(routine.arena.nodes, entry.nodes.start + cursor))
-    }
+    transfer.lower(built, routine.arena.nodes, entry.nodes)
     close(edge, routine, mark)
 }
-
 fn blocks(edge: runtime.Edge, site: runtime.Site, current: unit.Unit) -> bool {
     let fine = true
     const ready = current.score
@@ -189,14 +178,7 @@ fn blocks(edge: runtime.Edge, site: runtime.Site, current: unit.Unit) -> bool {
     for index in 0..ready.reached {
         early !fine => continue
         let total = graph.following(routine, index, ready.reached)
-        let mark = runtime.Mark {
-            total,
-            origin: ready.origin,
-            index: routine.arena.scratch[index].as<usize>(),
-            spills: ready.spills,
-            saved: ready.saved,
-            fast: ready.pact.mode == plan.Mode.registers,
-        }
+        let mark = runtime.Mark { total, origin: ready.origin, index: routine.arena.scratch[index].as<usize>(), spills: ready.spills, saved: ready.saved, fast: ready.pact.mode.raw() + operators.widen(ready.pact.leaf, 4, 0) }
         fine = settle(edge, site, routine, mark)
     }
     fine
@@ -214,28 +196,26 @@ fn foreign(stream: patch.Stream, site: runtime.Site, ordinal: usize) -> bool {
 fn draw(edge: runtime.Edge, site: runtime.Site, current: unit.Unit) -> bool {
     const ready = current.score
     const routine = current.routine
-    let live = runtime.Edge { homes: current.homes, inputs: routine.arena.inputs, ..edge }
     early ready.ordinal >= site.offsets.len() => false
-    site.offsets[ready.ordinal] = live.stream.cursor[0]
-    const native = site.meta.len() > 0 && site.meta[0] == 1
-    const state = site.state
-    const extra = runtime.margin(routine, state.table, native).as<u64>()
-    let raw = (routine.header.slots + ready.spills.as<u64>() + 4 + extra) * 8
-    encode.enter(live.stream, ((raw + 15) / 16) * 16)
-    preserve(live.stream, ready.saved, routine.header.slots, ready.spills)
+    site.offsets[ready.ordinal] = edge.stream.cursor[0]
+    let words = List.filled(routine.tally.values, pool.bridge)
+    early words.len() != routine.tally.values => false
+    cache.literals(routine, &var words)
+    let live = runtime.Edge { homes: current.homes, inputs: routine.arena.inputs, stream: edge.stream, work: edge.work, literals: &words, outlines: edge.outlines }
+    early !runtime.prologue(live, site, routine, ready) => false
     blocks(live, site, current)
 }
 
-fn place(edge: runtime.Edge, site: runtime.Site, routine: &var graph.Routine, pads: &var [u64]) -> bool {
+fn place(edge: runtime.Edge, site: runtime.Site, routine: &var graph.Routine, scratch: execute.Scratch) -> bool {
     const state = site.state
     const cursor = graph.Range { start: site.base[1], count: site.base[0] }
-    const score = switch unit.allocate(state, routine, pads, cursor) {
+    const score = switch execute.allocate(state, routine, scratch, cursor) {
         Option.none => unit.Score { ordinal: 0, origin: 0, reached: 0, spills: 0, saved: 0, pact: plan.stack(0) }
         Option.some(ready) => ready
     }
     early score.reached == 0 => false
     const tally = routine.tally
-    const current = unit.Unit { routine, homes: &pads[..tally.values], score }
+    const current = unit.Unit { routine, homes: &scratch.homes[..tally.values], score }
     early !draw(edge, site, current) => false
     site.base[0] += tally.blocks
     true
@@ -246,19 +226,19 @@ fn step(edge: runtime.Edge, site: runtime.Site, storage: &var [u64], pads: &var 
     early foreign(edge.stream, site, ordinal) => true
     const state = site.state
     const entry = catalog.entry(state.table, ordinal)
-    let arena = pipeline.space(storage, state.room)
-    const tally = switch unit.lift(state, &var arena, entry) {
+    let stock = unit.stock(storage, state.room)
+    const tally = switch unit.lift(state, &var stock.arena, entry) {
         Option.none => graph.Tally { blocks: 0, nodes: 0, values: 0, edges: 0, pinned: 0 }
         Option.some(built) => built
     }
     early tally.blocks == 0 => false
-    let routine = graph.Routine { header: entry.header, tally, arena }
+    let routine = graph.Routine { header: entry.header, tally, arena: stock.arena }
     const need = unit.demand(routine.tally)
-    early need <= pads.len() => place(edge, site, &var routine, pads)
+    early need <= pads.len() => place(edge, site, &var routine, execute.Scratch { words: stock.words, homes: pads })
     const zero: u64 = 0
     let fresh = List.filled(need, zero)
     early fresh.len() != need => false
-    place(edge, site, &var routine, &var fresh)
+    place(edge, site, &var routine, execute.Scratch { words: stock.words, homes: &var fresh })
 }
 
 pub fn lower(source: Source, bytes: &var [u8], offsets: &var [usize], imports: &var [artifact.Relocation]) -> Option<usize> {
@@ -267,7 +247,7 @@ pub fn lower(source: Source, bytes: &var [u8], offsets: &var [usize], imports: &
     early count == 0 || count > offsets.len() => Option.none
     let table = List.filled(count * catalog.stride, zero)
     early table.len() != count * catalog.stride => Option.none
-    const plan = module.open(source.words, source.meta, &var table, plan.Limits { passed: 4, returned: 2, indirect: false, leaf: false })?
+    const plan = module.open(source.words, source.meta, &var table, plan.Limits { passed: 6, returned: 4, indirect: true, leaf: true })?
     let storage = List.filled(plan.storage, zero)
     let pads = List.filled(space.floor, zero)
     let work = List.filled(plan.transfer, zero)
@@ -279,10 +259,12 @@ pub fn lower(source: Source, bytes: &var [u8], offsets: &var [usize], imports: &
     let cursor: [usize; 1] = [source.head]
     let tally: [usize; 1] = [0]
     let stream = patch.Stream { bytes, cursor: &var cursor, patches: &var patches, tally: &var tally }
-    let state = unit.State { words: source.words, table: &table, room: plan.room, limits: plan.limits, pool: pool.Pool { callee: 7, caller: 496, count: 9 } }
+    let outlines: [usize; 64] = [0; 64]
+    frame.build(stream, &var outlines, count)
+    let state = unit.State { words: source.words, table: &table, room: plan.room, limits: plan.limits, pool: encoding.registers() }
     let blank: [u64; 1] = [0]
     let empty = &blank[..0]
-    let edge = runtime.Edge { stream, homes: empty, inputs: empty, work: &var work }
+    let edge = runtime.Edge { stream, homes: empty, inputs: empty, work: &var work, literals: empty, outlines: &outlines }
     let site = runtime.Site { offsets, stubs: &var blocks, state, imports, base: &var position, meta: source.meta }
     let fine = true
     for ordinal in 0..plan.measure.routines {

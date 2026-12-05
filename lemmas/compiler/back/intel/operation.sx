@@ -2,83 +2,88 @@ import abi.mantissa
 import abi.runtime
 import abi.select
 import back.emit.patch
+import back.register.pool
 import back.ssa.graph
 import encode
 import encoding
 import front.lex.ascii
+import machine.address
+import machine.arithmetic
+import slab
+
+fn call(frame: select.Frame, item: graph.Node) {
+    let ordinal = item.operand.as<usize>()
+    early runtime.route(frame, item, ordinal)
+    select.invoke(frame, item, ordinal)
+}
 
 fn wrap(code: u8) -> encoding.Register {
     encoding.Register { code }
 }
 
-fn literal(frame: select.Frame, item: graph.Node) {
-    let target = wrap(select.goal(frame, wrap(0), item, 0))
-    encode.immediate(frame.stream, target, item.operand)
-    select.flush(frame, target, item, 0)
+pub fn constant(stream: patch.Stream, word: encoding.Word, value: u64) {
+    early word.owned == pool.absent
+    const target = encode.placed(word.owned)
+    early target < 16 && encode.immediate(stream, wrap(target), value)
+    early !pool.spilled(word.owned)
+    const offset = encode.home(word)
+    early encoding.fits(value) && direct(stream, offset, value)
+    patch.put(stream, &[0x53])
+    encode.immediate(stream, wrap(3), value)
+    encode.store(stream, wrap(3), offset)
+    patch.put(stream, &[0x5b])
 }
 
-fn direct(frame: select.Frame, item: graph.Node) -> bool {
-    select.keep(frame, select.lane(item.operand.as<usize>()), item, 0)
+fn literal(frame: select.Frame, item: graph.Node) {
+    early item.outputs.count == 0
+    constant(frame.stream, encoding.Word { owned: frame.homes[item.outputs.start], slots: frame.mode.slots }, item.operand)
+}
+fn direct(stream: patch.Stream, offset: u64, value: u64) -> bool {
+    encode.frame(stream, encode.Access { opcode: 0xc7, code: 0 }, offset)
+    patch.little(stream, 4, value)
     true
 }
 
 fn argument(frame: select.Frame, item: graph.Node) {
-    early frame.mode.fast && direct(frame, item)
-    let target = wrap(select.goal(frame, wrap(0), item, 0))
-    encode.load(frame.stream, target, 16 + (frame.mode.arity - item.operand - 1) * 8)
-    select.flush(frame, target, item, 0)
+    early frame.mode.fast
+    const owned = frame.homes[item.outputs.start]
+    early encoding.incoming(owned)
+    const word = encoding.Word { owned, slots: frame.mode.slots }
+    slab.intake(frame.stream, word, slab.Address { base: 5, offset: 24 + (frame.mode.arity - item.operand - 1) * 8 })
 }
 
 fn local(frame: select.Frame, slot: u64) -> u64 {
     (slot - frame.mode.slots) * 8
 }
 
-fn address(frame: select.Frame, item: graph.Node) {
-    let target = select.goal(frame, wrap(0), item, 0)
+fn reference(frame: select.Frame, item: graph.Node) {
+    let target = select.goal(frame, wrap(11), item, 0)
     encode.frame(frame.stream, encode.Access { opcode: 0x8d, code: target }, local(frame, item.operand))
     select.flush(frame, wrap(target), item, 0)
 }
 
 fn load(frame: select.Frame, item: graph.Node) {
-    let target = wrap(select.goal(frame, wrap(0), item, 0))
+    let target = wrap(select.goal(frame, wrap(11), item, 0))
     encode.load(frame.stream, target, local(frame, item.operand))
     select.flush(frame, target, item, 0)
 }
 
 fn store(frame: select.Frame, item: graph.Node) {
-    let source = select.pull(frame, wrap(0), item, 0)
+    let source = select.pull(frame, wrap(11), item, 0)
     encode.store(frame.stream, wrap(source), local(frame, item.operand))
 }
 
 fn increment(frame: select.Frame, item: graph.Node) {
-    let source = select.pull(frame, wrap(0), item, 0)
+    let source = select.pull(frame, wrap(11), item, 0)
     encode.frame(frame.stream, encode.Access { opcode: 0x01, code: source }, local(frame, item.operand))
 }
 
-fn relate(frame: select.Frame, item: graph.Node, code: u8) {
-    let left = select.pull(frame, wrap(0), item, 0)
-    let right = select.pull(frame, wrap(1), item, 1)
-    let target = wrap(select.goal(frame, wrap(0), item, 0))
-    encode.across(frame.stream, encode.Move { goal: left, source: right }, 0x39)
-    encode.flag(frame.stream, target, encode.predicate(code))
-    select.flush(frame, target, item, 0)
-}
-
 fn combine(frame: select.Frame, item: graph.Node, opcode: u8) {
-    let right = select.pull(frame, wrap(1), item, 1)
-    let want = select.goal(frame, wrap(0), item, 0)
-    let target = ascii.select(want == right, [0, want])
-    select.read(frame, target, item, 0)
-    encode.across(frame.stream, encode.Move { goal: target, source: right }, opcode)
-    select.flush(frame, wrap(target), item, 0)
+    arithmetic.combine(frame, item, opcode, arithmetic.literal(frame, item))
 }
 
 fn shift(frame: select.Frame, item: graph.Node, opcode: u8) {
-    let target = wrap(select.goal(frame, wrap(0), item, 0))
-    select.read(frame, 1, item, 1)
-    select.read(frame, target.code, item, 0)
-    encode.combine(frame.stream, target, opcode)
-    select.flush(frame, target, item, 0)
+    runtime.shift(frame, item, opcode)
 }
 
 fn kept(frame: select.Frame, item: graph.Node) -> bool {
@@ -94,41 +99,37 @@ fn divide(frame: select.Frame, item: graph.Node, remainder: bool) -> bool {
 }
 
 fn choose(frame: select.Frame, item: graph.Node) {
-    select.read(frame, 0, item, 2)
-    select.read(frame, 1, item, 1)
-    let flag = select.pull(frame, wrap(2), item, 0)
-    encode.across(frame.stream, encode.Move { goal: flag, source: flag }, 0x85)
+    select.arrange(frame, item, &[2, 1, 0])
+    encode.across(frame.stream, encode.Move { goal: 2, source: 2 }, 0x85)
     patch.put(frame.stream, &[0x48, 0x0f, 0x45, 0xc1])
     select.keep(frame, 0, item, 0)
 }
 
-fn invert(frame: select.Frame, item: graph.Node) {
-    let source = select.pull(frame, wrap(0), item, 0)
-    let target = wrap(select.goal(frame, wrap(0), item, 0))
-    encode.across(frame.stream, encode.Move { goal: source, source }, 0x85)
-    encode.flag(frame.stream, target, 0x94)
-    select.flush(frame, target, item, 0)
-}
-
 fn product(frame: select.Frame, item: graph.Node) {
-    let right = select.pull(frame, wrap(1), item, 1)
-    let want = select.goal(frame, wrap(0), item, 0)
-    let target = ascii.select(want == right, [0, want])
-    select.read(frame, target, item, 0)
-    encode.reverse(frame.stream, encode.Move { goal: target, source: right }, 0xaf)
-    select.flush(frame, wrap(target), item, 0)
+    select.both(frame, item)
+    encode.reverse(frame.stream, encode.Move { goal: 0, source: 1 }, 0xaf)
+    select.keep(frame, 0, item, 0)
 }
 
 fn mask(frame: select.Frame, item: graph.Node) {
-    let target = wrap(select.goal(frame, wrap(0), item, 0))
+    let target = wrap(select.goal(frame, wrap(11), item, 0))
     select.read(frame, target.code, item, 0)
-    encode.immediate(frame.stream, wrap(1), item.operand)
-    encode.across(frame.stream, encode.Move { goal: target.code, source: 1 }, 0x21)
+    early encoding.fits(item.operand) && masked(frame, item, target)
+    const source = ascii.select(target.code == 1, [2, 1])
+    patch.byte(frame.stream, 0x50 + source)
+    encode.immediate(frame.stream, wrap(source), item.operand)
+    encode.across(frame.stream, encode.Move { goal: target.code, source }, 0x21)
+    patch.byte(frame.stream, 0x58 + source)
     select.flush(frame, target, item, 0)
 }
 
+fn masked(frame: select.Frame, item: graph.Node, target: encoding.Register) -> bool {
+    encoding.adjust(frame.stream, encoding.Tune { code: 4, goal: target.code, value: item.operand })
+    select.flush(frame, target, item, 0)
+    true
+}
 fn extend(frame: select.Frame, item: graph.Node) {
-    let target = select.goal(frame, wrap(0), item, 0)
+    let target = select.goal(frame, wrap(11), item, 0)
     select.read(frame, target, item, 0)
     let bits = (64 - item.operand).as<u8>()
     let prefix = ascii.select(target >= 8, [0x49, 0x48])
@@ -247,11 +248,11 @@ pub fn lower(frame: select.Frame, item: graph.Node) {
     switch kind(item.opcode) {
         Kind.literal => literal(frame, item)
         Kind.argument => argument(frame, item)
-        Kind.local => address(frame, item)
+        Kind.local => reference(frame, item)
         Kind.load => load(frame, item)
         Kind.store => store(frame, item)
         Kind.increment => increment(frame, item)
-        Kind.compare(code) => relate(frame, item, code)
+        Kind.compare(code) => arithmetic.relate(frame, item, code)
         Kind.logic(opcode) => combine(frame, item, opcode)
         Kind.add => combine(frame, item, 0x01)
         Kind.subtract => combine(frame, item, 0x29)
@@ -259,7 +260,7 @@ pub fn lower(frame: select.Frame, item: graph.Node) {
         Kind.divide => divide(frame, item, false)
         Kind.remainder => divide(frame, item, true)
         Kind.select => choose(frame, item)
-        Kind.invert => invert(frame, item)
+        Kind.invert => arithmetic.invert(frame, item)
         Kind.product => product(frame, item)
         Kind.mask => mask(frame, item)
         Kind.extend => extend(frame, item)
@@ -267,17 +268,17 @@ pub fn lower(frame: select.Frame, item: graph.Node) {
         Kind.convert => convert(frame, item)
         Kind.text => select.text(frame, item)
         Kind.pointer => select.pointer(frame, item.operand.as<usize>(), item)
-        Kind.call => select.invoke(frame, item, item.operand.as<usize>())
+        Kind.call => call(frame, item)
         Kind.host => select.host(frame, item)
-        Kind.record => select.record(frame, item)
-        Kind.slice => select.bytes(frame, item, item.extra)
-        Kind.span => select.bytes(frame, item, 0)
-        Kind.row => select.row(frame, item)
-        Kind.read => select.reach(frame, item, false)
-        Kind.address => select.reach(frame, item, true)
-        Kind.write => select.write(frame, item)
-        Kind.index => select.locate(frame, item, false)
-        Kind.element => select.locate(frame, item, true)
+        Kind.record => address.record(frame, item)
+        Kind.slice => address.bytes(frame, item, item.extra)
+        Kind.span => address.bytes(frame, item, 0)
+        Kind.row => address.row(frame, item)
+        Kind.read => address.reach(frame, item, false)
+        Kind.address => address.reach(frame, item, true)
+        Kind.write => address.write(frame, item)
+        Kind.index => address.locate(frame, item, false)
+        Kind.element => address.locate(frame, item, true)
         Kind.allocate => runtime.allocate(frame, item)
         Kind.fill => runtime.fill(frame, item)
         Kind.free => runtime.free(frame, item)
