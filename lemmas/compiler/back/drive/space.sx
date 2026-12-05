@@ -1,0 +1,87 @@
+import back.ssa.catalog
+import back.ssa.mark
+import back.ssa.pipeline
+import front.lex.operators
+import ir.limits
+
+pub const floor: usize = 65536
+
+pub struct Measure {
+    pub routines: usize
+    pub blocks: usize
+    pub patches: usize
+    pub peak: usize
+    pub slots: usize
+    pub end: usize
+}
+
+Measure : Copy {}
+
+pub struct Bounds {
+    pub blocks: usize
+    pub patches: usize
+}
+
+Bounds : Copy {}
+
+enum Kind {
+    branch
+    call
+    patch
+    plain
+}
+
+bucket classify(opcode: u64) -> Kind on opcode {
+    20 | 21 | 22 => Kind.branch
+    12 | 35 | 47 => Kind.call
+    37 | 50 | 51 | 52 | 53 | 58 | 59 | 60 | 62 | 64 | 65 | 66 | 70 => Kind.patch
+    _ => Kind.plain
+}
+
+fn extra(opcode: u64, operand: u64, table: &[u64]) -> Bounds {
+    switch classify(opcode) {
+        Kind.branch => Bounds { blocks: 2, patches: 0 }
+        Kind.call => {
+            const index = operand.as<usize>()
+            const valid = (index + 1) * catalog.stride <= table.len() && mark.leaf(table, index)
+            Bounds { blocks: 0, patches: operators.pick(valid, 16, 1) }
+        }
+        Kind.patch => Bounds { blocks: 0, patches: 1 }
+        Kind.plain => Bounds { blocks: 0, patches: 0 }
+    }
+}
+
+pub fn measure(words: &[u64], meta: &[u64], table: &var [u64]) -> Measure {
+    const summary = catalog.scan(words, table)
+    early !summary.live => Measure { routines: 0, blocks: 0, patches: 0, peak: 0, slots: 0, end: 0 }
+    mark.mark(words, meta, summary, table)
+    let blocks: usize = 16
+    let patches: usize = 16
+    for ordinal in 0..summary.routines {
+        const item = catalog.entry(table, ordinal)
+        const steps = (item.end - item.begin) / 2 + 1
+        blocks += 2
+        for step in 0..steps {
+            const at = item.begin + step * 2
+            const delta = extra(words[at], words[at + 1], table)
+            blocks += delta.blocks
+            patches += delta.patches
+        }
+    }
+    Measure {
+        routines: summary.routines,
+        blocks,
+        patches: patches + blocks * 2,
+        peak: summary.peak,
+        slots: summary.slots,
+        end: summary.end,
+    }
+}
+
+pub fn storage(room: pipeline.Budget) -> usize {
+    room.blocks + room.nodes + room.inputs + room.pinned + room.scratch
+}
+
+pub fn transfer(plan: Measure) -> usize {
+    (limits.depth + plan.slots + 256) * 8
+}
