@@ -3,6 +3,7 @@ import back.call.table
 import back.emit.patch
 import back.intel.encode
 import back.intel.encoding
+import back.intel.slab
 import back.register.pool
 import back.ssa.catalog
 import back.ssa.graph
@@ -14,7 +15,6 @@ pub struct Mode {
     pub slots: u64
     pub arity: u64
     pub native: bool
-    pub cached: bool
     pub fast: bool
 }
 Mode : Copy {}
@@ -22,19 +22,23 @@ pub view Frame {
     pub stream: patch.Stream
     pub homes: &[u64]
     pub inputs: &[u64]
+    pub literals: &[u64]
     pub table: &[u64]
     pub mode: Mode
 }
 fn owned(frame: Frame, value: u64) -> u64 {
     frame.homes[value.as<usize>()]
 }
+pub fn word(frame: Frame, item: graph.Node, index: usize) -> encoding.Word {
+    encoding.Word { owned: owned(frame, frame.inputs[item.inputs.start + index]), slots: frame.mode.slots }
+}
 pub fn peek(frame: Frame, item: graph.Node, index: usize) -> u8 {
-    let home = owned(frame, frame.inputs[item.inputs.start + index])
+    let home = word(frame, item, index).owned
     early pool.machine(home) => encode.machine(pool.slot(home))
     255
 }
 pub fn read(frame: Frame, goal: u8, item: graph.Node, index: usize) {
-    encode.fetch(frame.stream, encoding.Register { code: goal }, encoding.Word { owned: owned(frame, frame.inputs[item.inputs.start + index]), slots: frame.mode.slots })
+    encode.fetch(frame.stream, encoding.Register { code: goal }, word(frame, item, index))
 }
 pub fn pull(frame: Frame, fallback: encoding.Register, item: graph.Node, index: usize) -> u8 {
     let code = peek(frame, item, index)
@@ -56,245 +60,122 @@ pub fn flush(frame: Frame, source: encoding.Register, item: graph.Node, index: u
     keep(frame, source.code, item, index)
 }
 pub fn both(frame: Frame, item: graph.Node) {
-    read(frame, 0, item, 0)
-    read(frame, 1, item, 1)
+    arrange(frame, item, &[0, 1])
+}
+pub fn arrange(frame: Frame, item: graph.Node, lanes: &[u8]) {
+    const order: [u8; 6] = [0, 1, 2, 3, 4, 5]
+    gather(frame, item, lanes, &order[..lanes.len()])
+}
+pub fn gather(frame: Frame, item: graph.Node, lanes: &[u8], order: &[u8]) {
+    const count = lanes.len()
+    let work: [u64; 18] = [0; 18]
+    for index in 0..count {
+        work[index] = owned(frame, frame.inputs[item.inputs.start + order[index].as<usize>()])
+        work[count + index] = encoding.index(lanes[index])
+    }
+    slab.parallel(frame.stream, &var work, count, frame.mode.slots)
+}
+pub fn receive(frame: Frame, item: graph.Node, lanes: &[u8]) {
+    const count = operators.pick(item.outputs.count < lanes.len(), item.outputs.count, lanes.len())
+    let work: [u64; 12] = [0; 12]
+    for index in 0..count {
+        work[index] = encoding.index(lanes[index])
+        work[count + index] = frame.homes[item.outputs.start + index]
+    }
+    slab.parallel(frame.stream, &var work, count, frame.mode.slots)
 }
 fn place(frame: Frame, item: graph.Node, count: usize) {
     for index in 0..count {
-        let source = pull(frame, encoding.Register { code: 0 }, item, index)
-        encode.plant(frame.stream, encoding.Register { code: source }, ((count - 1 - index) * 8).as<u64>())
+        const word = encoding.Word { owned: owned(frame, frame.inputs[item.inputs.start + index]), slots: frame.mode.slots }
+        slab.deposit(frame.stream, word, ((count - 1 - index) * 8).as<u64>())
     }
 }
-fn copied(frame: Frame, item: graph.Node, radio: usize) {
-    early radio == 0
-    keep(frame, 0, item, 0)
-    early radio < 2
-    keep(frame, 2, item, 1)
-}
-fn wide(frame: Frame, item: graph.Node, arity: usize, radio: usize) -> bool {
+fn wide(frame: Frame, item: graph.Node, radio: usize, pad: u64) -> bool {
     for index in 0..radio {
-        let target = encoding.Register { code: goal(frame, encoding.Register { code: 0 }, item, index) }
-        encode.recall(frame.stream, target, ((radio - 1 - index) * 8).as<u64>())
-        flush(frame, target, item, index)
+        let word = encoding.Word { owned: frame.homes[item.outputs.start + index], slots: frame.mode.slots }
+        slab.lift(frame.stream, word, ((radio - 1 - index) * 8).as<u64>())
     }
-    encode.bump(frame.stream, radio.as<u64>() * 8 - arity.as<u64>() * 8)
+    encode.bump(frame.stream, radio.as<u64>() * 8 + pad)
     true
 }
-fn results(frame: Frame, item: graph.Node, arity: usize, radio: usize) {
-    copied(frame, item, radio)
-    encode.bump(frame.stream, 0 - arity.as<u64>() * 8)
+fn results(frame: Frame, item: graph.Node, pad: u64) {
+    receive(frame, item, &[0, 2])
+    encode.bump(frame.stream, pad)
+}
+fn pass(frame: Frame, item: graph.Node, arity: usize, radio: usize) -> u64 {
+    const count = operators.pick(radio > 2 && radio > arity, radio, arity)
+    const pad = ((count + (count & 1) - arity) * 8).as<u64>()
+    encode.bump(frame.stream, 0 - pad)
+    const base = item.inputs.start
+    slab.arguments(frame.stream, slab.Stack { homes: frame.homes, values: &frame.inputs[base..base + arity], slots: frame.mode.slots })
+    pad
 }
 pub fn lane(index: usize) -> u8 {
-    early index < 3 => index.as<u8>()
-    11
+    const map: [u8; 6] = [7, 6, 2, 1, 8, 9]
+    map[operators.pick(index < 6, index, 0)]
 }
-fn direct(frame: Frame, item: graph.Node, ordinal: usize) -> bool {
+pub fn direct(frame: Frame, item: graph.Node, ordinal: usize) -> bool {
     const target = catalog.entry(frame.table, ordinal)
     const arity = target.header.arity.as<usize>()
-    for index in 0..arity { read(frame, lane(index), item, index) }
-    encode.transfer(frame.stream, patch.Target.routine(ordinal), 0xe8)
-    copied(frame, item, target.header.radio.as<usize>())
+    const lanes: [u8; 6] = [7, 6, 2, 1, 8, 9]
+    arrange(frame, item, &lanes[..arity])
+    encode.ring(frame.stream, patch.Target.routine(ordinal))
+    receive(frame, item, &[0, 2, 1, 8])
     true
 }
 pub fn invoke(frame: Frame, item: graph.Node, ordinal: usize) -> bool {
-    early table.read(frame.table, ordinal).mode == plan.Mode.registers => direct(frame, item, ordinal)
     const target = catalog.entry(frame.table, ordinal)
     let arity = target.header.arity.as<usize>()
     let radio = target.header.radio.as<usize>()
-    place(frame, item, arity)
-    encode.transfer(frame.stream, patch.Target.routine(ordinal), 0xe8)
-    early radio > 2 => wide(frame, item, arity, radio)
-    results(frame, item, arity, radio)
+    const pad = pass(frame, item, arity, radio)
+    encode.ring(frame.stream, patch.Target.routine(ordinal))
+    early radio > 2 => wide(frame, item, radio, pad)
+    results(frame, item, pad)
     true
 }
-fn deliver(frame: Frame, item: graph.Node, count: usize) -> bool {
+fn deliver(frame: Frame, item: graph.Node, count: usize) {
+    early count == 0
+    early count > 3 && parked(frame, item, count)
+    const lanes = channels(frame.mode.native)
+    arrange(frame, item, &lanes[..count])
+}
+fn parked(frame: Frame, item: graph.Node, count: usize) -> bool {
     place(frame, item, count)
-    early count == 0 => true
-    early frame.mode.native => windows(frame, count)
-    encode.recall(frame.stream, encoding.Register { code: 7 }, ((count - 1) * 8).as<u64>())
-    early count < 2 => true
-    encode.recall(frame.stream, encoding.Register { code: 6 }, ((count - 2) * 8).as<u64>())
-    early count < 3 => true
-    encode.recall(frame.stream, encoding.Register { code: 2 }, 0)
+    const lanes = channels(frame.mode.native)
+    for index in 0..3 { encode.recall(frame.stream, encoding.Register { code: lanes[index] }, ((count - 1 - index) * 8).as<u64>()) }
     true
 }
-fn windows(frame: Frame, count: usize) -> bool {
-    encode.recall(frame.stream, encoding.Register { code: 1 }, ((count - 1) * 8).as<u64>())
-    early count < 2 => true
-    encode.recall(frame.stream, encoding.Register { code: 2 }, ((count - 2) * 8).as<u64>())
-    early count < 3 => true
-    encode.recall(frame.stream, encoding.Register { code: 8 }, 0)
-    true
+fn channels(native: bool) -> [u8; 3] {
+    [ascii.select(native, [1, 7]), ascii.select(native, [2, 6]), ascii.select(native, [8, 2])]
 }
 pub fn host(frame: Frame, item: graph.Node) {
     let count = memory.henna(item.operand)
     early item.operand == 0 && patch.reject(frame.stream)
     deliver(frame, item, count)
-    encode.transfer(frame.stream, patch.Target.runtime(operators.widen(item.operand >= 9, item.operand + 3, item.operand - 1).as<usize>()), 0xe8)
+    encode.ring(frame.stream, patch.Target.runtime(operators.widen(item.operand >= 9, item.operand + 3, item.operand - 1).as<usize>()))
     keep(frame, 0, item, 0)
 }
 pub fn pointer(frame: Frame, ordinal: usize, item: graph.Node) {
-    let target = goal(frame, encoding.Register { code: 0 }, item, 0)
+    let target = goal(frame, encoding.Register { code: 11 }, item, 0)
     patch.put(frame.stream, &[ascii.select(target >= 8, [0x4c, 0x48]), 0x8d, 0x05 + ((target & 7) << 3)])
     patch.reserve(frame.stream, patch.Target.routine(ordinal))
     flush(frame, encoding.Register { code: target }, item, 0)
 }
 pub fn text(frame: Frame, item: graph.Node) {
-    let base = goal(frame, encoding.Register { code: 0 }, item, 0)
+    let base = goal(frame, encoding.Register { code: 11 }, item, 0)
     patch.put(frame.stream, &[ascii.select(base >= 8, [0x4c, 0x48]), 0x8d, 0x05 + ((base & 7) << 3)])
     patch.reserve(frame.stream, patch.Target.pool(item.operand.as<usize>()))
     flush(frame, encoding.Register { code: base }, item, 0)
-    let size = encoding.Register { code: goal(frame, encoding.Register { code: 2 }, item, 1) }
+    let size = encoding.Register { code: goal(frame, encoding.Register { code: 11 }, item, 1) }
     encode.immediate(frame.stream, size, item.extra)
     flush(frame, size, item, 1)
 }
-fn checked(frame: Frame, item: graph.Node) {
-    read(frame, 0, item, 0)
-    read(frame, 1, item, 1)
-    read(frame, 2, item, 2)
-    early (item.flags & graph.safe) != 0
-    patch.put(frame.stream, &[0x48, 0x39, 0xca])
-    let skip = encode.open(frame.stream, 0x72)
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, skip, frame.stream.cursor[0])
-}
-fn verify(frame: Frame, item: graph.Node) {
-    early (item.flags & graph.safe) != 0
-    patch.put(frame.stream, &[0x48, 0x39, 0xd1])
-    let skip = encode.open(frame.stream, 0x72)
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, skip, frame.stream.cursor[0])
-}
-fn scale(size: u64) -> u8 {
-    early size == 4 => 0x88
-    early size == 8 => 0xc8
-    0x08
-}
-pub fn record(frame: Frame, item: graph.Node) {
-    const width = item.extra
-    checked(frame, item)
-    patch.put(frame.stream, &[0x48, 0x69, 0xd2])
-    patch.little(frame.stream, 4, width)
-    patch.put(frame.stream, &[0x4c, 0x8d, 0x1c, 0xd0])
-    for index in 0..width.as<usize>() {
-        patch.put(frame.stream, &[0x49, 0x8b, 0x03, 0x49, 0x83, 0xc3, 0x08])
-        keep(frame, 0, item, index)
-    }
-}
-pub fn bytes(frame: Frame, item: graph.Node, size: u64) -> bool {
-    read(frame, 0, item, 0)
-    read(frame, 2, item, 1)
-    read(frame, 1, item, 2)
-    read(frame, 11, item, 3)
-    patch.put(frame.stream, &[0x49, 0x39, 0xd3])
-    let hot = encode.open(frame.stream, 0x77)
-    patch.put(frame.stream, &[0x4c, 0x39, 0xd9])
-    let cool = encode.open(frame.stream, 0x76)
-    let fault = frame.stream.cursor[0]
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, cool, frame.stream.cursor[0])
-    encode.tie(frame.stream, hot, fault)
-    patch.put(frame.stream, &[0x49, 0x29, 0xcb])
-    early size == 0 => span(frame, item)
-    patch.put(frame.stream, &[0x48, 0x8d, 0x04, scale(size)])
-    keep(frame, 0, item, 0)
-    keep(frame, 11, item, 1)
-    true
-}
-fn span(frame: Frame, item: graph.Node) -> bool {
-    patch.put(frame.stream, &[0x48, 0x69, 0xc9])
-    patch.little(frame.stream, 4, item.extra)
-    patch.put(frame.stream, &[0x48, 0xc1, 0xe1, 0x03, 0x48, 0x01, 0xc8])
-    keep(frame, 0, item, 0)
-    keep(frame, 11, item, 1)
-    true
-}
-pub fn row(frame: Frame, item: graph.Node) {
-    const width = item.extra
-    checked(frame, item)
-    patch.put(frame.stream, &[0x48, 0x69, 0xd2])
-    patch.little(frame.stream, 4, width)
-    patch.put(frame.stream, &[0x4c, 0x8d, 0x1c, 0xd0])
-    for index in 0..width.as<usize>() {
-        let source = pull(frame, encoding.Register { code: 0 }, item, 3 + index)
-        patch.put(frame.stream, &[ascii.select(source >= 8, [0x4d, 0x49]), 0x89, 0x03 + ((source & 7) << 3), 0x49, 0x83, 0xc3, 0x08])
-    }
-}
-pub fn reach(frame: Frame, item: graph.Node, addressed: bool) -> bool {
-    const width = operators.widen(addressed, item.extra, item.operand)
-    read(frame, 0, item, 0)
-    read(frame, 2, item, 1)
-    read(frame, 1, item, 2)
-    verify(frame, item)
-    early addressed => address(frame, item)
-    early width == 1 => narrow(frame, item)
-    early width == 4 => whole(frame, item)
-    let target = goal(frame, encoding.Register { code: 0 }, item, 0)
-    patch.put(frame.stream, &[ascii.select(target >= 8, [0x4c, 0x48]), 0x8b, 0x04 + ((target & 7) << 3), scale(width)])
-    flush(frame, encoding.Register { code: target }, item, 0)
-    true
-}
-fn narrow(frame: Frame, item: graph.Node) -> bool {
-    patch.put(frame.stream, &[0x0f, 0xb6, 0x04, 0x08])
-    keep(frame, 0, item, 0)
-    true
-}
-fn whole(frame: Frame, item: graph.Node) -> bool {
-    patch.put(frame.stream, &[0x8b, 0x04, 0x88])
-    keep(frame, 0, item, 0)
-    true
-}
-fn address(frame: Frame, item: graph.Node) -> bool {
-    let target = goal(frame, encoding.Register { code: 0 }, item, 0)
-    patch.put(frame.stream, &[ascii.select(target >= 8, [0x4c, 0x48]), 0x8d, 0x04 + ((target & 7) << 3), scale(item.extra)])
-    flush(frame, encoding.Register { code: target }, item, 0)
-    true
-}
-pub fn write(frame: Frame, item: graph.Node) {
-    const width = item.extra
-    read(frame, 0, item, 0)
-    read(frame, 2, item, 1)
-    read(frame, 1, item, 2)
-    read(frame, 11, item, 3)
-    verify(frame, item)
-    early width == 8 && plant(frame, &[0x4c, 0x89, 0x1c, 0xc8])
-    early width == 4 && plant(frame, &[0x44, 0x89, 0x1c, 0x88])
-    patch.put(frame.stream, &[0x44, 0x88, 0x1c, 0x08])
-}
-fn plant(frame: Frame, bytes: &[u8]) -> bool {
-    patch.put(frame.stream, bytes)
-    true
-}
-pub fn locate(frame: Frame, item: graph.Node, safe: bool) -> bool {
-    read(frame, 0, item, 0)
-    encode.frame(frame.stream, encode.Access { opcode: 0x3b, code: 0 }, 16 + (frame.mode.arity - item.operand - 2) * 8)
-    early safe => bounded(frame, item)
-    let fail = encode.open(frame.stream, 0x72)
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, fail, frame.stream.cursor[0])
-    fetch(frame, item)
-    true
-}
-fn bounded(frame: Frame, item: graph.Node) -> bool {
-    let fail = encode.open(frame.stream, 0x73)
-    encode.load(frame.stream, encoding.Register { code: 1 }, 24 + (frame.mode.arity - item.operand - 2) * 8)
-    patch.put(frame.stream, &[0x0f, 0xb6, 0x04, 0x01])
-    let skip = encode.open(frame.stream, 0xeb)
-    encode.tie(frame.stream, fail, frame.stream.cursor[0])
-    patch.put(frame.stream, &[0x31, 0xc0])
-    encode.tie(frame.stream, skip, frame.stream.cursor[0])
-    keep(frame, 0, item, 0)
-    true
-}
-fn fetch(frame: Frame, item: graph.Node) {
-    encode.load(frame.stream, encoding.Register { code: 1 }, 24 + (frame.mode.arity - item.operand - 2) * 8)
-    patch.put(frame.stream, &[0x0f, 0xb6, 0x04, 0x01])
-    keep(frame, 0, item, 0)
-}
 pub fn indirect(frame: Frame, item: graph.Node, radio: usize) {
-    let arity = item.operand.as<usize>()
-    place(frame, item, arity)
-    read(frame, 0, item, arity)
+    const pad = pass(frame, item, item.operand.as<usize>(), radio)
+    read(frame, 0, item, item.operand.as<usize>())
+    encode.turn(frame.stream)
     patch.put(frame.stream, &[0xff, 0xd0])
-    results(frame, item, arity, radio)
+    encode.turn(frame.stream)
+    early radio > 2 && wide(frame, item, radio, pad)
+    results(frame, item, pad)
 }

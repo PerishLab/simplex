@@ -25,22 +25,67 @@ pub struct Word {
     pub slots: u64
 }
 
+pub struct Tune {
+    pub code: u8
+    pub goal: u8
+    pub value: u64
+}
+
+pub struct Notch {
+    pub goal: u8
+    pub opcode: u8
+}
+
+pub struct Index {
+    pub base: u8
+    pub lane: u8
+    pub scale: u8
+}
+
 Word : Copy {}
+
+Tune : Copy {}
+
+Notch : Copy {}
+
+Index : Copy {}
 
 Imbue : Copy {}
 
+pub fn registers() -> pool.Pool {
+    pool.Pool { callee: 31, caller: 8160, count: 14 }
+}
+
 pub fn machine(index: usize) -> u8 {
-    let code = index.as<u64>()
-    early code == 0 => 3
-    early code == 1 => 12
-    early code == 2 => 13
-    early code == 3 => 14
-    early code == 4 => 6
-    early code == 5 => 7
+    const map: [u8; 14] = [3, 12, 13, 14, 15, 0, 1, 2, 6, 7, 8, 9, 10, 11]
+    early index >= 14 => 0
+    map[index]
+}
+
+pub fn index(code: u8) -> u64 {
+    early code == 0 => 5
+    early code == 1 => 6
+    early code == 2 => 7
+    early code == 3 => 0
     early code == 6 => 8
     early code == 7 => 9
     early code == 8 => 10
-    0
+    early code == 9 => 11
+    early code == 10 => 12
+    early code == 11 => 13
+    early code == 12 => 1
+    early code == 13 => 2
+    early code == 14 => 3
+    early code == 15 => 4
+    pool.absent
+}
+
+pub fn callers() -> u64 {
+    16352
+}
+
+pub fn division() -> u64 {
+    224
 }
 pub fn placed(owned: u64) -> u8 {
     early owned == pool.bridge => 11
@@ -53,15 +98,33 @@ pub fn short(offset: u64) -> bool {
 pub fn marker(source: u8, goal: u8) -> u8 {
     0x48 + ascii.select(source >= 8, [4, 0]) + ascii.select(goal >= 8, [1, 0])
 }
+pub fn scale(width: u64) -> u8 {
+    early width == 8 => 0xc0
+    early width == 4 => 0x80
+    0
+}
+pub fn indexed(stream: patch.Stream, site: Index, word: Notch) {
+    const base = site.base & 7
+    const lead = marker(word.goal, site.base) + ascii.select(site.lane >= 8, [2, 0])
+    const wide = word.opcode == 0x8d || site.scale == 0xc0
+    patch.byte(stream, lead - ascii.select(wide, [0, 8]))
+    const codes: [u8; 2] = [0x0f, word.opcode]
+    const start = ascii.select(word.opcode == 0xb6, [0, 1]).as<usize>()
+    patch.put(stream, &codes[start..])
+    const mode = 4 + ((word.goal & 7) << 3) + ascii.select(base == 5, [0x40, 0])
+    patch.put(stream, &[mode, site.scale + ((site.lane & 7) << 3) + base])
+    early base != 5
+    patch.byte(stream, 0)
+}
 fn high(stream: patch.Stream, code: u8) {
     early code < 8
     patch.byte(stream, 0x45)
 }
-fn extra(stream: patch.Stream, code: u8) {
+pub fn extra(stream: patch.Stream, code: u8) {
     early code < 8
     patch.byte(stream, 0x41)
 }
-fn cleared(stream: patch.Stream, code: u8) -> bool {
+pub fn cleared(stream: patch.Stream, code: u8) -> bool {
     high(stream, code)
     patch.byte(stream, 0x31)
     patch.byte(stream, 0xc0 + (code & 7) * 9)
@@ -96,4 +159,96 @@ pub fn little(bytes: &var [u8], offset: usize, count: usize, value: u64) {
 
 pub fn code(bytes: &var [u8], panel: usize, sequence: &[u8]) {
     tables.cadge(bytes, panel, sequence)
+}
+
+fn tiny(value: u64) -> bool {
+    value <= 127 || value >= 0xffffffffffffff80
+}
+
+fn emit(stream: patch.Stream, tune: Tune) -> bool {
+    let lead: u8 = 0x48 + ascii.select(tune.goal >= 8, [1, 0])
+    let mode: u8 = 0xc0 + (tune.code << 3) + (tune.goal & 7)
+    patch.put(stream, &[lead, 0x83, mode, tune.value.as<u8>()])
+    true
+}
+
+fn span(stream: patch.Stream, tune: Tune) -> bool {
+    let lead: u8 = 0x48 + ascii.select(tune.goal >= 8, [1, 0])
+    let mode: u8 = 0xc0 + (tune.code << 3) + (tune.goal & 7)
+    patch.put(stream, &[lead, 0x81, mode])
+    patch.little(stream, 4, tune.value)
+    true
+}
+
+pub fn adjust(stream: patch.Stream, tune: Tune) -> bool {
+    early tiny(tune.value) => emit(stream, tune)
+    span(stream, tune)
+}
+
+pub fn fits(value: u64) -> bool {
+    let top = value >> 31
+    top == 0 || top == 0x1ffffffff
+}
+
+pub fn slide(stream: patch.Stream, tune: Tune) -> bool {
+    patch.put(stream, &[marker(0, tune.goal), 0xc1, (tune.code + (tune.goal & 7)).as<u8>(), tune.value.as<u8>()])
+    true
+}
+
+pub fn flag(stream: patch.Stream, notch: Notch) -> bool {
+    let lead = ascii.select(notch.goal >= 8, [0x41, 0x40])
+    patch.put(stream, &[lead, 0x0f, notch.opcode, 0xc0 + (notch.goal & 7)])
+    true
+}
+
+pub fn seal(stream: patch.Stream, notch: Notch) -> bool {
+    flag(stream, notch)
+    let low = notch.goal & 7
+    let wide = 0x48 + ascii.select(notch.goal >= 8, [5, 0])
+    patch.put(stream, &[wide, 0x0f, 0xb6, 0xc0 + low * 9])
+    true
+}
+
+pub fn incoming(owned: u64) -> bool {
+    (owned >> 30) == 2
+}
+
+pub struct Memory {
+    pub base: u8
+    pub offset: u64
+    pub width: u64
+}
+
+Memory : Copy {}
+
+pub fn displaced(stream: patch.Stream, site: Memory, word: Notch) {
+    const wide = word.opcode == 0x8d || site.width == 8
+    const lead = marker(word.goal, site.base) - ascii.select(wide, [0, 8])
+    patch.byte(stream, lead)
+    early word.opcode == 0xb6 && bytes(stream, site, word)
+    patch.byte(stream, word.opcode)
+    relative(stream, site, word)
+}
+
+fn bytes(stream: patch.Stream, site: Memory, word: Notch) -> bool {
+    patch.put(stream, &[0x0f, word.opcode])
+    relative(stream, site, word)
+}
+
+fn relative(stream: patch.Stream, site: Memory, word: Notch) -> bool {
+    const base = site.base & 7
+    const empty = site.offset == 0 && base != 5
+    const narrow = short(site.offset)
+    const size = ascii.select(empty, [0, ascii.select(narrow, [1, 4])])
+    const mode = ascii.select(empty, [0, ascii.select(narrow, [0x40, 0x80])])
+    const mark: [u8; 2] = [mode + ((word.goal & 7) << 3) + base, 0x24]
+    patch.put(stream, &mark[..ascii.select(base == 4, [2, 1]).as<usize>()])
+    patch.little(stream, size.as<usize>(), site.offset)
+    true
+}
+
+pub fn displacement(value: u64, width: u64) -> u64 {
+    const shift = scale(width) >> 6
+    early value > (0x7fffffff >> shift.as<u64>()) => pool.absent
+    value << shift.as<u64>()
 }
