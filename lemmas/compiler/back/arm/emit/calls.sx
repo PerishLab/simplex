@@ -1,12 +1,8 @@
 import back.arm.operand
-import back.call.plan
-import back.call.table
 import back.emit.patch
-import back.ssa.catalog
-import back.ssa.graph
+import back.machine.code
 import encode
 import ir.instruction
-import ir.memory
 import ir.segment
 
 pub view Abi {
@@ -61,101 +57,43 @@ pub fn prance(words: Words, bytes: &var [u8], end: usize) -> usize {
     ((count + 3) / 4) * 4
 }
 
-fn stack(index: usize, count: usize) -> encode.Slot {
-    encode.Slot { base: 31, offset: ((count - 1 - index) * 16).as<u64>() }
+pub fn direct(frame: operand.Frame, item: code.Code) {
+    encode.transfer(frame.stream, patch.Target.routine(item.left.word.as<usize>()), 0x94000000)
 }
 
-fn arguments(frame: operand.Frame, item: graph.Node, count: usize) {
-    encode.adjust(frame.stream, 0 - (count * 16).as<u64>())
-    for index in 0..count {
-        const code = operand.pull(frame, item, operand.Lane { index, code: 0 })
-        encode.store(frame.stream, encode.Register { code }, stack(index, count))
-    }
+pub fn indirect(frame: operand.Frame, item: code.Code) {
+    encode.adjust(frame.stream, 0 - item.right.word)
+    encode.emit(frame.stream, 0x910003e8)
+    encode.transfer(frame.stream, patch.Target.routine(item.left.word.as<usize>()), 0x94000000)
 }
 
-fn result(frame: operand.Frame, item: graph.Node, count: usize) {
-    early count == 0
-    operand.keep(frame, item, encode.Register { code: 0 }, 0)
-    early count < 2
-    operand.keep(frame, item, encode.Register { code: 1 }, 1)
+pub fn dynamic(frame: operand.Frame, item: code.Code) {
+    const target = operand.pull(frame, item.left, 16)
+    encode.emit(frame.stream, 0xd63f0000 | (target << 5))
 }
 
-fn wide(frame: operand.Frame, item: graph.Node, count: usize) {
-    for index in 0..count {
-        const target = operand.goal(frame, item, index)
-        encode.load(frame.stream, target, stack(index, count))
-        operand.keep(frame, item, target, index)
-    }
-    encode.adjust(frame.stream, (count * 16).as<u64>())
-}
-
-fn direct(frame: operand.Frame, item: graph.Node, target: catalog.Entry) -> bool {
-    const arity = target.header.arity.as<usize>()
-    for index in 0..arity { operand.read(frame, item, operand.Lane { index, code: index }) }
-    encode.transfer(frame.stream, patch.Target.routine(item.operand.as<usize>()), 0x94000000)
-    result(frame, item, target.header.radio.as<usize>())
-    true
-}
-
-pub fn invoke(frame: operand.Frame, item: graph.Node, abi: Abi) {
-    const ordinal = item.operand.as<usize>()
-    const target = catalog.entry(abi.table, ordinal)
-    early table.read(abi.table, ordinal).mode == plan.Mode.registers && direct(frame, item, target)
-    const count = target.header.radio.as<usize>()
-    arguments(frame, item, target.header.arity.as<usize>())
-    encode.transfer(frame.stream, patch.Target.routine(ordinal), 0x94000000)
-    early count > 2 && collect(frame, item, count)
-    result(frame, item, count)
-}
-
-fn collect(frame: operand.Frame, item: graph.Node, count: usize) -> bool {
-    wide(frame, item, count)
-    true
-}
-
-pub fn indirect(frame: operand.Frame, item: graph.Node) {
-    const arity = item.operand.as<usize>()
-    arguments(frame, item, arity)
-    operand.read(frame, item, operand.Lane { index: arity, code: 16 })
-    encode.emit(frame.stream, 0xd63f0200)
-    result(frame, item, item.outputs.count)
-}
-
-fn anchor(meta: &[u64], kind: u64) -> usize {
-    early kind < 9 => 3 + kind.as<usize>()
-    16 + (meta[2].as<usize>() + meta[3].as<usize>()) * 8 + (kind - 9).as<usize>()
-}
-
-fn runtime(frame: operand.Frame, index: usize, abi: Abi) {
-    early index >= abi.meta.len() && patch.reject(frame.stream)
-    early abi.meta[index] == 0 && patch.reject(frame.stream)
+pub fn runtime(frame: operand.Frame, item: code.Code, meta: &[u64]) {
+    const index = item.left.word.as<usize>()
+    early index >= meta.len() && patch.reject(frame.stream)
+    early meta[index] == 0 && patch.reject(frame.stream)
     encode.transfer(frame.stream, patch.Target.runtime(index), 0x94000000)
 }
 
-pub fn host(frame: operand.Frame, item: graph.Node, abi: Abi) {
-    for index in 0..memory.henna(item.operand) {
-        operand.read(frame, item, operand.Lane { index, code: index })
-    }
-    runtime(frame, anchor(abi.meta, item.operand), abi)
-    result(frame, item, 1)
+pub fn reserve(frame: operand.Frame, item: code.Code) {
+    encode.adjust(frame.stream, 0 - item.left.word)
 }
 
-pub fn allocate(frame: operand.Frame, item: graph.Node, abi: Abi) {
-    encode.immediate(frame.stream, encode.Register { code: 0 }, item.operand)
-    runtime(frame, 12, abi)
-    result(frame, item, 2)
+pub fn push(frame: operand.Frame, item: code.Code) {
+    const value = operand.pull(frame, item.left, 16)
+    encode.store(frame.stream, encode.Register { code: value }, encode.Slot { base: 31, offset: item.right.word })
 }
 
-pub fn fill(frame: operand.Frame, item: graph.Node, abi: Abi) {
-    operand.read(frame, item, operand.Lane { index: 0, code: 0 })
-    operand.read(frame, item, operand.Lane { index: 1, code: 1 })
-    encode.immediate(frame.stream, encode.Register { code: 2 }, item.operand)
-    runtime(frame, 13, abi)
-    result(frame, item, 2)
+pub fn take(frame: operand.Frame, item: code.Code) {
+    const target = operand.goal(frame, item.target, 16)
+    encode.load(frame.stream, target, encode.Slot { base: 31, offset: item.left.word })
+    operand.keep(frame, item.target, target)
 }
 
-pub fn release(frame: operand.Frame, item: graph.Node, abi: Abi) {
-    operand.read(frame, item, operand.Lane { index: 0, code: 0 })
-    operand.read(frame, item, operand.Lane { index: 1, code: 1 })
-    runtime(frame, 14, abi)
+pub fn drop(frame: operand.Frame, item: code.Code) {
+    encode.adjust(frame.stream, item.left.word)
 }

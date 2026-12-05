@@ -2,18 +2,27 @@ import back.arm.emit.calls
 import back.arm.emit.execute
 import back.arm.emit.foreign
 import back.arm.operand
+import back.arm.select.cursor
+import back.arm.select.facts
+import back.arm.select.opcode
+import back.arm.select.pass
 import back.arm.word
 import back.artifact
 import back.call.plan
+import back.call.table
 import back.drive.module
 import back.drive.space
 import back.drive.unit
 import back.emit.patch
+import back.machine.code
+import back.machine.tape
+import back.register.assign
 import back.register.pool
+import back.register.rule
 import back.ssa.catalog
 import back.ssa.graph
-import back.ssa.pipeline
 import branch
+import front.lex.operators
 
 pub view Source {
     pub words: &[u64]
@@ -37,8 +46,23 @@ view Site {
     work: &var [u64]
 }
 
+view Output {
+    routine: &graph.Routine
+    program: &tape.Tape
+    table: &facts.Table
+    homes: &[u64]
+    ready: unit.Score
+}
+
+Output : Copy {}
+
+view Slab {
+    words: &var [u64]
+    shape: tape.Shape
+}
+
 pub fn registers() -> pool.Pool {
-    pool.Pool { callee: 255, caller: 32512, count: 15 }
+    opcode.registers()
 }
 
 fn stub(site: Site, stream: patch.Stream, index: usize) -> bool {
@@ -53,47 +77,105 @@ fn stub(site: Site, stream: patch.Stream, index: usize) -> bool {
     true
 }
 
-fn blocks(site: Site, frame: operand.Frame, routine: &graph.Routine, ready: unit.Score) {
+fn blocks(site: Site, frame: operand.Frame, output: Output) {
+    const ready = output.ready
+    const routine = output.routine
+    const program = output.program
     for index in 0..ready.reached {
         const block = routine.arena.scratch[index].as<usize>()
         const next = graph.following(routine, index, ready.reached)
         site.labels.blocks[ready.origin + block] = frame.stream.cursor[0]
-        const entry = graph.block(routine.arena.blocks, block)
-        for cursor in 0..entry.nodes.count {
-            let abi = calls.Abi { table: site.state.table, meta: site.meta }
-            execute.lower(frame, graph.node(routine.arena.nodes, entry.nodes.start + cursor), abi)
+        const span = tape.segment(program, block)
+        for at in span.start..span.stop {
+            execute.lower(frame, code.read(program.words, at), site.meta)
         }
+        const entry = graph.block(routine.arena.blocks, block)
         const mark = branch.Mark { origin: ready.origin, next, spills: ready.spills, saved: ready.saved }
-        let edge = branch.Edge { work: site.work, blocks: routine.arena.blocks, mark }
+        let edge = branch.Edge { work: site.work, blocks: routine.arena.blocks, table: output.table, mark }
         branch.finish(frame, edge, entry)
     }
 }
 
-fn draw(site: Site, stream: patch.Stream, current: unit.Unit) -> bool {
-    const ready = current.score
-    const routine = current.routine
+fn draw(site: Site, stream: patch.Stream, output: Output) -> bool {
+    const ready = output.ready
+    const routine = output.routine
     early ready.origin + routine.tally.blocks > site.labels.blocks.len() => false
     let chamber = patch.Stream { bytes: stream.bytes, cursor: stream.cursor, patches: stream.patches, tally: stream.tally }
     let frame = operand.Frame {
         stream: chamber,
-        homes: current.homes,
+        homes: output.homes,
         inputs: routine.arena.inputs,
         header: routine.header,
-        fast: ready.pact.mode == plan.Mode.registers,
+        pact: ready.pact,
+        slot: routine.tally.values,
     }
     const mark = branch.Mark { origin: ready.origin, next: 0, spills: ready.spills, saved: ready.saved }
     branch.enter(frame, mark)
-    blocks(site, frame, routine, ready)
+    blocks(site, frame, output)
     frame.stream.cursor[0] <= frame.stream.bytes.len()
 }
 
-fn place(site: Site, stream: patch.Stream, routine: &var graph.Routine, pads: &var [u64]) -> Option<usize> {
-    const cursor = graph.Range { start: site.cursor[1], count: site.cursor[0] }
-    const score = unit.allocate(site.state, routine, pads, cursor)?
-    const tally = routine.tally
-    const current = unit.Unit { routine, homes: &pads[..tally.values], score }
-    early !draw(site, stream, current) => Option.none
-    Option.some(tally.blocks)
+fn need(shape: tape.Shape, values: usize) -> usize {
+    tape.demand(shape) + values + rule.demand(rule.Size { values, steps: shape.steps })
+}
+
+fn build(site: Site, stream: patch.Stream, routine: &var graph.Routine, words: &var [u64]) -> Option<usize> {
+    const shape = space.capacity(site.state.room)
+    const ordinal = site.cursor[1]
+    const extra = operators.pick(table.read(site.state.table, ordinal).mode == plan.Mode.indirect, 1, 0)
+    const values = routine.tally.values + extra
+    const want = need(shape, values)
+    early want <= words.len() => attempt(site, stream, routine, Slab { words, shape })
+    let grown = List.filled(want, word.wager)
+    early grown.len() != want => Option.none
+    attempt(site, stream, routine, Slab { words: &var grown, shape })
+}
+
+fn attempt(site: Site, stream: patch.Stream, routine: &var graph.Routine, slab: Slab) -> Option<usize> {
+    switch emit(site, stream, routine, slab) {
+        Option.some(count) => Option.some(count)
+        Option.none => expand(site, stream, routine)
+    }
+}
+
+fn expand(site: Site, stream: patch.Stream, routine: &var graph.Routine) -> Option<usize> {
+    const base = space.capacity(site.state.room)
+    const wider = tape.Shape { steps: base.steps * 4 + 256, blocks: base.blocks }
+    const values = routine.tally.values + 1
+    const want = need(wider, values)
+    let grown = List.filled(want, word.wager)
+    early grown.len() != want => Option.none
+    emit(site, stream, routine, Slab { words: &var grown, shape: wider })
+}
+
+fn emit(site: Site, stream: patch.Stream, routine: &var graph.Routine, slab: Slab) -> Option<usize> {
+    const ordinal = site.cursor[1]
+    const pact = table.read(site.state.table, ordinal)
+    const extra = operators.pick(pact.mode == plan.Mode.indirect, 1, 0)
+    const values = routine.tally.values + extra
+    const blocks = routine.tally.blocks
+    const reached = graph.traverse(routine, 0)
+    early reached == 0 => Option.none
+    const layout = facts.Shape { values, blocks }
+    let pads = List.filled(facts.demand(layout), word.wager)
+    early pads.len() != facts.demand(layout) => Option.none
+    let chart = facts.split(&var pads, layout)
+    facts.study(&var chart, routine, reached)
+    let hints = List.filled(values, pool.absent)
+    early hints.len() != values => Option.none
+    let machine = unit.machine(slab.words, slab.shape, values)
+    let count: [usize; 1] = [0]
+    let failed: [bool; 1] = [false]
+    let builder = cursor.Tape { words: machine.words, bounds: machine.bounds, hints: &var hints, count: &var count, failed: &var failed }
+    const source = pass.Source { routine, entries: site.state.table, meta: site.meta, pact, slot: routine.tally.values }
+    early !pass.lower(&var builder, &chart, source, reached) => Option.none
+    let program = tape.Tape { words: &var machine.words[..count[0] * code.width], bounds: machine.bounds }
+    let band = assign.Band { homes: machine.homes, scratch: machine.scratch }
+    const outcome = assign.scan(&program, site.state.pool, &var band, &hints)
+    const score = unit.score(site.state, routine, outcome, graph.Range { start: ordinal, count: site.cursor[0] })?
+    const output = Output { routine, program: &program, table: &chart, homes: machine.homes, ready: score }
+    early !draw(site, stream, output) => Option.none
+    Option.some(blocks)
 }
 
 fn imported(site: Site, stream: patch.Stream, index: usize) -> Option<usize> {
@@ -101,22 +183,19 @@ fn imported(site: Site, stream: patch.Stream, index: usize) -> Option<usize> {
     Option.some(0)
 }
 
-fn step(site: Site, stream: patch.Stream, storage: &var [u64], pads: &var [u64]) -> Option<usize> {
+fn step(site: Site, stream: patch.Stream, storage: &var [u64]) -> Option<usize> {
     const ordinal = site.cursor[1]
     site.labels.routines[ordinal] = stream.cursor[0]
     const index = calls.flare(site.meta, ordinal)
     early index < site.labels.imports.len() => imported(site, stream, index)
     const state = site.state
     const entry = catalog.entry(state.table, ordinal)
-    let arena = pipeline.space(storage, state.room)
-    const tally = unit.lift(state, &var arena, entry)?
+    let stock = unit.stock(storage, state.room)
+    const tally = unit.lift(state, &var stock.arena, entry)?
     early tally.blocks == 0 => Option.none
-    let routine = graph.Routine { header: entry.header, tally, arena }
-    const need = unit.demand(routine.tally)
-    early need <= pads.len() => place(site, stream, &var routine, pads)
-    let fresh = List.filled(need, word.wager)
-    early fresh.len() != need => Option.none
-    place(site, stream, &var routine, &var fresh)
+    let routine = graph.Routine { header: entry.header, tally, arena: stock.arena }
+    early !unit.prepare(state, &var routine) => Option.none
+    build(site, stream, &var routine, stock.words)
 }
 
 pub view Module {
@@ -131,16 +210,15 @@ pub fn lower(input: Module, stream: patch.Stream, labels: Labels) -> Option<usiz
     const count = labels.routines.len()
     early plan.measure.routines != count => Option.none
     let storage = List.filled(plan.storage, word.wager)
-    let pads = List.filled(space.floor, word.wager)
     let work = List.filled(plan.transfer, word.wager)
-    early storage.len() != plan.storage || pads.len() != space.floor || work.len() != plan.transfer => Option.none
+    early storage.len() != plan.storage || work.len() != plan.transfer => Option.none
     let position: [usize; 2] = [0; 2]
     let state = unit.State { words: source.words, table: input.table, room: plan.room, limits: plan.limits, pool: registers() }
     let offsets = Labels { routines: labels.routines, blocks: labels.blocks, imports: labels.imports }
     let site = Site { labels: offsets, meta: source.meta, state, cursor: &var position, work: &var work }
     for ordinal in 0..count {
         site.cursor[1] = ordinal
-        const used = step(site, stream, &var storage, &var pads)?
+        const used = step(site, stream, &var storage)?
         site.cursor[0] += used
     }
     Option.some(site.cursor[0])
