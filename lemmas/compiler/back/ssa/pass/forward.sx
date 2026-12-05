@@ -149,7 +149,7 @@ fn origin(routine: &graph.Routine, layout: Layout, value: u64) -> fold.Rewrite {
     const index = routine.arena.scratch[layout.origin + value.as<usize>()]
     early index == absent => fold.Rewrite { opcode: 0, operand: 0, input: 0 }
     const item = graph.node(routine.arena.nodes, index.as<usize>())
-    early !item.live || item.inputs.count != 1 => fold.Rewrite { opcode: 0, operand: 0, input: 0 }
+    early item.opcode == 0 || item.inputs.count != 1 => fold.Rewrite { opcode: 0, operand: 0, input: 0 }
     fold.Rewrite { opcode: item.opcode, operand: item.operand, input: routine.arena.inputs[item.inputs.start] }
 }
 
@@ -181,18 +181,26 @@ fn replace(routine: &var graph.Routine, alias: usize, range: graph.Range) {
     }
 }
 
-fn rewrite(routine: &var graph.Routine, alias: usize) {
+fn condition(scratch: &[u64], layout: Layout, entry: graph.Block) -> u64 {
+    const alias = layout.alias
+    early entry.term.raw() < 4 => chase(scratch, alias, entry.condition)
+    const pair = graph.unpack(entry.condition)
+    graph.pack(graph.Range { start: chase(scratch, alias, pair.start.as<u64>()).as<usize>(), count: chase(scratch, alias, pair.count.as<u64>()).as<usize>() })
+}
+
+fn rewrite(routine: &var graph.Routine, layout: Layout) {
+    const alias = layout.alias
     for block in 0..routine.tally.blocks {
         const entry = graph.block(routine.arena.blocks, block)
         for step in 0..entry.nodes.count {
             const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
-            early !item.live => continue
+            early item.opcode == 0 => continue
             replace(routine, alias, item.inputs)
         }
         replace(routine, alias, entry.taken.inputs)
         early entry.term.raw() < 2 => continue
         replace(routine, alias, entry.fall.inputs)
-        const next = chase(routine.arena.scratch, alias, entry.condition)
+        const next = condition(routine.arena.scratch, layout, entry)
         graph.store(routine.arena.blocks, block, graph.Block { condition: next, ..entry })
     }
 }
@@ -205,17 +213,17 @@ fn plain(routine: &var graph.Routine, layout: Layout, hash: cache.Hash, index: u
             const out = item.outputs.start
             routine.arena.scratch[out] = 1
             routine.arena.scratch[layout.literal + out] = value
-            graph.write(routine.arena.nodes, index, graph.Node { opcode: 2, operand: value, inputs: graph.empty(), outputs: item.outputs, live: true })
+            graph.write(routine.arena.nodes, index, graph.Node { opcode: 2, flags: 0, extra: 0, operand: value, inputs: graph.empty(), outputs: item.outputs })
             cache.share(routine, hash, index) || true
         }
         fold.Outcome.alias(target) => {
             copy(routine.arena.scratch, layout, Wire { packed: target, slot: item.outputs.start })
-            graph.write(routine.arena.nodes, index, graph.Node { live: false, ..item })
+            graph.write(routine.arena.nodes, index, graph.Node { opcode: 0, flags: 0, extra: 0, ..item })
             true
         }
         fold.Outcome.rewrite(fresh) => {
             routine.arena.inputs[item.inputs.start] = fresh.input
-            graph.write(routine.arena.nodes, index, graph.Node { opcode: fresh.opcode, operand: fresh.operand, inputs: graph.Range { start: item.inputs.start, count: 1 }, outputs: item.outputs, live: true })
+            graph.write(routine.arena.nodes, index, graph.Node { opcode: fresh.opcode, flags: 0, extra: 0, operand: fresh.operand, inputs: graph.Range { start: item.inputs.start, count: 1 }, outputs: item.outputs })
             cache.share(routine, hash, index) || true
         }
     }
@@ -227,7 +235,7 @@ fn apply(routine: &var graph.Routine, layout: Layout, hash: cache.Hash, index: u
         Shape.text => {
             const tail = item.outputs.start + 1
             routine.arena.scratch[tail] = 1
-            routine.arena.scratch[layout.literal + tail] = item.operand >> 32
+            routine.arena.scratch[layout.literal + tail] = item.extra
             false
         }
         Shape.literal => {
@@ -257,7 +265,7 @@ pub fn run(routine: &var graph.Routine) -> bool {
     for slot in 0..cache.table { routine.arena.scratch[marks + slot] = 0 }
     for index in 0..routine.tally.nodes {
         const item = graph.node(routine.arena.nodes, index)
-        early !item.live => continue
+        early item.opcode == 0 => continue
         for offset in 0..item.outputs.count { routine.arena.scratch[layout.origin + item.outputs.start + offset] = index.as<u64>() }
     }
     const reached = graph.traverse(routine, layout.order)
@@ -271,11 +279,11 @@ pub fn run(routine: &var graph.Routine) -> bool {
         for step in 0..entry.nodes.count {
             const index = entry.nodes.start + step
             const item = graph.node(routine.arena.nodes, index)
-            early !item.live => continue
+            early item.opcode == 0 => continue
             replace(routine, layout.alias, item.inputs)
             changed = apply(routine, layout, hash, index) || changed
         }
     }
-    rewrite(routine, layout.alias)
+    rewrite(routine, layout)
     changed
 }
