@@ -1,4 +1,5 @@
 import back.emit.patch
+import back.emit.trap
 import back.intel.abi.select
 import back.intel.encode
 import back.intel.encoding
@@ -7,13 +8,18 @@ import back.register.pool
 import back.ssa.graph
 import front.lex.ascii
 
-fn checked(frame: select.Frame, item: graph.Node) {
+fn cold(stream: patch.Stream, pad: trap.Trap, opcode: u8, reason: usize) {
+    early trap.jump(pad, stream, opcode, reason)
+    let skip = encode.open(stream, opcode - 0x10)
+    encode.fault(stream)
+    encode.tie(stream, skip, stream.cursor[0])
+}
+
+fn checked(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
     select.arrange(frame, item, &[0, 1, 2])
     early (item.flags & graph.safe) != 0
     patch.put(frame.stream, &[0x48, 0x39, 0xca])
-    let skip = encode.open(frame.stream, 0x72)
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, skip, frame.stream.cursor[0])
+    cold(frame.stream, pad, 0x83, 1)
 }
 
 pub fn width(item: graph.Node) -> u64 {
@@ -43,7 +49,8 @@ pub fn direct(scan: Scan, item: graph.Node) -> bool {
     (item.extra == 1 || item.extra == 4 || item.extra == 8) && scan.literals[scan.inputs[item.inputs.start + 3].as<usize>()] != pool.bridge
 }
 
-fn fail(stream: patch.Stream) -> bool {
+fn fail(stream: patch.Stream, pad: trap.Trap) -> bool {
+    early trap.hop(pad, stream, 1) => true
     encode.fault(stream)
     true
 }
@@ -59,37 +66,35 @@ fn bounds(frame: select.Frame, item: graph.Node) -> u8 {
     0x72
 }
 
-fn verify(frame: select.Frame, item: graph.Node) {
+fn fault(code: u8) -> u8 {
+    early code == 0x77 => 0x86
+    0x83
+}
+
+fn verify(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
     early (item.flags & graph.safe) != 0
     const value = frame.literals[frame.inputs[item.inputs.start + 2].as<usize>()]
     const limit = frame.literals[frame.inputs[item.inputs.start + 1].as<usize>()]
     early value != pool.bridge && limit != pool.bridge && value < limit
-    early value != pool.bridge && limit != pool.bridge && fail(frame.stream)
-    const code = bounds(frame, item)
-    let skip = encode.open(frame.stream, code)
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, skip, frame.stream.cursor[0])
+    early value != pool.bridge && limit != pool.bridge && fail(frame.stream, pad)
+    cold(frame.stream, pad, fault(bounds(frame, item)), 1)
 }
 
-pub fn record(frame: select.Frame, item: graph.Node) {
+pub fn record(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
     const width = item.extra
-    checked(frame, item)
+    checked(frame, item, pad)
     patch.put(frame.stream, &[0x48, 0x69, 0xd2])
     patch.little(frame.stream, 4, width)
     patch.put(frame.stream, &[0x4c, 0x8d, 0x1c, 0xd0])
     const outputs = item.outputs.start
     slab.record(frame.stream, &frame.homes[outputs..outputs + width.as<usize>()], frame.mode.slots)
 }
-pub fn bytes(frame: select.Frame, item: graph.Node, size: u64) -> bool {
+pub fn bytes(frame: select.Frame, item: graph.Node, size: u64, pad: trap.Trap) -> bool {
     select.arrange(frame, item, &[0, 2, 1, 11])
     patch.put(frame.stream, &[0x49, 0x39, 0xd3])
-    let hot = encode.open(frame.stream, 0x77)
+    cold(frame.stream, pad, 0x87, 2)
     patch.put(frame.stream, &[0x4c, 0x39, 0xd9])
-    let cool = encode.open(frame.stream, 0x76)
-    let fault = frame.stream.cursor[0]
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, cool, frame.stream.cursor[0])
-    encode.tie(frame.stream, hot, fault)
+    cold(frame.stream, pad, 0x87, 2)
     patch.put(frame.stream, &[0x49, 0x29, 0xcb])
     early size == 0 => span(frame, item)
     patch.put(frame.stream, &[0x48, 0x8d, 0x04, 8 + encoding.scale(size)])
@@ -103,11 +108,11 @@ fn span(frame: select.Frame, item: graph.Node) -> bool {
     select.receive(frame, item, &[0, 11])
     true
 }
-pub fn row(frame: select.Frame, item: graph.Node) {
+pub fn row(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
     const width = item.extra
     const start = item.inputs.start + 3
     slab.stack(frame.stream, frame.homes, &frame.inputs[start..start + width.as<usize>()], frame.mode.slots)
-    checked(frame, item)
+    checked(frame, item, pad)
     patch.put(frame.stream, &[0x48, 0x69, 0xd2])
     patch.little(frame.stream, 4, width)
     patch.put(frame.stream, &[0x4c, 0x8d, 0x1c, 0xd0])
@@ -131,8 +136,8 @@ fn fixed(frame: select.Frame, item: graph.Node, word: encoding.Notch, offset: u6
     true
 }
 
-pub fn reach(frame: select.Frame, item: graph.Node, addressed: bool) -> bool {
-    verify(frame, item)
+pub fn reach(frame: select.Frame, item: graph.Node, addressed: bool, pad: trap.Trap) -> bool {
+    verify(frame, item, pad)
     const goal = select.goal(frame, encoding.Register { code: 0 }, item, 0)
     const opcode = ascii.select(addressed, [0x8d, ascii.select(width(item) == 1, [0xb6, 0x8b])])
     const word = encoding.Notch { goal, opcode }
@@ -189,8 +194,8 @@ fn stamp(frame: select.Frame, item: graph.Node, shift: u64, value: u64) -> bool 
     true
 }
 
-pub fn write(frame: select.Frame, item: graph.Node) {
-    verify(frame, item)
+pub fn write(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
+    verify(frame, item, pad)
     const scan = Scan { literals: frame.literals, inputs: frame.inputs }
     const shift = offset(scan, item)
     early direct(scan, item) && stamp(frame, item, shift, frame.literals[frame.inputs[item.inputs.start + 3].as<usize>()])
@@ -204,13 +209,11 @@ pub fn write(frame: select.Frame, item: graph.Node) {
     select.gather(frame, item, &[0, 1, 11], &[0, 2, 3])
     encoding.indexed(frame.stream, encoding.Index { base: 0, lane: 1, scale }, encoding.Notch { goal: 11, opcode: code })
 }
-pub fn locate(frame: select.Frame, item: graph.Node, safe: bool) -> bool {
+pub fn locate(frame: select.Frame, item: graph.Node, safe: bool, pad: trap.Trap) -> bool {
     select.read(frame, 0, item, 0)
     encode.frame(frame.stream, encode.Access { opcode: 0x3b, code: 0 }, 24 + (frame.mode.arity - item.operand - 2) * 8)
     early safe => bounded(frame, item)
-    let fail = encode.open(frame.stream, 0x72)
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, fail, frame.stream.cursor[0])
+    cold(frame.stream, pad, 0x83, 1)
     fetch(frame, item)
     true
 }
