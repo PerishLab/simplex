@@ -1,0 +1,160 @@
+import back.emit.patch
+
+pub struct Site {
+    pub at: usize
+    pub width: usize
+}
+
+Site : Copy {}
+
+pub view Trap {
+    pub sites: &var [u64]
+    pub tally: &var [usize]
+    pub origin: &var [usize]
+}
+
+pub fn reset(pad: Trap) {
+    pad.tally[0] = 0
+    pad.origin[0] = 0
+}
+
+pub fn bind(pad: Trap, site: Site) -> bool {
+    early pad.tally[0] >= pad.sites.len() => false
+    early site.width == 0 || site.width > 4 => false
+    pad.sites[pad.tally[0]] = site.at.as<u64>() | (site.width.as<u64>() << 32)
+    pad.tally[0] = pad.tally[0] + 1
+    true
+}
+
+pub fn open(pad: Trap, stream: patch.Stream, width: usize) -> usize {
+    const at = stream.cursor[0]
+    patch.little(stream, width, 0)
+    early stream.cursor[0] > stream.bytes.len() => at
+    const held = bind(pad, Site { at, width })
+    early held => at
+    const overflow = patch.reject(stream)
+    at
+}
+
+pub fn plant(pad: Trap, stream: patch.Stream, wide: bool) -> bool {
+    const here = stream.cursor[0]
+    const held = take(stream, wide)
+    early !held => false
+    pad.origin[0] = here + 1
+    true
+}
+
+fn take(stream: patch.Stream, wide: bool) -> bool {
+    early wide => arm(stream)
+    patch.put(stream, &[0x0f, 0x0b])
+    stream.cursor[0] <= stream.bytes.len()
+}
+
+fn arm(stream: patch.Stream) -> bool {
+    patch.little(stream, 4, 0xd4200020)
+    stream.cursor[0] <= stream.bytes.len()
+}
+
+pub fn gap(pad: Trap, index: usize) -> Option<u64> {
+    early index >= pad.tally[0] || pad.origin[0] == 0 => Option.none
+    const packed = pad.sites[index]
+    const at = (packed & 0xffffffff).as<usize>()
+    const width = (packed >> 32).as<usize>()
+    Option.some((pad.origin[0] - 1).as<u64>() - (at + width).as<u64>())
+}
+
+fn fit(width: usize, delta: u64) -> bool {
+    early width == 1 => (delta + 128) < 256
+    early width != 4 => false
+    delta <= 0x7fffffff || delta >= 0xffffffff80000000
+}
+
+pub fn fix(pad: Trap, bytes: &var [u8]) -> Option<usize> {
+    early pad.origin[0] == 0 => Option.none
+    const here = pad.origin[0] - 1
+    early here > bytes.len() => Option.none
+    for index in 0..pad.tally[0] {
+        const packed = pad.sites[index]
+        const at = (packed & 0xffffffff).as<usize>()
+        const width = (packed >> 32).as<usize>()
+        early at + width > bytes.len() => Option.none
+        const delta = here.as<u64>() - (at + width).as<u64>()
+        early !fit(width, delta) => Option.none
+        patch.write(bytes, at, width, delta)
+    }
+    Option.some(pad.tally[0])
+}
+
+pub struct Gap {
+    pub at: usize
+    pub into: usize
+    pub span: usize
+}
+
+Gap : Copy {}
+
+pub struct Jump {
+    pub from: usize
+    pub into: usize
+    pub rest: usize
+    pub span: usize
+    pub trim: usize
+}
+
+Jump : Copy {}
+
+pub fn delta(gap: Gap) -> u64 {
+    gap.into.as<u64>() - (gap.at + gap.span).as<u64>()
+}
+
+pub fn reach(gap: Gap, bits: usize) -> bool {
+    const value = delta(gap)
+    early bits < 2 || bits > 32 => false
+    early (bits == 19 || bits == 26) && (value & 3) != 0 => false
+    const unit: u64 = 1
+    const bound = unit << (bits - 1).as<u64>()
+    value < bound || value >= (0 - bound)
+}
+
+fn probe(marks: &[usize], jump: Jump) -> Gap {
+    Gap { at: marks[jump.from] + jump.rest, into: marks[jump.into], span: jump.trim }
+}
+
+pub fn ready(marks: &[usize], jump: Jump) -> bool {
+    early jump.from >= marks.len() || jump.into >= marks.len() => false
+    early jump.trim == 0 || jump.trim > jump.span => false
+    const gap = probe(marks, jump)
+    early jump.trim <= 2 => reach(gap, 8)
+    reach(gap, 32)
+}
+
+pub fn pull(marks: &var [usize], jump: Jump) {
+    early jump.from >= marks.len() || jump.span <= jump.trim
+    const at = marks[jump.from] + jump.rest
+    const save = jump.span - jump.trim
+    for index in 0..marks.len() {
+        early marks[index] <= at => continue
+        marks[index] = marks[index] - save
+    }
+}
+
+pub fn pass(marks: &var [usize], work: &var [Jump], bound: usize) -> usize {
+    let total: usize = 0
+    let round: usize = 0
+    loop {
+        early round >= bound => break total
+        let cut: usize = 0
+        for index in 0..work.len() {
+            const jump = work[index]
+            early jump.span <= jump.trim => continue
+            early !ready(marks, jump) => continue
+            pull(marks, jump)
+            work[index] = Jump { span: jump.trim, ..jump }
+            cut += jump.span - jump.trim
+        }
+        early cut == 0 => break total
+        total += cut
+        round += 1
+    }
+    total
+}
