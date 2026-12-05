@@ -1,0 +1,207 @@
+import bits
+import front.check.domain.width
+import front.flow.expression.rules
+import front.flow.expression.walk.driver
+import front.model.frame.arena
+import front.model.frame.frame
+import front.model.frame.lens
+import front.model.frame.stack
+import front.model.frame.table
+import ir.instruction
+
+struct State {
+    item: usize
+    backing: usize
+    word: usize
+    base: usize
+    seen: u64
+    updated: u64
+}
+
+State : Copy {}
+
+struct Field {
+    member: usize
+    name: usize
+}
+
+Field : Copy {}
+
+pub fn open(eager: &var driver.Eager, focus: &var lens.Charter, item: usize) -> usize {
+    let dot = table.take(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, ".")
+    early !dot => build(eager, focus, item)
+    let from = table.take(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "from")
+    early from => convert(eager, focus, item)
+    frame.fail(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
+}
+
+fn convert(eager: &var driver.Eager, focus: &var lens.Charter, item: usize) -> usize {
+    let backing = arena.cell(focus.cells, item + 10)
+    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "(")
+    let prior = lens.hint(focus.left)
+    arena.hint(focus.left, backing.as<u64>())
+    let got = eager.value(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
+    arena.hint(focus.left, prior)
+    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, ")")
+    early !arena.compatible(backing, got) => frame.fail(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
+    stack.clip(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, backing)
+    let width = arena.cell(focus.cells, item + 9)
+    bits.keep(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, width)
+    item + 32
+}
+
+fn build(eager: &var driver.Eager, focus: &var lens.Charter, item: usize) -> usize {
+    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "{")
+    let level = lens.names(focus.left).as<usize>()
+    let backing = arena.cell(focus.cells, item + 10)
+    let word = stack.local(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: 0, high: backing })
+    frame.emit(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, instruction.Code.literal.raw(), 0)
+    stack.store(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: word, high: backing })
+    let state = State { item, backing, word, base: 0, seen: 0, updated: 0 }
+    let filled = false
+    loop {
+        early !arena.good(focus.left) => break
+        let closed = stack.reads(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "}")
+        early closed => break
+        place(eager, focus, &var state, &var filled)
+        paint(focus)
+    }
+    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "}")
+    finish(focus, &var state, filled)
+    table.restore(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, level)
+    early !arena.good(focus.left) => 0
+    item + 32
+}
+
+fn place(eager: &var driver.Eager, focus: &var lens.Charter, state: &var State, filled: &var bool) {
+    let spread = table.take(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "..")
+    early spread => inherit(eager, focus, state, filled)
+    let name = stack.name(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
+    let member = table.variant(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: state.item + 32, high: name })
+    early member == 0 => missing(focus, name)
+    accept(eager, focus, state, Field { member, name })
+}
+
+fn missing(focus: &var lens.Charter, token: usize) {
+    frame.diagnose(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, token, 85)
+}
+
+fn inherit(eager: &var driver.Eager, focus: &var lens.Charter, state: &var State, filled: &var bool) {
+    early *filled => missing(focus, lens.position(focus.left).as<usize>())
+    let prior = lens.hint(focus.left)
+    arena.hint(focus.left, (state.item + 32).as<u64>())
+    let got = eager.value(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
+    arena.hint(focus.left, prior)
+    early got != state.item + 32 => missing(focus, lens.position(focus.left).as<usize>())
+    let slot = stack.local(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: 0, high: state.item + 32 })
+    stack.store(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: slot, high: state.item + 32 })
+    state.base = slot
+    *filled = true
+}
+
+fn accept(eager: &var driver.Eager, focus: &var lens.Charter, state: &var State, field: Field) {
+    let member = field.member
+    let name = field.name
+    let index = (member - state.item) / arena.tape().right.scale.stride - 1
+    let flag = bit(index)
+    early (state.seen & flag) != 0 => missing(focus, name)
+    let width = arena.cell(focus.cells, member + 6)
+    let offset = arena.cell(focus.cells, member + 4)
+    let formal = arena.taper(focus.cells, member)
+    let colon = table.take(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, ":")
+    let start = lens.position(focus.left).as<usize>()
+    let spilled = colon && wide(focus, start, width)
+    early spilled => refuse(focus, start)
+    let got = read(eager, focus, name, colon)
+    early !arena.good(focus.left)
+    early !arena.compatible(formal, got) => refuse(focus, name)
+    write(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, state, lens.Bounds { low: member, high: formal })
+    state.seen = state.seen | flag
+    state.updated = state.updated | bits.span(offset, width)
+}
+
+fn write(slab: lens.Slab, state: &var State, bounds: lens.Bounds) {
+    let width = arena.cell(slab.cells, bounds.low + 6)
+    let offset = arena.cell(slab.cells, bounds.low + 4)
+    stack.clip(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, bounds.high)
+    bits.keep(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, width)
+    bits.shift(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, offset, true)
+    let temp = stack.local(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, lens.Bounds { low: 0, high: state.backing })
+    stack.store(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, lens.Bounds { low: temp, high: state.backing })
+    clear(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, state.word, bits.span(offset, width), state.backing)
+    stack.load(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, lens.Bounds { low: temp, high: state.backing })
+    frame.emit(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, instruction.Code.or.raw(), 0)
+    stack.store(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, lens.Bounds { low: state.word, high: state.backing })
+}
+
+fn clear(slab: lens.Slab, slot: usize, mask: u64, backing: usize) {
+    stack.load(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, lens.Bounds { low: slot, high: backing })
+    frame.emit(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, instruction.Code.literal.raw(), mask ^ 0xffffffffffffffff)
+    frame.emit(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, instruction.Code.and.raw(), 0)
+}
+
+fn read(eager: &var driver.Eager, focus: &var lens.Charter, name: usize, colon: bool) -> usize {
+    early colon => eager.value(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
+    arena.seek(focus.left, name)
+    let got = eager.value(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
+    let at = lens.position(focus.left).as<usize>()
+    rules.require(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, at == name + 1)
+    got
+}
+
+fn wide(focus: &var lens.Charter, start: usize, size: usize) -> bool {
+    early arena.tag(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, start) != 4 => false
+    early !stopped(focus, start) => false
+    stack.number(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, start) > width.cover(size)
+}
+
+fn stopped(focus: &var lens.Charter, start: usize) -> bool {
+    let at = start + 1
+    loop {
+        let tag = arena.tag(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, at)
+        early tag != 1 && tag != 2 => break frame.spells(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, at, ",") || frame.spells(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, at, "}")
+        at += 1
+        early at > start + 6 => break false
+    }
+}
+
+fn refuse(focus: &var lens.Charter, token: usize) {
+    frame.diagnose(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, token, 98)
+}
+
+fn bit(index: usize) -> u64 {
+    early index >= 64 => 0
+    let one: u64 = 1
+    one << index.as<u64>()
+}
+
+fn paint(focus: &var lens.Charter) {
+    let closed = stack.reads(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "}")
+    early closed
+    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, ",")
+}
+
+fn finish(focus: &var lens.Charter, state: &var State, filled: bool) {
+    early filled => merge(focus, state)
+    let count = width.tally(focus, state.item)
+    rules.require(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, state.seen == width.cover(count))
+    early !arena.good(focus.left)
+    seal(focus, state)
+}
+
+fn merge(focus: &var lens.Charter, state: &var State) {
+    stack.load(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: state.base, high: state.item + 32 })
+    frame.emit(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, instruction.Code.literal.raw(), state.updated ^ 0xffffffffffffffff)
+    frame.emit(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, instruction.Code.and.raw(), 0)
+    stack.load(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: state.word, high: state.backing })
+    frame.emit(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, instruction.Code.or.raw(), 0)
+    stack.store(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: state.word, high: state.backing })
+    seal(focus, state)
+}
+
+fn seal(focus: &var lens.Charter, state: &var State) {
+    let total = arena.cell(focus.cells, state.item + 9)
+    stack.load(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: state.word, high: state.backing })
+    early total < width.breadth(state.backing) => bits.keep(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, total)
+    stack.clip(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, state.backing)
+}
