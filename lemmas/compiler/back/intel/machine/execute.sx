@@ -11,7 +11,6 @@ import back.machine.operand
 import back.machine.tape
 import back.register.assign
 import back.register.pool
-import back.register.span
 import back.ssa.graph
 import cache
 import front.lex.operators
@@ -147,7 +146,7 @@ fn copies(step: usize, edge: graph.Branch, formal: graph.Range, batch: Batch) ->
     cursor
 }
 
-fn relate(step: usize, entry: graph.Block, batch: Batch, words: &[u64]) -> usize {
+fn relate(step: usize, entry: graph.Block, batch: Batch) -> usize {
     early entry.term.raw() < 2 => step
     let pair = graph.unpack(entry.condition)
     let effect = code.Effect { reads: 0, writes: 0, hazard: 0, reuse: false }
@@ -155,7 +154,7 @@ fn relate(step: usize, entry: graph.Block, batch: Batch, words: &[u64]) -> usize
         opcode: 21,
         target: operand.none(),
         left: operand.virtual(pair.start),
-        right: slab.relation(entry, words),
+        right: slab.relation(entry, batch.literals),
         extra: operand.none(),
         effect,
     }
@@ -226,16 +225,22 @@ fn deliver(step: usize, entry: graph.Block, exit: Exit) -> usize {
     cursor
 }
 
+fn branches(step: usize, entry: graph.Block, batch: Batch, routine: &graph.Routine) -> usize {
+    early entry.term == graph.Term.leave => step
+    let next = relate(step, entry, batch)
+    const taken = graph.block(routine.arena.blocks, entry.taken.target)
+    next = copies(next, entry.taken, taken.formal, batch)
+    early entry.term == graph.Term.jump => next
+    const fall = graph.block(routine.arena.blocks, entry.fall.target)
+    copies(next, entry.fall, fall.formal, batch)
+}
+
 pub fn allocate(state: unit.State, routine: &var graph.Routine, scratch: Scratch, cursor: graph.Range) -> Option<unit.Score> {
     early !unit.prepare(state, routine) => Option.none
     let reached = graph.traverse(routine, 0)
     early reached == 0 => Option.none
     let values = routine.tally.values
     early values > scratch.homes.len() => Option.none
-    const zero: u64 = 0
-    let retained = List.filled(span.demand(values, routine.tally.blocks, routine.tally.nodes), zero)
-    early !span.build(routine, &var retained) => Option.none
-    let ranges = span.Tape { scratch: &var retained, values, blocks: routine.tally.blocks, nodes: routine.tally.nodes }
     let shape = space.capacity(state.room)
     let machine = unit.machine(scratch.words, shape, values)
     let hints = List.filled(values, pool.absent)
@@ -251,41 +256,36 @@ pub fn allocate(state: unit.State, routine: &var graph.Routine, scratch: Scratch
     let limit = machine.words.len() / code.width
     let step: usize = 0
     let matter = Matter { literals: &words, inputs, fast }
-    for block in 0..routine.tally.blocks {
+    let program = tape.Tape { words: machine.words, bounds: machine.bounds }
+    for index in 0..reached {
+        const block = routine.arena.scratch[index].as<usize>()
         const entry = graph.block(routine.arena.blocks, block)
         for cursor in 0..entry.nodes.count {
             const item = graph.node(nodes, entry.nodes.start + cursor)
             prefer(&var hints, item)
-            early item.opcode != 3 || !fast || item.outputs.count == 0 || step >= limit => continue
-            incoming(&var machine.words[step * code.width..], &var hints, item, wide)
+            early item.opcode != 3 || !fast || item.outputs.count == 0 => continue
+            early step >= limit => Option.none
+            incoming(&var program.words[step * code.width..], &var hints, item, wide)
             step += 1
         }
     }
+    const returns = pact.mode == plan.Mode.registers || (pact.mode == plan.Mode.stack && routine.header.radio <= 2)
     for index in 0..reached {
-        early step >= limit => break
-        let block = routine.arena.scratch[index].as<usize>()
-        let entry = graph.block(routine.arena.blocks, block)
+        const block = routine.arena.scratch[index].as<usize>()
+        const entry = graph.block(routine.arena.blocks, block)
+        const start = operators.pick(index == 0, 0, step)
         for cursor in 0..entry.nodes.count {
-            early step >= limit => break
-            step = forward(step, graph.node(nodes, entry.nodes.start + cursor), Batch { words: machine.words, inputs, literals: &words }, matter)
+            step = forward(step, graph.node(nodes, entry.nodes.start + cursor), Batch { words: program.words, inputs, literals: &words }, matter)
         }
-        step = slab.retain(machine.words, ranges, graph.Range { start: step, count: block })
-        const returns = pact.mode == plan.Mode.registers || (pact.mode == plan.Mode.stack && routine.header.radio <= 2)
-        step = deliver(step, entry, Exit { words: machine.words, hints: &var hints, inputs, literals: &words, returns })
-        early entry.term == graph.Term.leave || step >= limit => continue
-        step = relate(step, entry, Batch { words: machine.words, inputs, literals: &words }, &words)
-        early entry.taken.target >= routine.tally.blocks => continue
-        let taken = graph.block(routine.arena.blocks, entry.taken.target)
-        step = copies(step, entry.taken, taken.formal, Batch { words: machine.words, inputs, literals: &words })
-        early entry.term == graph.Term.jump || entry.fall.target >= routine.tally.blocks => continue
-        let fall = graph.block(routine.arena.blocks, entry.fall.target)
-        step = copies(step, entry.fall, fall.formal, Batch { words: machine.words, inputs, literals: &words })
+        step = deliver(step, entry, Exit { words: program.words, hints: &var hints, inputs, literals: &words, returns })
+        step = branches(step, entry, Batch { words: program.words, inputs, literals: &words }, routine)
+        early step > limit => Option.none
+        tape.mark(&var program, block, tape.Segment { start, stop: step })
     }
-    early step > limit => Option.none
-    let program = tape.Tape { words: &var machine.words[..step * code.width], bounds: machine.bounds }
-    prune(program.words, &var words)
+    let selected = tape.Tape { words: &var program.words[..step * code.width], bounds: program.bounds }
+    prune(selected.words, &var words)
     let band = assign.Band { homes: &var scratch.homes[..values], scratch: machine.scratch }
-    let outcome = assign.scan(&program, supply(wide), &var band, &hints)
+    let outcome = assign.flow(assign.Input { program: &selected, routine, hints: &hints }, supply(wide), &var band)
     early !outcome.live => Option.none
     cache.arguments(routine, band.homes, fast)
     unit.score(state, routine, outcome, cursor)

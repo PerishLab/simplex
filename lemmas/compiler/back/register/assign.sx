@@ -206,19 +206,6 @@ view Scan {
 }
 
 Scan : Copy {}
-
-fn fits(kind: pool.Pool) -> bool {
-    early kind.count == 0 || kind.count > 64 => false
-    const mask = kind.caller | kind.callee
-    early kind.count < 64 && (mask >> kind.count.as<u64>()) != 0 => false
-    let rest = mask
-    for index in 0..32 {
-        early rest == 0 => break
-        rest = rest & (rest - 1)
-    }
-    rest == 0
-}
-
 fn inherit(active: &var Active, item: code.Code, seat: Seat, mask: u64) -> bool {
     early !item.effect.reuse || item.left.kind != operand.Kind.virtual => false
     const source = operand.index(item.left).as<u64>()
@@ -248,14 +235,18 @@ fn select(state: &var State, scan: Scan, homes: &var [u64], seat: Seat) -> u64 {
     const kind = state.kind
     const blocked = rule.blocked(scan.ranges, rule.Range { start: open.as<usize>(), stop: stop.as<usize>() })
     const mask = (kind.caller | kind.callee) & (blocked ^ 0xffffffffffffffff)
-    const item = code.read(scan.words, (open / 3).as<usize>())
-    early open % 3 == 2 && inherit(&var state.active, item, seat, mask) => relay(homes, item, seat)
+    const item = instruction(scan.words, open)
+    early inherit(&var state.active, item, seat, mask) => relay(homes, item, seat)
     const slot = offer(&state.active, kind, mask, hint.at(scan.hints, seat.value))
     early slot < kind.count => claim(state, homes, Seat { slot, ..seat })
     spill(&var state.spills, homes, Window { value: seat.value, open, stop })
     seat.saved
 }
 
+fn instruction(words: &[u64], point: u64) -> code.Code {
+    early point % 3 != 2 => code.plain(0)
+    code.read(words, (point / 3).as<usize>())
+}
 fn relay(homes: &var [u64], item: code.Code, seat: Seat) -> u64 {
     homes[seat.value] = homes[operand.index(item.left)]
     seat.saved
@@ -265,8 +256,8 @@ pub fn scan(program: &tape.Tape, kind: pool.Pool, band: &var Band, hints: &[u64]
     let homes = band.homes
     let scratch = band.scratch
     const steps = tape.count(program)
-    const size = rule.Size { values: homes.len(), steps }
-    early !fits(kind) || scratch.len() < rule.demand(size) => pool.failed()
+    const size = rule.Size { values: homes.len(), steps, blocks: 0 }
+    early !pool.fits(kind) || scratch.len() < rule.demand(size) => pool.failed()
     let ranges = rule.split(scratch, size)
     switch rule.measure(&var ranges, program) {
         Option.none => pool.failed()
@@ -274,6 +265,22 @@ pub fn scan(program: &tape.Tape, kind: pool.Pool, band: &var Band, hints: &[u64]
     }
 }
 
+pub view Input {
+    pub program: &tape.Tape
+    pub routine: &graph.Routine
+    pub hints: &[u64]
+}
+pub fn flow(input: Input, kind: pool.Pool, band: &var Band) -> pool.Outcome {
+    const program = input.program
+    const routine = input.routine
+    const size = rule.Size { values: band.homes.len(), steps: tape.count(program), blocks: routine.tally.blocks }
+    early !pool.fits(kind) || band.scratch.len() < rule.demand(size) => pool.failed()
+    let ranges = rule.split(band.scratch, size)
+    switch rule.flow(&var ranges, program, routine) {
+        Option.none => pool.failed()
+        Option.some(changed) => walk(Scan { words: program.words, ranges: &ranges, hints: input.hints }, kind, band.homes, changed)
+    }
+}
 fn walk(scan: Scan, kind: pool.Pool, homes: &var [u64], changed: u64) -> pool.Outcome {
     const ranges = scan.ranges
     for value in 0..homes.len() { homes[value] = pool.absent }
