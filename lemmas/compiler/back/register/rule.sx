@@ -1,12 +1,15 @@
 import back.machine.code
 import back.machine.operand
 import back.machine.tape
+import back.ssa.graph
 import front.lex.operators
 import pool
+import reach
 
 pub struct Size {
     pub values: usize
     pub steps: usize
+    pub blocks: usize
 }
 
 Size : Copy {}
@@ -17,6 +20,7 @@ pub view Ranges {
     pub heads: &var [u64]
     pub links: &var [u64]
     pub masks: &var [u64]
+    pub work: &var [u64]
 }
 
 pub struct Range {
@@ -26,21 +30,32 @@ pub struct Range {
 
 Range : Copy {}
 
+fn points(size: Size) -> usize {
+    size.steps * 3 + 1
+}
+
+fn prefix(size: Size) -> usize {
+    size.values * 3 + points(size) * 3
+}
+
 pub fn demand(size: Size) -> usize {
-    size.values * 3 + size.steps * 9
+    const grid = reach.grid(size.values, size.blocks)
+    prefix(size) + grid.area * 4
 }
 
 pub fn split(scratch: &var [u64], size: Size) -> Ranges {
     const opens = size.values
     const stops = opens + size.values
-    const heads = stops + size.steps * 3
+    const heads = stops + points(size)
     const links = heads + size.values
+    const masks = links + points(size) * 2
     Ranges {
         opens: &var scratch[..opens],
         stops: &var scratch[opens..stops],
         heads: &var scratch[stops..heads],
         links: &var scratch[heads..links],
-        masks: &var scratch[links..links + size.steps * 6],
+        masks: &var scratch[links..masks],
+        work: &var scratch[masks..demand(size)],
     }
 }
 
@@ -50,11 +65,14 @@ fn valid(item: operand.Operand, count: usize) -> bool {
     true
 }
 
+fn widen(opens: &var [u64], stops: &var [u64], value: usize, point: u64) {
+    opens[value] = operators.widen(point < opens[value], point, opens[value])
+    stops[value] = operators.widen(point > stops[value], point, stops[value])
+}
+
 fn touch(ranges: &var Ranges, item: operand.Operand, point: u64) {
     early item.kind != operand.Kind.virtual
-    const value = operand.index(item)
-    ranges.opens[value] = operators.widen(point < ranges.opens[value], point, ranges.opens[value])
-    ranges.stops[value] = operators.widen(point > ranges.stops[value], point, ranges.stops[value])
+    widen(ranges.opens, ranges.stops, operand.index(item), point)
 }
 
 fn observe(ranges: &var Ranges, item: code.Code, point: usize) -> bool {
@@ -90,32 +108,81 @@ fn fold(ranges: &var Ranges) {
     }
 }
 
-pub fn measure(ranges: &var Ranges, program: &tape.Tape) -> Option<u64> {
+fn seed(ranges: &var Ranges, program: &tape.Tape) -> bool {
     for index in 0..ranges.opens.len() {
         ranges.opens[index] = pool.absent
         ranges.stops[index] = 0
     }
-    let needed: u64 = 0
+    const steps = tape.count(program)
+    for step in 0..steps {
+        early !observe(ranges, code.read(program.words, step), step * 3) => false
+    }
+    ranges.masks[ranges.heads.len() + steps * 3] = 0
+    true
+}
+
+fn paint(masks: &var [u64], program: &tape.Tape, span: tape.Segment, tail: u64) -> u64 {
+    let step = span.stop
+    let needed = tail
     let changed: u64 = 0
-    let step = tape.count(program)
-    const base = ranges.heads.len()
-    let fine = true
+    const base = masks.len() / 2
     loop {
-        early step == 0 => break
+        early step == span.start => break
         step -= 1
         const point = step * 3
         const item = code.read(program.words, step)
-        fine = observe(ranges, item, point)
-        early !fine => break
         const writes = code.writes(item)
         const hazard = item.effect.hazard
-        ranges.masks[base + point + 2] = needed | writes
+        masks[base + point + 2] = needed | writes
         needed = (needed & ((writes | hazard) ^ 0xffffffffffffffff)) | code.reads(item)
-        ranges.masks[base + point] = needed
-        ranges.masks[base + point + 1] = hazard
+        masks[base + point] = needed
+        masks[base + point + 1] = hazard
         changed = changed | writes | hazard
     }
-    early !fine => Option.none
+    changed
+}
+
+pub fn measure(ranges: &var Ranges, program: &tape.Tape) -> Option<u64> {
+    early !seed(ranges, program) => Option.none
+    const changed = paint(ranges.masks, program, tape.Segment { start: 0, stop: tape.count(program) }, 0)
+    chain(ranges)
+    fold(ranges)
+    Option.some(changed)
+}
+
+fn extend(ranges: &var Ranges, words: graph.Range, point: usize) {
+    for index in 0..words.count {
+        let bits = ranges.work[words.start + index]
+        let value = index * 64
+        loop {
+            early bits == 0 => break
+            const used = (bits & 1) != 0
+            bits = bits >> 1
+            const slot = value
+            value += 1
+            early !used => continue
+            widen(ranges.opens, ranges.stops, slot, point.as<u64>())
+        }
+    }
+}
+
+pub fn flow(ranges: &var Ranges, program: &tape.Tape, routine: &graph.Routine) -> Option<u64> {
+    early !seed(ranges, program) => Option.none
+    const grid = reach.grid(ranges.opens.len(), routine.tally.blocks)
+    const reached = reach.resolve(ranges.work, routine, program, grid)
+    early reached == 0 => Option.none
+    let changed: u64 = 0
+    for index in 0..reached {
+        const block = routine.arena.scratch[index].as<usize>()
+        const span = tape.segment(program, block)
+        const enter = block * grid.width
+        const exit = grid.area + enter
+        const count = grid.width - 1
+        extend(ranges, graph.Range { start: enter, count }, span.start * 3)
+        extend(ranges, graph.Range { start: exit, count }, span.stop * 3)
+        const needed = ranges.work[exit + count]
+        changed = changed | paint(ranges.masks, program, span, needed)
+    }
     chain(ranges)
     fold(ranges)
     Option.some(changed)
