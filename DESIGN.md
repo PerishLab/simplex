@@ -961,6 +961,35 @@ binaries. The original nine-domain corpus supplies the migration baseline for
 acceptance, refusal, diagnostic positions and formatting. Transfer those checks
 to native verification as the top-level `cases/` convention is retired.
 
+## Native image profiles
+
+`./simplex profile <binary>` uses the executable `PT_LOAD` and entry point for
+sectionless ELF64, `.text` for PE32+, and `__TEXT,__text` for Mach-O 64. It
+follows the trap routine's reference to its map and reads the emitted code
+extent. `rx_bytes` and `load_rx_bytes` both report the file-backed executable
+extent from the load or section header. `code_bytes` counts the bytes decoded,
+including startup, host shims and emitted instruction padding. The tool
+excludes the trailing constant pool, trap tables and linker stubs, as well
+as embedded host data within the emitted extent. That data includes the Linux
+AF_ALG address, Windows trap import names and the Darwin socket shim’s
+literal table. The tool rejects images whose code boundary it cannot
+validate and reports the file offset of unsupported x86-64 instructions.
+
+The x86-64 decoder advances through prefixes, opcode, addressing and immediate
+bytes. The AArch64 decoder advances by one four-byte instruction. Counts are
+mutually exclusive and include `other`. `mov` counts move opcodes and aliases,
+`push_pop` counts explicit stack transfers, and `branch` includes jumps and
+returns. `call`, `arith_logic` and `trap_nop` count their corresponding opcode
+families. Percentages are truncated to two decimal places using all decoded
+instructions as the denominator.
+
+`./simplex smoke` runs machine and decoder units and executes one corpus case.
+Delivery runs three generations and compares the last two byte for byte,
+then runs `./simplex guard` and `./simplex guard tools/corpus/fault` with expected
+status 7 for the latter. The full guard compiles fixtures for all three targets
+and verifies that replacing their constant-pool bytes leaves the profiles
+identical. It also runs the cross-target, corpus and packaging checks.
+
 ## Cold-start method
 
 Start from a known native Simplex executable for the host. Record its version,

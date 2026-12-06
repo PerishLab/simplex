@@ -1,0 +1,82 @@
+import image
+import site.text.operators
+
+pub struct Trace {
+    pub base: usize
+    pub head: usize
+    pub end: usize
+    pub map: usize
+}
+
+Trace : Copy {}
+
+fn records(bytes: &[u8], trace: Trace) -> bool {
+    const at = trace.map
+    const count = image.word(bytes, at, 4)
+    early trace.end <= trace.head || trace.end > at || count == 0 || count > 100000 || !image.fits(bytes, at, 8 + count * 28) => false
+    let fine = true
+    let prior = trace.head - trace.base
+    for index in 0..count {
+        early !fine => continue
+        const row = at + 8 + index * 8
+        const start = image.word(bytes, row, 4)
+        const offset = image.word(bytes, row + 4, 4)
+        fine = start >= prior && start < trace.end - trace.base && offset == 8 + count * 8 + index * 20
+        prior = start
+    }
+    fine
+}
+
+fn intel(bytes: &[u8], head: usize) -> Option<Trace> {
+    early image.word(bytes, head, 8) != 0x41544153e5894855 ||
+        image.word(bytes, head + 8, 8) != 0xec81485741564155 ||
+        image.word(bytes, head + 47, 3) != 0x158d4c => Option.none
+    const delta = image.word(bytes, head + 43, 4)
+    early delta > head + 37 => Option.none
+    const base = head + 37 - delta
+    const at = head + 54 + image.word(bytes, head + 50, 4)
+    const end = base + image.word(bytes, at + 4, 4)
+    const trace = Trace { base, head, end, map: at }
+    early records(bytes, trace) => Option.some(trace)
+    Option.none
+}
+
+fn apple(bytes: &[u8], head: usize) -> Option<Trace> {
+    early image.word(bytes, head, 8) != 0x910003fda9bf7bfd ||
+        image.word(bytes, head + 8, 8) != 0xa9bf5bf5a9bf53f3 => Option.none
+    const low = image.word(bytes, head + 40, 4)
+    const high = image.word(bytes, head + 44, 4)
+    const page = image.word(bytes, head + 52, 4)
+    const tail = image.word(bytes, head + 56, 4)
+    early (low & 0xffe0001f) != 0xd280000b || (high & 0xffe0001f) != 0xf2a0000b ||
+        (page & 0x9f00001f) != 0x9000000a || (tail & 0xffc003ff) != 0x9100014a => Option.none
+    const delta = ((low >> 5) & 0xffff) | (((high >> 5) & 0xffff) << 16)
+    early delta > head + 36 => Option.none
+    const base = head + 36 - delta
+    const pages = ((page >> 29) & 3) | (((page >> 5) & 0x7ffff) << 2)
+    early pages >= 0x100000 => Option.none
+    const at = ((head + 52) & 0xfffffffffffff000) + (pages << 12) + ((tail >> 10) & 0xfff)
+    const end = base + image.word(bytes, at + 4, 4)
+    const trace = Trace { base, head, end, map: at }
+    early records(bytes, trace) => Option.some(trace)
+    Option.none
+}
+
+pub fn locate(bytes: &[u8], span: image.Image) -> Option<Trace> {
+    early span.limit - span.start < 60 => Option.none
+    const code = &bytes[..span.limit]
+    let head = span.start
+    const stride: usize = operators.pick(span.kind == image.Kind.mach, 4, 1)
+    loop {
+        early head > span.limit - 60 => break Option.none
+        const found = switch span.kind {
+            image.Kind.mach => apple(code, head)
+            image.Kind.elf | image.Kind.pe => intel(code, head)
+        }
+        switch found {
+            Option.some(trace) => { early trace.base >= span.start => break found }
+            Option.none => {}
+        }
+        head += stride
+    }
+}
