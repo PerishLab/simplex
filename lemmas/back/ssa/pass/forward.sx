@@ -1,0 +1,289 @@
+import branch
+import cache
+import ssa.fold
+import ssa.graph
+
+const absent: u64 = 0xffffffff
+
+struct Layout {
+    literal: usize
+    alias: usize
+    origin: usize
+    order: usize
+    heads: usize
+    edges: usize
+}
+
+Layout : Copy {}
+
+struct Wire {
+    packed: u64
+    slot: usize
+}
+
+Wire : Copy {}
+
+enum Form {
+    unary
+    select
+    binary
+    other
+}
+
+bucket form(opcode: u64) -> Form on opcode {
+    32 | 49 | 69 => Form.unary
+    13 => Form.select
+    4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 30 | 31 | 48 | 54 | 55 | 56 | 57 | 67 | 68 => Form.binary
+    _ => Form.other
+}
+
+enum Shape {
+    text
+    literal
+    plain
+}
+
+bucket shape(opcode: u64) -> Shape on opcode {
+    37 => Shape.text
+    2 => Shape.literal
+    _ => Shape.plain
+}
+
+enum Choice {
+    alias
+    constant
+    none
+}
+
+bucket choice(seen: bool, uniform: bool, matched: bool) -> Choice {
+    !seen => Choice.none
+    uniform => Choice.alias
+    matched => Choice.constant
+    _ => Choice.none
+}
+
+fn chase(scratch: &[u64], alias: usize, value: u64) -> u64 {
+    let cursor = value
+    loop {
+        const next = scratch[alias + cursor.as<usize>()]
+        early next == cursor => break cursor
+        cursor = next
+    }
+}
+
+fn fact(scratch: &[u64], literal: usize, value: u64) -> fold.Fact {
+    const index = value.as<usize>()
+    fold.Fact { value, literal: scratch[literal + index], fixed: scratch[index] != 0 }
+}
+
+fn incoming(routine: &graph.Routine, wire: Wire) -> u64 {
+    const block = (wire.packed & 0xffffffff).as<usize>()
+    const entry = graph.block(routine.arena.blocks, block)
+    early (wire.packed >> 32) == 0 => routine.arena.inputs[entry.taken.inputs.start + wire.slot]
+    routine.arena.inputs[entry.fall.inputs.start + wire.slot]
+}
+
+fn copy(scratch: &var [u64], layout: Layout, wire: Wire) {
+    scratch[layout.alias + wire.slot] = wire.packed
+    const item = fact(scratch, layout.literal, wire.packed)
+    early !item.fixed
+    scratch[wire.slot] = 1
+    scratch[layout.literal + wire.slot] = item.literal
+}
+
+fn collapse(routine: &var graph.Routine, layout: Layout, span: graph.Range, value: u64) -> bool {
+    const slot = value.as<usize>() - span.start
+    const head = routine.arena.scratch[layout.heads + span.count].as<usize>()
+    const tail = routine.arena.scratch[layout.heads + span.count + 1].as<usize>()
+    let unique = absent
+    let uniform = true
+    let matched = true
+    let constant: u64 = 0
+    let seen = false
+    for cursor in head..tail {
+        const raw = incoming(routine, Wire { packed: routine.arena.scratch[layout.edges + cursor], slot })
+        const resolved = chase(routine.arena.scratch, layout.alias, raw)
+        early resolved == value => continue
+        const item = fact(routine.arena.scratch, layout.literal, resolved)
+        switch choice(seen, true, false) {
+            Choice.none => {
+                unique = resolved
+                seen = true
+                matched = item.fixed
+                constant = item.literal
+            }
+            Choice.alias | Choice.constant => {
+                uniform = uniform && resolved == unique
+                matched = matched && item.fixed && item.literal == constant
+            }
+        }
+    }
+    switch choice(seen, uniform && unique != absent, matched) {
+        Choice.alias => {
+            copy(routine.arena.scratch, layout, Wire { packed: unique, slot: value.as<usize>() })
+            true
+        }
+        Choice.constant => {
+            routine.arena.scratch[value.as<usize>()] = 1
+            routine.arena.scratch[layout.literal + value.as<usize>()] = constant
+            false
+        }
+        Choice.none => false
+    }
+}
+
+fn formal(routine: &var graph.Routine, layout: Layout, block: usize) -> bool {
+    const entry = graph.block(routine.arena.blocks, block)
+    early entry.formal.count == 0 => false
+    const head = routine.arena.scratch[layout.heads + block].as<usize>()
+    const tail = routine.arena.scratch[layout.heads + block + 1].as<usize>()
+    early head == tail => false
+    let changed = false
+    for slot in 0..entry.formal.count {
+        changed = collapse(routine, layout, graph.Range { start: entry.formal.start, count: block }, (entry.formal.start + slot).as<u64>()) || changed
+    }
+    changed
+}
+
+fn origin(routine: &graph.Routine, layout: Layout, value: u64) -> fold.Rewrite {
+    const index = routine.arena.scratch[layout.origin + value.as<usize>()]
+    early index == absent => fold.Rewrite { opcode: 0, operand: 0, input: 0 }
+    const item = graph.node(routine.arena.nodes, index.as<usize>())
+    early item.opcode == 0 || item.inputs.count != 1 => fold.Rewrite { opcode: 0, operand: 0, input: 0 }
+    fold.Rewrite { opcode: item.opcode, operand: item.operand, input: routine.arena.inputs[item.inputs.start] }
+}
+
+fn evaluate(routine: &graph.Routine, layout: Layout, item: graph.Node) -> fold.Outcome {
+    const start = item.inputs.start
+    switch form(item.opcode) {
+        Form.unary => {
+            const input = routine.arena.inputs[start]
+            fold.unary(fold.Action { opcode: item.opcode, operand: item.operand }, fact(routine.arena.scratch, layout.literal, input), origin(routine, layout, input))
+        }
+        Form.select => fold.select(
+            fact(routine.arena.scratch, layout.literal, routine.arena.inputs[start]),
+            fact(routine.arena.scratch, layout.literal, routine.arena.inputs[start + 1]),
+            fact(routine.arena.scratch, layout.literal, routine.arena.inputs[start + 2]),
+        )
+        Form.binary => fold.binary(
+            item.opcode,
+            fact(routine.arena.scratch, layout.literal, routine.arena.inputs[start]),
+            fact(routine.arena.scratch, layout.literal, routine.arena.inputs[start + 1]),
+        )
+        Form.other => fold.Outcome.keep
+    }
+}
+
+fn replace(routine: &var graph.Routine, alias: usize, range: graph.Range) {
+    for offset in 0..range.count {
+        const at = range.start + offset
+        routine.arena.inputs[at] = chase(routine.arena.scratch, alias, routine.arena.inputs[at])
+    }
+}
+
+fn condition(scratch: &[u64], layout: Layout, entry: graph.Block) -> u64 {
+    const alias = layout.alias
+    early entry.term.raw() < 4 => chase(scratch, alias, entry.condition)
+    const pair = graph.unpack(entry.condition)
+    graph.pack(graph.Range { start: chase(scratch, alias, pair.start.as<u64>()).as<usize>(), count: chase(scratch, alias, pair.count.as<u64>()).as<usize>() })
+}
+
+fn rewrite(routine: &var graph.Routine, layout: Layout) {
+    const alias = layout.alias
+    for block in 0..routine.tally.blocks {
+        const entry = graph.block(routine.arena.blocks, block)
+        for step in 0..entry.nodes.count {
+            const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+            early item.opcode == 0 => continue
+            replace(routine, alias, item.inputs)
+        }
+        replace(routine, alias, entry.taken.inputs)
+        early entry.term.raw() < 2 => continue
+        replace(routine, alias, entry.fall.inputs)
+        const next = condition(routine.arena.scratch, layout, entry)
+        graph.store(routine.arena.blocks, block, graph.Block { condition: next, ..entry })
+    }
+}
+
+fn plain(routine: &var graph.Routine, layout: Layout, hash: cache.Hash, index: usize) -> bool {
+    const item = graph.node(routine.arena.nodes, index)
+    switch evaluate(routine, layout, item) {
+        fold.Outcome.keep => cache.share(routine, hash, index)
+        fold.Outcome.constant(value) => {
+            const out = item.outputs.start
+            routine.arena.scratch[out] = 1
+            routine.arena.scratch[layout.literal + out] = value
+            graph.write(routine.arena.nodes, index, graph.Node { opcode: 2, flags: 0, extra: 0, operand: value, inputs: graph.empty(), outputs: item.outputs })
+            cache.share(routine, hash, index) || true
+        }
+        fold.Outcome.alias(target) => {
+            copy(routine.arena.scratch, layout, Wire { packed: target, slot: item.outputs.start })
+            graph.write(routine.arena.nodes, index, graph.Node { opcode: 0, flags: 0, extra: 0, ..item })
+            true
+        }
+        fold.Outcome.rewrite(fresh) => {
+            routine.arena.inputs[item.inputs.start] = fresh.input
+            graph.write(routine.arena.nodes, index, graph.Node { opcode: fresh.opcode, flags: 0, extra: 0, operand: fresh.operand, inputs: graph.Range { start: item.inputs.start, count: 1 }, outputs: item.outputs })
+            cache.share(routine, hash, index) || true
+        }
+    }
+}
+
+fn apply(routine: &var graph.Routine, layout: Layout, hash: cache.Hash, index: usize) -> bool {
+    const item = graph.node(routine.arena.nodes, index)
+    switch shape(item.opcode) {
+        Shape.text => {
+            const tail = item.outputs.start + 1
+            routine.arena.scratch[tail] = 1
+            routine.arena.scratch[layout.literal + tail] = item.extra
+            false
+        }
+        Shape.literal => {
+            const out = item.outputs.start
+            routine.arena.scratch[out] = 1
+            routine.arena.scratch[layout.literal + out] = item.operand
+            cache.share(routine, hash, index)
+        }
+        Shape.plain => plain(routine, layout, hash, index)
+    }
+}
+
+pub fn run(routine: &var graph.Routine) -> bool {
+    const values = routine.tally.values
+    const blocks = routine.tally.blocks
+    const need = values * 4 + blocks * 6 + 2 + cache.table * 2
+    early need > routine.arena.scratch.len() => false
+    const layout = Layout { literal: values, alias: values * 2, origin: values * 3, order: values * 4, heads: values * 4 + blocks * 3, edges: values * 4 + blocks * 4 + 1 }
+    const marks = values * 4 + blocks * 6 + 2
+    const nodes = marks + cache.table
+    for value in 0..values {
+        routine.arena.scratch[value] = 0
+        routine.arena.scratch[layout.literal + value] = 0
+        routine.arena.scratch[layout.alias + value] = value.as<u64>()
+        routine.arena.scratch[layout.origin + value] = absent
+    }
+    for slot in 0..cache.table { routine.arena.scratch[marks + slot] = 0 }
+    for index in 0..routine.tally.nodes {
+        const item = graph.node(routine.arena.nodes, index)
+        early item.opcode == 0 => continue
+        for offset in 0..item.outputs.count { routine.arena.scratch[layout.origin + item.outputs.start + offset] = index.as<u64>() }
+    }
+    const reached = graph.traverse(routine, layout.order)
+    branch.sources(routine, graph.Range { start: layout.order, count: reached }, layout.heads, layout.edges)
+    let changed = false
+    for cursor in 0..reached {
+        const block = routine.arena.scratch[layout.order + cursor].as<usize>()
+        changed = formal(routine, layout, block) || changed
+        const hash = cache.Hash { marks, nodes, stamp: (cursor + 1).as<u64>(), literal: layout.literal, alias: layout.alias }
+        const entry = graph.block(routine.arena.blocks, block)
+        for step in 0..entry.nodes.count {
+            const index = entry.nodes.start + step
+            const item = graph.node(routine.arena.nodes, index)
+            early item.opcode == 0 => continue
+            replace(routine, layout.alias, item.inputs)
+            changed = apply(routine, layout, hash, index) || changed
+        }
+    }
+    rewrite(routine, layout)
+    changed
+}

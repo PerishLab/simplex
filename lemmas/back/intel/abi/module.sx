@@ -1,0 +1,103 @@
+import arguments
+import intel.binary
+import intel.body
+import intel.encoding
+import ir.flow.effect
+import ir.flow.validation
+import ir.site
+import plan.artifact
+import plan.emit.panic
+import signature
+import ssa.catalog
+import survey
+import wrappers
+
+enum Convention {
+    system
+    windows
+}
+
+bucket convention(target: u64) -> Convention on target {
+    0 => Convention.system
+    _ => Convention.windows
+}
+
+fn heap(meta: &[u64], flags: u64) -> u64 {
+    early (flags & 1) == 0 || meta[0] == 0 => 0
+    meta[15]
+}
+
+fn extra(meta: &[u64], offset: usize) -> u64 {
+    let records = 16 + (meta[2].as<usize>() + meta[3].as<usize>()) * 8 + offset
+    early records < meta.len() => meta[records]
+    0
+}
+
+fn wrap(meta: &[u64], routines: &[usize], output: artifact.Output, cleanup: u64) {
+    let at = panic.skirt(meta)
+    for index in 0..output.exports.len() {
+        const profile = signature.reads(meta, index)
+        const packed = routines[profile.ordinal].as<u64>() | (cleanup << 32)
+        const stop = switch convention(meta[0]) {
+            Convention.system => arguments.outbound(encoding.Buffer { bytes: output.bytes, panel: at }, profile, packed)
+            Convention.windows => wrappers.outbound(encoding.Buffer { bytes: output.bytes, panel: at }, profile, packed)
+        }
+        const next = ((stop + 15) / 16) * 16
+        for pad in stop..next { output.bytes[pad] = 0x90 }
+        output.exports[index] = artifact.Export { offset: at, size: stop - at }
+        at = next
+    }
+}
+
+fn finish(source: body.Source, output: artifact.Output, offsets: &[usize], info: artifact.Artifact) -> artifact.Artifact {
+    const end = site.mark(source.words)
+    const total = artifact.size(info)
+    early total > output.bytes.len() || total > 0x7fffffff => artifact.empty()
+    const words = binary.Words { data: source.words }
+    binary.pour(words, &var output.bytes[info.code..total], end)
+    const image = panic.Image { code: info.code, pool: info.pool, head: source.head, kind: panic.mode(source.meta) }
+    switch panic.attach(output.bytes, image, source.words, offsets) {
+        Option.some(grown) => {
+            wrap(source.meta, offsets, output, heap(source.meta, info.flags))
+            artifact.Artifact { pool: grown, ..info }
+        }
+        Option.none => {
+            wrap(source.meta, offsets, output, heap(source.meta, info.flags))
+            info
+        }
+    }
+}
+
+fn render(words: &[u64], meta: &[u64], output: artifact.Output) -> artifact.Artifact {
+    const end = site.mark(words)
+    const count = catalog.count(words)
+    let offsets = List.filled(count, 0)
+    early count == 0 || offsets.len() != count => artifact.empty()
+    const flags = survey.flags(words, meta)
+    let lead: usize = 0
+    for index in 0..output.exports.len() { lead += survey.enshroud(meta, index, (flags & 1) != 0) }
+    const skirt = panic.gate(output.bytes, meta)
+    early panic.skirt(meta) != skirt || skirt + lead > output.bytes.len() => artifact.empty()
+    let table: [u64; 19] = [0; 19]
+    for i in 0..11 { table[i] = meta[4 + i] }
+    for i in 0..7 { table[12 + i] = extra(meta, i) }
+    const source = body.Source { words, meta, runtime: &table, head: skirt + lead }
+    let emitted = body.lower(source, output.bytes, &var offsets[..count], output.imports)
+    switch emitted {
+        Option.none => artifact.empty()
+        Option.some(code) => {
+            const pool = binary.pleat(binary.Words { data: words }, end).as<usize>()
+            const entry = offsets[words[end + 1].as<usize>()]
+            finish(source, output, &offsets[..count], artifact.Artifact { code, pool, entry, flags, imports: output.imports.len() })
+        }
+    }
+}
+
+pub fn modular(words: &[u64], meta: &[u64], output: artifact.Output) -> artifact.Artifact {
+    const verdict = validation.check(words)
+    early !verdict.live || !effect.callable(words) || meta.len() < 16 || site.mark(words) == 0 => artifact.empty()
+    const exports = meta[2].as<usize>()
+    const imports = meta[3].as<usize>()
+    early exports + imports > (meta.len() - 16) / 8 || exports != output.exports.len() || imports != output.imports.len() => artifact.empty()
+    render(words, meta, output)
+}

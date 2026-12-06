@@ -1,0 +1,135 @@
+import plan.machine.code
+import plan.machine.operand
+import plan.machine.tape
+import ssa.graph
+
+view Sheet {
+    pub reads: &var [u64]
+    pub writes: &var [u64]
+    pub enters: &var [u64]
+    pub exits: &var [u64]
+    pub width: usize
+}
+
+view Row {
+    reads: &var [u64]
+    writes: &var [u64]
+}
+
+pub struct Grid {
+    pub width: usize
+    pub area: usize
+}
+
+Grid : Copy {}
+
+pub fn grid(values: usize, blocks: usize) -> Grid {
+    const width = (values + 63) / 64 + 1
+    Grid { width, area: width * blocks }
+}
+
+fn split(work: &var [u64], grid: Grid) -> Sheet {
+    const area = grid.area
+    Sheet {
+        enters: &var work[..area],
+        exits: &var work[area..area * 2],
+        reads: &var work[area * 2..area * 3],
+        writes: &var work[area * 3..area * 4],
+        width: grid.width,
+    }
+}
+
+fn count(routine: &graph.Routine) -> usize {
+    const blocks = routine.tally.blocks
+    const order = routine.arena.scratch
+    early order.len() < blocks * 2 => 0
+    for index in 0..blocks {
+        const block = order[index].as<usize>()
+        early block >= blocks || order[blocks + block] != index.as<u64>() => index
+    }
+    blocks
+}
+
+fn read(row: Row, source: operand.Operand) {
+    early source.kind != operand.Kind.virtual
+    const value = operand.index(source)
+    const word = value / 64
+    const bit: u64 = 1 << (value % 64).as<u64>()
+    row.reads[word] = row.reads[word] | (bit & (row.writes[word] ^ 0xffffffffffffffff))
+}
+
+fn record(row: Row, item: code.Code) {
+    read(row, item.left)
+    read(row, item.right)
+    read(row, item.extra)
+    const fixed = row.reads.len() - 1
+    row.reads[fixed] = row.reads[fixed] | (code.reads(item) & (row.writes[fixed] ^ 0xffffffffffffffff))
+    row.writes[fixed] = row.writes[fixed] | code.writes(item) | item.effect.hazard
+    early item.target.kind != operand.Kind.virtual
+    const value = operand.index(item.target)
+    const word = value / 64
+    row.writes[word] = row.writes[word] | (1 << (value % 64).as<u64>())
+}
+
+fn study(sheet: &var Sheet, routine: &graph.Routine, program: &tape.Tape, reached: usize) -> bool {
+    for index in 0..sheet.reads.len() {
+        sheet.reads[index] = 0
+        sheet.writes[index] = 0
+        sheet.enters[index] = 0
+    }
+    let stop: usize = 0
+    const steps = tape.count(program)
+    for index in 0..reached {
+        const block = routine.arena.scratch[index].as<usize>()
+        early block >= program.bounds.len() => false
+        const span = tape.segment(program, block)
+        early span.start != stop || span.stop < stop || span.stop > steps => false
+        stop = span.stop
+        const start = block * sheet.width
+        const end = start + sheet.width
+        const row = Row { reads: &var sheet.reads[start..end], writes: &var sheet.writes[start..end] }
+        for step in span.start..span.stop {
+            record(row, code.read(program.words, step))
+        }
+    }
+    stop == steps
+}
+
+fn gather(sheet: &Sheet, entry: graph.Block, word: usize) -> u64 {
+    early entry.term == graph.Term.leave => 0
+    const taken = sheet.enters[entry.taken.target * sheet.width + word]
+    early entry.term == graph.Term.jump => taken
+    taken | sheet.enters[entry.fall.target * sheet.width + word]
+}
+
+fn solve(sheet: &var Sheet, routine: &graph.Routine, reached: usize) {
+    loop {
+        let changed = false
+        let index = reached
+        loop {
+            early index == 0 => break
+            index -= 1
+            const block = routine.arena.scratch[index].as<usize>()
+            const entry = graph.block(routine.arena.blocks, block)
+            const start = block * sheet.width
+            for word in 0..sheet.width {
+                const at = start + word
+                const exit = gather(sheet, entry, word)
+                const enter = sheet.reads[at] | (exit & (sheet.writes[at] ^ 0xffffffffffffffff))
+                changed = changed || enter != sheet.enters[at]
+                sheet.exits[at] = exit
+                sheet.enters[at] = enter
+            }
+        }
+        early !changed => break
+    }
+}
+
+pub fn resolve(work: &var [u64], routine: &graph.Routine, program: &tape.Tape, grid: Grid) -> usize {
+    const reached = count(routine)
+    early reached == 0 => 0
+    let sheet = split(work, grid)
+    early !study(&var sheet, routine, program, reached) => 0
+    solve(&var sheet, routine, reached)
+    reached
+}

@@ -1,0 +1,286 @@
+import graph.modules
+import ink
+import ir.instruction
+import ir.site
+import model.frame.arena
+import model.frame.frame
+import model.frame.index
+import model.frame.lens
+import site.text.operators
+import syntax.lex.cursor
+import tables
+
+fn unit(data: &[u8], index: usize, escaped: bool) -> u8 {
+    early escaped => cursor.slash(data[index + 1])
+    data[index]
+}
+
+fn pack(focus: lens.Charter, bounds: lens.Bounds, sink: &var ink.Sink) -> usize {
+    let index = arena.load(focus.cells, arena.tape().right.tail.header + 3 * (bounds.low)) + 1
+    let limit = arena.load(focus.cells, arena.tape().right.tail.header + 3 * (bounds.low) + 1) - 1
+    let next = bounds.high
+    loop {
+        early !(index < limit && arena.good(focus.left)) => break next
+        const escaped = focus.data[index] == 0x5c
+        let byte = unit(focus.data, index, escaped)
+        ink.byte(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, sink, byte)
+        next += 1
+        index += operators.pick(escaped, 2, 1)
+    }
+}
+
+fn text(focus: lens.Charter, bounds: lens.Bounds, sink: &var ink.Sink) -> usize {
+    let raw = focus.cells[bounds.low + 1]
+    early (raw >> 63) == 1 => tables.pack(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, tables.Refit { site: bounds.low, item: (raw & 0x7fffffffffffffff).as<usize>(), offset: bounds.high }, sink)
+    early raw & tables.pattern != 0 => tables.regexp(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, tables.Refit { site: bounds.low, item: (raw ^ tables.pattern).as<usize>(), offset: bounds.high }, sink)
+    const next = pack(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: raw.as<usize>(), high: bounds.high }, sink)
+    focus.cells[bounds.low + 1] = bounds.high.as<u64>() | ((next - bounds.high).as<u64>() << 32)
+    next
+}
+
+struct Pool {
+    tail: usize
+    size: usize
+    sink: ink.Sink
+}
+
+fn gather(focus: lens.Charter, site: usize, pool: &var Pool) {
+    early !(focus.cells[site] == instruction.Code.text.raw() && arena.good(focus.left))
+    pool.tail = head(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, pool.tail)
+    pool.size = text(focus, lens.Bounds { low: site, high: pool.size }, &var pool.sink)
+}
+
+fn close(slab: lens.Slab, pool: &Pool) {
+    early !(pool.tail > 0)
+    frame.patch(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, pool.tail, pool.size)
+}
+
+pub fn finish(data: &[u8], cells: lens.Slab) -> bool {
+    let end = lens.used(cells.left).as<usize>()
+    let pool = Pool { tail: 0, size: 0, sink: ink.Sink { head: 0, depth: 0 } }
+    for pair in 0..(end / 2) {
+        const site = lens.origin(cells.left).as<usize>() + pair * 2
+        gather(lens.Charter { data, cells: cells.cells, left: cells.left, edge: cells.edge }, site, &var pool)
+    }
+    close(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, &pool)
+    arena.good(cells.left)
+}
+
+fn head(slab: lens.Slab, tail: usize) -> usize {
+    early tail > 0 => tail
+    frame.emit(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, instruction.Code.pool.raw(), 0)
+}
+
+fn ready(cells: lens.Slab) {
+    let origin = lens.origin(cells.left).as<usize>()
+    let used = lens.used(cells.left).as<usize>()
+    early used < 2
+    let words = &cells.cells[origin..origin + used]
+    let end = site.mark(words)
+    early end + 2 < words.len() && words[end + 2] == instruction.Code.pool.raw()
+    frame.emit(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, instruction.Code.pool.raw(), 0)
+}
+
+fn room(cells: lens.Slab) -> usize {
+    let origin = lens.origin(cells.left).as<usize>()
+    let used = lens.used(cells.left).as<usize>()
+    let cap = lens.wagon(lens.Words { cells: cells.cells })
+    early origin + used < cap => cap - origin - used
+    0
+}
+
+fn bump(byte: u8, count: u64) -> u64 {
+    early byte == 10 => count + 1
+    count
+}
+
+fn lines(data: &[u8], from: usize, to: usize) -> u64 {
+    early to < from => 1
+    let count: u64 = 1
+    let index = from
+    loop {
+        early index >= to || index >= data.len() => break count
+        count = bump(data[index], count)
+        index += 1
+    }
+}
+
+struct Piece {
+    start: usize
+    end: usize
+}
+
+Piece : Copy {}
+
+fn piece(focus: lens.Charter, token: usize) -> Piece {
+    early token >= lens.tokens(focus.left).as<usize>() => Piece { start: 0, end: 0 }
+    let base = arena.tape().right.tail.header + 3 * token
+    let start = focus.cells[base].as<usize>()
+    let stop = focus.cells[base + 1].as<usize>()
+    early stop < start || stop > focus.data.len() => Piece { start: 0, end: 0 }
+    Piece { start, end: stop }
+}
+
+fn named(focus: lens.Charter, item: usize) -> Piece {
+    early item == 0 => Piece { start: 0, end: 0 }
+    piece(focus, focus.cells[item + 2].as<usize>())
+}
+
+fn owner(cells: lens.Slab, item: usize, files: usize) -> usize {
+    early item == 0 || item + 1 >= cells.cells.len() => files
+    let found = cells.cells[item + 1].as<usize>()
+    early found < files => found
+    files
+}
+
+fn take(left: usize) -> usize {
+    early left > 8 => 8
+    left
+}
+
+struct Lane {
+    at: usize
+    left: usize
+}
+
+Lane : Copy {}
+
+fn weave(data: &[u8], lane: Lane) -> u64 {
+    let word: u64 = 0
+    let step: usize = 0
+    let limit = take(lane.left)
+    loop {
+        early step >= limit || lane.at + step >= data.len() => break word
+        let place = lane.at + step
+        let byte = data[place].as<u64>()
+        word = word | (byte << (step * 8).as<u64>())
+        step += 1
+    }
+}
+
+fn put(cells: lens.Slab, data: &[u8], span: Piece) {
+    let size = span.end - span.start
+    frame.plant(cells, size.as<u64>())
+    let index: usize = 0
+    loop {
+        early index >= size => break
+        frame.plant(cells, weave(data, Lane { at: span.start + index, left: size - index }))
+        index += 8
+    }
+}
+
+fn words(size: usize) -> usize {
+    1 + (size + 7) / 8
+}
+
+fn extent(data: &[u8], file: modules.File) -> usize {
+    early file.start < file.path || file.start > data.len() => 0
+    file.start - file.path
+}
+
+fn weight(focus: lens.Charter, item: usize) -> usize {
+    const name = named(focus, item)
+    2 + words(name.end - name.start)
+}
+
+struct Claim {
+    paths: usize
+    found: usize
+}
+
+Claim : Copy {}
+
+fn admit(slots: &var [u64], which: &var [u64], claim: Claim) -> usize {
+    early claim.found >= slots.len() || slots[claim.found] != 0xffffffffffffffff => claim.paths
+    slots[claim.found] = claim.paths.as<u64>()
+    which[claim.paths] = claim.found.as<u64>()
+    claim.paths + 1
+}
+
+fn burden(data: &[u8], files: &[modules.File], which: &[u64]) -> usize {
+    let total: usize = 0
+    let index: usize = 0
+    loop {
+        early index >= which.len() || which[index] == 0xffffffffffffffff => break total
+        total += words(extent(data, files[which[index].as<usize>()]))
+        index += 1
+    }
+}
+
+view Roster {
+    data: &[u8]
+    files: &[modules.File]
+    slots: &[u64]
+}
+
+fn slot(slots: &[u64], found: usize) -> u64 {
+    early found < slots.len() && slots[found] != 0xffffffffffffffff => slots[found]
+    0
+}
+
+fn begin(roster: Roster, found: usize) -> usize {
+    early found >= roster.files.len() => 0
+    roster.files[found].source
+}
+
+fn sow(data: &[u8], files: &[modules.File], cells: lens.Slab, which: &[u64]) {
+    let index: usize = 0
+    loop {
+        early index >= which.len() || which[index] == 0xffffffffffffffff => break
+        let found = which[index].as<usize>()
+        early found >= files.len() => break
+        let file = files[found]
+        put(cells, data, Piece { start: file.path, end: file.path + extent(data, file) })
+        index += 1
+    }
+}
+
+fn reap(roster: Roster, cells: lens.Slab) {
+    let count = lens.routines(cells.left).as<usize>()
+    let step: usize = 0
+    loop {
+        early step == count => break
+        let item = index.grasp(cells, step)
+        let found = owner(cells, item, roster.files.len())
+        let focus = lens.Charter { data: roster.data, cells: cells.cells, left: cells.left, edge: cells.edge }
+        let name = named(focus, item)
+        frame.plant(cells, lines(roster.data, begin(roster, found), name.start))
+        put(cells, roster.data, name)
+        frame.plant(cells, slot(roster.slots, found))
+        step += 1
+    }
+}
+
+pub view Census {
+    data: &[u8]
+    files: &[modules.File]
+}
+
+pub fn trace(census: Census, cells: lens.Slab) {
+    early census.files.len() == 0 || !arena.good(cells.left)
+    const blank: u64 = 0xffffffffffffffff
+    let slots = List.filled(census.files.len(), blank)
+    let which = List.filled(census.files.len(), blank)
+    early slots.len() != census.files.len() || which.len() != census.files.len()
+    ready(cells)
+    let count = lens.routines(cells.left).as<usize>()
+    let paths: usize = 0
+    let need: usize = 3
+    let step: usize = 0
+    loop {
+        early step == count => break
+        let item = index.grasp(cells, step)
+        let found = owner(cells, item, census.files.len())
+        let focus = lens.Charter { data: census.data, cells: cells.cells, left: cells.left, edge: cells.edge }
+        paths = admit(&var slots, &var which, Claim { paths, found })
+        need += weight(focus, item)
+        step += 1
+    }
+    need += burden(census.data, census.files, &which)
+    early need > room(cells)
+    frame.plant(cells, instruction.Code.trace.raw())
+    frame.plant(cells, paths.as<u64>())
+    sow(census.data, census.files, cells, &which)
+    frame.plant(cells, count.as<u64>())
+    reap(Roster { data: census.data, files: census.files, slots: &slots }, cells)
+}

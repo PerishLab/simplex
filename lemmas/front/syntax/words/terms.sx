@@ -1,0 +1,291 @@
+import fuse
+import lexicon
+import masks
+import site.text.ascii
+
+const blank: u8 = 0
+pub const quota: usize = 20
+pub const stride: usize = 16
+const width: usize = 8
+
+pub struct Roster {
+    pub count: usize
+    pub valid: bool
+    pub at: usize
+    pub start: usize
+    pub end: usize
+}
+
+Roster : Copy {}
+
+view Slice {
+    text: &[u8]
+    at: usize
+}
+
+Slice : Copy {}
+
+view Table {
+    store: &[u8]
+    count: usize
+}
+
+Table : Copy {}
+
+struct Next {
+    at: usize
+    need: bool
+}
+
+Next : Copy {}
+
+fn white(byte: u8) -> bool {
+    byte == 0x20 || byte == 0x09
+}
+
+fn gap(byte: u8) -> bool {
+    byte == 0x20 || byte == 0x09 || byte == 0x0a || byte == 0x0d
+}
+
+fn space(byte: u8, lines: bool) -> bool {
+    early lines => gap(byte)
+    white(byte)
+}
+
+fn skip(slice: Slice, lines: bool) -> usize {
+    let at = slice.at
+    loop {
+        early at >= slice.text.len() || !space(slice.text[at], lines) => break at
+        at += 1
+    }
+}
+
+fn newline(slice: Slice) -> usize {
+    let at = slice.at
+    loop {
+        early at >= slice.text.len() || slice.text[at] == 0x0a => break at
+        at += 1
+    }
+}
+
+fn key(slice: Slice) -> usize {
+    let at = skip(slice, false)
+    early at + 5 > slice.text.len() || &slice.text[at..at + 5] != "terms" => 0
+    let after = skip(Slice { text: slice.text, at: at + 5 }, false)
+    early after >= slice.text.len() || slice.text[after] != 0x3d => 0
+    after + 1
+}
+
+fn section(slice: Slice) -> bool {
+    let at = skip(slice, false)
+    at < slice.text.len() && slice.text[at] == 0x5b
+}
+
+fn dependencies(slice: Slice) -> bool {
+    let at = skip(slice, false)
+    at + 14 <= slice.text.len() && &slice.text[at..at + 14] == "[dependencies]"
+}
+
+fn toggle(slice: Slice, blocked: bool) -> bool {
+    early section(slice) => dependencies(slice)
+    blocked
+}
+
+fn probe(slice: Slice, blocked: bool) -> usize {
+    early blocked => 0
+    key(slice)
+}
+
+fn advance(slice: Slice) -> usize {
+    early slice.at < slice.text.len() => slice.at + 1
+    slice.text.len()
+}
+
+fn locate(text: &[u8]) -> usize {
+    let at: usize = 0
+    let blocked: bool = false
+    loop {
+        early at >= text.len() => break 0
+        let line = Slice { text, at }
+        let end = newline(line)
+        blocked = toggle(line, blocked)
+        let hit = probe(line, blocked)
+        early hit > 0 => break hit
+        at = advance(Slice { text, at: end })
+    }
+}
+
+fn lowercase(word: &[u8]) -> bool {
+    early word.len() < 2 || word.len() > width => false
+    let index: usize = 0
+    loop {
+        early index >= word.len() => break true
+        early word[index] < 0x61 || word[index] > 0x7a => break false
+        index += 1
+    }
+}
+
+fn duplicate(table: Table, word: &[u8]) -> bool {
+    let index: usize = 0
+    loop {
+        early index >= table.count => break false
+        let base = index * stride
+        let size = table.store[base].as<usize>()
+        early size == word.len() && ascii.equal(&table.store[base + 1..base + 1 + size], word) => break true
+        index += 1
+    }
+}
+
+fn admit(table: Table, word: &[u8]) -> bool {
+    early table.count >= quota || !lowercase(word) => false
+    early fuse.compound(word) || duplicate(table, word) || lexicon.stem(word) => false
+    early masks.refused(word) != 0 => false
+    true
+}
+
+fn record(store: &var [u8], count: usize, word: &[u8]) -> usize {
+    let base = count * stride
+    store[base] = word.len().as<u8>()
+    for index in 0..word.len() { store[base + 1 + index] = word[index] }
+    count + 1
+}
+
+fn quote(slice: Slice) -> usize {
+    let at = slice.at
+    loop {
+        early at >= slice.text.len() || slice.text[at] == 0x0a => break 0
+        early slice.text[at] == 0x22 => break at
+        at += 1
+    }
+}
+
+fn fault(at: usize) -> Roster {
+    Roster { count: 0, valid: false, at, start: 0, end: 0 }
+}
+
+fn trail(slice: Slice) -> usize {
+    let next = skip(slice, false)
+    early next >= slice.text.len() => slice.text.len()
+    early slice.text[next] == 0x0d && next + 1 < slice.text.len() && slice.text[next + 1] == 0x0a => next + 2
+    early slice.text[next] == 0x0a => next + 1
+    0
+}
+
+fn finish(slice: Slice, close: usize, count: usize) -> Roster {
+    let end = trail(Slice { text: slice.text, at: close + 1 })
+    early end == 0 => fault(close + 1)
+    Roster { count, valid: true, at: 0, start: slice.at, end }
+}
+
+fn separator(slice: Slice) -> Next {
+    early slice.at < slice.text.len() && slice.text[slice.at] == 0x2c => Next { at: skip(Slice { text: slice.text, at: slice.at + 1 }, true), need: false }
+    Next { at: slice.at, need: true }
+}
+
+fn items(slice: Slice, open: usize, store: &var [u8]) -> Roster {
+    let at = skip(Slice { text: slice.text, at: open + 1 }, true)
+    let count: usize = 0
+    let need: bool = false
+    loop {
+        early at >= slice.text.len() => break fault(open)
+        early slice.text[at] == 0x5d => break finish(slice, at, count)
+        early need || slice.text[at] != 0x22 => break fault(at)
+        let stop = quote(Slice { text: slice.text, at: at + 1 })
+        early stop == 0 => break fault(at)
+        let word = &slice.text[at + 1..stop]
+        early !admit(Table { store: &store, count }, word) => break fault(at + 1)
+        count = record(store, count, word)
+        let after = skip(Slice { text: slice.text, at: stop + 1 }, true)
+        let step = separator(Slice { text: slice.text, at: after })
+        at = step.at
+        need = step.need
+    }
+}
+
+fn origin(slice: Slice) -> usize {
+    let at = slice.at
+    loop {
+        early at == 0 || slice.text[at - 1] == 0x0a => break at
+        at -= 1
+    }
+}
+
+pub fn parse(text: &[u8], store: &var [u8]) -> Roster {
+    let mark = locate(text)
+    early mark == 0 => Roster { count: 0, valid: true, at: 0, start: 0, end: 0 }
+    let start = origin(Slice { text, at: mark })
+    let open = skip(Slice { text, at: mark }, false)
+    early open >= text.len() || text[open] != 0x5b => fault(open)
+    let roster = items(Slice { text, at: start }, open, store)
+    early !roster.valid => roster
+    early locate(&text[roster.end..]) > 0 => fault(roster.end)
+    roster
+}
+
+pub fn valid(text: &[u8]) -> bool {
+    let store: [u8; 320] = [blank; 320]
+    parse(text, &var store).valid
+}
+
+pub view Supply {
+    pub extra: &[u8]
+    pub count: usize
+    pub added: usize
+}
+
+Supply : Copy {}
+
+pub fn adopt(store: &var [u8], supply: Supply) -> usize {
+    let total = supply.count
+    let index: usize = 0
+    loop {
+        early index >= supply.added => break total
+        let base = index * stride
+        let size = supply.extra[base].as<usize>()
+        let word = &supply.extra[base + 1..base + 1 + size]
+        let seen = duplicate(Table { store: &store, count: total }, word)
+        early !seen && total >= quota => break quota + 1
+        index += 1
+        early seen => continue
+        total = record(store, total, word)
+    }
+}
+
+pub fn cover(count: usize) -> u32 {
+    early count == 0 || count >= 32 => 0
+    let bits: u32 = 0
+    let index: usize = 0
+    loop {
+        early index >= count => break bits
+        bits = bits * 2 + 1
+        index += 1
+    }
+}
+
+pub fn has(store: &[u8], count: usize, word: &[u8]) -> bool {
+    early count == 0 || word.len() < 2 || word.len() > width => false
+    let lower: [u8; 16] = [blank; 16]
+    let size = lexicon.normalize(word, &var lower)
+    early size < 2 => false
+    duplicate(Table { store, count }, &lower[..size])
+}
+
+pub view Stock {
+    pub root: &[u8]
+    pub roots: usize
+    pub local: &[u8]
+    pub count: usize
+}
+Stock : Copy {}
+pub fn inside(stock: Stock) -> bool {
+    early stock.count == 0 => true
+    early stock.roots == 0 => false
+    let index: usize = 0
+    loop {
+        early index >= stock.count => break true
+        let base = index * stride
+        let size = stock.local[base].as<usize>()
+        early !duplicate(Table { store: stock.root, count: stock.roots }, &stock.local[base + 1..base + 1 + size]) => break false
+        index += 1
+    }
+}
