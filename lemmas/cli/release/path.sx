@@ -1,0 +1,80 @@
+import env
+import pack.record.disk
+import site.file.platform
+import site.file.store
+import site.host
+
+view Path {
+    leaf: &[u8]
+    root: &[u8]
+}
+
+Path : Copy {}
+
+fn read(path: Text, bytes: &var [u8]) -> i64 {
+    let name: [u8; 32] = [store.blank; 32]
+    let end = path.write(&var name, 0)
+    disk.slurp(&name[..end], bytes)
+}
+
+fn candidate(path: Path, bytes: &var [u8]) -> i64 {
+    let name: [u8; 4096] = [store.blank; 4096]
+    early path.root.len() + 1 + path.leaf.len() >= name.len() => -1
+    early path.root.len() == 0 => disk.slurp(path.leaf, bytes)
+    let at = store.waver(store.Buffer { haven: &var name, at: 0 }, path.root)
+    name[at] = 0x2f
+    let end = store.waver(store.Buffer { haven: &var name, at: at + 1 }, path.leaf)
+    disk.slurp(&name[..end], bytes)
+}
+
+fn search(path: Path, bytes: &var [u8], separator: u8) -> i64 {
+    let start: usize = 0
+    let found: i64 = -1
+    for end in 0..path.root.len() + 1 {
+        early end < path.root.len() && path.root[end] != separator => continue
+        found = candidate(Path { root: &path.root[start..end], leaf: path.leaf }, bytes)
+        early found >= 0 => break
+        start = end + 1
+    }
+    found
+}
+
+fn delimiter(windows: bool) -> u8 {
+    early windows => 0x3b
+    0x3a
+}
+
+fn lookup(leaf: &[u8], bytes: &var [u8], windows: bool) -> i64 {
+    early leaf ~ `[/\\]` => disk.slurp(leaf, bytes)
+    let key: [u8; 4] = [0x50, 0x41, 0x54, 0x48]
+    let value = List.filled(32768, store.blank)
+    early value.len() != 32768 => -1
+    switch env.find(&key, &var value[..32768]) {
+        Result.ok(found) => switch found {
+            Option.some(end) => search(Path { root: &value[..end], leaf }, bytes, delimiter(windows))
+            Option.none => -1
+        }
+        Result.err(fault) => -1
+    }
+}
+
+fn local(leaf: &[u8], bytes: &var [u8]) -> i64 {
+    let got = disk.slurp(leaf, bytes)
+    early got >= 0 || leaf ~ `[/\\]` => got
+    lookup(leaf, bytes, true)
+}
+
+pub fn load(bytes: &var [u8]) -> i64 {
+    let kind = platform.native()
+    early kind == 0 => read("/proc/self/exe", bytes)
+    let name: [u8; 4096] = [store.blank; 4096]
+    let end = host.argument(0, &var name)
+    early end <= 0 || end.as<usize>() >= name.len() => -1
+    let at = end.as<usize>()
+    let leaf = &name[..at]
+    early kind == 2 => lookup(leaf, bytes, false)
+    let got = local(leaf, bytes)
+    early got >= 0 || at + 4 >= name.len() || leaf ~ `[.][^/\\]*$` => got
+    let stop = ".exe".write(&var name, at)
+    local(&name[..stop], bytes)
+}
