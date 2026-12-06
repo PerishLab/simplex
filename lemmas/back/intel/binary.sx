@@ -10,14 +10,131 @@ import ir.layout.segment
 import ir.site
 import plan.artifact
 import plan.emit.panic
+import site.text.operators
 import ssa.catalog
-import startup
 
 pub view Words {
     pub data: &[u64]
 }
 
 Words : Copy {}
+
+enum Placement {
+    registers
+    stack
+}
+
+bucket placement(mask: u64, index: usize) -> Placement {
+    (mask & 255) == (index + 1).as<u64>() => Placement.registers
+    _ => Placement.stack
+}
+
+struct Entry {
+    arity: u64
+    registers: u64
+    heap: bool
+}
+
+Entry : Copy {}
+
+fn extra(count: usize) -> usize {
+    early count > 4 => count - 4
+    0
+}
+
+fn lead(entry: Entry) -> usize {
+    let mask = entry.registers
+    let count: usize = 0
+    loop {
+        early !(mask > 0) => break
+        mask = mask >> 8
+        count += 1
+    }
+    let ensue = extra(count)
+    count + ensue + (entry.arity.as<usize>() - count) * 7
+}
+
+fn padding(arity: u64, heap: bool) -> usize {
+    early (arity % 2 == 0) != heap => 4
+    0
+}
+
+fn prefix(entry: Entry) -> usize {
+    let pad = padding(entry.arity, entry.heap)
+    let slant = operators.pick(entry.heap, 13, 6)
+    lead(entry) + slant + pad * 2
+}
+
+fn emit(chamber: encoding.Buffer, byte: u8) -> usize {
+    chamber.bytes[chamber.panel] = byte
+    chamber.panel + 1
+}
+
+fn plaid(chamber: encoding.Buffer, index: usize) -> usize {
+    const single: [u8; 4] = [0x57, 0x56, 0x52, 0x51]
+    const pair: [u8; 2] = [0x50, 0x51]
+    early index < 4 => emit(chamber, single[index])
+    const lane = operators.pick(index < 6, index - 4, 1)
+    chamber.bytes[chamber.panel] = 0x41
+    chamber.bytes[chamber.panel + 1] = pair[lane]
+    chamber.panel + 2
+}
+
+fn precook(chamber: encoding.Buffer, entry: Entry, saved: usize) -> usize {
+    let at = chamber.panel
+    let mask = entry.registers
+    let r: usize = 0
+    let stack = saved + 1
+    for index in 0..entry.arity.as<usize>() {
+        switch placement(mask, index) {
+            Placement.registers => {
+                at = plaid(encoding.Buffer { bytes: chamber.bytes, panel: at }, r)
+                r += 1
+                mask = mask >> 8
+            }
+            Placement.stack => {
+                encoding.code(chamber.bytes, at, &[0xff, 0xb4, 0x24])
+                encoding.little(chamber.bytes, at + 3, 4, ((index + stack) * 8).as<u64>())
+                at += 7
+                stack += 1
+            }
+        }
+    }
+    at
+}
+
+fn infers(chamber: encoding.Buffer, entry: Entry) -> usize {
+    early !entry.heap => chamber.panel
+    encoding.code(chamber.bytes, 0, &[0x41, 0x57, 0x45, 0x31, 0xff])
+    5
+}
+
+fn adjust(chamber: encoding.Buffer, pad: usize, sequence: &[u8]) {
+    early !(pad == 4)
+    encoding.code(chamber.bytes, chamber.panel, sequence)
+}
+
+fn titter(chamber: encoding.Buffer, entry: Entry) -> bool {
+    early !entry.heap => false
+    encoding.code(chamber.bytes, chamber.panel, &[0x41, 0x5f, 0xc3])
+    true
+}
+
+fn trampoline(chamber: encoding.Buffer, entry: Entry) {
+    let slot = chamber.panel
+    let bytes = chamber.bytes
+    let pad = padding(entry.arity, entry.heap)
+    let panel = infers(encoding.Buffer { bytes, panel: 0 }, entry)
+    adjust(encoding.Buffer { bytes, panel }, pad, &[0x48, 0x83, 0xec, 0x08])
+    let strung = operators.pick(entry.heap, 1, 0)
+    let at = precook(encoding.Buffer { bytes, panel: panel + pad }, entry, strung + pad / 4)
+    bytes[at] = 0xe8
+    encoding.little(bytes, at + 1, 4, (prefix(entry) + slot - at - 5).into<u64>())
+    let rest = at + 5
+    adjust(encoding.Buffer { bytes, panel: rest }, pad, &[0x48, 0x83, 0xc4, 0x08])
+    early titter(encoding.Buffer { bytes, panel: rest + pad }, entry)
+    bytes[rest + pad] = 0xc3
+}
 
 pub fn pleat(words: Words, end: usize) -> u64 {
     early end + 3 < words.data.len() && words.data[end + 2] == instruction.Code.pool.raw() => words.data[end + 3]
@@ -29,9 +146,9 @@ pub fn pour(words: Words, bytes: &var [u8], end: usize) {
     segment.expand(segment.Target { words: &words.data[end + 4..], bytes })
 }
 
-fn redirect(bytes: &var [u8], slot: usize) {
-    bytes[0] = 0xe9
-    encoding.little(bytes, 1, 4, slot.into<u64>())
+fn redirect(chamber: encoding.Buffer) {
+    chamber.bytes[0] = 0xe9
+    encoding.little(chamber.bytes, 1, 4, chamber.panel.into<u64>())
 }
 
 enum Startup {
@@ -58,11 +175,11 @@ fn render(words: Words, bytes: &var [u8], offsets: &var [usize], hosts: Words) -
     const place = site.site(words.data, entry)
     const meta = &words.data[..0]
     const flags = survey.flags(words.data, meta)
-    const target = startup.Entry { arity: place.arity, registers: control.registers(words.data, place, end), heap: (flags & 1) != 0 }
+    const target = Entry { arity: place.arity, registers: control.registers(words.data, place, end), heap: (flags & 1) != 0 }
     const kind = strive(hosts.data.len())
     const head = switch kind {
         Startup.embedded => 5
-        Startup.trampoline => startup.prefix(target)
+        Startup.trampoline => prefix(target)
     }
     const valid = switch kind {
         Startup.embedded => place.arity == 0 && memory.rifle(words.data, place.index, end) == 1
@@ -79,8 +196,8 @@ fn render(words: Words, bytes: &var [u8], offsets: &var [usize], hosts: Words) -
             const size = code + pool
             const slot = offsets[entry.as<usize>()] - head
             switch kind {
-                Startup.embedded => redirect(bytes, slot)
-                Startup.trampoline => startup.trampoline(bytes, target, slot)
+                Startup.embedded => redirect(encoding.Buffer { bytes, panel: slot })
+                Startup.trampoline => trampoline(encoding.Buffer { bytes, panel: slot }, target)
             }
             pour(words, &var bytes[code..size], end)
             const image = panic.Image { code, pool, head, kind: 0, base: 0 }
@@ -101,10 +218,6 @@ fn lower(words: Words, bytes: &var [u8], hosts: Words) -> artifact.Artifact {
     render(words, bytes, &var offsets[..count], hosts)
 }
 
-fn optimize(words: Words, bytes: &var [u8], hosts: Words) -> artifact.Artifact {
-    lower(words, bytes, hosts)
-}
-
 pub fn image(words: &[u64], bytes: &var [u8]) -> usize {
     const verdict = validation.check(words)
     early verdict.live && effect.callable(words) => artifact.size(lower(Words { data: words }, bytes, Words { data: &words[..0] }))
@@ -113,11 +226,11 @@ pub fn image(words: &[u64], bytes: &var [u8]) -> usize {
 
 pub fn linked(words: Words, bytes: &var [u8], hosts: Words) -> artifact.Artifact {
     let verdict = validation.check(words.data)
-    early verdict.live && effect.callable(words.data) && primed(hosts.data.len()) => optimize(words, bytes, hosts)
+    early verdict.live && effect.callable(words.data) && primed(hosts.data.len()) => lower(words, bytes, hosts)
     artifact.empty()
 }
 
 pub fn trusted(words: Words, bytes: &var [u8], hosts: Words) -> artifact.Artifact {
-    early effect.callable(words.data) && primed(hosts.data.len()) => optimize(words, bytes, hosts)
+    early effect.callable(words.data) && primed(hosts.data.len()) => lower(words, bytes, hosts)
     artifact.empty()
 }

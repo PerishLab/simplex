@@ -2,7 +2,6 @@ import address
 import cache
 import intel.abi.select
 import intel.encoding
-import intel.slab
 import plan.call.plan
 import plan.call.table
 import plan.drive.space
@@ -31,6 +30,7 @@ view Batch {
     pub inputs: &[u64]
     pub literals: &[u64]
 }
+
 view Exit {
     pub words: &var [u64]
     pub hints: &var [u64]
@@ -39,52 +39,10 @@ view Exit {
     pub returns: bool
 }
 
-fn answer(index: usize) -> u8 {
-    const map: [u8; 4] = [0, 2, 1, 8]
-    early index >= 4 => 0
-    map[index]
-}
-
-fn chosen(fast: bool, index: usize, current: u64) -> u64 {
-    early !fast || index >= 4 => current
-    encoding.index(answer(index))
-}
-
-fn prefer(hints: &var [u64], item: graph.Node) {
-    early item.opcode != 12 && item.opcode != 35 && item.opcode != 47
-    early item.outputs.count == 0
-    for index in 0..item.outputs.count {
-        early index >= 4 => break
-        hints[item.outputs.start + index] = encoding.index(answer(index))
-    }
-}
-
 fn emit(words: &var [u64], step: usize, item: code.Code) -> usize {
     early step >= words.len() / code.width => step + 1
     code.write(words, step, item)
     step + 1
-}
-
-fn clobber(opcode: u64, calm: bool) -> u64 {
-    early (opcode == 54 || opcode == 55 || opcode == 68) && !calm => 64
-    early opcode == 56 || opcode == 57 => encoding.division()
-    early opcode == 19 || opcode == 33 || opcode == 48 || opcode == 73 || opcode == 74 => 96
-    early plan.clobber(opcode) => encoding.callers()
-    early opcode == 13 || opcode == 50 || opcode == 60 => 224
-    early opcode == 51 || opcode == 52 || opcode == 62 || opcode == 65 || opcode == 66 => 8416
-    0
-}
-
-fn fused(opcode: u64) -> bool {
-    early opcode == 10 || opcode == 11 || opcode == 30 || opcode == 31 => true
-    opcode == 54 || opcode == 55 || opcode == 67 || opcode == 68
-}
-
-fn immediate(words: &[u64], item: graph.Node, inputs: &[u64]) -> u64 {
-    early (!fused(item.opcode) && (item.opcode < 4 || item.opcode > 9)) || item.inputs.count < 2 => pool.bridge
-    let word = words[inputs[item.inputs.start + 1].as<usize>()]
-    early (item.opcode == 54 || item.opcode == 55 || item.opcode == 68) && word >= 64 => pool.bridge
-    word
 }
 
 fn side(inputs: &[u64], item: graph.Node, index: usize) -> operand.Operand {
@@ -94,20 +52,23 @@ fn side(inputs: &[u64], item: graph.Node, index: usize) -> operand.Operand {
 
 fn right(nodes: &[u64], item: graph.Node, inputs: &[u64]) -> operand.Operand {
     early address.skip(address.Scan { literals: nodes, inputs }, item) => operand.none()
-    let folded = immediate(nodes, item, inputs)
+    let folded = cache.immediate(nodes, item, inputs)
     early folded != pool.bridge => operand.literal(folded)
     side(inputs, item, 1)
 }
+
 fn index(item: graph.Node, matter: Matter) -> operand.Operand {
     early item.opcode != 50 && item.opcode != 51 && item.opcode != 60 => side(matter.inputs, item, 2)
     const offset = address.offset(address.Scan { literals: matter.literals, inputs: matter.inputs }, item)
     early offset == pool.absent => side(matter.inputs, item, 2)
     operand.literal(offset)
 }
+
 fn target(item: graph.Node) -> operand.Operand {
     early item.outputs.count == 0 => operand.none()
     operand.virtual(item.outputs.start)
 }
+
 fn operate(step: usize, item: graph.Node, batch: Batch, matter: Matter) -> usize {
     let cursor = step
     let extra = operators.pick(address.direct(address.Scan { literals: matter.literals, inputs: matter.inputs }, item), 4, 3)
@@ -116,8 +77,8 @@ fn operate(step: usize, item: graph.Node, batch: Batch, matter: Matter) -> usize
         cursor = emit(batch.words, cursor, code.keep(side(matter.inputs, item, extra)))
         extra += 1
     }
-    let calm = immediate(matter.literals, item, matter.inputs) != pool.bridge
-    let effect = code.Effect { reads: 0, writes: 0, hazard: clobber(item.opcode, calm), reuse: fused(item.opcode) }
+    let calm = cache.immediate(matter.literals, item, matter.inputs) != pool.bridge
+    let effect = code.Effect { reads: 0, writes: 0, hazard: cache.clobber(item.opcode, calm), reuse: cache.fused(item.opcode) }
     let built = code.Code { opcode: item.opcode.as<u32>(), target: target(item), left: side(matter.inputs, item, 0), right: right(matter.literals, item, matter.inputs), extra: index(item, matter), effect }
     cursor = emit(batch.words, cursor, built)
     let more = 1
@@ -128,11 +89,13 @@ fn operate(step: usize, item: graph.Node, batch: Batch, matter: Matter) -> usize
     }
     cursor
 }
+
 fn value(batch: Batch, slot: usize) -> operand.Operand {
     const word = batch.literals[slot]
     early word != pool.bridge => operand.literal(word)
     operand.virtual(slot)
 }
+
 fn copies(step: usize, edge: graph.Branch, formal: graph.Range, batch: Batch) -> usize {
     let count = edge.inputs.count
     early count > formal.count => copies(step, graph.Branch { inputs: graph.Range { start: edge.inputs.start, count: formal.count }, ..edge }, formal, batch)
@@ -154,7 +117,7 @@ fn relate(step: usize, entry: graph.Block, batch: Batch) -> usize {
         opcode: 21,
         target: operand.none(),
         left: operand.virtual(pair.start),
-        right: slab.relation(entry, batch.literals),
+        right: cache.relation(entry, batch.literals),
         extra: operand.none(),
         effect,
     }
@@ -186,25 +149,6 @@ fn ground(step: usize, item: graph.Node, batch: Batch) -> usize {
     let built = code.Code { target: operand.virtual(item.outputs.start), left: operand.literal(item.operand), ..code.plain(2) }
     emit(batch.words, step, built)
 }
-fn mark(uses: &var [u64], value: operand.Operand) {
-    early value.kind != operand.Kind.virtual
-    uses[operand.index(value)] = 1
-}
-fn prune(words: &var [u64], uses: &var [u64]) {
-    for index in 0..uses.len() { uses[index] = 0 }
-    const count = words.len() / code.width
-    for index in 0..count {
-        const item = code.read(words, index)
-        mark(uses, item.left)
-        mark(uses, item.right)
-        mark(uses, item.extra)
-    }
-    for index in 0..count {
-        const item = code.read(words, index)
-        early item.target.kind != operand.Kind.virtual || uses[operand.index(item.target)] != 0 => continue
-        code.write(words, index, code.Code { target: operand.none(), ..item })
-    }
-}
 
 fn forward(step: usize, item: graph.Node, batch: Batch, matter: Matter) -> usize {
     early item.opcode == 2 => ground(step, item, batch)
@@ -219,7 +163,7 @@ fn deliver(step: usize, entry: graph.Block, exit: Exit) -> usize {
     for index in 0..edge.inputs.count {
         let value = exit.inputs[edge.inputs.start + index].as<usize>()
         early exit.returns && exit.literals[value] != pool.bridge => continue
-        exit.hints[value] = chosen(exit.returns, index, exit.hints[value])
+        exit.hints[value] = cache.chosen(exit.returns, index, exit.hints[value])
         cursor = emit(exit.words, cursor, code.keep(operand.virtual(value)))
     }
     cursor
@@ -262,7 +206,7 @@ pub fn allocate(state: unit.State, routine: &var graph.Routine, scratch: Scratch
         const entry = graph.block(routine.arena.blocks, block)
         for cursor in 0..entry.nodes.count {
             const item = graph.node(nodes, entry.nodes.start + cursor)
-            prefer(&var hints, item)
+            cache.prefer(&var hints, item)
             early item.opcode != 3 || !fast || item.outputs.count == 0 => continue
             early step >= limit => Option.none
             incoming(&var program.words[step * code.width..], &var hints, item, wide)
@@ -283,7 +227,7 @@ pub fn allocate(state: unit.State, routine: &var graph.Routine, scratch: Scratch
         tape.mark(&var program, block, tape.Segment { start, stop: step })
     }
     let selected = tape.Tape { words: &var program.words[..step * code.width], bounds: program.bounds }
-    prune(selected.words, &var words)
+    cache.prune(selected.words, &var words)
     let band = assign.Band { homes: &var scratch.homes[..values], scratch: machine.scratch }
     let outcome = assign.flow(assign.Input { program: &selected, routine, hints: &hints }, supply(wide), &var band)
     early !outcome.live => Option.none

@@ -1,20 +1,19 @@
-import encode
-import encoding
-import intel.abi.mantissa
+import address
+import arithmetic
 import intel.abi.runtime
 import intel.abi.select
-import intel.machine.address
-import intel.machine.arithmetic
+import intel.encode
+import intel.encoding
+import intel.slab
+import mantissa
 import plan.emit.patch
 import plan.emit.trap
 import register.pool
-import site.text.ascii
-import slab
 import ssa.graph
 
 fn call(frame: select.Frame, item: graph.Node) {
     let ordinal = item.operand.as<usize>()
-    early runtime.route(frame, item, ordinal)
+    early select.route(frame, item, ordinal)
     select.invoke(frame, item, ordinal)
 }
 
@@ -39,6 +38,7 @@ fn literal(frame: select.Frame, item: graph.Node) {
     early item.outputs.count == 0
     constant(frame.stream, encoding.Word { owned: frame.homes[item.outputs.start], slots: frame.mode.slots }, item.operand)
 }
+
 fn direct(stream: patch.Stream, offset: u64, value: u64) -> bool {
     encode.frame(stream, encode.Access { opcode: 0xc7, code: 0 }, offset)
     patch.little(stream, 4, value)
@@ -77,75 +77,6 @@ fn store(frame: select.Frame, item: graph.Node) {
 fn increment(frame: select.Frame, item: graph.Node) {
     let source = select.pull(frame, wrap(11), item, 0)
     encode.frame(frame.stream, encode.Access { opcode: 0x01, code: source }, local(frame, item.operand))
-}
-
-fn combine(frame: select.Frame, item: graph.Node, opcode: u8) {
-    arithmetic.combine(frame, item, opcode, arithmetic.literal(frame, item))
-}
-
-fn shift(frame: select.Frame, item: graph.Node, opcode: u8) {
-    runtime.shift(frame, item, opcode)
-}
-
-fn kept(frame: select.Frame, item: graph.Node) -> bool {
-    select.keep(frame, 2, item, 0)
-    true
-}
-fn zero(frame: select.Frame, flags: u64, pad: trap.Trap) {
-    patch.put(frame.stream, &[0x48, 0x85, 0xc9])
-    early trap.jump(pad, frame.stream, 0x84, trap.cause(4, flags))
-    let skip = encode.open(frame.stream, 0x74)
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, skip, frame.stream.cursor[0])
-}
-
-fn divide(frame: select.Frame, item: graph.Node, remainder: bool, pad: trap.Trap) -> bool {
-    select.both(frame, item)
-    zero(frame, item.flags, pad)
-    encode.divide(frame.stream)
-    early remainder => kept(frame, item)
-    select.keep(frame, 0, item, 0)
-    true
-}
-
-fn choose(frame: select.Frame, item: graph.Node) {
-    select.arrange(frame, item, &[2, 1, 0])
-    encode.across(frame.stream, encode.Move { goal: 2, source: 2 }, 0x85)
-    patch.put(frame.stream, &[0x48, 0x0f, 0x45, 0xc1])
-    select.keep(frame, 0, item, 0)
-}
-
-fn product(frame: select.Frame, item: graph.Node) {
-    select.both(frame, item)
-    encode.reverse(frame.stream, encode.Move { goal: 0, source: 1 }, 0xaf)
-    select.keep(frame, 0, item, 0)
-}
-
-fn mask(frame: select.Frame, item: graph.Node) {
-    let target = wrap(select.goal(frame, wrap(11), item, 0))
-    select.read(frame, target.code, item, 0)
-    early encoding.fits(item.operand) && masked(frame, item, target)
-    const source = ascii.select(target.code == 1, [2, 1])
-    patch.byte(frame.stream, 0x50 + source)
-    encode.immediate(frame.stream, wrap(source), item.operand)
-    encode.across(frame.stream, encode.Move { goal: target.code, source }, 0x21)
-    patch.byte(frame.stream, 0x58 + source)
-    select.flush(frame, target, item, 0)
-}
-
-fn masked(frame: select.Frame, item: graph.Node, target: encoding.Register) -> bool {
-    encoding.adjust(frame.stream, encoding.Tune { code: 4, goal: target.code, value: item.operand })
-    select.flush(frame, target, item, 0)
-    true
-}
-fn extend(frame: select.Frame, item: graph.Node) {
-    let target = select.goal(frame, wrap(11), item, 0)
-    select.read(frame, target, item, 0)
-    let bits = (64 - item.operand).as<u8>()
-    let prefix = ascii.select(target >= 8, [0x49, 0x48])
-    let low = target & 7
-    patch.put(frame.stream, &[prefix, 0xc1, 0xe0 + low, bits, prefix, 0xc1, 0xf8 + low, bits])
-    select.flush(frame, wrap(target), item, 0)
 }
 
 fn floating(frame: select.Frame, item: graph.Node) {
@@ -263,17 +194,17 @@ pub fn lower(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
         Kind.store => store(frame, item)
         Kind.increment => increment(frame, item)
         Kind.compare(code) => arithmetic.relate(frame, item, code)
-        Kind.logic(opcode) => combine(frame, item, opcode)
-        Kind.add => combine(frame, item, 0x01)
-        Kind.subtract => combine(frame, item, 0x29)
-        Kind.shift(opcode) => shift(frame, item, opcode)
-        Kind.divide => divide(frame, item, false, pad)
-        Kind.remainder => divide(frame, item, true, pad)
-        Kind.select => choose(frame, item)
+        Kind.logic(opcode) => arithmetic.combine(frame, item, opcode, arithmetic.literal(frame, item))
+        Kind.add => arithmetic.combine(frame, item, 0x01, arithmetic.literal(frame, item))
+        Kind.subtract => arithmetic.combine(frame, item, 0x29, arithmetic.literal(frame, item))
+        Kind.shift(opcode) => arithmetic.shift(frame, item, opcode)
+        Kind.divide => arithmetic.divide(frame, item, false, pad)
+        Kind.remainder => arithmetic.divide(frame, item, true, pad)
+        Kind.select => arithmetic.choose(frame, item)
         Kind.invert => arithmetic.invert(frame, item)
-        Kind.product => product(frame, item)
-        Kind.mask => mask(frame, item)
-        Kind.extend => extend(frame, item)
+        Kind.product => arithmetic.product(frame, item)
+        Kind.mask => arithmetic.mask(frame, item)
+        Kind.extend => arithmetic.extend(frame, item)
         Kind.floating => floating(frame, item)
         Kind.convert => convert(frame, item)
         Kind.text => select.text(frame, item)
