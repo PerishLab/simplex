@@ -1,0 +1,224 @@
+import intel.encode
+import intel.encoding
+import intel.machine.arithmetic
+import intel.machine.frame
+import intel.slab
+import ir.layout.memory
+import plan.artifact
+import plan.call.plan
+import plan.call.table
+import plan.drive.unit
+import plan.emit.patch
+import select
+import site.text.operators
+import ssa.catalog
+import ssa.graph
+
+pub view Edge {
+    pub stream: patch.Stream
+    pub homes: &[u64]
+    pub inputs: &[u64]
+    pub work: &var [u64]
+    pub literals: &[u64]
+    pub outlines: &[usize]
+}
+
+pub view Site {
+    pub offsets: &var [usize]
+    pub stubs: &var [usize]
+    pub state: unit.State
+    pub imports: &var [artifact.Relocation]
+    pub base: &var [usize]
+    pub meta: &[u64]
+}
+
+pub struct Mark {
+    pub total: usize
+    pub origin: usize
+    pub index: usize
+    pub spills: usize
+    pub saved: u64
+    pub fast: u64
+}
+
+Mark : Copy {}
+
+fn grow(need: usize, count: usize) -> usize {
+    early count > need => count
+    need
+}
+
+fn demand(item: graph.Node, entries: &[u64], host: bool) -> usize {
+    early item.opcode == 71 || item.opcode == 72 => item.operand.as<usize>()
+    early item.opcode == 64 => grow(operators.widen(host, 4, 0).as<usize>(), memory.henna(item.operand))
+    early host && (item.opcode == 53 || item.opcode == 58 || item.opcode == 59) => 4
+    early item.opcode != 12 && item.opcode != 35 && item.opcode != 47 => 0
+    let pact = table.read(entries, item.operand.as<usize>())
+    early pact.mode == plan.Mode.registers => 0
+    early pact.mode == plan.Mode.indirect => pact.reserve
+    const target = catalog.entry(entries, item.operand.as<usize>())
+    let arity = target.header.arity.as<usize>()
+    let radio = target.header.radio.as<usize>()
+    early radio > 2 && radio > arity => radio
+    arity
+}
+
+pub fn margin(routine: &graph.Routine, table: &[u64], host: bool) -> usize {
+    let need: usize = 0
+    for block in 0..routine.tally.blocks {
+        const entry = graph.block(routine.arena.blocks, block)
+        for step in 0..entry.nodes.count {
+            const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+            need = grow(need, demand(item, table, host))
+        }
+    }
+    need
+}
+
+pub fn allocate(frame: select.Frame, item: graph.Node) -> bool {
+    early frame.mode.native => reserved(frame, item, 8)
+    slab.allocate(frame.stream, item.operand)
+    select.receive(frame, item, &[0, 2])
+    true
+}
+
+fn reserved(frame: select.Frame, item: graph.Node, slot: usize) -> bool {
+    encode.immediate(frame.stream, encoding.Register { code: 1 }, item.operand)
+    encode.ring(frame.stream, patch.Target.runtime(slot))
+    select.receive(frame, item, &[0, 2])
+    true
+}
+
+pub fn fill(frame: select.Frame, item: graph.Node) -> bool {
+    select.arrange(frame, item, &[1, 2])
+    early frame.mode.native => stuffed(frame, item)
+    slab.fill(frame.stream, item.operand)
+    select.receive(frame, item, &[0, 2])
+    true
+}
+
+fn stuffed(frame: select.Frame, item: graph.Node) -> bool {
+    encode.immediate(frame.stream, encoding.Register { code: 8 }, item.operand)
+    encode.ring(frame.stream, patch.Target.runtime(9))
+    select.receive(frame, item, &[0, 2])
+    true
+}
+
+pub fn free(frame: select.Frame, item: graph.Node) -> bool {
+    early frame.mode.native => freed(frame, item)
+    select.read(frame, 7, item, 0)
+    slab.release(frame.stream)
+    true
+}
+
+fn freed(frame: select.Frame, item: graph.Node) -> bool {
+    select.arrange(frame, item, &[1, 2])
+    encode.ring(frame.stream, patch.Target.runtime(10))
+    true
+}
+pub fn condition(stream: patch.Stream, term: graph.Term, word: encoding.Word, value: u64) -> u8 {
+    slab.compare(stream, word, value)
+    encode.branch(term)
+}
+pub fn slide(frame: select.Frame, item: graph.Node, opcode: u8, value: u64) -> bool {
+    let want = select.goal(frame, encoding.Register { code: 11 }, item, 0)
+    select.read(frame, want, item, 0)
+    encoding.slide(frame.stream, encoding.Tune { code: opcode, goal: want, value })
+    select.flush(frame, encoding.Register { code: want }, item, 0)
+    true
+}
+
+fn detour(frame: select.Frame, item: graph.Node, opcode: u8) -> bool {
+    patch.put(frame.stream, &[0x53])
+    select.arrange(frame, item, &[3, 1])
+    encode.combine(frame.stream, encoding.Register { code: 3 }, opcode)
+    encode.copy(frame.stream, encode.Move { goal: 1, source: 3 })
+    patch.put(frame.stream, &[0x5b])
+    select.flush(frame, encoding.Register { code: 1 }, item, 0)
+    true
+}
+
+pub fn shift(frame: select.Frame, item: graph.Node, opcode: u8) -> bool {
+    let value = arithmetic.literal(frame, item)
+    early value < 64 => slide(frame, item, opcode, value)
+    let want = select.goal(frame, encoding.Register { code: 11 }, item, 0)
+    early want == 1 => detour(frame, item, opcode)
+    select.arrange(frame, item, &[want, 1])
+    encode.combine(frame.stream, encoding.Register { code: want }, opcode)
+    select.flush(frame, encoding.Register { code: want }, item, 0)
+    true
+}
+fn admit(edge: Edge, routine: &graph.Routine, code: u64) -> bool {
+    early (code & 3) == 0 => true
+    let shift = operators.pick((code & 2) != 0, 1, 0)
+    let count: usize = 0
+    for block in 0..routine.tally.blocks {
+        const entry = graph.block(routine.arena.blocks, block)
+        for step in 0..entry.nodes.count {
+            const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+            early item.opcode != 3 || item.outputs.count == 0 => continue
+            let lane = select.lane(item.operand.as<usize>() + shift)
+            edge.work[count] = encoding.index(lane)
+            edge.work[6 + count] = edge.homes[item.outputs.start]
+            count += 1
+        }
+    }
+    for index in 0..count { edge.work[count + index] = edge.work[6 + index] }
+    slab.parallel(edge.stream, edge.work, count, routine.header.slots)
+}
+fn anchor(stream: patch.Stream, slots: u64, spills: usize, code: u64) {
+    early (code & 2) == 0 || code >= 4
+    encode.store(stream, encoding.Register { code: 7 }, 0 - (slots + spills.as<u64>() + 6) * 8)
+}
+pub fn prologue(edge: Edge, site: Site, routine: &graph.Routine, score: unit.Score) -> bool {
+    let code = score.pact.mode.raw() + operators.widen(score.pact.leaf, 4, 0)
+    early code >= 4 => admit(edge, routine, code)
+    const native = site.meta.len() > 0 && site.meta[0] == 1
+    const extra = margin(routine, site.state.table, native).as<u64>()
+    let tail = operators.widen((code & 2) != 0 && code < 4, 1, 0)
+    let raw = (routine.header.slots + score.spills.as<u64>() + 5 + extra + tail) * 8
+    encode.enter(edge.stream, ((raw + 15) / 16) * 16 + 8)
+    frame.preserve(frame.Outline { stream: edge.stream, offsets: edge.outlines }, frame.Save { mask: score.saved, offset: 0 - (routine.header.slots + score.spills.as<u64>() + 1) * 8 })
+    anchor(edge.stream, routine.header.slots, score.spills, code)
+    admit(edge, routine, code)
+    true
+}
+
+fn reload(stream: patch.Stream, slots: u64, mark: Mark) {
+    early mark.fast >= 4
+    encode.load(stream, encoding.Register { code: 7 }, 0 - (slots + mark.spills.as<u64>() + 6) * 8)
+}
+
+pub fn release(edge: Edge, lane: graph.Branch, header: graph.Header, mark: Mark) -> bool {
+    reload(edge.stream, header.slots, mark)
+    for index in 0..header.radio.as<usize>() {
+        let word = encoding.Word { owned: edge.homes[edge.inputs[lane.inputs.start + index].as<usize>()], slots: header.slots }
+        slab.send(edge.stream, word, slab.Address { base: 7, offset: (index * 8).as<u64>() })
+    }
+    early mark.fast >= 4 => encode.done(edge.stream)
+    frame.restore(frame.Outline { stream: edge.stream, offsets: edge.outlines }, frame.Save { mask: mark.saved, offset: 0 - (header.slots + mark.spills.as<u64>() + 1) * 8 })
+    encode.leave(edge.stream, 0)
+    true
+}
+
+fn plant(frame: select.Frame, item: graph.Node, ordinal: usize) -> bool {
+    const target = catalog.entry(frame.table, ordinal)
+    let arity = target.header.arity.as<usize>()
+    let radio = target.header.radio.as<usize>()
+    const lanes: [u8; 5] = [6, 2, 1, 8, 9]
+    select.arrange(frame, item, &lanes[..arity])
+    patch.put(frame.stream, &[0x48, 0x8d, 0x3c, 0x24])
+    encode.ring(frame.stream, patch.Target.routine(ordinal))
+    for index in 0..radio {
+        const word = encoding.Word { owned: frame.homes[item.outputs.start + index], slots: frame.mode.slots }
+        slab.lift(frame.stream, word, (index * 8).as<u64>())
+    }
+    true
+}
+
+pub fn route(frame: select.Frame, item: graph.Node, ordinal: usize) -> bool {
+    let mode = table.read(frame.table, ordinal).mode
+    early mode == plan.Mode.registers => select.direct(frame, item, ordinal)
+    early mode != plan.Mode.indirect => false
+    plant(frame, item, ordinal)
+}

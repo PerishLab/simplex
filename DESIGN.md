@@ -934,7 +934,7 @@ Simplex and to a repository using Simplex.
 | `tools/` | Repository-local programs written in Simplex | Run a tool by name in the workspace. Application builds and package archives exclude these programs. |
 
 The compiler CLI lives in `apps/simplex/` and consumes compiler modules from
-`lemmas/compiler/`. A repository can add an API server or a worker by adding
+the workspace Lemmas under `lemmas/`. A repository can add an API server or a worker by adding
 another application. Each has its own entry and output and may share the same
 Lemma. Changing a worker must allow building and running that worker alone.
 

@@ -1,0 +1,198 @@
+import flow
+import instruction
+import layout.segment
+import limits
+import site
+
+enum Effect {
+    push
+    call
+    binary
+    select
+    invalid
+}
+
+bucket effect(oasis: flow.Oasis, posture: flow.Word) -> Effect {
+    oasis.code == 2 || (oasis.code == 3 && oasis.abase < posture.abase) => Effect.push
+    oasis.code == 12 => Effect.call
+    oasis.abase != 0 => Effect.invalid
+    oasis.code >= 4 && oasis.code <= 11 && posture.level >= 2 => Effect.binary
+    oasis.code == 13 && posture.level >= 3 => Effect.select
+    _ => Effect.invalid
+}
+
+fn follow(words: &[u64], posture: flow.Word) -> usize {
+    const place = site.site(words, posture.abase)
+    early place.live && place.arity <= posture.level.into<u64>() => posture.level + 1 - place.arity.as<usize>()
+    0
+}
+
+pub fn height(s: flow.Stream, index: usize, posture: flow.Word) -> usize {
+    let operand = s.words[index + 1]
+    switch effect(flow.Oasis { code: s.words[index], abase: operand }, posture) {
+        Effect.push => posture.level + 1
+        Effect.call => follow(s.words, flow.Word { level: posture.level, abase: operand })
+        Effect.binary => posture.level - 1
+        Effect.select => posture.level - 2
+        Effect.invalid => 0
+    }
+}
+
+enum Phase {
+    begin
+    end
+    entry
+    expression
+    invalid
+}
+
+bucket phase(oasis: flow.Oasis, posture: flow.Word) -> Phase {
+    oasis.code == 1 && posture.abase == 2 && oasis.abase <= 1 => Phase.begin
+    oasis.code == 14 && posture.abase < 2 && oasis.abase == 0 && posture.level == 1 => Phase.end
+    oasis.code == 15 && posture.abase == 2 => Phase.entry
+    oasis.code >= 2 && oasis.code <= 13 && posture.abase < 2 => Phase.expression
+    _ => Phase.invalid
+}
+
+fn closed(s: flow.Stream, index: usize, ordinal: u64) -> bool {
+    const place = site.site(s.words, ordinal)
+    index == s.words.len() && place.live && place.arity == 0
+}
+
+fn verdict(s: flow.Stream, index: usize, operand: u64) -> site.Verdict {
+    early closed(s, index, operand) => site.judgment(operand, true)
+    site.judgment(0, false)
+}
+
+pub fn walk(words: &[u64]) -> site.Verdict {
+    const stream = flow.Stream { words }
+    let index: usize = 0
+    let arity: u64 = 2
+    let depth: usize = 0
+    loop {
+        early index == words.len() => break site.judgment(0, false)
+        const opcode = words[index]
+        let operand = words[index + 1]
+        index += 2
+        const posture = flow.Word { level: depth, abase: arity }
+        switch phase(flow.Oasis { code: opcode, abase: operand }, posture) {
+            Phase.begin => {
+                arity = operand
+                depth = 0
+            }
+            Phase.end => { arity = 2 }
+            Phase.entry => break verdict(stream, index, operand)
+            Phase.expression => { depth = height(stream, index - 2, posture) }
+            Phase.invalid => break site.judgment(0, false)
+        }
+        early opcode != 1 && arity < 2 && depth == 0 => break site.judgment(0, false)
+    }
+}
+
+fn eaten(words: &[u64], count: u64) -> Option<usize> {
+    let at: usize = 0
+    let left = count
+    loop {
+        early left == 0 => break Option.some(at)
+        early at >= words.len() => break Option.none
+        const span = switch segment.read(&words[at..]) {
+            Option.some(item) => item
+            Option.none => break Option.none
+        }
+        early span.bytes > left => break Option.none
+        left -= span.bytes
+        at += span.cells
+    }
+}
+
+fn blob(words: &[u64], at: usize) -> Option<usize> {
+    early at >= words.len() => Option.none
+    const wide = words[at]
+    const need = 1 + ((wide + 7) / 8).as<usize>()
+    early at + need > words.len() => Option.none
+    Option.some(at + need)
+}
+
+struct Rest {
+    count: u64
+    at: usize
+}
+
+Rest : Copy {}
+
+fn paths(words: &[u64], rest: Rest) -> Option<usize> {
+    let cursor = rest.at
+    let index: usize = 0
+    loop {
+        early index == rest.count.as<usize>() => break Option.some(cursor)
+        switch blob(words, cursor) {
+            Option.some(next) => { cursor = next }
+            Option.none => break Option.none
+        }
+        index += 1
+    }
+}
+
+fn rows(words: &[u64], rest: Rest) -> Option<usize> {
+    let cursor = rest.at
+    let index: usize = 0
+    loop {
+        early index == rest.count.as<usize>() => break Option.some(cursor)
+        early cursor >= words.len() => break Option.none
+        cursor += 1
+        switch blob(words, cursor) {
+            Option.some(next) => { cursor = next }
+            Option.none => break Option.none
+        }
+        early cursor >= words.len() => break Option.none
+        cursor += 1
+        index += 1
+    }
+}
+
+fn trail(words: &[u64]) -> bool {
+    early words.len() < 2 || words[0] != instruction.Code.trace.raw() => false
+    switch paths(words, Rest { count: words[1], at: 2 }) {
+        Option.some(after) => {
+            early after >= words.len() => false
+            switch rows(words, Rest { count: words[after], at: after + 1 }) {
+                Option.some(end) => end == words.len()
+                Option.none => false
+            }
+        }
+        Option.none => false
+    }
+}
+
+fn tail(words: &[u64], end: usize) -> Option<u64> {
+    early words.len() - end < 4 || words[end + 2] != instruction.Code.pool.raw() => Option.none
+    const count = words[end + 3]
+    switch eaten(&words[end + 4..], count) {
+        Option.some(used) => {
+            const rest = &words[end + 4 + used..]
+            early rest.len() == 0 || trail(rest) => Option.some(count)
+            Option.none
+        }
+        Option.none => Option.none
+    }
+}
+
+pub fn excess(words: &[u64]) -> u64 {
+    switch tail(words, site.mark(words)) {
+        Option.some(count) => {
+            early count > limits.bytes => count
+            0
+        }
+        Option.none => 0
+    }
+}
+
+pub fn callable(words: &[u64]) -> bool {
+    let end = site.mark(words)
+    early !(end + 1 < words.len() && words[end] == instruction.Code.end.raw()) => false
+    early end + 2 == words.len() => true
+    switch tail(words, end) {
+        Option.some(count) => count <= limits.bytes
+        Option.none => false
+    }
+}

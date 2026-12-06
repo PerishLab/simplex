@@ -28,8 +28,7 @@ a successful compilation. Discovery, import resolution, manifest checks and
 formatting run on each build. Removing the receipt or running without a kernel
 SHA-256 socket takes the full build path.
 
-The workspace manifest selects the compiler Lemma, Simplex app and guard
-tool. With a schema-only manifest, the driver discovers Lemmas under
+The workspace manifest selects the eight acyclic compiler Lemmas (`ir`, `site`, `front`, `back`, `ink`, `object`, `pack`, `cli`), Simplex app and guard tool. With a schema-only manifest, the driver discovers Lemmas under
 `lemmas/`, app entries at `apps/*/main.sx` and private tools at `tools/*.sx`.
 Daily lifecycle verbs are `build`, `seal` and `publish`. A root `build`
 verifies the whole-Bailiwick shared graph (`lemmas/*`, `apps/*`, `tools/*.sx`),
@@ -56,7 +55,7 @@ The tool receives one five-byte argument and exits 25.
 To reproduce the compiler from disk, run the following commands in this directory.
 
 ```sh
-./simplex build lemmas/compiler/cli/process.sx -o ./sxc
+./simplex build lemmas/cli/process.sx -o ./sxc
 ./sxc build simplex -o ./simplex
 ./simplex build simplex -o ./simplex2
 cmp ./simplex ./simplex2

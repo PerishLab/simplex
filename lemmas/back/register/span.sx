@@ -1,0 +1,263 @@
+import live
+import plan.call.plan
+import pool
+import site.text.operators
+import ssa.graph
+
+pub view Tape {
+    pub scratch: &var [u64]
+    pub values: usize
+    pub blocks: usize
+    pub nodes: usize
+}
+
+struct Place {
+    values: usize
+    blocks: usize
+    nodes: usize
+}
+
+Place : Copy {}
+
+struct Clock {
+    left: u64
+    right: u64
+}
+
+Clock : Copy {}
+
+struct Span {
+    left: usize
+    mid: usize
+    right: usize
+}
+
+Span : Copy {}
+
+struct Stamp {
+    at: u64
+    branched: bool
+}
+
+Stamp : Copy {}
+
+fn place(tape: Tape) -> Place {
+    let values = tape.values
+    let blocks = tape.blocks
+    let nodes = tape.nodes
+    Place { values, blocks, nodes }
+}
+
+fn form(here: Place) -> live.Shape {
+    live.Shape { values: here.values, blocks: here.blocks, nodes: here.nodes, reached: 0 }
+}
+pub fn demand(values: usize, blocks: usize, nodes: usize) -> usize {
+    live.demand(live.Shape { values, blocks, nodes, reached: 0 })
+}
+
+fn stops(here: Place) -> usize {
+    here.values
+}
+
+fn scale(here: Place, factor: usize) -> usize {
+    here.values * factor
+}
+
+fn points(here: Place) -> usize {
+    live.points(here.values)
+}
+
+fn sites(here: Place) -> usize {
+    live.sites(form(here))
+}
+
+fn marks(here: Place) -> usize {
+    live.marks(form(here))
+}
+
+fn prefix(here: Place) -> usize {
+    live.prefix(form(here))
+}
+
+fn snap(here: Place) -> usize {
+    live.snap(form(here))
+}
+
+fn extend(tape: Tape, clock: Clock) {
+    let index = clock.left.as<usize>()
+    let here = place(tape)
+    early index >= tape.values || tape.scratch[index] == pool.absent
+    early tape.scratch[stops(here) + index] >= clock.right
+    tape.scratch[stops(here) + index] = clock.right
+}
+
+fn uses(tape: Tape, inputs: &[u64], range: graph.Range, at: u64) {
+    for offset in 0..range.count { extend(tape, Clock { left: inputs[range.start + offset], right: at }) }
+}
+
+fn define(tape: Tape, value: usize, at: u64) {
+    let here = place(tape)
+    early value >= tape.values || tape.scratch[value] != pool.absent
+    tape.scratch[value] = at
+    tape.scratch[stops(here) + value] = at
+}
+
+fn before(scratch: &[u64], left: u64, right: u64) -> bool {
+    const one = scratch[left.as<usize>()]
+    const two = scratch[right.as<usize>()]
+    early one < two => true
+    early one > two => false
+    left < right
+}
+
+fn merge(tape: Tape, span: Span) {
+    let one = span.left
+    let two = span.mid
+    let into = span.left
+    let base = scale(place(tape), 3)
+    let order = scale(place(tape), 2)
+    loop {
+        early into >= span.right => break
+        let pick = operators.widen(one < span.mid && (two >= span.right || before(tape.scratch, tape.scratch[order + one], tape.scratch[order + two])), one.as<u64>(), two.as<u64>()).as<usize>()
+        tape.scratch[base + into] = tape.scratch[order + pick]
+        one += operators.widen(pick == one, 1, 0).as<usize>()
+        two += operators.widen(pick == two, 1, 0).as<usize>()
+        into += 1
+    }
+    for index in span.left..span.right { tape.scratch[order + index] = tape.scratch[base + index] }
+}
+
+fn sort(tape: Tape) {
+    let width: usize = 1
+    let order = scale(place(tape), 2)
+    for index in 0..tape.values { tape.scratch[order + index] = index.as<u64>() }
+    loop {
+        early width >= tape.values => break
+        let left: usize = 0
+        loop {
+            early left >= tape.values => break
+            let mid = operators.widen(left + width > tape.values, tape.values.as<u64>(), (left + width).as<u64>()).as<usize>()
+            let right = operators.widen(mid + width > tape.values, tape.values.as<u64>(), (mid + width).as<u64>()).as<usize>()
+            merge(tape, Span { left, mid, right })
+            left = right
+        }
+        width = width + width
+    }
+}
+
+fn number(routine: &graph.Routine, tape: Tape, reached: usize) -> usize {
+    let here = place(tape)
+    let cursor: usize = 0
+    let point = points(here)
+    let site = sites(here)
+    let mark = marks(here)
+    let image = snap(here)
+    for index in 0..reached {
+        let block = tape.scratch[image + index].as<usize>()
+        let entry = graph.block(routine.arena.blocks, block)
+        tape.scratch[point + block] = cursor.as<u64>()
+        cursor += 1
+        for step in 0..entry.nodes.count {
+            let item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+            let at = entry.nodes.start + step
+            tape.scratch[site + at] = cursor.as<u64>()
+            tape.scratch[mark + cursor] = operators.widen(plan.clobber(item.opcode), 1, 0)
+            cursor += 1
+        }
+        tape.scratch[point + tape.blocks + block] = cursor.as<u64>()
+        cursor += 1
+    }
+    cursor
+}
+
+fn touch(tape: Tape, value: u64, stamp: Stamp) {
+    early !stamp.branched
+    extend(tape, Clock { left: value, right: stamp.at })
+}
+
+fn relay(tape: Tape, inputs: &[u64], range: graph.Range, stamp: Stamp) {
+    early !stamp.branched
+    uses(tape, inputs, range, stamp.at)
+}
+
+fn ranges(routine: &graph.Routine, tape: Tape, reached: usize) {
+    let here = place(tape)
+    let point = points(here)
+    let site = sites(here)
+    let image = snap(here)
+    for index in 0..reached {
+        let block = tape.scratch[image + index].as<usize>()
+        let entry = graph.block(routine.arena.blocks, block)
+        let origin = tape.scratch[point + block]
+        let after = tape.scratch[point + tape.blocks + block]
+        for formal in 0..entry.formal.count { define(tape, entry.formal.start + formal, origin) }
+        for step in 0..entry.nodes.count {
+            let item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+            early item.opcode == 0 => continue
+            let at = tape.scratch[site + entry.nodes.start + step]
+            uses(tape, routine.arena.inputs, item.inputs, at)
+            for produced in 0..item.outputs.count { define(tape, item.outputs.start + produced, at) }
+        }
+        let stamp = Stamp { at: after, branched: entry.term.raw() >= 2 }
+        uses(tape, routine.arena.inputs, entry.taken.inputs, after)
+        relay(tape, routine.arena.inputs, entry.fall.inputs, stamp)
+        early !stamp.branched => continue
+        switch entry.term {
+            graph.Term.zero | graph.Term.nonzero => touch(tape, entry.condition, stamp)
+            graph.Term.leave | graph.Term.jump => {}
+            graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => {
+                const pair = graph.unpack(entry.condition)
+                touch(tape, pair.start.as<u64>(), stamp)
+                touch(tape, pair.count.as<u64>(), stamp)
+            }
+        }
+    }
+}
+
+pub fn build(routine: &var graph.Routine, scratch: &var [u64]) -> bool {
+    let values = routine.tally.values
+    let blocks = routine.tally.blocks
+    let nodes = routine.tally.nodes
+    early scratch.len() < demand(values, blocks, nodes) || blocks == 0 => false
+    let tape = Tape { scratch, values, blocks, nodes }
+    let here = place(tape)
+    for index in 0..values {
+        tape.scratch[index] = pool.absent
+        tape.scratch[stops(here) + index] = 0
+    }
+    for index in 0..(nodes + blocks * 2) { tape.scratch[marks(here) + index] = 0 }
+    let reached = graph.traverse(routine, 0)
+    early reached == 0 || reached > blocks => false
+    let image = snap(here)
+    for index in 0..reached { tape.scratch[image + index] = routine.arena.scratch[index] }
+    let places = number(routine, tape, reached)
+    early places > nodes + blocks * 2 => false
+    ranges(routine, tape, reached)
+    live.fix(routine, tape.scratch, live.Shape { values, blocks, nodes, reached })
+    let base = prefix(here)
+    tape.scratch[base] = 0
+    for index in 0..places {
+        let sum = tape.scratch[base + index] + tape.scratch[marks(here) + index]
+        tape.scratch[base + index + 1] = sum
+    }
+    sort(tape)
+    true
+}
+
+pub fn crosses(tape: Tape, start: u64, stop: u64) -> bool {
+    early stop <= start => false
+    let base = prefix(place(tape))
+    tape.scratch[base + stop.as<usize>()] > tape.scratch[base + start.as<usize>() + 1]
+}
+
+pub fn ordered(tape: Tape, index: usize) -> usize {
+    tape.scratch[scale(place(tape), 2) + index].as<usize>()
+}
+
+pub fn opening(tape: Tape, value: usize) -> u64 {
+    tape.scratch[value]
+}
+
+pub fn closing(tape: Tape, value: usize) -> u64 {
+    tape.scratch[stops(place(tape)) + value]
+}

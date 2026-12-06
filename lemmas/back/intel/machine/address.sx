@@ -1,0 +1,235 @@
+import intel.abi.select
+import intel.encode
+import intel.encoding
+import intel.slab
+import plan.emit.patch
+import plan.emit.trap
+import register.pool
+import site.text.ascii
+import ssa.graph
+
+fn cold(stream: patch.Stream, pad: trap.Trap, opcode: u8, reason: usize) {
+    early trap.jump(pad, stream, opcode, reason)
+    let skip = encode.open(stream, opcode - 0x10)
+    encode.fault(stream)
+    encode.tie(stream, skip, stream.cursor[0])
+}
+
+fn checked(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
+    select.arrange(frame, item, &[0, 1, 2])
+    early (item.flags & graph.safe) != 0
+    patch.put(frame.stream, &[0x48, 0x39, 0xca])
+    cold(frame.stream, pad, 0x83, 1)
+}
+
+pub fn width(item: graph.Node) -> u64 {
+    early item.opcode == 50 => item.operand
+    item.extra
+}
+
+pub view Scan {
+    pub literals: &[u64]
+    pub inputs: &[u64]
+}
+
+Scan : Copy {}
+
+pub fn offset(scan: Scan, item: graph.Node) -> u64 {
+    const value = scan.literals[scan.inputs[item.inputs.start + 2].as<usize>()]
+    encoding.displacement(value, width(item))
+}
+
+pub fn skip(scan: Scan, item: graph.Node) -> bool {
+    early item.opcode != 50 && item.opcode != 51 && item.opcode != 60 => false
+    (item.flags & graph.safe) != 0 || scan.literals[scan.inputs[item.inputs.start + 1].as<usize>()] != pool.bridge
+}
+
+pub fn direct(scan: Scan, item: graph.Node) -> bool {
+    early item.opcode != 51 || item.inputs.count <= 3 => false
+    (item.extra == 1 || item.extra == 4 || item.extra == 8) && scan.literals[scan.inputs[item.inputs.start + 3].as<usize>()] != pool.bridge
+}
+
+fn fail(stream: patch.Stream, pad: trap.Trap) -> bool {
+    early trap.hop(pad, stream, 1) => true
+    encode.fault(stream)
+    true
+}
+
+fn bounds(frame: select.Frame, item: graph.Node) -> u8 {
+    const left = select.word(frame, item, 2)
+    const right = select.word(frame, item, 1)
+    const value = frame.literals[frame.inputs[item.inputs.start + 2].as<usize>()]
+    const limit = frame.literals[frame.inputs[item.inputs.start + 1].as<usize>()]
+    early value != pool.bridge && slab.compare(frame.stream, right, value) => 0x77
+    early limit != pool.bridge && slab.compare(frame.stream, left, limit) => 0x72
+    encode.compare(frame.stream, [left, right])
+    0x72
+}
+
+fn fault(code: u8) -> u8 {
+    early code == 0x77 => 0x86
+    0x83
+}
+
+fn verify(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
+    early (item.flags & graph.safe) != 0
+    const value = frame.literals[frame.inputs[item.inputs.start + 2].as<usize>()]
+    const limit = frame.literals[frame.inputs[item.inputs.start + 1].as<usize>()]
+    early value != pool.bridge && limit != pool.bridge && value < limit
+    early value != pool.bridge && limit != pool.bridge && fail(frame.stream, pad)
+    cold(frame.stream, pad, fault(bounds(frame, item)), 1)
+}
+
+pub fn record(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
+    const width = item.extra
+    checked(frame, item, pad)
+    patch.put(frame.stream, &[0x48, 0x69, 0xd2])
+    patch.little(frame.stream, 4, width)
+    patch.put(frame.stream, &[0x4c, 0x8d, 0x1c, 0xd0])
+    const outputs = item.outputs.start
+    slab.record(frame.stream, &frame.homes[outputs..outputs + width.as<usize>()], frame.mode.slots)
+}
+pub fn bytes(frame: select.Frame, item: graph.Node, size: u64, pad: trap.Trap) -> bool {
+    select.arrange(frame, item, &[0, 2, 1, 11])
+    patch.put(frame.stream, &[0x49, 0x39, 0xd3])
+    cold(frame.stream, pad, 0x87, 2)
+    patch.put(frame.stream, &[0x4c, 0x39, 0xd9])
+    cold(frame.stream, pad, 0x87, 2)
+    patch.put(frame.stream, &[0x49, 0x29, 0xcb])
+    early size == 0 => span(frame, item)
+    patch.put(frame.stream, &[0x48, 0x8d, 0x04, 8 + encoding.scale(size)])
+    select.receive(frame, item, &[0, 11])
+    true
+}
+fn span(frame: select.Frame, item: graph.Node) -> bool {
+    patch.put(frame.stream, &[0x48, 0x69, 0xc9])
+    patch.little(frame.stream, 4, item.extra)
+    patch.put(frame.stream, &[0x48, 0xc1, 0xe1, 0x03, 0x48, 0x01, 0xc8])
+    select.receive(frame, item, &[0, 11])
+    true
+}
+pub fn row(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
+    const width = item.extra
+    const start = item.inputs.start + 3
+    slab.stack(frame.stream, frame.homes, &frame.inputs[start..start + width.as<usize>()], frame.mode.slots)
+    checked(frame, item, pad)
+    patch.put(frame.stream, &[0x48, 0x69, 0xd2])
+    patch.little(frame.stream, 4, width)
+    patch.put(frame.stream, &[0x4c, 0x8d, 0x1c, 0xd0])
+    for index in 0..width.as<usize>() {
+        patch.put(frame.stream, &[0x58, 0x49, 0x89, 0x03, 0x49, 0x83, 0xc3, 0x08])
+    }
+}
+fn route(frame: select.Frame, item: graph.Node) -> encoding.Index {
+    const base = select.peek(frame, item, 0)
+    const lane = select.peek(frame, item, 2)
+    const scale = encoding.scale(width(item))
+    early base < 16 && lane < 16 => encoding.Index { base, lane, scale }
+    select.gather(frame, item, &[0, 1], &[0, 2])
+    encoding.Index { base: 0, lane: 1, scale }
+}
+
+fn fixed(frame: select.Frame, item: graph.Node, word: encoding.Notch, offset: u64) -> bool {
+    const base = select.pull(frame, encoding.Register { code: 0 }, item, 0)
+    encoding.displaced(frame.stream, encoding.Memory { base, offset, width: width(item) }, word)
+    select.flush(frame, encoding.Register { code: word.goal }, item, 0)
+    true
+}
+
+pub fn reach(frame: select.Frame, item: graph.Node, addressed: bool, pad: trap.Trap) -> bool {
+    verify(frame, item, pad)
+    const goal = select.goal(frame, encoding.Register { code: 0 }, item, 0)
+    const opcode = ascii.select(addressed, [0x8d, ascii.select(width(item) == 1, [0xb6, 0x8b])])
+    const word = encoding.Notch { goal, opcode }
+    const shift = offset(Scan { literals: frame.literals, inputs: frame.inputs }, item)
+    early shift != pool.absent => fixed(frame, item, word, shift)
+    encoding.indexed(frame.stream, route(frame, item), word)
+    select.flush(frame, encoding.Register { code: goal }, item, 0)
+    true
+}
+
+fn anchor(frame: select.Frame, item: graph.Node, site: encoding.Memory, code: u8) -> bool {
+    select.read(frame, 11, item, 3)
+    paint(frame.stream, site, encoding.Notch { goal: 11, opcode: code })
+}
+
+fn supply(frame: select.Frame, item: graph.Node, site: encoding.Memory, word: encoding.Notch) -> bool {
+    select.read(frame, 11, item, 0)
+    paint(frame.stream, encoding.Memory { base: 11, ..site }, word)
+}
+
+fn place(frame: select.Frame, item: graph.Node, site: encoding.Memory, code: u8) -> bool {
+    const source = select.peek(frame, item, 3)
+    early source < 16 && site.base < 16 => paint(frame.stream, site, encoding.Notch { goal: source, opcode: code })
+    early site.base < 16 => anchor(frame, item, site, code)
+    early source < 16 => supply(frame, item, site, encoding.Notch { goal: source, opcode: code })
+    select.read(frame, 0, item, 0)
+    select.read(frame, 11, item, 3)
+    paint(frame.stream, encoding.Memory { base: 0, ..site }, encoding.Notch { goal: 11, opcode: code })
+}
+
+fn paint(stream: patch.Stream, site: encoding.Memory, word: encoding.Notch) -> bool {
+    encoding.displaced(stream, site, word)
+    true
+}
+
+fn stitch(stream: patch.Stream, site: encoding.Index, word: encoding.Notch) -> bool {
+    encoding.indexed(stream, site, word)
+    true
+}
+
+fn plated(frame: select.Frame, item: graph.Node, site: encoding.Memory, value: u64) -> bool {
+    const base = select.pull(frame, encoding.Register { code: 0 }, item, 0)
+    const opcode = ascii.select(site.width == 1, [0xc6, 0xc7])
+    encoding.displaced(frame.stream, encoding.Memory { base, ..site }, encoding.Notch { goal: 0, opcode })
+    patch.little(frame.stream, ascii.select(site.width == 1, [1, 4]).as<usize>(), value)
+    true
+}
+
+fn stamp(frame: select.Frame, item: graph.Node, shift: u64, value: u64) -> bool {
+    early shift != pool.absent => plated(frame, item, encoding.Memory { base: 0, offset: shift, width: item.extra }, value)
+    const opcode = ascii.select(item.extra == 1, [0xc6, 0xc7])
+    encoding.indexed(frame.stream, route(frame, item), encoding.Notch { goal: 0, opcode })
+    patch.little(frame.stream, ascii.select(item.extra == 1, [1, 4]).as<usize>(), value)
+    true
+}
+
+pub fn write(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
+    verify(frame, item, pad)
+    const scan = Scan { literals: frame.literals, inputs: frame.inputs }
+    const shift = offset(scan, item)
+    early direct(scan, item) && stamp(frame, item, shift, frame.literals[frame.inputs[item.inputs.start + 3].as<usize>()])
+    const source = select.peek(frame, item, 3)
+    const base = select.peek(frame, item, 0)
+    const code = ascii.select(item.extra == 1, [0x88, 0x89])
+    early shift != pool.absent && place(frame, item, encoding.Memory { base, offset: shift, width: item.extra }, code)
+    const lane = select.peek(frame, item, 2)
+    const scale = encoding.scale(item.extra)
+    early source < 16 && base < 16 && lane < 16 && stitch(frame.stream, encoding.Index { base, lane, scale }, encoding.Notch { goal: source, opcode: code })
+    select.gather(frame, item, &[0, 1, 11], &[0, 2, 3])
+    encoding.indexed(frame.stream, encoding.Index { base: 0, lane: 1, scale }, encoding.Notch { goal: 11, opcode: code })
+}
+pub fn locate(frame: select.Frame, item: graph.Node, safe: bool, pad: trap.Trap) -> bool {
+    select.read(frame, 0, item, 0)
+    encode.frame(frame.stream, encode.Access { opcode: 0x3b, code: 0 }, 24 + (frame.mode.arity - item.operand - 2) * 8)
+    early safe => bounded(frame, item)
+    cold(frame.stream, pad, 0x83, 3)
+    fetch(frame, item)
+    true
+}
+fn bounded(frame: select.Frame, item: graph.Node) -> bool {
+    let fail = encode.open(frame.stream, 0x73)
+    encode.load(frame.stream, encoding.Register { code: 1 }, 32 + (frame.mode.arity - item.operand - 2) * 8)
+    patch.put(frame.stream, &[0x0f, 0xb6, 0x04, 0x01])
+    let skip = encode.open(frame.stream, 0xeb)
+    encode.tie(frame.stream, fail, frame.stream.cursor[0])
+    patch.put(frame.stream, &[0x31, 0xc0])
+    encode.tie(frame.stream, skip, frame.stream.cursor[0])
+    select.keep(frame, 0, item, 0)
+    true
+}
+fn fetch(frame: select.Frame, item: graph.Node) {
+    encode.load(frame.stream, encoding.Register { code: 1 }, 32 + (frame.mode.arity - item.operand - 2) * 8)
+    patch.put(frame.stream, &[0x0f, 0xb6, 0x04, 0x01])
+    select.keep(frame, 0, item, 0)
+}

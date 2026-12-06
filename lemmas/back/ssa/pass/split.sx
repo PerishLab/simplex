@@ -1,0 +1,267 @@
+import branch
+import scope
+import site.text.operators
+import ssa.graph
+
+struct Layout {
+    access: usize
+    heads: usize
+    marks: usize
+    flow: usize
+    alias: usize
+    width: usize
+}
+
+Layout : Copy {}
+
+fn sources(routine: &graph.Routine, layout: Layout, block: usize) -> graph.Range {
+    const start = routine.arena.scratch[layout.heads + block].as<usize>()
+    const stop = routine.arena.scratch[layout.heads + block + 1].as<usize>()
+    graph.Range { start: layout.heads + routine.tally.blocks + 1 + start, count: stop - start }
+}
+
+fn origin(scratch: &[u64], cursor: usize) -> usize {
+    (scratch[cursor] & 0xffffffff).as<usize>()
+}
+
+fn mark(routine: &var graph.Routine, layout: Layout, block: usize) -> usize {
+    const item = graph.block(routine.arena.blocks, block)
+    let removed: usize = 0
+    for step in 0..item.nodes.count {
+        const index = item.nodes.start + step
+        const node = graph.node(routine.arena.nodes, index)
+        const slot = routine.arena.scratch[layout.access + index].as<usize>()
+        early slot == 0 => continue
+        const at = layout.marks + block * layout.width + slot - 1
+        const old = routine.arena.scratch[at]
+        routine.arena.scratch[at] = old | operators.widen(node.outputs.count == 0, 1, operators.widen(old == 0, 2, 0))
+        removed += node.outputs.count
+    }
+    removed
+}
+
+fn queue(scratch: &var [u64], layout: Layout, cell: usize, tail: &var usize) {
+    scratch[layout.flow + *tail] = cell.as<u64>()
+    *tail = *tail + 1
+}
+
+fn demand(routine: &var graph.Routine, layout: Layout, cells: usize) -> bool {
+    let tail: usize = 0
+    for cell in 0..cells {
+        early routine.arena.scratch[layout.marks + cell] < 2 => continue
+        queue(routine.arena.scratch, layout, cell, &var tail)
+    }
+    let head: usize = 0
+    loop {
+        early head == tail => break true
+        const cell = routine.arena.scratch[layout.flow + head].as<usize>()
+        head += 1
+        const block = cell / layout.width
+        early block == 0 => break false
+        const incoming = sources(routine, layout, block)
+        const slot = cell % layout.width
+        for step in 0..incoming.count {
+            const source = origin(routine.arena.scratch, incoming.start + step)
+            const next = source * layout.width + slot
+            const at = layout.marks + next
+            early routine.arena.scratch[at] != 0 => continue
+            routine.arena.scratch[at] = 2
+            queue(routine.arena.scratch, layout, next, &var tail)
+        }
+    }
+}
+
+fn count(routine: &graph.Routine, layout: Layout, target: usize) -> usize {
+    early sources(routine, layout, target).count < 2 => 0
+    let total: usize = 0
+    const start = layout.marks + target * layout.width
+    for lane in 0..layout.width {
+        total += operators.widen(routine.arena.scratch[start + lane] >= 2, 1, 0).as<usize>()
+    }
+    total
+}
+
+fn fits(routine: &graph.Routine, layout: Layout, removed: usize) -> bool {
+    let added: usize = 0
+    let inputs = routine.tally.edges
+    for block in 0..routine.tally.blocks {
+        const extra = count(routine, layout, block)
+        early extra == 0 => continue
+        const entry = graph.block(routine.arena.blocks, block)
+        added += extra
+        inputs += sources(routine, layout, block).count * (extra + entry.formal.count)
+    }
+    added <= removed && inputs <= routine.arena.inputs.len()
+}
+
+fn bind(routine: &var graph.Routine, layout: Layout, span: graph.Range, fresh: usize) {
+    for step in 0..span.count {
+        routine.arena.scratch[layout.alias + span.start + step] = (fresh + step).as<u64>()
+    }
+}
+
+fn formals(routine: &var graph.Routine, layout: Layout, next: &var usize) {
+    for block in 0..routine.tally.blocks {
+        const entry = graph.block(routine.arena.blocks, block)
+        const extra = count(routine, layout, block)
+        const formal = graph.Range { start: *next, count: entry.formal.count + extra }
+        bind(routine, layout, entry.formal, *next)
+        *next = *next + formal.count
+        graph.store(routine.arena.blocks, block, graph.Block { formal, ..entry })
+    }
+}
+
+fn hydrate(routine: &var graph.Routine, layout: Layout, block: usize) {
+    early block == 0
+    const incoming = sources(routine, layout, block)
+    const source = origin(routine.arena.scratch, incoming.start)
+    const formal = graph.block(routine.arena.blocks, block).formal
+    let first = formal.start + formal.count - count(routine, layout, block)
+    for lane in 0..layout.width {
+        const cell = block * layout.width + lane
+        early routine.arena.scratch[layout.marks + cell] < 2 => continue
+        routine.arena.scratch[layout.flow + cell] = operators.widen(incoming.count == 1, routine.arena.scratch[layout.flow + source * layout.width + lane], first.as<u64>())
+        first += 1
+    }
+}
+
+fn rewrite(routine: &var graph.Routine, layout: Layout, span: graph.Range) {
+    for step in 0..span.count {
+        const at = span.start + step
+        const old = routine.arena.inputs[at].as<usize>()
+        routine.arena.inputs[at] = routine.arena.scratch[layout.alias + old]
+    }
+}
+
+struct Site {
+    block: usize
+    index: usize
+}
+
+Site : Copy {}
+
+fn replace(routine: &var graph.Routine, layout: Layout, site: Site, next: &var usize) -> bool {
+    const item = graph.node(routine.arena.nodes, site.index)
+    early item.opcode == 0 => false
+    const slot = routine.arena.scratch[layout.access + site.index].as<usize>()
+    rewrite(routine, layout, item.inputs)
+    early slot == 0 => retain(routine, layout, site, next)
+    const cell = layout.flow + site.block * layout.width + slot - 1
+    early item.outputs.count != 0 && load(routine, layout, item, cell) => erase(routine, site.index, item)
+    const at = item.inputs.start + item.inputs.count - 1
+    routine.arena.scratch[cell] = routine.arena.inputs[at]
+    erase(routine, site.index, item)
+}
+
+fn retain(routine: &var graph.Routine, layout: Layout, site: Site, next: &var usize) -> bool {
+    const index = site.index
+    const item = graph.node(routine.arena.nodes, index)
+    bind(routine, layout, item.outputs, *next)
+    const outputs = graph.Range { start: *next, count: item.outputs.count }
+    *next = *next + outputs.count
+    graph.write(routine.arena.nodes, index, graph.Node { outputs, ..item })
+    true
+}
+
+fn load(routine: &var graph.Routine, layout: Layout, item: graph.Node, cell: usize) -> bool {
+    routine.arena.scratch[layout.alias + item.outputs.start] = routine.arena.scratch[cell]
+    true
+}
+
+fn erase(routine: &var graph.Routine, index: usize, item: graph.Node) -> bool {
+    graph.write(routine.arena.nodes, index, graph.Node { opcode: 0, flags: 0, extra: 0, ..item })
+    true
+}
+
+struct Edge {
+    block: usize
+    branch: graph.Branch
+}
+
+Edge : Copy {}
+
+fn extend(routine: &var graph.Routine, layout: Layout, edge: Edge, next: &var usize) -> graph.Branch {
+    const leg = edge.branch
+    rewrite(routine, layout, leg.inputs)
+    const extra = count(routine, layout, leg.target)
+    early extra == 0 => leg
+    const start = *next
+    for step in 0..leg.inputs.count {
+        routine.arena.inputs[*next] = routine.arena.inputs[leg.inputs.start + step]
+        *next = *next + 1
+    }
+    for lane in 0..layout.width {
+        early routine.arena.scratch[layout.marks + leg.target * layout.width + lane] < 2 => continue
+        routine.arena.inputs[*next] = routine.arena.scratch[layout.flow + edge.block * layout.width + lane]
+        *next = *next + 1
+    }
+    graph.branch(leg.target, graph.Range { start, count: *next - start })
+}
+
+fn condition(scratch: &[u64], layout: Layout, item: graph.Block) -> u64 {
+    early item.term.raw() < 4 => scratch[layout.alias + item.condition.as<usize>()]
+    const pair = graph.unpack(item.condition)
+    graph.pack(graph.Range { start: scratch[layout.alias + pair.start].as<usize>(), count: scratch[layout.alias + pair.count].as<usize>() })
+}
+
+fn connect(routine: &var graph.Routine, layout: Layout, block: usize, next: &var usize) {
+    const entry = graph.block(routine.arena.blocks, block)
+    switch entry.term {
+        graph.Term.leave => rewrite(routine, layout, entry.taken.inputs)
+        graph.Term.jump => {
+            const taken = extend(routine, layout, Edge { block, branch: entry.taken }, next)
+            graph.store(routine.arena.blocks, block, graph.Block { taken, ..entry })
+        }
+        graph.Term.zero | graph.Term.nonzero | graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => {
+            const taken = extend(routine, layout, Edge { block, branch: entry.taken }, next)
+            const fall = extend(routine, layout, Edge { block, branch: entry.fall }, next)
+            const value = condition(routine.arena.scratch, layout, entry)
+            graph.store(routine.arena.blocks, block, graph.Block { condition: value, taken, fall, ..entry })
+        }
+    }
+}
+
+fn apply(routine: &var graph.Routine, layout: Layout, cells: usize) {
+    for cell in 0..cells { routine.arena.scratch[layout.flow + cell] = 0 }
+    let values: usize = 0
+    formals(routine, layout, &var values)
+    for cursor in 0..routine.tally.blocks {
+        const block = routine.arena.scratch[cursor].as<usize>()
+        hydrate(routine, layout, block)
+        const entry = graph.block(routine.arena.blocks, block)
+        for step in 0..entry.nodes.count {
+            replace(routine, layout, Site { block, index: entry.nodes.start + step }, &var values)
+        }
+    }
+    let edges = routine.tally.edges
+    for block in 0..routine.tally.blocks { connect(routine, layout, block, &var edges) }
+    routine.tally.values = values
+    routine.tally.edges = edges
+}
+
+pub fn run(routine: &var graph.Routine) -> bool {
+    early routine.tally.pinned == 0 => false
+    const blocks = routine.tally.blocks
+    const nodes = routine.tally.nodes
+    const values = routine.tally.values
+    const slots = routine.header.slots.as<usize>()
+    const access = blocks * 6 + 1
+    const dense = access + nodes
+    const origin = dense + slots + 1
+    const roots = origin + values
+    early roots + values > routine.arena.scratch.len() => false
+    early graph.traverse(routine, 0) != blocks => false
+    const scan = scope.Scope { access, dense, origin, roots, slots }
+    const width = scope.scan(routine, scan, graph.Range { start: 0, count: blocks })
+    const cells = blocks * width
+    early width == 0 || cells > (blocks + nodes) * 4 => false
+    const layout = Layout { access, heads: blocks * 3, marks: dense, flow: dense + cells, alias: dense + cells * 2, width }
+    early layout.alias + values > routine.arena.scratch.len() => false
+    branch.sources(routine, graph.Range { start: 0, count: blocks }, layout.heads, blocks * 4 + 1)
+    for cell in 0..cells { routine.arena.scratch[layout.marks + cell] = 0 }
+    let removed: usize = 0
+    for block in 0..blocks { removed += mark(routine, layout, block) }
+    early !demand(routine, layout, cells) || !fits(routine, layout, removed) => false
+    apply(routine, layout, cells)
+    true
+}

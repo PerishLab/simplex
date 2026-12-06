@@ -1,0 +1,69 @@
+import intel.encode
+import intel.encoding
+import plan.emit.patch
+
+pub view Outline {
+    pub stream: patch.Stream
+    pub offsets: &[usize]
+}
+
+pub struct Save {
+    pub mask: u64
+    pub offset: u64
+}
+
+Save : Copy {}
+
+fn shared(mask: u64) -> bool {
+    (mask & (mask - 1)) != 0
+}
+
+fn payload(stream: patch.Stream, mask: u64, opcode: u8) {
+    for slot in 0..5 {
+        early (mask & (1 << slot.as<u64>())) == 0 => continue
+        const site = encoding.Memory { base: 11, offset: 0 - slot.as<u64>() * 8, width: 8 }
+        encoding.displaced(stream, site, encoding.Notch { goal: encode.machine(slot), opcode })
+    }
+    encode.done(stream)
+}
+
+pub fn build(stream: patch.Stream, offsets: &var [usize], routines: usize) {
+    early routines < offsets.len() || stream.bytes.len() - stream.cursor[0] < 1024
+    for mask in 0..32 {
+        early !shared(mask.as<u64>()) => continue
+        offsets[mask] = stream.cursor[0]
+        payload(stream, mask.as<u64>(), 0x89)
+        offsets[32 + mask] = stream.cursor[0]
+        payload(stream, mask.as<u64>(), 0x8b)
+    }
+}
+
+fn call(outline: Outline, index: usize, offset: u64) -> bool {
+    const entry = outline.offsets[index]
+    early entry == 0 => false
+    encode.frame(outline.stream, encode.Access { opcode: 0x8d, code: 11 }, offset)
+    patch.byte(outline.stream, 0xe8)
+    patch.little(outline.stream, 4, entry.as<u64>() - outline.stream.cursor[0].as<u64>() - 4)
+    true
+}
+
+fn transfer(stream: patch.Stream, save: Save, opcode: u8) {
+    for slot in 0..5 {
+        early (save.mask & (1 << slot.as<u64>())) == 0 => continue
+        encode.frame(stream, encode.Access { opcode, code: encode.machine(slot) }, save.offset - slot.as<u64>() * 8)
+    }
+}
+
+pub fn preserve(outline: Outline, save: Save) {
+    early save.mask != 0 && call(outline, save.mask.as<usize>(), save.offset)
+    transfer(outline.stream, save, 0x89)
+}
+
+pub fn restore(outline: Outline, save: Save) {
+    early save.mask != 0 && call(outline, 32 + save.mask.as<usize>(), save.offset)
+    reload(outline.stream, save)
+}
+
+pub fn reload(stream: patch.Stream, save: Save) {
+    transfer(stream, save, 0x8b)
+}

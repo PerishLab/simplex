@@ -1,0 +1,293 @@
+import check.ownership
+import graph
+import ir.instruction
+import model.frame.arena
+import model.frame.frame
+import model.frame.lens
+import site.text.ascii
+
+const blank: u64 = 0
+view Tables {
+    lead: &var [u64]
+    phis: &var [u64]
+    cross: &var [u64]
+    seen: &var [u64]
+    work: &var [u64]
+}
+struct Engine {
+    digest: graph.Digest
+    state: graph.State
+    open: bool
+}
+Engine : Copy {}
+struct Window {
+    site: usize
+    start: usize
+    pairs: usize
+    slots: usize
+    owner: usize
+}
+Window : Copy {}
+pub fn tail(oasis: u64) -> bool {
+    oasis == instruction.Code.jump.raw() || oasis == instruction.Code.zero.raw() || oasis == instruction.Code.nonzero.raw() ||
+        oasis == instruction.Code.exit.raw() || oasis == instruction.Code.pair.raw() || oasis == instruction.Code.many.raw()
+}
+fn entry(words: &[u64]) -> usize {
+    const pairs = words.len() / 2
+    let current: usize = 1
+    current = ascii.step(current < pairs && words[current * 2] == instruction.Code.results.raw(), current)
+    current = ascii.step(current < pairs && words[current * 2] == instruction.Code.slots.raw(), current)
+    ascii.step(current < pairs && words[current * 2] == instruction.Code.abi.raw(), current)
+}
+fn slots(words: &[u64]) -> usize {
+    const pairs = words.len() / 2
+    let current: usize = 1
+    loop {
+        early current >= pairs || current >= 4 => break 1
+        early words[current * 2] == instruction.Code.slots.raw() => break words[current * 2 + 1].as<usize>()
+        current += 1
+    }
+}
+fn mark(lead: &var [u64], bounds: lens.Bounds) {
+    early bounds.low > bounds.high
+    lead[bounds.low] = 1
+}
+fn split(lead: &var [u64], triple: lens.Group) -> bool {
+    mark(lead, lens.Bounds { low: triple.low, high: triple.last })
+    lead[triple.high] = 1
+    true
+}
+
+fn leaders(words: &[u64], window: Window, tables: &var Tables) {
+    for index in 0..window.pairs + 1 { tables.lead[index] = 0 }
+    tables.lead[window.start] = 1
+    for current in window.start..window.pairs {
+        const oasis = words[current * 2]
+        const target = words[current * 2 + 1].as<usize>()
+        early ownership.branch(oasis) && target >= window.site && split(tables.lead, lens.Group { low: (target - window.site) / 2, high: current + 1, last: window.pairs })
+        early !tail(oasis) => continue
+        tables.lead[current + 1] = 1
+    }
+    let next: usize = 0
+    for cursor in window.start..window.pairs + 1 {
+        early tables.lead[cursor] == 0 => continue
+        next += 1
+        tables.lead[cursor] = next.as<u64>()
+    }
+}
+
+fn touch(bounds: lens.Bounds, tables: &var Tables) -> bool {
+    early bounds.low >= bounds.high || tables.seen[bounds.low] != 0 || tables.cross[bounds.low] != 0 => true
+    tables.cross[bounds.high] += 1
+    tables.cross[bounds.low] = tables.cross[bounds.high]
+    true
+}
+
+fn wipe(tables: &var Tables, bounds: lens.Bounds) {
+    early bounds.high == 0
+    for slot in 0..bounds.low { tables.seen[slot] = 0 }
+}
+
+fn crossing(words: &[u64], window: Window, tables: &var Tables) {
+    for slot in 0..window.slots + 1 {
+        tables.cross[slot] = 0
+        tables.seen[slot] = 0
+    }
+    for current in window.start..window.pairs {
+        wipe(tables, lens.Bounds { low: window.slots, high: tables.lead[current].as<usize>() })
+        const oasis = words[current * 2]
+        const abase = words[current * 2 + 1]
+        early (oasis == instruction.Code.load.raw() || oasis == instruction.Code.increment.raw()) && touch(lens.Bounds { low: abase.as<usize>(), high: window.slots }, tables) => continue
+        early oasis == instruction.Code.local.raw() && touch(lens.Bounds { low: (abase & 4294967295).as<usize>(), high: window.slots }, tables) => continue
+        early !(oasis == instruction.Code.store.raw() && abase.as<usize>() < window.slots) => continue
+        tables.seen[abase.as<usize>()] = 1
+    }
+}
+
+fn sort(items: &var [u64]) {
+    const count = items.len()
+    let index: usize = 1
+    loop {
+        early index >= count => break
+        const key = items[index]
+        let cursor = index
+        loop {
+            early cursor == 0 || items[cursor - 1] <= key => break
+            items[cursor] = items[cursor - 1]
+            cursor = cursor - 1
+        }
+        items[cursor] = key
+        index += 1
+    }
+}
+
+fn close(tables: &var Tables, engine: &var Engine) -> graph.Digest {
+    const start = *engine
+    const dirty = 520 + start.state.slots
+    const effects = dirty + start.state.slots
+    let count = start.state.effects
+    for slot in 0..start.state.slots {
+        const rank = tables.cross[slot]
+        early !(rank > 0 && count < 512 && tables.work[dirty + slot] != 0) => continue
+        tables.work[effects + count] = graph.node(60, rank, graph.stamp([tables.work[520 + slot], tables.work[effects + 512 + slot]]))
+        count += 1
+    }
+    const depth = start.state.depth
+    sort(&var tables.work[effects..effects + count])
+    let out = graph.fold(start.digest, graph.node(70, count.as<u64>(), depth.as<u64>()))
+    for index in 0..count { out = graph.fold(out, tables.work[effects + index]) }
+    for cursor in 0..depth { out = graph.fold(out, graph.node(71, cursor.as<u64>(), graph.stamp([tables.work[cursor], tables.work[256 + cursor]]))) }
+    const state = graph.State { effects: count, ..start.state }
+    *engine = Engine { digest: out, state, ..start }
+    out
+}
+
+fn seeded(rank: u64) -> u64 {
+    early rank > 0 => graph.node(19, rank, 0)
+    graph.node(18, 0, 0)
+}
+
+fn begin(tables: &var Tables, bounds: lens.Bounds, label: u64) -> usize {
+    const count = bounds.low
+    const depth = bounds.high
+    for slot in 0..count {
+        tables.work[520 + slot] = seeded(tables.cross[slot])
+        tables.work[520 + count + slot] = 0
+        tables.work[1032 + count * 2 + slot] = 0
+    }
+    for lane in 0..depth {
+        tables.work[lane] = graph.node(72, label, lane.as<u64>())
+        tables.work[256 + lane] = 0
+    }
+    depth
+}
+
+fn target(triple: lens.Group) -> usize {
+    early triple.low >= triple.high && (triple.low - triple.high) / 2 < triple.last => (triple.low - triple.high) / 2
+    0
+}
+
+fn many(bounds: lens.Bounds, machine: &var graph.Machine) -> u64 {
+    let out = graph.node(bounds.low.as<u64>(), bounds.high.as<u64>(), 0)
+    for lane in 0..bounds.high { out = graph.lower(out, graph.pull(machine)) }
+    out
+}
+
+fn ending(oasis: u64, bounds: lens.Bounds, machine: &var graph.Machine) -> u64 {
+    const count = bounds.low
+    const leader = bounds.high.as<u64>()
+    early oasis == instruction.Code.jump.raw() => graph.node(80, leader, 0)
+    early oasis == instruction.Code.zero.raw() || oasis == instruction.Code.nonzero.raw() => graph.node(oasis + 60, graph.pull(machine), leader)
+    early oasis == instruction.Code.exit.raw() => graph.node(84, graph.pull(machine), 0)
+    early oasis == instruction.Code.pair.raw() => many(lens.Bounds { low: 85, high: 2 }, machine)
+    many(lens.Bounds { low: 86, high: count }, machine)
+}
+
+fn terminal(words: &[u64], current: usize, tables: &var Tables, engine: &var Engine) -> u64 {
+    const prior = *engine
+    const oasis = words[current * 2]
+    const abase = words[current * 2 + 1].as<usize>()
+    const goal = target(lens.Group { low: abase, high: prior.state.site, last: tables.lead.len() })
+    const leader = tables.lead[goal].as<usize>()
+    let machine = graph.Machine { work: tables.work, state: prior.state }
+    const out = ending(oasis, lens.Bounds { low: abase, high: leader }, &var machine)
+    const depth = machine.state.depth.as<u64>()
+    *engine = Engine { state: machine.state, ..prior }
+    early !(ownership.branch(oasis) && goal < tables.phis.len()) => out
+    tables.phis[goal] = depth
+    out
+}
+
+fn closed(engine: &var Engine, tables: &var Tables, bounds: lens.Bounds) {
+    const start = *engine
+    early !start.open
+    tables.phis[bounds.low] = start.state.depth.as<u64>()
+    const next = close(tables, engine)
+    const prior = *engine
+    *engine = Engine { digest: graph.fold(next, graph.node(79, bounds.high.as<u64>(), 0)), ..prior }
+}
+
+fn entered(engine: &var Engine, tables: &var Tables, bounds: lens.Bounds) {
+    early bounds.high == 0
+    closed(engine, tables, bounds)
+    const prior = *engine
+    const depth = begin(tables, lens.Bounds { low: prior.state.slots, high: tables.phis[bounds.low].as<usize>() }, bounds.high.as<u64>())
+    const state = graph.State { depth, effects: 0, ..prior.state }
+    const digest = graph.fold(prior.digest, graph.node(75, bounds.high.as<u64>(), 0))
+    *engine = Engine { digest, state, open: true }
+}
+
+fn advance(cells: lens.Slab, current: usize, tables: &var Tables, engine: &var Engine) {
+    const start = *engine
+    const origin = lens.origin(cells.left).as<usize>()
+    const site = start.state.site
+    const pairs = start.state.pairs
+    const oasis = cells.cells[origin + site + current * 2]
+    early !tail(oasis) && plain(cells, lens.Bounds { low: current, high: 0 }, tables, engine)
+    const length = pairs * 2
+    const term = terminal(&cells.cells[origin + site..origin + site + length], current, tables, engine)
+    const next = close(tables, engine)
+    const folded = graph.fold(next, term)
+    const prior = *engine
+    const digest = graph.Digest { steps: folded.steps + 1, ..folded }
+    *engine = Engine { digest, open: false, ..prior }
+}
+
+fn plain(cells: lens.Slab, bounds: lens.Bounds, tables: &var Tables, engine: &var Engine) -> bool {
+    const prior = *engine
+    let machine = graph.Machine { work: tables.work, state: prior.state }
+    const added = graph.step(cells, bounds.low, &var machine)
+    const digest = graph.Digest { steps: prior.digest.steps + added, ..prior.digest }
+    *engine = Engine { digest, state: machine.state, ..prior }
+    true
+}
+
+fn walk(seed: graph.Digest, cells: lens.Slab, window: Window, tables: &var Tables) -> graph.Digest {
+    const origin = lens.origin(cells.left).as<usize>()
+    const length = window.pairs * 2
+    leaders(&cells.cells[origin + window.site..origin + window.site + length], window, tables)
+    crossing(&cells.cells[origin + window.site..origin + window.site + length], window, tables)
+    for index in 0..window.pairs + 2 { tables.phis[index] = 0 }
+    const state = graph.State { site: window.site, pairs: window.pairs, slots: window.slots, owner: window.owner, depth: 0, effects: 0 }
+    let engine = Engine { digest: seed, state, open: false }
+    for current in window.start..window.pairs {
+        const leader = tables.lead[current].as<usize>()
+        entered(&var engine, tables, lens.Bounds { low: current, high: leader })
+        advance(cells, current, tables, &var engine)
+    }
+    engine.digest
+}
+
+fn partition(seed: graph.Digest, cells: lens.Slab, window: Window, buffer: &var [u64]) -> graph.Digest {
+    const a = window.pairs + 2
+    const b = a * 2
+    const c = b + window.slots + 1
+    const d = c + window.slots + 1
+    const e = d + 1040 + window.slots * 3
+    let tables = Tables { lead: &var buffer[..a], phis: &var buffer[a..b], cross: &var buffer[b..c], seen: &var buffer[c..d], work: &var buffer[d..e] }
+    walk(seed, cells, window, &var tables)
+}
+
+fn fallback(seed: graph.Digest, cells: lens.Slab, window: Window) -> graph.Digest {
+    const need = (window.pairs + 2) * 2 + (window.slots + 1) * 2 + 1040 + window.slots * 3
+    let heap = List.filled(need, blank)
+    early heap.len() != need => graph.Digest { low: 0, high: 0, steps: 0 }
+    partition(seed, cells, window, &var heap[..need])
+}
+
+pub fn digest(seed: graph.Digest, cells: lens.Slab, bounds: lens.Bounds, scratch: &var [u64]) -> graph.Digest {
+    const owner = bounds.low
+    const row = bounds.high
+    const site = (cells.cells[row + 14] >> 32).as<usize>()
+    const length = (cells.cells[row + 14] & 4294967295).as<usize>()
+    const origin = lens.origin(cells.left).as<usize>()
+    early length < 2 || origin + site + length > cells.cells.len() => graph.Digest { low: 0, high: 0, steps: 0 }
+    const pairs = length / 2
+    const start = entry(&cells.cells[origin + site..origin + site + length])
+    const count = slots(&cells.cells[origin + site..origin + site + length])
+    const window = Window { site, start, pairs, slots: count, owner }
+    const offset = (pairs + 2) * 2 + (count + 1) * 2
+    const need = offset + 1040 + count * 3
+    early need > scratch.len() => fallback(seed, cells, window)
+    partition(seed, cells, window, scratch)
+}

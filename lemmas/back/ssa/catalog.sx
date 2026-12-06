@@ -1,0 +1,288 @@
+import graph
+import ir.flow.control
+import ir.flow.flow
+import ir.instruction
+import ir.layout.memory
+import ir.limits
+import ir.site
+import site.text.operators
+
+pub const stride: usize = 5
+
+pub struct Summary {
+    pub routines: usize
+    pub peak: usize
+    pub slots: usize
+    pub end: usize
+    pub live: bool
+}
+
+Summary : Copy {}
+
+pub struct Entry {
+    pub start: usize
+    pub begin: usize
+    pub end: usize
+    pub header: graph.Header
+}
+
+Entry : Copy {}
+
+pub struct Arity {
+    pub pops: usize
+    pub pushes: usize
+    pub live: bool
+}
+
+Arity : Copy {}
+
+enum Flavor {
+    zero
+    text
+    allocate
+    pop
+    unary
+    binary
+    fill
+    free
+    ternary
+    record
+    write
+    slice
+    row
+    pick
+    jump
+    host
+    call
+    dual
+    invoke
+    pointer
+    indirect
+    apply
+    leave
+    invalid
+}
+
+bucket classify(opcode: u64) -> Flavor on opcode {
+    2 | 3 | 17 | 63 => Flavor.zero
+    37 => Flavor.text
+    53 => Flavor.allocate
+    16 | 18 | 20 | 22 | 36 => Flavor.pop
+    19 | 32 | 33 | 49 | 69 | 74 => Flavor.unary
+    4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 30 | 31 | 48 | 54 | 55 | 56 | 57 | 67 | 68 | 73 => Flavor.binary
+    58 => Flavor.fill
+    59 => Flavor.free
+    13 | 50 | 60 => Flavor.ternary
+    62 => Flavor.record
+    51 => Flavor.write
+    52 | 65 => Flavor.slice
+    66 => Flavor.row
+    28 => Flavor.pick
+    21 => Flavor.jump
+    64 => Flavor.host
+    12 => Flavor.call
+    35 => Flavor.dual
+    47 => Flavor.invoke
+    70 => Flavor.pointer
+    71 => Flavor.indirect
+    72 => Flavor.apply
+    14 | 27 | 46 => Flavor.leave
+    _ => Flavor.invalid
+}
+
+pub fn pure(opcode: u64) -> bool {
+    early opcode >= 2 && opcode <= 11 => true
+    early opcode == 13 || opcode == 30 || opcode == 31 || opcode == 32 || opcode == 37 => true
+    early opcode == 48 || opcode == 49 || opcode == 54 || opcode == 55 => true
+    opcode == 63 || (opcode >= 67 && opcode <= 70) || opcode == 73 || opcode == 74
+}
+
+pub fn removable(opcode: u64) -> bool {
+    pure(opcode) || opcode == instruction.Code.load.raw()
+}
+
+pub fn swap(opcode: u64) -> bool {
+    opcode == 4 || opcode == 5 || opcode == 10 || opcode == 11 || opcode == 31 || opcode == 48 || opcode == 67
+}
+
+pub fn entry(table: &[u64], ordinal: usize) -> Entry {
+    const base = ordinal * stride
+    const span = graph.unpack(table[base])
+    const pair = graph.unpack(table[base + 1])
+    const frame = graph.unpack(table[base + 2])
+    const mask = table[base + 3]
+    const flags = table[base + 4]
+    Entry {
+        start: span.start,
+        begin: span.count,
+        end: pair.start,
+        header: graph.Header {
+            arity: pair.count.as<u64>(),
+            radio: frame.start.as<u64>(),
+            slots: frame.count.as<u64>(),
+            mask,
+            shaped: (flags & 1) != 0,
+            mapped: (flags & 2) != 0,
+        },
+    }
+}
+
+fn record(table: &var [u64], ordinal: usize, item: Entry) {
+    const base = ordinal * stride
+    const flags = operators.widen(item.header.shaped, 1, 0) | operators.widen(item.header.mapped, 2, 0)
+    table[base] = graph.pack(graph.Range { start: item.start, count: item.begin })
+    table[base + 1] = graph.pack(graph.Range { start: item.end, count: item.header.arity.as<usize>() })
+    table[base + 2] = graph.pack(graph.Range { start: item.header.radio.as<usize>(), count: item.header.slots.as<usize>() })
+    table[base + 3] = item.header.mask
+    table[base + 4] = flags
+}
+
+fn lanes(mapped: bool, stream: flow.Stream, index: usize) -> u64 {
+    early mapped => stream.words[index + 7]
+    0
+}
+
+fn plain(stream: flow.Stream, bounds: flow.Span, arity: u64) -> Entry {
+    const stop = control.finish(stream, flow.Span { start: bounds.start + 2, end: bounds.end }, instruction.Code.exit.raw())
+    Entry {
+        start: bounds.start,
+        begin: bounds.start + 2,
+        end: stop,
+        header: graph.Header { arity, radio: 1, slots: 1, mask: 0, shaped: false, mapped: false },
+    }
+}
+
+fn header(stream: flow.Stream, bounds: flow.Span) -> Entry {
+    const index = bounds.start
+    const end = bounds.end
+    const arity = stream.words[index + 1]
+    early !control.opening(stream, bounds) => plain(stream, bounds, arity)
+    const radio = stream.words[index + 3]
+    const slots = stream.words[index + 5]
+    const mapped = control.mapped(stream.words, index, end)
+    const begin = index + 6 + operators.widen(mapped, 2, 0).as<usize>()
+    const mask = lanes(mapped, stream, index)
+    const term = control.terminal(radio)
+    const stop = control.finish(stream, flow.Span { start: begin, end }, term)
+    Entry {
+        start: index,
+        begin,
+        end: stop,
+        header: graph.Header { arity, radio, slots, mask, shaped: true, mapped },
+    }
+}
+
+pub fn count(words: &[u64]) -> usize {
+    const end = site.mark(words)
+    let found: usize = 0
+    let index: usize = 0
+    loop {
+        early index + 1 >= end => break found
+        found += operators.widen(words[index] == instruction.Code.frame.raw(), 1, 0).as<usize>()
+        index += 2
+    }
+}
+
+pub fn scan(words: &[u64], table: &var [u64]) -> Summary {
+    const end = site.mark(words)
+    early end == 0 || end + 1 >= words.len() || words[end] != instruction.Code.end.raw() => Summary { routines: 0, peak: 0, slots: 0, end: 0, live: false }
+    let index: usize = 0
+    let ordinal: usize = 0
+    let peak: usize = 0
+    let slots: usize = 0
+    loop {
+        early index == end => break Summary { routines: ordinal, peak, slots, end, live: ordinal > 0 }
+        early index > end || words[index] != instruction.Code.frame.raw() || (ordinal + 1) * stride > table.len() => break Summary { routines: 0, peak: 0, slots: 0, end: 0, live: false }
+        const item = header(flow.Stream { words }, flow.Span { start: index, end })
+        early item.end >= end => break Summary { routines: 0, peak: 0, slots: 0, end: 0, live: false }
+        record(table, ordinal, item)
+        const length = (item.end - item.begin) / 2 + 1
+        peak = operators.widen(peak > length, peak.as<u64>(), length.as<u64>()).as<usize>()
+        slots = operators.widen(slots > item.header.slots.as<usize>(), slots.as<u64>(), item.header.slots).as<usize>()
+        ordinal += 1
+        index = item.end + 2
+    }
+}
+
+fn call(table: &[u64], pair: graph.Range) -> Arity {
+    const ordinal = pair.start
+    const expected = pair.count
+    early (ordinal + 1) * stride > table.len() => Arity { pops: 0, pushes: 0, live: false }
+    const target = entry(table, ordinal)
+    const pops = target.header.arity.as<usize>()
+    const pushes = target.header.radio.as<usize>()
+    early expected == 1 => Arity { pops, pushes: 1, live: pushes == 1 }
+    early expected == 2 => Arity { pops, pushes: 2, live: pushes == 2 }
+    Arity { pops, pushes, live: pushes == 0 || pushes > 2 }
+}
+
+enum Layout {
+    offset
+    checked
+    read
+    width
+    plain
+}
+
+bucket layout(opcode: u64) -> Layout on opcode {
+    37 | 63 => Layout.offset
+    51 | 60 | 62 | 66 => Layout.checked
+    50 => Layout.read
+    52 | 65 => Layout.width
+    _ => Layout.plain
+}
+
+pub fn decode(opcode: u64, operand: u64, arity: Arity) -> graph.Node {
+    const item = graph.Node { opcode, operand, flags: 0, extra: 0, inputs: graph.Range { start: 0, count: arity.pops }, outputs: graph.Range { start: 0, count: arity.pushes } }
+    switch layout(opcode) {
+        Layout.offset => graph.Node { operand: operand & 0xffffffff, extra: operand >> 32, ..item }
+        Layout.checked => graph.Node { operand: 0, flags: operand >> 32, extra: operand & 0xffffffff, ..item }
+        Layout.read => graph.Node { operand: operand & 0xffffffff, flags: operand >> 32, ..item }
+        Layout.width => graph.Node { operand: 0, extra: operand, ..item }
+        Layout.plain => item
+    }
+}
+
+pub fn shape(opcode: u64, operand: u64, table: &[u64]) -> Arity {
+    const item = decode(opcode, operand, Arity { pops: 0, pushes: 0, live: true })
+    form(item, table)
+}
+
+pub fn form(item: graph.Node, table: &[u64]) -> Arity {
+    const operand = item.operand
+    const size = item.extra
+    const valid = switch layout(item.opcode) {
+        Layout.checked => operand == 0 && item.flags <= graph.safe
+        Layout.read => size == 0 && item.flags <= graph.safe
+        Layout.width => operand == 0 && item.flags == 0 && size <= 0xffffffff
+        Layout.offset => item.flags == 0 && operand <= 0xffffffff
+        Layout.plain => item.flags == 0 && size == 0
+    }
+    early !valid => Arity { pops: 0, pushes: 0, live: false }
+    switch classify(item.opcode) {
+        Flavor.zero => Arity { pops: 0, pushes: 1, live: true }
+        Flavor.text => Arity { pops: 0, pushes: 2, live: true }
+        Flavor.allocate => Arity { pops: 0, pushes: 2, live: operand <= limits.words.as<u64>() }
+        Flavor.pop => Arity { pops: 1, pushes: 0, live: true }
+        Flavor.unary => Arity { pops: 1, pushes: 1, live: true }
+        Flavor.binary => Arity { pops: 2, pushes: 1, live: true }
+        Flavor.fill => Arity { pops: 2, pushes: 2, live: operand == 1 || operand == 8 }
+        Flavor.free => Arity { pops: 2, pushes: 0, live: operand == 0 }
+        Flavor.ternary => Arity { pops: 3, pushes: 1, live: true }
+        Flavor.record => Arity { pops: 3, pushes: size.as<usize>(), live: size > 0 && size <= limits.parameters }
+        Flavor.write => Arity { pops: 4, pushes: 0, live: size == 1 || size == 4 || size == 8 }
+        Flavor.slice => Arity { pops: 4, pushes: 2, live: true }
+        Flavor.row => Arity { pops: 3 + size.as<usize>(), pushes: 0, live: size > 0 && size <= limits.parameters }
+        Flavor.pick => Arity { pops: 0, pushes: 1, live: true }
+        Flavor.jump => Arity { pops: 0, pushes: 0, live: true }
+        Flavor.host => Arity { pops: memory.henna(operand), pushes: 1, live: operand >= 1 && operand <= 15 }
+        Flavor.call => call(table, graph.Range { start: operand.as<usize>(), count: 1 })
+        Flavor.dual => call(table, graph.Range { start: operand.as<usize>(), count: 2 })
+        Flavor.invoke => call(table, graph.Range { start: operand.as<usize>(), count: 0 })
+        Flavor.pointer => Arity { pops: 0, pushes: 1, live: (operand.as<usize>() + 1) * stride <= table.len() }
+        Flavor.indirect => Arity { pops: operand.as<usize>() + 1, pushes: 1, live: operand <= limits.parameters }
+        Flavor.apply => Arity { pops: operand.as<usize>() + 1, pushes: 0, live: operand <= limits.parameters }
+        Flavor.leave => Arity { pops: 0, pushes: 0, live: true }
+        Flavor.invalid => Arity { pops: 0, pushes: 0, live: false }
+    }
+}

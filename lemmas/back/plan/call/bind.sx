@@ -1,0 +1,130 @@
+import plan
+import site.text.operators
+import ssa.catalog
+import ssa.graph
+import table
+
+pub view Input {
+    pub words: &[u64]
+    pub meta: &[u64]
+}
+
+Input : Copy {}
+
+enum Body {
+    allowed
+    denied
+}
+
+bucket allowed(opcode: u64) -> Body on opcode {
+    2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 13 => Body.allowed
+    16 | 17 | 18 | 28 | 30 | 31 | 32 | 36 | 37 => Body.allowed
+    48 | 49 | 50 | 51 | 52 | 54 | 55 | 60 | 65 => Body.allowed
+    67 | 68 | 69 | 70 | 73 | 74 => Body.allowed
+    _ => Body.denied
+}
+
+fn deny(words: &var [u64], ordinal: usize, count: usize) {
+    early ordinal >= count
+    table.close(words, ordinal)
+}
+
+fn exports(input: Input, summary: catalog.Summary, table: &var [u64]) {
+    const meta = input.meta
+    early meta.len() < 16
+    const total = (meta[2] + meta[3]).as<usize>()
+    for index in 0..total {
+        const at = 16 + index * 8
+        early at >= meta.len() => continue
+        deny(table, meta[at].as<usize>(), summary.routines)
+    }
+}
+
+fn boundary(input: Input, summary: catalog.Summary, table: &var [u64]) {
+    const words = input.words
+    const count = summary.routines
+    const entry = operators.widen(summary.end + 1 < words.len(), words[summary.end + 1], count.as<u64>()).as<usize>()
+    deny(table, entry, count)
+    exports(input, summary, table)
+    for ordinal in 0..count {
+        const item = catalog.entry(table, ordinal)
+        const steps = (item.end - item.begin) / 2 + 1
+        for step in 0..steps {
+            const at = item.begin + step * 2
+            early words[at] != 70 => continue
+            deny(table, words[at + 1].as<usize>(), count)
+        }
+    }
+}
+
+fn direct(words: &[u64], item: catalog.Entry) -> bool {
+    const steps = (item.end - item.begin) / 2 + 1
+    let step: usize = 0
+    loop {
+        early step >= steps => break true
+        const opcode = words[item.begin + step * 2]
+        early opcode == 19 || opcode == 33 => break false
+        step += 1
+    }
+}
+
+fn terminal(radio: u64, opcode: u64) -> bool {
+    early radio == 1 => opcode == 14
+    early radio == 2 => opcode == 27
+    radio == 0 && (opcode == 14 || opcode == 46)
+}
+
+fn simple(words: &[u64], item: catalog.Entry) -> bool {
+    const header = item.header
+    early !header.shaped || header.arity > 16 || header.radio > 2 || header.slots > 16 => false
+    const steps = (item.end - item.begin) / 2
+    early steps < 1 || steps > 16 || !terminal(header.radio, words[item.end]) => false
+    let step: usize = 0
+    loop {
+        early step >= steps => break true
+        const at = item.begin + step * 2
+        const opcode = words[at]
+        const operand = words[at + 1]
+        const valid = switch allowed(opcode) {
+            Body.allowed => true
+            Body.denied => false
+        }
+        early !valid => break false
+        early opcode == 3 && operand >= header.arity => break false
+        early (opcode == 16 || opcode == 17 || opcode == 18) && operand >= header.slots => break false
+        step += 1
+    }
+}
+
+pub fn bind(input: Input, summary: catalog.Summary, limits: plan.Limits, words: &var [u64]) {
+    boundary(input, summary, words)
+    for ordinal in 0..summary.routines {
+        const item = catalog.entry(words, ordinal)
+        const arity = item.header.arity.as<usize>()
+        const radio = item.header.radio.as<usize>()
+        const fallback = plan.stack(radio)
+        early table.closed(words, ordinal) && store(words, ordinal, fallback) => continue
+        table.write(words, ordinal, contract(input, item, limits, fallback))
+    }
+}
+
+fn store(words: &var [u64], ordinal: usize, pact: plan.Plan) -> bool {
+    table.write(words, ordinal, pact)
+    true
+}
+
+fn contract(input: Input, item: catalog.Entry, limits: plan.Limits, fallback: plan.Plan) -> plan.Plan {
+    const expand = simple(input.words, item)
+    early !direct(input.words, item) => plan.Plan { expand, ..fallback }
+    const pact = plan.route(limits, item.header.arity.as<usize>(), item.header.radio.as<usize>())
+    plan.Plan { expand, ..pact }
+}
+
+pub fn frame(routine: &graph.Routine, spills: usize, saved: u64) -> plan.Frame {
+    let calls = false
+    for index in 0..routine.tally.nodes {
+        const item = graph.node(routine.arena.nodes, index)
+        calls = calls || plan.clobber(item.opcode)
+    }
+    plan.Frame { calls, slots: routine.header.slots.as<usize>(), spills, saved }
+}
