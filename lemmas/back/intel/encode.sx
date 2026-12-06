@@ -1,4 +1,5 @@
 import encoding
+import intel.machine.frame
 import plan.emit.patch
 import register.pool
 import ssa.graph
@@ -41,7 +42,7 @@ fn displaced(stream: patch.Stream, mode: u8, offset: u64) -> bool {
     patch.put(stream, &[mode, offset.as<u8>()])
     true
 }
-pub fn frame(stream: patch.Stream, access: Access, offset: u64) -> bool {
+pub fn access(stream: patch.Stream, access: Access, offset: u64) -> bool {
     patch.byte(stream, encoding.marker(access.code, 0))
     patch.byte(stream, access.opcode)
     early encoding.short(offset) => displaced(stream, 0x45 + ((access.code & 7) << 3), offset)
@@ -50,10 +51,10 @@ pub fn frame(stream: patch.Stream, access: Access, offset: u64) -> bool {
     true
 }
 pub fn load(stream: patch.Stream, goal: encoding.Register, offset: u64) {
-    frame(stream, Access { opcode: 0x8b, code: goal.code }, offset)
+    access(stream, Access { opcode: 0x8b, code: goal.code }, offset)
 }
 pub fn store(stream: patch.Stream, source: encoding.Register, offset: u64) {
-    frame(stream, Access { opcode: 0x89, code: source.code }, offset)
+    access(stream, Access { opcode: 0x89, code: source.code }, offset)
 }
 fn base(stream: patch.Stream, code: u8) -> bool {
     patch.put(stream, &[0x04 + ((code & 7) << 3), 0x24])
@@ -82,13 +83,14 @@ pub fn transfer(stream: patch.Stream, target: patch.Target, opcode: u8) {
     patch.byte(stream, opcode)
     patch.reserve(stream, target)
 }
-pub fn ring(stream: patch.Stream, target: patch.Target) {
-    turn(stream)
+pub fn ring(stream: patch.Stream, target: patch.Target, bridge: bool) {
+    turn(stream, bridge)
     transfer(stream, target, 0xe8)
-    turn(stream)
+    turn(stream, bridge)
 }
-pub fn turn(stream: patch.Stream) {
-    patch.put(stream, &[0x4c, 0x87, 0x75, 0x08])
+pub fn turn(stream: patch.Stream, bridge: bool) {
+    early !bridge
+    patch.put(stream, &[0x4c, 0x87, 0x75, frame.bridge])
 }
 pub fn fault(stream: patch.Stream) {
     patch.put(stream, &[0x0f, 0x0b])
@@ -112,12 +114,12 @@ pub fn compare(stream: patch.Stream, pair: [encoding.Word; 2]) {
     let left = placed(pair[0].owned)
     let right = placed(pair[1].owned)
     early paired(stream, left, right)
-    early left < 16 && frame(stream, Access { opcode: 0x3b, code: left }, home(pair[1]))
-    early right < 16 && right != 3 && frame(stream, Access { opcode: 0x39, code: right }, home(pair[0]))
+    early left < 16 && access(stream, Access { opcode: 0x3b, code: left }, home(pair[1]))
+    early right < 16 && right != 3 && access(stream, Access { opcode: 0x39, code: right }, home(pair[0]))
     patch.put(stream, &[0x53])
     load(stream, encoding.Register { code: 3 }, home(pair[0]))
     early right < 16 && weigh(stream, right)
-    frame(stream, Access { opcode: 0x3b, code: 3 }, home(pair[1]))
+    access(stream, Access { opcode: 0x3b, code: 3 }, home(pair[1]))
     patch.put(stream, &[0x5b])
 }
 pub fn condition(stream: patch.Stream, term: graph.Term, pair: [encoding.Word; 2]) -> u8 {
@@ -137,7 +139,7 @@ fn probe(stream: patch.Stream, word: encoding.Word, term: graph.Term) -> u8 {
     0x85
 }
 fn buried(stream: patch.Stream, word: encoding.Word, term: graph.Term) -> u8 {
-    frame(stream, Access { opcode: 0x83, code: 7 }, home(word))
+    access(stream, Access { opcode: 0x83, code: 7 }, home(word))
     patch.byte(stream, 0)
     early term == graph.Term.zero => 0x84
     0x85
@@ -167,7 +169,7 @@ pub fn open(stream: patch.Stream, opcode: u8) -> usize {
 }
 pub fn home(word: encoding.Word) -> u64 {
     early encoding.incoming(word.owned) => word.owned - 0x80000000
-    0 - (word.slots + pool.slot(word.owned).as<u64>() + 1) * 8
+    frame.spill(word)
 }
 fn relay(stream: patch.Stream, move: Move, flag: bool) -> bool {
     early !flag => false
@@ -191,10 +193,10 @@ pub fn glide(stream: patch.Stream, into: encoding.Word, from: encoding.Word) -> 
     let source = placed(from.owned)
     let goal = placed(into.owned)
     early source < 16 && goal < 16 => relay(stream, Move { goal, source }, true)
-    early source < 16 && pool.spilled(into.owned) => frame(stream, Access { opcode: 0x89, code: source }, home(into))
-    early goal < 16 && pool.spilled(from.owned) => frame(stream, Access { opcode: 0x8b, code: goal }, home(from))
-    frame(stream, Access { opcode: 0xff, code: 6 }, home(from))
-    frame(stream, Access { opcode: 0x8f, code: 0 }, home(into))
+    early source < 16 && pool.spilled(into.owned) => access(stream, Access { opcode: 0x89, code: source }, home(into))
+    early goal < 16 && pool.spilled(from.owned) => access(stream, Access { opcode: 0x8b, code: goal }, home(from))
+    access(stream, Access { opcode: 0xff, code: 6 }, home(from))
+    access(stream, Access { opcode: 0x8f, code: 0 }, home(into))
 }
 struct Slot {
     code: u8
@@ -213,17 +215,17 @@ fn flip(stream: patch.Stream, move: Move) -> bool {
     patch.put(stream, &[encoding.marker(move.goal, move.source), 0x87, 0xc0 + ((move.goal & 7) << 3) + (move.source & 7)])
     true
 }
-pub fn swap(stream: patch.Stream, left: u64, right: u64, slots: u64) -> bool {
+pub fn swap(stream: patch.Stream, left: u64, right: u64, depth: u64) -> bool {
     early left == right => true
     let first = placed(left)
     let second = placed(right)
     early first < 16 && second < 16 => flip(stream, Move { goal: first, source: second })
-    early first < 16 && pool.spilled(right) => exchange(stream, Slot { code: first, offset: home(encoding.Word { owned: right, slots }) })
-    early second < 16 && pool.spilled(left) => exchange(stream, Slot { code: second, offset: home(encoding.Word { owned: left, slots }) })
+    early first < 16 && pool.spilled(right) => exchange(stream, Slot { code: first, offset: home(encoding.Word { owned: right, depth }) })
+    early second < 16 && pool.spilled(left) => exchange(stream, Slot { code: second, offset: home(encoding.Word { owned: left, depth }) })
     patch.put(stream, &[0x53])
-    load(stream, encoding.Register { code: 3 }, home(encoding.Word { owned: left, slots }))
-    exchange(stream, Slot { code: 3, offset: home(encoding.Word { owned: right, slots }) })
-    store(stream, encoding.Register { code: 3 }, home(encoding.Word { owned: left, slots }))
+    load(stream, encoding.Register { code: 3 }, home(encoding.Word { owned: left, depth }))
+    exchange(stream, Slot { code: 3, offset: home(encoding.Word { owned: right, depth }) })
+    store(stream, encoding.Register { code: 3 }, home(encoding.Word { owned: left, depth }))
     patch.put(stream, &[0x5b])
     true
 }
