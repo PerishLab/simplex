@@ -13,10 +13,11 @@ import ssa.catalog
 import ssa.graph
 
 pub struct Mode {
-    pub slots: u64
+    pub depth: u64
     pub arity: u64
     pub native: bool
     pub fast: bool
+    pub turn: bool
 }
 Mode : Copy {}
 pub view Frame {
@@ -31,7 +32,7 @@ fn owned(frame: Frame, value: u64) -> u64 {
     frame.homes[value.as<usize>()]
 }
 pub fn word(frame: Frame, item: graph.Node, index: usize) -> encoding.Word {
-    encoding.Word { owned: owned(frame, frame.inputs[item.inputs.start + index]), slots: frame.mode.slots }
+    encoding.Word { owned: owned(frame, frame.inputs[item.inputs.start + index]), depth: frame.mode.depth }
 }
 pub fn peek(frame: Frame, item: graph.Node, index: usize) -> u8 {
     let home = word(frame, item, index).owned
@@ -53,7 +54,7 @@ pub fn goal(frame: Frame, fallback: encoding.Register, item: graph.Node, index: 
     fallback.code
 }
 pub fn keep(frame: Frame, source: u8, item: graph.Node, index: usize) {
-    encode.settle(frame.stream, encoding.Register { code: source }, encoding.Word { owned: frame.homes[item.outputs.start + index], slots: frame.mode.slots })
+    encode.settle(frame.stream, encoding.Register { code: source }, encoding.Word { owned: frame.homes[item.outputs.start + index], depth: frame.mode.depth })
 }
 pub fn flush(frame: Frame, source: encoding.Register, item: graph.Node, index: usize) {
     let home = frame.homes[item.outputs.start + index]
@@ -74,7 +75,7 @@ pub fn gather(frame: Frame, item: graph.Node, lanes: &[u8], order: &[u8]) {
         work[index] = owned(frame, frame.inputs[item.inputs.start + order[index].as<usize>()])
         work[count + index] = encoding.index(lanes[index])
     }
-    slab.parallel(frame.stream, &var work, count, frame.mode.slots)
+    slab.parallel(frame.stream, &var work, count, frame.mode.depth)
 }
 pub fn receive(frame: Frame, item: graph.Node, lanes: &[u8]) {
     const count = operators.pick(item.outputs.count < lanes.len(), item.outputs.count, lanes.len())
@@ -83,7 +84,7 @@ pub fn receive(frame: Frame, item: graph.Node, lanes: &[u8]) {
         work[index] = encoding.index(lanes[index])
         work[count + index] = frame.homes[item.outputs.start + index]
     }
-    slab.parallel(frame.stream, &var work, count, frame.mode.slots)
+    slab.parallel(frame.stream, &var work, count, frame.mode.depth)
 }
 fn haul(stream: patch.Stream, goal: encoding.Register, offset: u64) -> bool {
     encode.recall(stream, goal, offset)
@@ -92,7 +93,7 @@ fn haul(stream: patch.Stream, goal: encoding.Register, offset: u64) -> bool {
 fn stash(stream: patch.Stream, word: encoding.Word, offset: u64) -> bool {
     early !pool.spilled(word.owned) => true
     encode.stack(stream, encode.Access { opcode: 0xff, code: 6 }, offset)
-    encode.frame(stream, encode.Access { opcode: 0x8f, code: 0 }, encode.home(word))
+    encode.access(stream, encode.Access { opcode: 0x8f, code: 0 }, encode.home(word))
 }
 fn lift(stream: patch.Stream, word: encoding.Word, offset: u64) -> bool {
     let code = encode.placed(word.owned)
@@ -106,18 +107,18 @@ fn put(stream: patch.Stream, source: encoding.Register, offset: u64) -> bool {
 fn deposit(stream: patch.Stream, word: encoding.Word, offset: u64) -> bool {
     const index = encode.placed(word.owned)
     early index < 16 => put(stream, encoding.Register { code: index }, offset)
-    encode.frame(stream, encode.Access { opcode: 0xff, code: 6 }, encode.home(word))
+    encode.access(stream, encode.Access { opcode: 0xff, code: 6 }, encode.home(word))
     encode.stack(stream, encode.Access { opcode: 0x8f, code: 0 }, offset)
 }
 fn place(frame: Frame, item: graph.Node, count: usize) {
     for index in 0..count {
-        const word = encoding.Word { owned: owned(frame, frame.inputs[item.inputs.start + index]), slots: frame.mode.slots }
+        const word = encoding.Word { owned: owned(frame, frame.inputs[item.inputs.start + index]), depth: frame.mode.depth }
         deposit(frame.stream, word, ((count - 1 - index) * 8).as<u64>())
     }
 }
 fn wide(state: Frame, item: graph.Node, radio: usize, pad: u64) -> bool {
     for index in 0..radio {
-        let word = encoding.Word { owned: state.homes[item.outputs.start + index], slots: state.mode.slots }
+        let word = encoding.Word { owned: state.homes[item.outputs.start + index], depth: state.mode.depth }
         lift(state.stream, word, ((radio - 1 - index) * 8).as<u64>())
     }
     frame.bump(state.stream, radio.as<u64>() * 8 + pad)
@@ -130,9 +131,9 @@ fn results(state: Frame, item: graph.Node, pad: u64) {
 fn pass(state: Frame, item: graph.Node, arity: usize, radio: usize) -> u64 {
     const count = operators.pick(radio > 2 && radio > arity, radio, arity)
     const pad = ((count + (count & 1) - arity) * 8).as<u64>()
-    frame.bump(state.stream, 0 - pad)
+    frame.pad(state.stream, pad)
     const base = item.inputs.start
-    slab.arguments(state.stream, slab.Stack { homes: state.homes, values: &state.inputs[base..base + arity], slots: state.mode.slots })
+    slab.arguments(state.stream, slab.Stack { homes: state.homes, values: &state.inputs[base..base + arity], depth: state.mode.depth })
     pad
 }
 pub fn lane(index: usize) -> u8 {
@@ -144,7 +145,7 @@ fn direct(frame: Frame, item: graph.Node, ordinal: usize) -> bool {
     const arity = target.header.arity.as<usize>()
     const lanes: [u8; 6] = [7, 6, 2, 1, 8, 9]
     arrange(frame, item, &lanes[..arity])
-    encode.ring(frame.stream, patch.Target.routine(ordinal))
+    encode.ring(frame.stream, patch.Target.routine(ordinal), frame.mode.turn)
     receive(frame, item, &[0, 2, 1, 8])
     true
 }
@@ -155,9 +156,9 @@ fn plant(frame: Frame, item: graph.Node, ordinal: usize) -> bool {
     const lanes: [u8; 5] = [6, 2, 1, 8, 9]
     arrange(frame, item, &lanes[..arity])
     patch.put(frame.stream, &[0x48, 0x8d, 0x3c, 0x24])
-    encode.ring(frame.stream, patch.Target.routine(ordinal))
+    encode.ring(frame.stream, patch.Target.routine(ordinal), frame.mode.turn)
     for index in 0..radio {
-        const word = encoding.Word { owned: frame.homes[item.outputs.start + index], slots: frame.mode.slots }
+        const word = encoding.Word { owned: frame.homes[item.outputs.start + index], depth: frame.mode.depth }
         lift(frame.stream, word, (index * 8).as<u64>())
     }
     true
@@ -173,7 +174,7 @@ pub fn invoke(frame: Frame, item: graph.Node, ordinal: usize) -> bool {
     let arity = target.header.arity.as<usize>()
     let radio = target.header.radio.as<usize>()
     const pad = pass(frame, item, arity, radio)
-    encode.ring(frame.stream, patch.Target.routine(ordinal))
+    encode.ring(frame.stream, patch.Target.routine(ordinal), frame.mode.turn)
     early radio > 2 => wide(frame, item, radio, pad)
     results(frame, item, pad)
     true
@@ -197,7 +198,7 @@ pub fn host(frame: Frame, item: graph.Node) {
     let count = memory.henna(item.operand)
     early item.operand == 0 && patch.reject(frame.stream)
     deliver(frame, item, count)
-    encode.ring(frame.stream, patch.Target.runtime(operators.widen(item.operand >= 9, item.operand + 3, item.operand - 1).as<usize>()))
+    encode.ring(frame.stream, patch.Target.runtime(operators.widen(item.operand >= 9, item.operand + 3, item.operand - 1).as<usize>()), frame.mode.turn)
     keep(frame, 0, item, 0)
 }
 pub fn pointer(frame: Frame, ordinal: usize, item: graph.Node) {
@@ -218,9 +219,9 @@ pub fn text(frame: Frame, item: graph.Node) {
 pub fn indirect(frame: Frame, item: graph.Node, radio: usize) {
     const pad = pass(frame, item, item.operand.as<usize>(), radio)
     read(frame, 0, item, item.operand.as<usize>())
-    encode.turn(frame.stream)
+    encode.turn(frame.stream, frame.mode.turn)
     patch.put(frame.stream, &[0xff, 0xd0])
-    encode.turn(frame.stream)
+    encode.turn(frame.stream, frame.mode.turn)
     early radio > 2 && wide(frame, item, radio, pad)
     results(frame, item, pad)
 }

@@ -22,7 +22,7 @@ pub view Edge {
     pub inputs: &[u64]
     pub work: &var [u64]
     pub literals: &[u64]
-    pub outlines: &[usize]
+    pub layout: frame.Layout
 }
 
 pub view Site {
@@ -38,8 +38,6 @@ pub struct Mark {
     pub total: usize
     pub origin: usize
     pub index: usize
-    pub spills: usize
-    pub saved: u64
     pub fast: u64
 }
 
@@ -86,7 +84,7 @@ pub fn allocate(frame: select.Frame, item: graph.Node) -> bool {
 
 fn reserved(frame: select.Frame, item: graph.Node, slot: usize) -> bool {
     encode.immediate(frame.stream, encoding.Register { code: 1 }, item.operand)
-    encode.ring(frame.stream, patch.Target.runtime(slot))
+    encode.ring(frame.stream, patch.Target.runtime(slot), frame.mode.turn)
     select.receive(frame, item, &[0, 2])
     true
 }
@@ -101,7 +99,7 @@ pub fn fill(frame: select.Frame, item: graph.Node) -> bool {
 
 fn stuffed(frame: select.Frame, item: graph.Node) -> bool {
     encode.immediate(frame.stream, encoding.Register { code: 8 }, item.operand)
-    encode.ring(frame.stream, patch.Target.runtime(9))
+    encode.ring(frame.stream, patch.Target.runtime(9), frame.mode.turn)
     select.receive(frame, item, &[0, 2])
     true
 }
@@ -115,7 +113,7 @@ pub fn free(frame: select.Frame, item: graph.Node) -> bool {
 
 fn freed(frame: select.Frame, item: graph.Node) -> bool {
     select.arrange(frame, item, &[1, 2])
-    encode.ring(frame.stream, patch.Target.runtime(10))
+    encode.ring(frame.stream, patch.Target.runtime(10), frame.mode.turn)
     true
 }
 
@@ -135,43 +133,40 @@ fn admit(edge: Edge, routine: &graph.Routine, code: u64) -> bool {
         }
     }
     for index in 0..count { edge.work[count + index] = edge.work[6 + index] }
-    slab.parallel(edge.stream, edge.work, count, routine.header.slots)
+    slab.parallel(edge.stream, edge.work, count, edge.layout.depth)
 }
 
-fn anchor(stream: patch.Stream, slots: u64, spills: usize, code: u64) {
-    early (code & 2) == 0 || code >= 4
-    encode.store(stream, encoding.Register { code: 7 }, 0 - (slots + spills.as<u64>() + 6) * 8)
-}
-
-pub fn prologue(edge: Edge, site: Site, routine: &graph.Routine, score: unit.Score) -> bool {
-    let code = score.pact.mode.raw() + operators.widen(score.pact.leaf, 4, 0)
-    early code >= 4 => admit(edge, routine, code)
+pub fn geometry(site: Site, routine: &graph.Routine, score: unit.Score) -> frame.Layout {
+    early score.pact.leaf => frame.layout(routine.header, score, 0)
     const native = site.meta.len() > 0 && site.meta[0] == 1
-    const extra = margin(routine, site.state.table, native).as<u64>()
-    let tail = operators.widen((code & 2) != 0 && code < 4, 1, 0)
-    let raw = (routine.header.slots + score.spills.as<u64>() + 5 + extra + tail) * 8
-    frame.enter(edge.stream, ((raw + 15) / 16) * 16 + 8)
-    frame.preserve(frame.Outline { stream: edge.stream, offsets: edge.outlines }, frame.Save { mask: score.saved, offset: 0 - (routine.header.slots + score.spills.as<u64>() + 1) * 8 })
-    anchor(edge.stream, routine.header.slots, score.spills, code)
-    admit(edge, routine, code)
-    true
+    frame.layout(routine.header, score, margin(routine, site.state.table, native).as<u64>())
 }
 
-fn reload(stream: patch.Stream, slots: u64, mark: Mark) {
-    early mark.fast >= 4
-    encode.load(stream, encoding.Register { code: 7 }, 0 - (slots + mark.spills.as<u64>() + 6) * 8)
+fn anchor(edge: Edge) {
+    early edge.layout.anchor == 0
+    encode.store(edge.stream, encoding.Register { code: 7 }, edge.layout.anchor)
+}
+
+pub fn prologue(edge: Edge, routine: &graph.Routine, code: u64) -> bool {
+    early code >= 4 => admit(edge, routine, code)
+    frame.enter(edge.stream, edge.layout)
+    anchor(edge)
+    admit(edge, routine, code)
+}
+
+fn reload(edge: Edge) {
+    early edge.layout.anchor == 0
+    encode.load(edge.stream, encoding.Register { code: 7 }, edge.layout.anchor)
 }
 
 fn release(edge: Edge, lane: graph.Branch, header: graph.Header, mark: Mark) -> bool {
-    reload(edge.stream, header.slots, mark)
+    reload(edge)
     for index in 0..header.radio.as<usize>() {
-        let word = encoding.Word { owned: edge.homes[edge.inputs[lane.inputs.start + index].as<usize>()], slots: header.slots }
+        let word = encoding.Word { owned: edge.homes[edge.inputs[lane.inputs.start + index].as<usize>()], depth: edge.layout.depth }
         slab.send(edge.stream, word, slab.Address { base: 7, offset: (index * 8).as<u64>() })
     }
     early mark.fast >= 4 => frame.done(edge.stream)
-    frame.restore(frame.Outline { stream: edge.stream, offsets: edge.outlines }, frame.Save { mask: mark.saved, offset: 0 - (header.slots + mark.spills.as<u64>() + 1) * 8 })
-    frame.leave(edge.stream, 0)
-    true
+    frame.leave(edge.stream, edge.layout, 0)
 }
 
 fn retire(edge: Edge, lane: graph.Branch, header: graph.Header) {
@@ -186,7 +181,7 @@ fn retire(edge: Edge, lane: graph.Branch, header: graph.Header) {
         used += 1
     }
     for index in 0..used { edge.work[used + index] = edge.work[count + index] }
-    slab.parallel(edge.stream, edge.work, used, header.slots)
+    slab.parallel(edge.stream, edge.work, used, edge.layout.depth)
     for index in 0..count {
         const source = edge.inputs[lane.inputs.start + index].as<usize>()
         early edge.literals[source] == pool.bridge => continue
@@ -194,29 +189,27 @@ fn retire(edge: Edge, lane: graph.Branch, header: graph.Header) {
     }
 }
 
-fn many(edge: Edge, lane: graph.Branch, header: graph.Header, mark: Mark) -> bool {
+fn many(edge: Edge, lane: graph.Branch, header: graph.Header) -> bool {
     const start = lane.inputs.start
-    slab.arguments(edge.stream, slab.Stack { homes: edge.homes, values: &edge.inputs[start..start + header.radio.as<usize>()], slots: header.slots })
-    frame.reload(edge.stream, frame.Save { mask: mark.saved, offset: 0 - (header.slots + mark.spills.as<u64>() + 1) * 8 })
-    patch.put(edge.stream, &[0x4c, 0x8b, 0x75, 0x08, 0x4c, 0x8b, 0x5d, 0x10, 0x4c, 0x8b, 0x55, 0x00])
+    slab.arguments(edge.stream, slab.Stack { homes: edge.homes, values: &edge.inputs[start..start + header.radio.as<usize>()], depth: edge.layout.depth })
+    frame.reload(edge.stream, edge.layout)
+    patch.put(edge.stream, &[0x4c, 0x8b, 0x75, frame.bridge, 0x4c, 0x8b, 0x5d, frame.resume, 0x4c, 0x8b, 0x55, frame.link])
     encode.stack(edge.stream, encode.Access { opcode: 0x8d, code: 6 }, (header.radio - 1) * 8)
-    const offset = 24 + (header.arity - header.radio) * 8
-    encode.frame(edge.stream, encode.Access { opcode: 0x8d, code: 7 }, 24 + (header.arity - 1) * 8)
+    const offset = frame.argument(header.arity - header.radio)
+    encode.access(edge.stream, encode.Access { opcode: 0x8d, code: 7 }, frame.argument(header.arity - 1))
     encoding.immediate(edge.stream, encoding.Register { code: 1 }, header.radio)
     patch.put(edge.stream, &[0xfd, 0xf3, 0x48, 0xa5, 0xfc])
-    encode.frame(edge.stream, encode.Access { opcode: 0x8d, code: 4 }, offset)
+    encode.access(edge.stream, encode.Access { opcode: 0x8d, code: 4 }, offset)
     patch.put(edge.stream, &[0x4c, 0x89, 0xd5, 0x41, 0xff, 0xe3])
     true
 }
 
 pub fn finish(edge: Edge, lane: graph.Branch, header: graph.Header, mark: Mark) -> bool {
-    early (mark.fast & 3) == 0 && header.radio > 2 => many(edge, lane, header, mark)
+    early (mark.fast & 3) == 0 && header.radio > 2 => many(edge, lane, header)
     early (mark.fast & 2) != 0 => release(edge, lane, header, mark)
     retire(edge, lane, header)
     early mark.fast >= 4 => frame.done(edge.stream)
-    frame.restore(frame.Outline { stream: edge.stream, offsets: edge.outlines }, frame.Save { mask: mark.saved, offset: 0 - (header.slots + mark.spills.as<u64>() + 1) * 8 })
-    frame.leave(edge.stream, operators.widen((mark.fast & 3) != 0, 0, header.arity))
-    true
+    frame.leave(edge.stream, edge.layout, operators.widen((mark.fast & 3) != 0, 0, header.arity))
 }
 
 fn stub(stream: patch.Stream, meta: &[u64], imports: &var [artifact.Relocation], index: usize) {
