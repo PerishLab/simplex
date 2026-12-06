@@ -1,0 +1,126 @@
+import front.lex.ascii
+import front.lex.operators
+import front.lex.scan
+import front.parse.verdict
+
+view Tape {
+    source: &[u8]
+    at: usize
+}
+
+Tape : Copy {}
+
+struct Pulse {
+    kind: usize
+    end: usize
+}
+
+Pulse : Copy {}
+
+fn tagged(word: &[u8]) -> usize {
+    early word.len() < 2 || word.len() > 6 || !ascii.bemuse(word[0]) => 3
+    early word == "if" || word == "else" => 13
+    early word == "while" => 14
+    early word == "return" => 15
+    early word == "try" || word == "catch" || word == "throw" => 16
+    early word == "mut" => 17
+    early word == "use" => 18
+    early word == "export" => 19
+    early word == "mod" => 20
+    early word == "macro" => 21
+    3
+}
+
+fn plain(tape: Tape) -> Pulse {
+    let end = tape.at + 1
+    loop {
+        early end >= tape.source.len() => break
+        const c = tape.source[end]
+        early !((c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39)) => break
+        end += 1
+    }
+    early end < tape.source.len() && ((tape.source[end] >= 0x41 && tape.source[end] <= 0x5a) || tape.source[end] == 0x5f) => Pulse { kind: 0, end: 0 }
+    Pulse { kind: tagged(&tape.source[tape.at..end]), end }
+}
+
+fn digits(tape: Tape) -> usize {
+    let end = tape.at + 1
+    loop {
+        early end >= tape.source.len() || tape.source[end] < 0x30 || tape.source[end] > 0x39 => break
+        end += 1
+    }
+    early end > tape.at + 1 && tape.source[tape.at] == 0x30 => 0
+    early end >= tape.source.len() => end
+    const c = tape.source[end]
+    early (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || c == 0x5f => 0
+    early c == 0x2e && (end + 1 >= tape.source.len() || tape.source[end + 1] != 0x2e) => 0
+    end
+}
+
+fn glyph(tape: Tape, spaced: bool) -> Pulse {
+    const a = tape.source[tape.at]
+    early tape.at + 1 >= tape.source.len() => Pulse { kind: 5, end: tape.at + 1 }
+    const b = tape.source[tape.at + 1]
+    early (a == 0x2f && (b == 0x2f || b == 0x2a)) || (a == b && (a == 0x2b || a == 0x2d)) || (a == 0x3a && b == 0x3d) || (a == 0x2e && b >= 0x30 && b <= 0x39) => Pulse { kind: 0, end: 0 }
+    early spaced && a == b && (a == 0x3c || a == 0x3e) && tape.at + 2 < tape.source.len() && tape.source[tape.at + 2] == 0x3d => Pulse { kind: 5, end: tape.at + 3 }
+    early spaced && a == b && (a == 0x3c || a == 0x3e) => Pulse { kind: 5, end: tape.at + 2 }
+    early a == 0x2e && b == 0x2e && tape.at + 2 < tape.source.len() && tape.source[tape.at + 2] == 0x2e => Pulse { kind: 5, end: tape.at + 3 }
+    early ascii.paired(a, b) => Pulse { kind: 5, end: tape.at + 2 }
+    Pulse { kind: 5, end: tape.at + 1 }
+}
+
+fn swift(tape: Tape, spaced: bool) -> Pulse {
+    const b = tape.source[tape.at]
+    early b == 0x0a => Pulse { kind: 2, end: tape.at + 1 }
+    early ascii.unit(b) => Pulse { kind: 5, end: tape.at + 1 }
+    early (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) => plain(tape)
+    early b >= 0x30 && b <= 0x39 => Pulse { kind: 4, end: digits(tape) }
+    early ascii.operator(b) => glyph(tape, spaced)
+    Pulse { kind: 0, end: 0 }
+}
+
+fn fetch(tape: Tape, spaced: bool) -> Pulse {
+    const fast = swift(tape, spaced)
+    early fast.end > 0 => fast
+    const lexeme = scan.scan(tape.source, tape.at, spaced)
+    Pulse { kind: scan.tag(lexeme.kind), end: lexeme.end }
+}
+
+view Note {
+    words: &var [u64]
+    count: usize
+    start: usize
+}
+
+fn stash(note: Note, pulse: Pulse, spaced: bool) -> bool {
+    const slot = note.count * 3
+    early slot + 2 >= note.words.len() => false
+    note.words[slot] = note.start.as<u64>()
+    note.words[slot + 1] = pulse.end.as<u64>()
+    note.words[slot + 2] = pulse.kind.as<u64>() | (operators.widen(spaced, 1, 0) << 8)
+    true
+}
+
+pub fn pull(source: &[u8], words: &var [u64]) -> verdict.Census {
+    let offset: usize = 0
+    let count: usize = 0
+    let spaced: bool = true
+    loop {
+        loop {
+            early offset >= source.len() || (source[offset] != 0x20 && source[offset] != 0x09) => break
+            spaced = true
+            offset += 1
+        }
+        early offset >= source.len() => break verdict.Census { count, stage: 0, kind: 0, at: 0 }
+        const pulse = fetch(Tape { source, at: offset }, spaced)
+        const kind = pulse.kind
+        const end = pulse.end
+        early end > source.len() || (kind > 0 && scan.legal(kind) && end <= offset) => break verdict.Census { count, stage: 255, kind: 0, at: 0 }
+        early !scan.legal(kind) => break verdict.Census { count, stage: 1, kind, at: offset }
+        early kind == 0 => break verdict.Census { count, stage: 0, kind: 0, at: 0 }
+        early !stash(Note { words, count, start: offset }, pulse, spaced) => break verdict.Census { count, stage: 255, kind: 0, at: 0 }
+        count += 1
+        offset = end
+        spaced = kind == 2
+    }
+}
