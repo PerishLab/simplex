@@ -560,7 +560,7 @@ Linux uses direct syscalls with zero libc dependencies. Darwin binds
 `libSystem.B.dylib`. PE32+ binds the wide file and I/O APIs from
 `KERNEL32.dll` and uses `ntdll.dll` for directory-relative repair of
 malformed UTF-16 names. Native builds consume the checked-in shim encodings.
-`tools/filing` holds the shim and staged module sources.
+`tools/host/filing` holds the shim and staged module sources.
 
 #### Network capability (#168)
 
@@ -574,7 +574,7 @@ is present. Windows IOCP stores a persistent `OVERLAPPED` and `WSABUF` in each
 of 32 wait slots (64 bytes plus leftover buffer space); Unix keeps 64 slots of
 32 bytes. Sub-millisecond remainders round up to at least 1 ms for epoll and
 `GetQueuedCompletionStatus`; kqueue keeps remaining nanoseconds on `timespec`.
-`tools/socket` holds the tri-OS reactor sources.
+`tools/host/socket` holds the tri-OS reactor sources.
 
 #### Structured OS threads and Futex-family `Lock<T>` (#173)
 
@@ -602,7 +602,7 @@ bit `65536`):
   `thread.join(handle)` waits for completion, reclaims thread resources, and
   returns `Result<i64, Fault>`. Any unjoined `Handle` leaving scope is
   deterministically auto-joined before the enclosing stack frame tears down.
-- **Tri-OS native backends (`tools/thread`)**:
+- **Tri-OS native backends (`tools/host/thread`)**:
   - **Linux x86_64 (zero-`libc.so.6`)**: 3-state atomic `SYS_futex`
     (`FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE`) for `Lock<T>`, and direct
     `SYS_mmap` + `SYS_clone` (`CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID`)
