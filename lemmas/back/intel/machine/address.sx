@@ -8,22 +8,26 @@ import register.pool
 import site.text.ascii
 import ssa.graph
 
-fn cold(stream: patch.Stream, pad: trap.Trap, opcode: u8, reason: usize) {
+fn cold(stream: patch.Stream, pad: trap.Trap, opcode: u8, reason: u64) {
     early trap.jump(pad, stream, opcode, reason)
     let skip = encode.open(stream, opcode - 0x10)
     encode.fault(stream)
     encode.tie(stream, skip, stream.cursor[0])
 }
 
+fn mark(item: graph.Node) -> u64 {
+    item.flags | (item.operand & 0xffffffff00000000)
+}
+
 fn checked(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
     select.arrange(frame, item, &[0, 1, 2])
     early (item.flags & graph.safe) != 0
     patch.put(frame.stream, &[0x48, 0x39, 0xca])
-    cold(frame.stream, pad, 0x83, 1)
+    cold(frame.stream, pad, 0x83, trap.cause(1, mark(item)))
 }
 
 pub fn width(item: graph.Node) -> u64 {
-    early item.opcode == 50 => item.operand
+    early item.opcode == 50 => item.operand & 0xffffffff
     item.extra
 }
 
@@ -49,8 +53,8 @@ pub fn direct(scan: Scan, item: graph.Node) -> bool {
     (item.extra == 1 || item.extra == 4 || item.extra == 8) && scan.literals[scan.inputs[item.inputs.start + 3].as<usize>()] != pool.bridge
 }
 
-fn fail(stream: patch.Stream, pad: trap.Trap) -> bool {
-    early trap.hop(pad, stream, 1) => true
+fn fail(stream: patch.Stream, pad: trap.Trap, reason: u64) -> bool {
+    early trap.hop(pad, stream, reason) => true
     encode.fault(stream)
     true
 }
@@ -73,11 +77,12 @@ fn fault(code: u8) -> u8 {
 
 fn verify(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
     early (item.flags & graph.safe) != 0
+    const reason = trap.cause(1, mark(item))
     const value = frame.literals[frame.inputs[item.inputs.start + 2].as<usize>()]
     const limit = frame.literals[frame.inputs[item.inputs.start + 1].as<usize>()]
     early value != pool.bridge && limit != pool.bridge && value < limit
-    early value != pool.bridge && limit != pool.bridge && fail(frame.stream, pad)
-    cold(frame.stream, pad, fault(bounds(frame, item)), 1)
+    early value != pool.bridge && limit != pool.bridge && fail(frame.stream, pad, reason)
+    cold(frame.stream, pad, fault(bounds(frame, item)), reason)
 }
 
 pub fn record(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
@@ -90,11 +95,12 @@ pub fn record(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
     slab.record(frame.stream, &frame.homes[outputs..outputs + width.as<usize>()], frame.mode.slots)
 }
 pub fn bytes(frame: select.Frame, item: graph.Node, size: u64, pad: trap.Trap) -> bool {
+    const reason = trap.cause(2, mark(item))
     select.arrange(frame, item, &[0, 2, 1, 11])
     patch.put(frame.stream, &[0x49, 0x39, 0xd3])
-    cold(frame.stream, pad, 0x87, 2)
+    cold(frame.stream, pad, 0x87, reason)
     patch.put(frame.stream, &[0x4c, 0x39, 0xd9])
-    cold(frame.stream, pad, 0x87, 2)
+    cold(frame.stream, pad, 0x87, reason)
     patch.put(frame.stream, &[0x49, 0x29, 0xcb])
     early size == 0 => span(frame, item)
     patch.put(frame.stream, &[0x48, 0x8d, 0x04, 8 + encoding.scale(size)])
@@ -213,7 +219,7 @@ pub fn locate(frame: select.Frame, item: graph.Node, safe: bool, pad: trap.Trap)
     select.read(frame, 0, item, 0)
     encode.frame(frame.stream, encode.Access { opcode: 0x3b, code: 0 }, 24 + (frame.mode.arity - item.operand - 2) * 8)
     early safe => bounded(frame, item)
-    cold(frame.stream, pad, 0x83, 3)
+    cold(frame.stream, pad, 0x83, trap.cause(3, item.flags))
     fetch(frame, item)
     true
 }
