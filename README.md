@@ -1,12 +1,17 @@
 # Simplex native workspace
 
 The prototype contains a native compiler and its sources. Unpack the
-matching fixed-digest seed as `./simplex` and run the following commands.
+matching fixed-digest seed as `./simplex`. Build the workspace and run the
+inner-loop checks.
 
 ```sh
 ./simplex build
-./simplex guard
-./simplex guard tools/corpus/fault   # expected exit 7
+./simplex smoke
+```
+
+Use the workspace fixture to exercise sealing and publishing.
+
+```sh
 ./simplex seal tools/workspace/lemmas/parcel
 mkdir -p /tmp/simplex-home
 ./simplex publish tools/workspace/lemmas/parcel --home /tmp/simplex-home
@@ -28,7 +33,7 @@ a successful compilation. Discovery, import resolution, manifest checks and
 formatting run on each build. Removing the receipt or running without a kernel
 SHA-256 socket takes the full build path.
 
-The workspace manifest selects the eight acyclic compiler Lemmas (`ir`, `site`, `front`, `back`, `ink`, `object`, `pack`, `cli`), Simplex app and guard tool. With a schema-only manifest, the driver discovers Lemmas under
+The workspace manifest selects the eight acyclic compiler Lemmas (`ir`, `site`, `front`, `back`, `ink`, `object`, `pack`, `cli`), the Simplex app and the `guard`, `profile` and `smoke` tools. With a schema-only manifest, the driver discovers Lemmas under
 `lemmas/`, app entries at `apps/*/main.sx` and private tools at `tools/*.sx`.
 Daily lifecycle verbs are `build`, `seal` and `publish`. A root `build`
 verifies the whole-Bailiwick shared graph (`lemmas/*`, `apps/*`, `tools/*.sx`),
@@ -52,14 +57,26 @@ add `--json` for the same entry as an object.
 From that directory, run `../../simplex build` and `../../simplex arguments hello`.
 The tool receives one five-byte argument and exits 25.
 
-To reproduce the compiler from disk, run the following commands in this directory.
+`./simplex smoke` runs machine and decoder unit checks and executes a
+representative corpus case. For delivery, run the three-generation check
+and full guard from the workspace root. The full guard also profiles fresh
+images for all three targets.
 
 ```sh
 ./simplex build lemmas/cli/process.sx -o ./sxc
 ./sxc build simplex -o ./simplex
 ./simplex build simplex -o ./simplex2
 cmp ./simplex ./simplex2
+./simplex guard
+./simplex guard tools/corpus/fault   # expected exit 7
 ```
+
+`./simplex profile <binary>` prints a JSON instruction profile for a native
+Simplex ELF64, PE32+, or Mach-O 64 image up to 16 MiB. It reports file-backed
+executable bytes separately from the decoded startup, runtime and routine
+code. The trap map identifies the code end, keeping constant pools, trailing
+trap tables and import data out of the instruction totals. Family percentages
+use one common instruction total. See [the measurement contract](DESIGN.md#native-image-profiles).
 
 The native guard reads tools/corpus/list. A pass row checks an executable,
 a read row checks the native frontend grammar, a reject row checks a numeric
