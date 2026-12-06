@@ -1,7 +1,12 @@
+import graph.modules
+import ir.instruction
 import ir.layout.segment
+import ir.site
 import model.frame.arena
 import model.frame.frame
+import model.frame.index
 import model.frame.lens
+import site.text.operators
 
 pub struct Sink {
     pub head: usize
@@ -15,6 +20,20 @@ pub struct Repeat {
 }
 
 Repeat : Copy {}
+
+pub struct Piece {
+    pub start: usize
+    pub end: usize
+}
+
+Piece : Copy {}
+
+pub struct Label {
+    pub stem: Piece
+    pub name: Piece
+}
+
+Label : Copy {}
 
 fn open(slab: lens.Slab, sink: &var Sink) {
     early sink.head != 0
@@ -60,4 +79,156 @@ pub fn repeat(slab: lens.Slab, sink: &var Sink, item: Repeat) -> usize {
     frame.emit(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, segment.Kind.repeat.raw(), item.width.as<u64>())
     frame.emit(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, item.count.as<u64>(), item.bits)
     item.width * item.count
+}
+
+fn bump(byte: u8, count: u64) -> u64 {
+    early byte == 10 => count + 1
+    count
+}
+
+pub fn lines(data: &[u8], bounds: Piece) -> u64 {
+    early bounds.end < bounds.start => 1
+    let count: u64 = 1
+    let step = bounds.start
+    loop {
+        early step >= bounds.end || step >= data.len() => break count
+        count = bump(data[step], count)
+        step += 1
+    }
+}
+
+pub fn piece(focus: lens.Charter, token: usize) -> Piece {
+    early token >= lens.tokens(focus.left).as<usize>() => Piece { start: 0, end: 0 }
+    let base = arena.tape().right.tail.header + 3 * token
+    let start = focus.cells[base].as<usize>()
+    let stop = focus.cells[base + 1].as<usize>()
+    early stop < start || stop > focus.data.len() => Piece { start: 0, end: 0 }
+    Piece { start, end: stop }
+}
+
+pub fn named(focus: lens.Charter, item: usize) -> Piece {
+    early item == 0 => Piece { start: 0, end: 0 }
+    piece(focus, focus.cells[item + 2].as<usize>())
+}
+
+pub fn owner(cells: lens.Slab, item: usize, files: usize) -> usize {
+    early item == 0 || item + 1 >= cells.cells.len() => files
+    let found = cells.cells[item + 1].as<usize>()
+    early found < files => found
+    files
+}
+
+pub fn extent(data: &[u8], file: modules.File) -> usize {
+    early file.start < file.path || file.start > data.len() => 0
+    file.start - file.path
+}
+
+fn slash(byte: u8) -> bool {
+    byte == 0x2f || byte == 0x5c || byte == 0
+}
+
+fn trim(data: &[u8], span: Piece) -> usize {
+    early span.end >= span.start + 4 && data[span.end - 3] == 0x2e && data[span.end - 2] == 0x73 && data[span.end - 1] == 0x78 => span.end - 3
+    span.end
+}
+
+fn stem(data: &[u8], file: modules.File) -> Piece {
+    const size = extent(data, file)
+    early size == 0 => Piece { start: 0, end: 0 }
+    let start = file.path
+    for at in file.path..file.start {
+        start = operators.pick(slash(data[at]), at + 1, start)
+    }
+    const end = trim(data, Piece { start, end: file.start })
+    early end > start => Piece { start, end }
+    Piece { start: 0, end: 0 }
+}
+
+pub fn label(focus: lens.Charter, files: &[modules.File], pair: lens.Bounds) -> Label {
+    const name = named(focus, pair.low)
+    early name.end <= name.start || pair.high >= files.len() => Label { stem: Piece { start: 0, end: 0 }, name }
+    Label { stem: stem(focus.data, files[pair.high]), name }
+}
+
+pub fn wide(item: Label) -> usize {
+    early item.name.end <= item.name.start => 0
+    const head = item.stem.end - item.stem.start
+    const tail = item.name.end - item.name.start
+    early head > 0 => head + 1 + tail
+    tail
+}
+
+pub fn words(size: usize) -> usize {
+    1 + (size + 7) / 8
+}
+
+fn take(left: usize) -> usize {
+    early left > 8 => 8
+    left
+}
+
+fn fetch(data: &[u8], item: Label, at: usize) -> u8 {
+    const head = item.stem.end - item.stem.start
+    early head == 0 => data[item.name.start + at]
+    early at < head => data[item.stem.start + at]
+    early at == head => 0x2e
+    data[item.name.start + (at - head - 1)]
+}
+
+fn weave(data: &[u8], item: Label, base: usize, limit: usize) -> u64 {
+    let word: u64 = 0
+    for step in 0..limit {
+        const unit = fetch(data, item, base + step).as<u64>()
+        word = word | (unit << (step * 8).as<u64>())
+    }
+    word
+}
+
+pub fn write(cells: lens.Slab, data: &[u8], item: Label) {
+    const size = wide(item)
+    frame.plant(cells, size.as<u64>())
+    let at: usize = 0
+    loop {
+        early at >= size => break
+        frame.plant(cells, weave(data, item, at, take(size - at)))
+        at += 8
+    }
+}
+
+pub fn put(cells: lens.Slab, data: &[u8], span: Piece) {
+    write(cells, data, Label { stem: Piece { start: 0, end: 0 }, name: span })
+}
+
+fn locate(data: &[u8], files: &[modules.File], cells: lens.Slab, pair: lens.Bounds) -> u64 {
+    const frames = pair.low
+    early frames == 0 || frames - 1 >= lens.routines(cells.left).as<usize>() => 0
+    const item = index.grasp(cells, frames - 1)
+    const found = owner(cells, item, files.len())
+    early found >= files.len() => 0
+    const file = files[found]
+    const span = piece(lens.Charter { data, cells: cells.cells, left: cells.left, edge: cells.edge }, pair.high)
+    early !(span.end > span.start && span.start >= file.source && span.end <= file.end) => 0
+    const row = lines(data, Piece { start: file.source, end: span.start })
+    operators.widen(row > 0x7fff, 0x7fff, row)
+}
+
+pub fn resolve(data: &[u8], files: &[modules.File], cells: lens.Slab) {
+    const origin = lens.origin(cells.left).as<usize>()
+    const used = lens.used(cells.left).as<usize>()
+    early used < 2
+    const end = site.mark(&cells.cells[origin..origin + used])
+    let frames: usize = 0
+    let step: usize = 0
+    loop {
+        early step + 1 >= end => break
+        const at = origin + step
+        const oasis = cells.cells[at]
+        const abase = cells.cells[at + 1]
+        step += 2
+        frames += operators.pick(oasis == instruction.Code.frame.raw(), 1, 0)
+        early !index.trapping(oasis) || (abase >> 33) == 0 => continue
+        const token = ((abase >> 33) - 1).as<usize>()
+        const line = locate(data, files, lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, lens.Bounds { low: frames, high: token })
+        cells.cells[at + 1] = (abase & 0xffffffff) | (line << 33)
+    }
 }

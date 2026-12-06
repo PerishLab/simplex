@@ -1,0 +1,188 @@
+import back.intel.binary
+import cli.command.verify
+import harness.scratch
+import ir.instruction
+import object.elf.header
+import pack.record.syntax
+import process
+import site.file.output
+
+fn drain(child: process.Child, haven: &var [u8]) -> Result<usize, Fault> {
+    let total: usize = 0
+    loop {
+        early total >= haven.len() => break Result.err(Fault.fault)
+        let got = process.read(child.error, &var haven[total..])?
+        early got == 0 => break Result.ok(total)
+        total += got
+    }
+}
+
+fn finish(child: process.Child, haven: &var [u8]) -> Result<usize, Fault> {
+    let total = drain(child, haven)?
+    let closed = process.close(child.error)?
+    let status = process.wait(child)?
+    early closed != 0 || status.code != 7 || status.signal != 0 => Result.ok(0)
+    Result.ok(total)
+}
+
+fn shout(dest: &[u8], haven: &var [u8]) -> Result<usize, Fault> {
+    let command: [u8; 256] = [0; 256]
+    early dest.len() + 1 > command.len() => Result.err(Fault.fault)
+    for index in 0..dest.len() { command[index] = dest[index] }
+    command[dest.len()] = 0
+    let empty: [u8; 1] = [0; 1]
+    let spec = process.Spec { scope: process.Scope.single, input: process.Stream.discard, output: process.Stream.discard, error: process.Stream.pipe }
+    let child = process.spawn(spec, &command[..dest.len() + 1], &empty[..0], &empty[..0])?
+    finish(child, haven)
+}
+
+pub fn reports(file: &[u8], expected: &[u8]) -> bool {
+    let note: [u8; 1024] = [0; 1024]
+    switch shout(file, &var note) {
+        Result.err(fault) => false
+        Result.ok(size) => size > 0 && &note[..size] == expected
+    }
+}
+
+pub fn compile(root: &[u8], source: Text, name: Text, mode: u64) -> bool {
+    let path: [u8; 256] = [0; 256]
+    let file: [u8; 256] = [0; 256]
+    const wide = scratch.text(root, source, &var path)
+    const thin = scratch.text(root, name, &var file)
+    wide > 0 && thin > 0 && verify.drive(&path[..wide], &file[..thin], mode) == 0
+}
+
+fn append(buffer: &var [u8], at: usize, text: Text) -> usize {
+    text.write(buffer, at)
+}
+
+fn frame(buffer: &var [u8], at: usize, root: &[u8], line: [Text; 2]) -> usize {
+    const mid = append(buffer, at, line[0])
+    const end = mid + syntax.copy(&var buffer[mid..], root)
+    append(buffer, end, line[1])
+}
+
+fn case(root: &[u8], files: [Text; 2], source: Text, line: [Text; 2]) -> bool {
+    early !scratch.write(root, files[0], source) || !compile(root, files[0], files[1], 0) => false
+    let file: [u8; 256] = [0; 256]
+    let expected: [u8; 1024] = [0; 1024]
+    const thin = scratch.text(root, files[1], &var file)
+    const wide = frame(&var expected, 0, root, line)
+    thin > 0 && reports(&file[..thin], &expected[..wide])
+}
+
+fn lines(root: &[u8]) -> bool {
+    const bounds = "pub fn main() -> i64 {\n    const base: i64 = 3\n    let slots: [i64; 2] = [base, 5]\n    const spot = slots[0].as<usize>()\n    slots[spot]\n}\n"
+    const slice = "pub fn main() -> i64 {\n    const base: i64 = 4\n    let slots: [i64; 2] = [base, 5]\n    const stop = slots[0].as<usize>()\n    const part = &slots[..stop]\n    part.len().as<i64>()\n}\n"
+    const divide = "pub fn main() -> i64 {\n    const top: i64 = 12\n    let slots: [i64; 2] = [0, 5]\n    const step = slots[0]\n    top / step\n}\n"
+    case(root, ["bounds.sx", "bounds"], bounds, ["panic: bounds in bounds.main (", "/bounds.sx:5)\n"]) &&
+        case(root, ["slice.sx", "slice"], slice, ["panic: slice in slice.main (", "/slice.sx:5)\n"]) &&
+        case(root, ["divide.sx", "divide"], divide, ["panic: divide in divide.main (", "/divide.sx:5)\n"])
+}
+
+fn located(root: &[u8]) -> bool {
+    let file: [u8; 256] = [0; 256]
+    const thin = scratch.text(root, "marked", &var file)
+    early thin == 0 => false
+    const words: [u64; 46] = [
+        1,
+        0,
+        44,
+        1,
+        45,
+        0,
+        2,
+        0,
+        2,
+        0,
+        12,
+        1,
+        14,
+        0,
+        1,
+        2,
+        44,
+        1,
+        45,
+        0,
+        2,
+        1,
+        instruction.Code.index.raw(),
+        0xc00000000,
+        14,
+        0,
+        26,
+        0,
+        40,
+        0,
+        instruction.Code.trace.raw(),
+        1,
+        30,
+        0x632f736c6f6f742f,
+        0x656d2f737570726f,
+        0x746f6e2f79726f6d,
+        0x78732e656369,
+        2,
+        1,
+        5,
+        0x7972746e65,
+        0,
+        1,
+        4,
+        0x6e69616d,
+        0,
+    ]
+    let bytes: [u8; 8192] = [0; 8192]
+    const start = header.header()
+    const size = binary.image(&words, &var bytes[start..])
+    early size == 0 => false
+    header.image(&var bytes[..start], start + size, start)
+    early output.store(&file[..thin], &bytes[..start + size], 3) != 0 => false
+    let expected: [u8; 1024] = [0; 1024]
+    const wide = "panic: locate in main (/tools/corpus/memory/notice.sx:6)\n  at entry (/tools/corpus/memory/notice.sx:1)\n".write(&var expected, 0)
+    reports(&file[..thin], &expected[..wide])
+}
+
+fn leaf(root: &[u8]) -> bool {
+    const source = "fn pick(items: &[i64], at: usize) -> i64 {\n    items[at]\n}\nfn step(items: &[i64], at: usize) -> i64 {\n    pick(items, at) + 1\n}\npub fn main() -> i64 {\n    let slots: [i64; 2] = [3, 4]\n    step(&slots, slots[0].as<usize>())\n}\n"
+    early !scratch.write(root, "leaf.sx", source) || !compile(root, "leaf.sx", "leaf", 0) => false
+    let file: [u8; 256] = [0; 256]
+    let expected: [u8; 1024] = [0; 1024]
+    const thin = scratch.text(root, "leaf", &var file)
+    let at = frame(&var expected, 0, root, ["panic: bounds in leaf.pick (", "/leaf.sx:2)\n"])
+    at = frame(&var expected, at, root, ["  at leaf.step (", "/leaf.sx:4)\n"])
+    at = frame(&var expected, at, root, ["  at leaf.main (", "/leaf.sx:7)\n"])
+    early !(thin > 0 && reports(&file[..thin], &expected[..at])) => false
+    const sample = "fn ratio(value: i64) -> i64 {\n    12 / value\n}\nfn step(value: i64) -> i64 {\n    ratio(value) + 1\n}\npub fn main() -> i64 {\n    let slots: [i64; 1] = [0]\n    step(slots[0])\n}\n"
+    early !scratch.write(root, "ratio.sx", sample) || !compile(root, "ratio.sx", "ratio", 0) => false
+    const wide = scratch.text(root, "ratio", &var file)
+    let end = frame(&var expected, 0, root, ["panic: divide in ratio.ratio (", "/ratio.sx:2)\n"])
+    end = frame(&var expected, end, root, ["  at ratio.step (", "/ratio.sx:4)\n"])
+    end = frame(&var expected, end, root, ["  at ratio.main (", "/ratio.sx:7)\n"])
+    early !(wide > 0 && reports(&file[..wide], &expected[..end])) => false
+    const trim = "fn cut(items: &[i64], stop: usize) -> &[i64] {\n    &items[..stop]\n}\nfn step(items: &[i64], stop: usize) -> i64 {\n    cut(items, stop).len().as<i64>()\n}\npub fn main() -> i64 {\n    let slots: [i64; 2] = [3, 4]\n    step(&slots, slots[0].as<usize>())\n}\n"
+    early !scratch.write(root, "trim.sx", trim) || !compile(root, "trim.sx", "trim", 0) => false
+    const mark = scratch.text(root, "trim", &var file)
+    let last = frame(&var expected, 0, root, ["panic: slice in trim.cut (", "/trim.sx:2)\n"])
+    last = frame(&var expected, last, root, ["  at trim.step (", "/trim.sx:4)\n"])
+    last = frame(&var expected, last, root, ["  at trim.main (", "/trim.sx:7)\n"])
+    mark > 0 && reports(&file[..mark], &expected[..last])
+}
+
+fn chain(root: &[u8]) -> bool {
+    const source = "fn inner(value: i64) -> i64 {\n    const top: i64 = 12\n    top / value\n}\nfn fourth(value: i64) -> i64 {\n    inner(value) + 4\n}\nfn third(value: i64) -> i64 {\n    fourth(value) + 3\n}\nfn second(value: i64) -> i64 {\n    third(value) + 2\n}\nfn first(value: i64) -> i64 {\n    second(value) + 1\n}\npub fn main() -> i64 {\n    let slots: [i64; 1] = [0]\n    first(slots[0])\n}\n"
+    early !scratch.write(root, "chain.sx", source) || !compile(root, "chain.sx", "chain", 0) => false
+    let file: [u8; 256] = [0; 256]
+    let expected: [u8; 1024] = [0; 1024]
+    const thin = scratch.text(root, "chain", &var file)
+    let at = frame(&var expected, 0, root, ["panic: divide in chain.inner (", "/chain.sx:3)\n"])
+    at = frame(&var expected, at, root, ["  at chain.fourth (", "/chain.sx:5)\n"])
+    at = frame(&var expected, at, root, ["  at chain.third (", "/chain.sx:8)\n"])
+    at = frame(&var expected, at, root, ["  at chain.second (", "/chain.sx:11)\n"])
+    at = frame(&var expected, at, root, ["  at chain.first (", "/chain.sx:14)\n"])
+    thin > 0 && reports(&file[..thin], &expected[..at])
+}
+
+pub fn audit(root: &[u8]) -> bool {
+    lines(root) && located(root) && leaf(root) && chain(root)
+}
