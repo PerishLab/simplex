@@ -1,11 +1,9 @@
 # Simplex native workspace
 
-The prototype contains a native compiler and its sources. Unpack the
-matching fixed-digest seed as `./simplex`. Build the workspace and run the
-inner-loop checks.
+Install the standing `simplex` release from Wharf (`curl -fsSL https://releases.simplex.perish.uk/manage.sh | sh` on Linux/macOS, or `https://releases.simplex.perish.uk/manage.ps1` on Windows), or bootstrap `./simplex` from an installed `simplex` binary. Build the workspace and run the inner-loop checks:
 
 ```sh
-./simplex build
+simplex build
 ./simplex smoke
 ```
 
@@ -17,12 +15,10 @@ mkdir -p /tmp/simplex-home
 ./simplex publish tools/workspace/lemmas/parcel --home /tmp/simplex-home
 ```
 
-Linux x86_64 seed SHA-256 is
-`eda21d42ab63c1326b30c80d311051ca4dbc530ec6d140c5dfb38e818da52fed`.
-Windows x86_64 seed SHA-256 is
-`0e539bd1ff270867fde3aa818066c550d88601eefd919809370d163facb71cbc`.
-macOS ARM64 seed SHA-256 is
-`7c3bdaddcd8760d60e5b8932dd666b636d9dd075bcfa00053863fd4e4cd1d31a`.
+Wharf bootstraps each new release across `x86_64-unknown-linux-gnu`,
+`aarch64-apple-darwin` and `x86_64-pc-windows-msvc` from the standing stable
+`simplex` channel on `https://releases.simplex.perish.uk`; the user-facing
+`SKILL.md` brief is hosted on Depot (`https://depot.simplex.perish.uk`).
 
 On Linux, a repeat workspace build keeps a byte-identical executable with its
 original inode and modification time. For a single native app, the compiler
