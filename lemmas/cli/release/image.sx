@@ -1,0 +1,98 @@
+import object.release.identity
+
+fn word(bytes: &[u8], at: usize, width: usize) -> usize {
+    early at > bytes.len() || width > bytes.len() - at => 0
+    identity.read(&bytes[at..], width)
+}
+
+struct Span {
+    start: usize
+    size: usize
+}
+
+Span : Copy {}
+
+fn region(bytes: &[u8], range: Span) -> usize {
+    let at = range.start
+    let size = range.size
+    early size != identity.Field.size.raw() || at == 0 || at > bytes.len() || size > bytes.len() - at => 0
+    at
+}
+
+fn named(bytes: &[u8], at: usize) -> bool {
+    early at > bytes.len() || 7 > bytes.len() - at => false
+    &bytes[at..at + 7] == ".relid\0"
+}
+
+fn elf(bytes: &[u8]) -> usize {
+    let table = word(bytes, 40, 8)
+    let width = word(bytes, 58, 2)
+    let count = word(bytes, 60, 2)
+    let index = word(bytes, 62, 2)
+    early width != 64 || index >= count || table > bytes.len() || count * width > bytes.len() - table => 0
+    let names = word(bytes, table + index * width + 24, 8)
+    early names >= bytes.len() => 0
+    let found: usize = 0
+    for section in 0..count {
+        let at = table + section * width
+        early !named(bytes, names + word(bytes, at, 4)) => continue
+        found = region(bytes, Span { start: word(bytes, at + 24, 8), size: word(bytes, at + 32, 8) })
+        break
+    }
+    found
+}
+
+fn portable(bytes: &[u8]) -> usize {
+    let header = word(bytes, 60, 4)
+    early word(bytes, header, 4) != 0x4550 => 0
+    let count = word(bytes, header + 6, 2)
+    let table = header + 24 + word(bytes, header + 20, 2)
+    early table > bytes.len() || count * 40 > bytes.len() - table => 0
+    let found: usize = 0
+    for section in 0..count {
+        let at = table + section * 40
+        early &bytes[at..at + 8] != ".relid\0\0" => continue
+        early word(bytes, at + 8, 4) != word(bytes, at + 16, 4) => break
+        found = region(bytes, Span { start: word(bytes, at + 20, 4), size: word(bytes, at + 8, 4) })
+        break
+    }
+    found
+}
+
+fn segment(bytes: &[u8], range: Span) -> usize {
+    let at = range.start
+    let width = range.size
+    early word(bytes, at, 4) != 0x19 || width < 72 || &bytes[at + 8..at + 24] != "__DATA\0\0\0\0\0\0\0\0\0\0" => 0
+    let count = word(bytes, at + 64, 4)
+    early count > (width - 72) / 80 => 0
+    let found: usize = 0
+    for section in 0..count {
+        let start = at + 72 + section * 80
+        early &bytes[start..start + 16] != "__relid\0\0\0\0\0\0\0\0\0" => continue
+        found = region(bytes, Span { start: word(bytes, start + 48, 4), size: word(bytes, start + 40, 8) })
+        break
+    }
+    found
+}
+
+fn mach(bytes: &[u8]) -> usize {
+    let count = word(bytes, 16, 4)
+    let at: usize = 32
+    let found: usize = 0
+    for index in 0..count {
+        let width = word(bytes, at + 4, 4)
+        early width < 8 || at > bytes.len() || width > bytes.len() - at => break
+        found = segment(bytes, Span { start: at, size: width })
+        early found > 0 => break
+        at += width
+    }
+    found
+}
+
+pub fn offset(bytes: &[u8]) -> usize {
+    let magic = word(bytes, 0, 4)
+    early magic == 0x464c457f => elf(bytes)
+    early magic == 0xfeedfacf => mach(bytes)
+    early (magic & 0xffff) == 0x5a4d => portable(bytes)
+    0
+}

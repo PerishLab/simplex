@@ -33,6 +33,14 @@ a successful compilation. Discovery, import resolution, manifest checks and
 formatting run on each build. Removing the receipt or running without a kernel
 SHA-256 socket takes the full build path.
 
+`simplex --help` prints command usage. `simplex --version` prints the
+Wharf-bound release marker, or `simplex 0.0.0` for a local unbound build.
+Release builds of the Simplex app embed a 4096-byte `RELEASE.IDENT.V2`
+region in ELF `.relid`, Mach-O `__DATA,__relid`, or PE `.relid`. The emitted
+target determines the origin triple. The compiler leaves the commit and
+binding payload empty for Wharf to bind offline. Windows builds also carry
+`IMAGE_DEBUG_TYPE_REPRO`.
+
 The workspace manifest selects the eight acyclic compiler Lemmas (`ir`, `site`, `front`, `back`, `ink`, `object`, `pack`, `cli`), the Simplex app and the `guard`, `profile` and `smoke` tools. With a schema-only manifest, the driver discovers Lemmas under
 `lemmas/`, app entries at `apps/*/main.sx` and private tools at `tools/*.sx`.
 Daily lifecycle verbs are `build`, `seal` and `publish`. A root `build`
