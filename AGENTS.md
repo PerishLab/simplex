@@ -14,6 +14,7 @@ Simplex（候选封域，`Project #13 · Simplex · Native`）拥有 `.sx` 系�
 
 - 根 `simplex.toml`（`schema = "simplex.workspace/v1"`）命名工作区：`lemmas/<name>/` 为带自身 `simplex.toml` 的可复用包；`apps/<name>/main.sx` 为可独立构建、运行与交付的程序；`tools/<name>.sx` 为按名运行、可导入 Lemma 的仓内私有工具（工作区 `build` 不发射 `tools` 产物）。
 - 裸名在 `apps/<name>/main.sx` 存在时打开它，否则打开 `tools/<name>.sx`；含 `/` 或以 `.sx` 结尾的路径视为文件。无入口参数的 `build` 在工作区根目录为每个 `app` 写出可执行体，并核验整封域共享图（`lemmas/*`、`apps/*`、`tools/*.sx`），对合法源码原地零冗余格式化（解析失败文件保持原样）；无 `apps/` 的纯 Lemma 工作区仍以退出码 `0` 完成。
+- `build --verify`（同义 `--front`）对工作区或指定目录/入口做单遍封域模块图加载：原地格式化合法源码，跑完全部前端与模块级门禁（类型、借用、`{ ... }` 骨架桩退出 `4`、词法/词表/扇出/文件定律、`module.signature`、全封域 SSA `module.clone` 退出 `7`），跳过 `SSA -> Machine -> RegAlloc -> Encode -> Object` 且不发射二进制。无 `-o` 的目录目标 `build <dir>` 走同一单遍零代码生成路径。并行分支合入 `main` 前须对已同步的 `main` 跑通 `./simplex build --verify`，以免跨 PR 的 `module.clone` / `module.signature` 碰撞漏入主干。
 - 当加载源码含 `{ ... }` 骨架桩（`fn` 或 `struct`/`enum`/`view`）时，`build` 原地格式化合法源码，执行整封域类型、借用、契约、词法与克隆检查，在 `stderr` 输出 `path:line:col: skeleton stub` 且不发射二进制，以退出码 `4` 结束；`seal` 与 `publish` 以退出码 `7` 拒绝 `{ ... }` 骨架桩。
 - 生产成员为 8 个严格无环（DAG）编译器工作区 Lemma——第 0 层 `ir`、`site`，第 1 层 `front`、`back`，第 2 层 `ink`、`object`，第 3 层 `pack`，第 4 层 `cli`（入口 `lemmas/cli/process.sx`）——以及 `simplex` 应用与 `guard` 工具；`tools/workspace` 下含共享 `witness.mark` 的双程序、参数计数工具与私有封印夹具。
 - 干净检出由固定摘要原生种子构建首代驱动（Linux x86_64 种子 SHA-256：`21804d24cabcf8827b5e82763ffead612abbea88483bd5e1dbada36479307d88`；Windows x86_64 种子 SHA-256：`5a4f43c9612f0f6812aabf478b3200fa88c52a7e5e62bda6fd053d3b6c0ea44e`；macOS ARM64 种子 SHA-256：`9f22533ebe9fd91b1f1e048baf0833d0c21f9c0d09d66e875a4dfe1efd12dfa0`）：
@@ -79,6 +80,7 @@ Simplex（候选封域，`Project #13 · Simplex · Native`）拥有 `.sx` 系�
 
 日常 Linux 验证通过原生 `.sx` 驱动执行：
 ```sh
+./simplex build --verify
 ./simplex build
 ./simplex prove
 ./simplex guard
@@ -86,7 +88,7 @@ Simplex（候选封域，`Project #13 · Simplex · Native`）拥有 `.sx` 系�
 ./simplex seal tools/workspace/lemmas/parcel
 ./simplex publish tools/workspace/lemmas/parcel --home <existing-dir>
 ```
-其中 `./simplex guard tools/corpus/fault` 必须以退出码 `7` 失败；同时运行 `plumb doctor .` 与 `ectropy .` 核验原生工作区骨架席位，提交须经 `plumb guard` 附带 `Plumb-Guard-Proof`。
+`./simplex build --verify` 为单遍零代码生成封域检查（目录目标如 `./simplex build lemmas/back` 同路径），须在并行分支合入已同步的 `main` 前跑通；`./simplex guard tools/corpus/fault` 必须以退出码 `7` 失败；同时运行 `plumb doctor .` 与 `ectropy .` 核验原生工作区骨架席位，提交须经 `plumb guard` 附带 `Plumb-Guard-Proof`。
 
 ## Exit
 
