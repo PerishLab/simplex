@@ -1,9 +1,13 @@
+import harness.basis.runner
+import harness.basis.scratch
 import site.file.manifest
 import site.host
 
 const blank: u8 = 0
 
-struct Request {
+view Request {
+    driver: &[u8]
+    out: &[u8]
     verb: Text
     extra: Text
     count: usize
@@ -11,37 +15,19 @@ struct Request {
 
 Request : Copy {}
 
-fn driver(packet: &var [u8]) -> usize {
-    let probe: [u8; 1] = [blank; 1]
-    const parent = host.finish(0, &var probe, 15)
-    early parent <= 0 => 0
-    let scale: i64 = 1
-    loop {
-        early parent / scale < 10 => break
-        scale = scale * 10
-    }
-    let at = "/proc/".write(packet, 0)
-    loop {
-        early scale == 0 => break
-        packet[at] = (parent / scale % 10).as<u8>() + 48
-        at += 1
-        scale = scale / 10
-    }
-    "/exe".write(packet, at)
-}
-
 fn invoke(request: Request) -> i64 {
-    let packet: [u8; 128] = [blank; 128]
-    const end = driver(&var packet)
-    early end == 0 => -1
+    let packet: [u8; 384] = [blank; 384]
+    const end = request.driver.len()
+    early end == 0 || end + 96 > packet.len() => -1
+    packet[..end].copy(request.driver)
     const verb = "cookbook".write(&var packet, end + 1)
     const first = request.verb.write(&var packet, verb + 1)
     request.extra.write(&var packet, first + 1)
     host.finish(2 + request.count.as<i64>(), &var packet, 14)
 }
 
-fn redirected(path: &[u8], request: Request) -> i64 {
-    const file = host.open(path, 1)
+fn redirected(request: Request) -> i64 {
+    const file = host.open(request.out, 1)
     early file < 0 => -1
     let stream: [u8; 1] = [1; 1]
     const ready = host.finish(file, &var stream, 10)
@@ -50,11 +36,11 @@ fn redirected(path: &[u8], request: Request) -> i64 {
     invoke(request)
 }
 
-fn capture(path: &[u8], request: Request) -> i64 {
+fn capture(request: Request) -> i64 {
     let stream: [u8; 1] = [1; 1]
     const saved = host.finish(1, &var stream, 11)
     early saved < 0 => -1
-    const status = redirected(path, request)
+    const status = redirected(request)
     const restore = host.finish(saved, &var stream, 10)
     host.close(saved)
     early restore < 0 => -1
@@ -97,10 +83,10 @@ fn prefix(bytes: &var [u8], code: Text, machine: bool) -> usize {
     heading(bytes, code, ["# ", "\n\n## Trigger\n\n"])
 }
 
-fn opened(path: &[u8], request: Request, code: Text, machine: bool) -> bool {
-    early capture(path, request) != 0 => false
+fn opened(code: Text, request: Request, machine: bool) -> bool {
+    early capture(request) != 0 => false
     let bytes = List.filled(65536, blank)
-    const used = manifest.load(path, &var bytes)
+    const used = manifest.load(request.out, &var bytes)
     early used < 0 => false
     const body = &bytes[..used.as<usize>()]
     let header: [u8; 128] = [blank; 128]
@@ -110,40 +96,51 @@ fn opened(path: &[u8], request: Request, code: Text, machine: bool) -> bool {
     manifest.contains(body, "## Solution\n\n") && manifest.contains(body, "## Evidence\n\n") && manifest.contains(body, "## EXIT\n\n")
 }
 
-fn expect(path: &[u8], request: Request, form: Format) -> bool {
-    early capture(path, request) != status(form) => false
+fn expect(form: Format, request: Request) -> bool {
+    early capture(request) != status(form) => false
     let bytes = List.filled(65536, blank)
-    const used = manifest.load(path, &var bytes)
+    const used = manifest.load(request.out, &var bytes)
     used >= 0 && matches(&bytes[..used.as<usize>()], form)
 }
 
-fn added(path: &[u8]) -> bool {
-    const codes = ["borrow.conflict", "borrow.pool", "module.clone", "module.constant", "module.path", "module.receiver", "model.backing", "model.bucket", "model.slot", "model.text", "surface.slice", "surface.record", "control.combination", "control.depth", "control.dispatch", "control.loop", "control.unused"]
+fn added(driver: &[u8], out: &[u8]) -> bool {
+    const codes = ["borrow.conflict", "borrow.pool", "module.clone", "module.constant", "module.layout", "module.path", "module.receiver", "model.backing", "model.bucket", "model.slot", "model.text", "surface.slice", "surface.record", "control.combination", "control.depth", "control.dispatch", "control.loop", "control.unused"]
     for code in codes {
-        const request = Request { verb: code, extra: "", count: 1 }
-        early !opened(path, request, code, false) => false
-        early !opened(path, Request { extra: "--json", count: 2, ..request }, code, true) => false
+        const request = Request { driver, out, verb: code, extra: "", count: 1 }
+        early !opened(code, request, false) => false
+        early !opened(code, Request { extra: "--json", count: 2, ..request }, true) => false
     }
     true
 }
 
-pub fn cases(path: &[u8]) -> bool {
-    const list = Request { verb: "", extra: "", count: 0 }
+fn exercise(driver: &[u8], out: &[u8]) -> bool {
+    const list = Request { driver, out, verb: "", extra: "", count: 0 }
     const machine = Request { verb: "--json", count: 1, ..list }
     const page = Request { verb: "lexical.compound", ..machine }
-    const classify = Request { verb: "surface.bucket", extra: "", count: 1 }
-    const file = Request { verb: "module.file", extra: "", count: 1 }
-    added(path) && expect(path, list, Format.index) && expect(path, machine, Format.catalog) && expect(path, page, Format.page) &&
-        expect(path, Request { extra: "--json", count: 2, ..page }, Format.object) &&
-        expect(path, Request { extra: "lexical.compound", count: 2, ..machine }, Format.object) &&
-        opened(path, classify, "surface.bucket", false) &&
-        opened(path, Request { extra: "--json", count: 2, ..classify }, "surface.bucket", true) &&
-        opened(path, Request { verb: "--json", extra: "surface.bucket", count: 2 }, "surface.bucket", true) &&
-        opened(path, file, "module.file", false) &&
-        opened(path, Request { extra: "--json", count: 2, ..file }, "module.file", true) &&
-        opened(path, Request { verb: "--json", extra: "module.file", count: 2 }, "module.file", true) &&
-        expect(path, Request { verb: "missing", ..page }, Format.refused) &&
-        expect(path, Request { verb: "--bad", ..machine }, Format.refused) &&
-        expect(path, Request { extra: "--json", count: 2, ..machine }, Format.refused) &&
-        expect(path, Request { extra: "model.field", count: 2, ..page }, Format.refused)
+    const classify = Request { driver, out, verb: "surface.bucket", extra: "", count: 1 }
+    const file = Request { driver, out, verb: "module.file", extra: "", count: 1 }
+    added(driver, out) && expect(Format.index, list) && expect(Format.catalog, machine) && expect(Format.page, page) &&
+        expect(Format.object, Request { extra: "--json", count: 2, ..page }) &&
+        expect(Format.object, Request { extra: "lexical.compound", count: 2, ..machine }) &&
+        opened("surface.bucket", classify, false) &&
+        opened("surface.bucket", Request { extra: "--json", count: 2, ..classify }, true) &&
+        opened("surface.bucket", Request { driver, out, verb: "--json", extra: "surface.bucket", count: 2 }, true) &&
+        opened("module.file", file, false) &&
+        opened("module.file", Request { extra: "--json", count: 2, ..file }, true) &&
+        opened("module.file", Request { driver, out, verb: "--json", extra: "module.file", count: 2 }, true) &&
+        expect(Format.refused, Request { verb: "missing", ..page }) &&
+        expect(Format.refused, Request { verb: "--bad", ..machine }) &&
+        expect(Format.refused, Request { extra: "--json", count: 2, ..machine }) &&
+        expect(Format.refused, Request { extra: "model.field", count: 2, ..page })
+}
+
+pub fn cases(path: &[u8]) -> bool {
+    let root: [u8; 128] = [blank; 128]
+    const size = scratch.make(&var root)
+    early size == 0 => false
+    let binary: [u8; 256] = [blank; 256]
+    const span = scratch.text(&root[..size], "simplex", &var binary)
+    const built = span > 0 && runner.bloom(runner.Folder { root: &root[..size] }, "apps/simplex/main.sx", "simplex", 0) == 0
+    const checked = built && exercise(&binary[..span], path)
+    scratch.clean(&var root) && checked
 }
