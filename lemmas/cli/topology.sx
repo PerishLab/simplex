@@ -1,5 +1,6 @@
 import front.graph.audit
 import front.graph.notice
+import layout
 import site.file.manifest
 import site.file.output
 import site.file.paths
@@ -11,86 +12,69 @@ import site.text.operators
 const blank: u8 = 0
 const page: usize = 4096
 const limit: usize = 10
+const depth: usize = 4
 
-view Cursor {
-    bytes: &[u8]
-    at: usize
+enum Anchor {
+    none
+    lemma
+    app
 }
+Anchor : Copy {}
 
-Cursor : Copy {}
+enum Phase {
+    seat
+    lemmas
+    apps
+    tools
+}
+Phase : Copy {}
 
 view Child {
     path: &[u8]
     name: &[u8]
+    phase: Phase
+    level: usize
 }
-
 Child : Copy {}
-
-fn space(byte: u8) -> bool {
-    byte == 0x20 || byte == 0x09 || byte == 0x0d
-}
-
-fn trim(line: &[u8]) -> usize {
-    let at: usize = 0
-    loop {
-        early at >= line.len() || !space(line[at]) => break at
-        at += 1
-    }
-}
-
-fn directive(line: &[u8]) -> bool {
-    early line.len() >= 7 && &line[..6] == "import" && space(line[6]) => true
-    line.len() >= 6 && &line[..5] == "dylib" && space(line[5])
-}
-
-fn newline(tail: &[u8]) -> usize {
-    let at: usize = 0
-    loop {
-        early at >= tail.len() || tail[at] == 0x0a => break at
-        at += 1
-    }
-}
 
 fn excess(source: &[u8]) -> usize {
     let lines: usize = 0
     let start: usize = 0
     loop {
         early start >= source.len() => break 0
-        let width = newline(&source[start..])
-        let span = &source[start..start + width]
-        let first = trim(span)
-        let counted = first < span.len() && !directive(&span[first..])
-        lines += operators.pick(counted, 1, 0)
+        const width = source.prefixat(start, `[^\n]*`)
+        const ignored = (&source[start..start + width]) ~ `^[ \t\r]*(?:$|(?:import|dylib)[ \t\r])`
+        lines += operators.pick(ignored, 0, 1)
         early lines > 300 => break start
         start += width + 1
     }
 }
 
 fn reside(tail: &[u8]) -> bool {
-    early tail.len() >= 7 && &tail[..7] == "lemmas/" => true
-    early tail.len() >= 5 && &tail[..5] == "apps/" => true
-    tail.len() >= 6 && &tail[..6] == "tools/"
+    tail ~ `^(?:lemmas|apps|tools)/`
+}
+
+fn bailiwick(tail: &[u8]) -> usize {
+    const head = tail.prefixat(0, `(?:lemmas|apps|tools)/[^/]*`)
+    operators.pick(head < tail.len(), head + 1, head)
+}
+
+fn inner(berth: store.Cursor) -> bool {
+    const tail = &berth.text[berth.index..]
+    early tail[0] != 0x74 => false
+    const cut = bailiwick(tail)
+    early cut >= tail.len() || !reside(&tail[cut..]) => false
+    &tail[..cut] == "tools/workspace/" || layout.nested(&berth.text[..berth.index + cut - 1])
 }
 
 fn scope(path: &[u8]) -> usize {
     let at: usize = 0
     loop {
         early at >= path.len() => break 0
-        let tail = &path[at..]
-        let hit = (at == 0 || path[at - 1] == 0x2f) && reside(tail)
-        early hit && tail.len() >= 13 && &tail[..13] == "tools/corpus/" => break 0
-        let nested = tail.len() >= 16 && &tail[..16] == "tools/workspace/" && reside(&tail[16..])
-        early hit && !nested => break at + 1
-        at += 1
-    }
-}
-
-fn bailiwick(tail: &[u8]) -> usize {
-    early tail[0] == 0x74 => 6
-    let at: usize = operators.pick(tail[0] == 0x6c, 7, 5)
-    loop {
-        early at >= tail.len() => break tail.len()
-        early tail[at] == 0x2f => break at + 1
+        const tail = &path[at..]
+        const hit = (at == 0 || path[at - 1] == 0x2f) && reside(tail)
+        early hit && (tail ~ `^tools/(?:corpus|host)/`) => break 0
+        early hit && !inner(store.Cursor { text: path, index: at }) => break at + 1
         at += 1
     }
 }
@@ -103,47 +87,52 @@ fn slashes(tail: &[u8]) -> usize {
     seen
 }
 
-fn buried(berth: Cursor, bytes: &[u8]) -> i64 {
-    let tail = &berth.bytes[berth.at - 1..]
-    let anchor = bailiwick(tail)
-    early slashes(&tail[anchor..]) <= 3 => 0
-    notice.report(berth.bytes, bytes, rules.Code.path.raw(), 0)
+fn buried(berth: store.Cursor, bytes: &[u8]) -> i64 {
+    const tail = &berth.text[berth.index - 1..]
+    const cut = bailiwick(tail)
+    early tail[0] != 0x74 && cut == tail.len() => layout.fail(berth.text)
+    early slashes(&tail[cut..]) <= 3 => 0
+    notice.report(berth.text, bytes, rules.Code.path.raw(), 0)
     7
 }
 
-fn record(berth: Cursor) -> usize {
-    let size = berth.bytes[berth.at + 16].as<usize>() + berth.bytes[berth.at + 17].as<usize>() * 256
-    early size >= 20 && berth.at + size <= berth.bytes.len() => size
-    0
+fn skipped(name: &[u8], anchor: Anchor) -> bool {
+    early name.len() == 0 || name[0] == 0x2e => true
+    switch anchor {
+        Anchor.lemma => name == "simplex.toml"
+        Anchor.app => name == "main.sx"
+        Anchor.none => false
+    }
 }
 
-fn overfull(raw: &[u8], prior: usize) -> usize {
-    let count = prior
+fn overfull(anchor: Anchor, berth: store.Cursor) -> usize {
+    let seen = berth.index
     let panel: usize = 0
     loop {
-        early count > limit || panel + 19 >= raw.len() => break count
-        let size = record(Cursor { bytes: raw, at: panel })
-        early size == 0 => break count
-        count += operators.pick(raw[panel + 19] != 0x2e && raw[panel + 19] != 0, 1, 0)
+        early seen > limit || panel + 19 >= berth.text.len() => break seen
+        const size = store.astute(store.Cursor { text: berth.text, index: panel })
+        early size == 0 => break seen
+        const width = store.narcs(berth.text, store.Span { start: panel + 19, limit: panel + size })
+        seen += operators.pick(skipped(&berth.text[panel + 19..panel + 19 + width], anchor), 0, 1)
         panel += size
     }
 }
 
-fn count(handle: i64, raw: &var [u8]) -> usize {
+fn count(handle: i64, anchor: Anchor, raw: &var [u8]) -> usize {
     let seen: usize = 0
     loop {
-        let got = output.entries(handle, raw)
+        const got = output.entries(handle, raw)
         early got <= 0 || got.as<usize>() > raw.len() => break seen
-        seen = overfull(&raw[..got.as<usize>()], seen)
+        seen = overfull(anchor, store.Cursor { text: &raw[..got.as<usize>()], index: seen })
         early seen > limit => break seen
     }
 }
 
-fn crowded(path: &[u8]) -> bool {
-    let handle = host.open(path, 0)
+fn crowded(path: &[u8], anchor: Anchor) -> bool {
+    const handle = host.open(path, 0)
     early handle < 0 => false
     let raw = List.filled(page, blank)
-    let seen = count(handle, &var raw[..page])
+    const seen = count(handle, anchor, &var raw[..page])
     host.close(handle)
     seen > limit
 }
@@ -153,138 +142,157 @@ fn fanout(path: &[u8]) -> i64 {
     7
 }
 
-fn recook(path: &[u8], berth: Cursor) -> i64 {
-    notice.report(path, berth.bytes, rules.Code.file.raw(), berth.at)
+fn recook(path: &[u8], berth: store.Cursor) -> i64 {
+    notice.report(path, berth.text, rules.Code.file.raw(), berth.index)
     7
 }
 
-fn parents(berth: Cursor, seen: &var [u64]) -> i64 {
-    let end = paths.directory(berth.bytes)
+fn anchor(first: u8, folder: &[u8]) -> Anchor {
+    early first == 0x6c || (first == 0x74 && manifest.spend(folder)) => Anchor.lemma
+    early first == 0x61 => Anchor.app
+    Anchor.none
+}
+
+fn tier(first: u8, folder: &[u8], top: bool) -> Anchor {
+    early !top => Anchor.none
+    anchor(first, folder)
+}
+
+fn parents(seen: &var [u64], berth: store.Cursor) -> i64 {
+    const origin = berth.index - 1
+    const tail = &berth.text[origin..]
+    const stop = origin + bailiwick(tail)
+    let end = paths.directory(berth.text)
     loop {
-        early end <= berth.at => break 0
-        let daily = &berth.bytes[..end - 1]
-        let h = audit.hash(daily)
+        early end < stop => break 0
+        const daily = &berth.text[..end - 1]
+        const h = audit.hash(daily)
         early audit.seen(&seen, h) => break 0
-        early crowded(daily) => break fanout(daily)
+        early crowded(daily, tier(tail[0], daily, end == stop)) => break fanout(daily)
         audit.remember(seen, h)
         end = paths.directory(daily)
     }
 }
 
 pub fn fleece(path: &[u8], bytes: &[u8]) -> i64 {
-    let at = excess(bytes)
-    early at > 0 => recook(path, Cursor { bytes, at })
+    const at = excess(bytes)
+    early at > 0 => recook(path, store.Cursor { text: bytes, index: at })
     0
 }
 
 pub fn stung(path: &[u8], bytes: &[u8], seen: &var [u64]) -> i64 {
-    let at = excess(bytes)
-    early at > 0 => recook(path, Cursor { bytes, at })
-    let base = scope(path)
+    const at = excess(bytes)
+    early at > 0 => recook(path, store.Cursor { text: bytes, index: at })
+    const base = scope(path)
     early base == 0 => 0
-    let root = Cursor { bytes: path, at: base }
-    let code = buried(root, bytes)
+    const root = store.Cursor { text: path, index: base }
+    const code = buried(root, bytes)
     early code != 0 => code
-    parents(root, seen)
+    parents(seen, root)
 }
 
-fn naves(berth: Cursor, end: usize) -> usize {
-    let at = berth.at
-    loop {
-        early at >= end || berth.bytes[at] == 0 => break at
-        at += 1
+fn file(pair: store.Clip) -> i64 {
+    early !paths.hover(pair.left) => 0
+    const base = scope(pair.right)
+    early base == 0 => 0
+    buried(store.Cursor { text: pair.right, index: base }, &pair.right[..0])
+}
+
+fn tooling(pair: store.Clip, level: usize) -> i64 {
+    early pair.left == "corpus" || pair.left == "host" => 0
+    early layout.nested(pair.right) => seats(store.Cursor { text: pair.right, index: level + 1 })
+    tree(anchor(0x74, pair.right), store.Cursor { text: pair.right, index: 0 })
+}
+
+fn member(item: Child, child: &[u8]) -> i64 {
+    const folder = store.folder(child, 3)
+    const pair = store.Clip { left: item.name, right: child }
+    switch item.phase {
+        Phase.seat => {
+            early folder => tree(Anchor.none, store.Cursor { text: child, index: 0 })
+            file(pair)
+        }
+        Phase.lemmas => {
+            early !folder => 0
+            tree(Anchor.lemma, store.Cursor { text: child, index: 0 })
+        }
+        Phase.apps => {
+            early !folder => 0
+            tree(Anchor.app, store.Cursor { text: child, index: 0 })
+        }
+        Phase.tools => {
+            early !folder => 0
+            tooling(pair, item.level)
+        }
     }
 }
 
-fn descends(glyph: Child) -> i64 {
-    let child: [u8; 512] = [blank; 512]
-    let labor = manifest.jaggy(store.Clip { left: glyph.path, right: glyph.name }, &var child)
-    tree(&child[..labor])
-}
-
-fn descend(glyph: Child) -> i64 {
-    let cap = glyph.path.len() + glyph.name.len() + 1
-    early cap <= 512 => descends(glyph)
+fn visit(item: Child) -> i64 {
+    early item.name.len() == 0 || item.name[0] == 0x2e => 0
+    const cap = item.path.len() + item.name.len() + 2
     let child = List.filled(cap, blank)
-    let labor = manifest.jaggy(store.Clip { left: glyph.path, right: glyph.name }, &var child[..cap])
-    tree(&child[..labor])
+    early child.len() != cap => 8
+    const end = manifest.jaggy(store.Clip { left: item.path, right: item.name }, &var child[..cap])
+    early end == 0 => 8
+    member(item, &child[..end])
 }
 
-fn expend(glyph: Child, enter: bool) -> i64 {
-    early !enter => 0
-    descend(glyph)
-}
-
-fn source(path: &[u8]) -> i64 {
-    let base = scope(path)
-    early base == 0 => 0
-    buried(Cursor { bytes: path, at: base }, &path[..0])
-}
-
-fn inspect(glyph: Child, file: bool) -> i64 {
-    early !file => 0
-    let cap = glyph.path.len() + glyph.name.len() + 1
-    let child = List.filled(cap, blank)
-    let labor = manifest.jaggy(store.Clip { left: glyph.path, right: glyph.name }, &var child[..cap])
-    source(&child[..labor])
-}
-
-fn step(item: Child, kind: u8) -> i64 {
-    let hidden = item.name.len() == 0 || item.name[0] == 0x2e
-    let enter = kind == 4 && !hidden && !(item.path == "tools" && item.name == "corpus")
-    let code = expend(item, enter)
-    early code != 0 => code
-    let typed = item.name.len() > 3 && &item.name[item.name.len() - 3..] == ".sx"
-    inspect(item, kind != 4 && !hidden && typed)
-}
-
-fn warren(glyph: Child) -> i64 {
-    let panel: usize = 0
+fn walk(handle: i64, item: Child, raw: &var [u8]) -> i64 {
     loop {
-        early panel + 19 >= glyph.name.len() => break 0
-        let size = record(Cursor { bytes: glyph.name, at: panel })
-        early size == 0 => break 0
-        let start = panel + 19
-        let end = naves(Cursor { bytes: glyph.name, at: start }, panel + size)
-        let code = step(Child { path: glyph.path, name: &glyph.name[start..end] }, glyph.name[panel + 18])
-        early code != 0 => break code
-        panel += size
-    }
-}
-
-fn walk(path: &[u8], handle: i64, raw: &var [u8]) -> i64 {
-    loop {
-        let got = output.entries(handle, raw)
+        const got = output.entries(handle, raw)
         early got <= 0 || got.as<usize>() > raw.len() => break 0
-        let code = warren(Child { path, name: &raw[..got.as<usize>()] })
+        const chunk = &raw[..got.as<usize>()]
+        let panel: usize = 0
+        const code = loop {
+            early panel + 19 >= chunk.len() => break 0
+            const size = store.astute(store.Cursor { text: chunk, index: panel })
+            early size == 0 => break 0
+            const width = store.narcs(chunk, store.Span { start: panel + 19, limit: panel + size })
+            const step = visit(Child { name: &chunk[panel + 19..panel + 19 + width], ..item })
+            early step != 0 => break step
+            panel += size
+        }
         early code != 0 => break code
     }
 }
 
-fn tree(path: &[u8]) -> i64 {
-    early crowded(path) => fanout(path)
-    children(path)
-}
-
-fn children(path: &[u8]) -> i64 {
-    let handle = host.open(path, 0)
+fn children(path: &[u8], phase: Phase, level: usize) -> i64 {
+    const handle = host.open(path, 0)
     early handle < 0 => 0
     let raw = List.filled(page, blank)
-    let code = walk(path, handle, &var raw[..page])
+    const code = walk(handle, Child { path, name: &path[..0], phase, level }, &var raw[..page])
     host.close(handle)
     code
 }
 
+fn tree(anchor: Anchor, berth: store.Cursor) -> i64 {
+    early crowded(berth.text, anchor) => fanout(berth.text)
+    children(berth.text, Phase.seat, berth.index)
+}
+
+fn container(root: &[u8], name: Text, phase: Phase, level: usize) -> i64 {
+    let word: [u8; 16] = [blank; 16]
+    const size = name.write(&var word, 0)
+    const cap = root.len() + size + 2
+    let path = List.filled(cap, blank)
+    early path.len() != cap => 8
+    const end = manifest.jaggy(store.Clip { left: root, right: &word[..size] }, &var path[..cap])
+    early end == 0 || !store.folder(&path[..end], 3) => 0
+    children(&path[..end], phase, level)
+}
+
+fn seats(berth: store.Cursor) -> i64 {
+    early berth.index > depth => layout.fail(berth.text)
+    const first = container(berth.text, "lemmas", Phase.lemmas, berth.index)
+    early first != 0 => first
+    const second = container(berth.text, "apps", Phase.apps, berth.index)
+    early second != 0 => second
+    container(berth.text, "tools", Phase.tools, berth.index)
+}
+
 pub fn workspace() -> i64 {
-    let lemmas: [u8; 6] = [0; 6]
-    let apps: [u8; 4] = [0; 4]
-    let tools: [u8; 5] = [0; 5]
-    "lemmas".write(&var lemmas, 0)
-    "apps".write(&var apps, 0)
-    "tools".write(&var tools, 0)
-    let code = tree(&lemmas)
-    early code != 0 => code
-    let next = tree(&apps)
-    early next != 0 => next
-    tree(&tools)
+    let empty: [u8; 1] = [blank; 1]
+    const tier = layout.check(&empty[..0], 0)
+    early tier != 0 => tier
+    seats(store.Cursor { text: &empty[..0], index: 0 })
 }

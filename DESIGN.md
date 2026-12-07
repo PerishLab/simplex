@@ -116,14 +116,39 @@ accumulate.
   `@derive` exempt), `struct` and `view` field count (`field <= 6`, reporting
   `model.field` (`76`) with zero exemptions), and member access chains
   (`path <= 3`), refusing anonymous tuples across boundaries, paired with one
-  canonical formatting representation per syntax tree. A `build` loads at most 300 newline bytes per `.sx` source,
-  including imports, and reports `module.file` at line 301, column 1 when the
-  limit is exceeded. Each source directory in `lemmas`, `apps` and `tools`
-  admits at most 10 direct non-hidden entries. Workspace builds walk these trees,
-  and targeted loads check the source directory and its ancestors within the
-  tree. The `tools/corpus` subtree is exempt from directory checks. A directory under `apps/` or `lemmas/` stays checked when its path also contains `tools/corpus/`.
-  `module.fanout` points to line 1, column 1 of the offending directory.
-  Both topology diagnostics exit 7. A seventh module-level `const` in one
+  canonical formatting representation per syntax tree. A `build` admits at most
+  300 net structural lines (non-blank lines excluding module-header `import` and
+  `dylib` declarations) per `.sx` source, including imports, and reports
+  `module.file` (`77`, exit 7) at column 1 of the first line beyond 300.
+  Workspace directory topology is governed by two distinct tiers:
+  - **Tier 1 (Workspace container layout, `module.layout` (`112`, exit 7))**:
+    Top-level `lemmas/`, `apps/` and `tools/` containers are optional on disk
+    and exempt from `module.fanout`. When present, each must be a directory:
+    every non-hidden direct child of `lemmas/` must be a directory containing
+    `simplex.toml`; every non-hidden direct child of `apps/` must be a directory
+    containing `main.sx`; every top-level non-hidden file in `tools/` must end
+    in `.sx`, while top-level subdirectories under `tools/` host private support
+    suites (`tools/corpus` and `tools/host` are skipped from `.sx` module
+    inspection, and any `tools/<subdir>` whose `simplex.toml` declares
+    `schema = "simplex.workspace/v1"` is recursively validated as a nested
+    workspace up to depth 4). Stray `.sx` files directly at `lemmas/*.sx` or
+    `apps/*.sx` also report `module.layout`. Whenever root `simplex.toml`
+    explicitly declares `lemmas = [...]`, `apps = [...]`, or `tools = [...]`
+    (bare stems without `.sx`), on-disk members and declared names must match
+    1-to-1 with no duplicates, missing seats, or undeclared orphans.
+  - **Tier 2 (Member subdirectory layout, `module.fanout` (`78`, exit 7) and
+    `module.path` (`111`, exit 7))**: Every member seat directory
+    (`lemmas/<name>/**`, `apps/<name>/**`, `tools/<subdir>/**`) admits at most
+    10 direct non-hidden entries, skipping the seat anchor (`simplex.toml` at
+    `lemmas/<name>` or `tools/<subdir>`, `main.sx` at `apps/<name>`) at the seat
+    root and skipping nothing in nested subdirectories, and admits at most 3
+    subdirectory levels below `lemmas/<name>/`, `apps/<name>/`, or
+    `tools/<subdir>/`. Workspace builds walk active member trees, and targeted
+    loads check the source directory and its ancestors up to the owning seat
+    root. A directory under `apps/` or `lemmas/` stays checked even when its
+    path also contains `tools/corpus/` or `tools/host/`. `module.fanout` points
+    to line 1, column 1 of the offending directory. All topology diagnostics
+    exit 7. A seventh module-level `const` in one
   `.sx` file reports `module.constant` (`102`, exit 7) at that keyword;
   `const` nested in a function does not count.
 
