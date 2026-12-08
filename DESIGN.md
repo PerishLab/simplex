@@ -167,7 +167,7 @@ exemption list. Executable and dynamic-library emission
   value. Source-located rejections emit a
   `path:line:col: rule` diagnostic on stderr, using `model.type` (`79`) as the
   semantic fallback, `module.capacity` (`80`) when an arena, IR, or emission
-  buffer overflows, `surface.format` (`81`) when read-only `seal` or `publish`
+  buffer overflows, `surface.format` (`81`) when a read-only format check
   encounters an unformatted source file, `module.extern` (`39`) when source
   writes `extern "c"` (the syntax is retired; `foreign.reserved` (`82`) and
   `foreign.duplicate` (`83`) remain as residual linkage codes), and `surface.slice` (`84`) when a
@@ -974,17 +974,21 @@ collect and a condition for retiring the recovery. Lookup requires no project,
 manifest or store. This follows the organization’s [product guidance
 authorities](https://github.com/PerishLab/.github/blob/main/GOVERNANCE.md#product-guidance-authorities).
 
-In daily development, run `build`, `seal` and `publish` on the selected member
-or the workspace. `build` loads the whole-Bailiwick shared graph
-(`lemmas/*`, `apps/*`, `tools/*.sx`), verifies topology, syntax, types and
-borrows, formats valid sources in place with zero redundant writes, leaves
-parse-failing files unchanged, emits `apps/*` or `--target` artifacts, and
-exits 0 in a pure Lemma with no `apps/`. When `{ ... }` skeleton stubs (`#153`)
-are present, `build` formats valid files in place, completes whole-Bailiwick
-verification without emitting binaries, and exits 4, whereas `seal` and `publish`
-refuse `{ ... }` stubs with exit 7 (`seal` and `publish` also keep the worktree
-read-only and refuse unformatted files with `surface.format` (`81`, exit 7)). Unknown subcommands including `check` and `format` return
-usage exit 2. Repository-private tools such as `tools/guard.sx` run as
+The driver accepts `simplex format [--check] [PATH]`. The default scope is
+the workspace. An explicit path selects a directory or one `.sx` source.
+The formatter writes changed files only and preserves parse-failing files.
+`--check` rejects a canonical byte mismatch with `surface.format` (`81`,
+exit 7) and never writes source files.
+
+A local build formats or checks sources before topology, frontend checks,
+and emission. The workspace build loads the shared graph (`lemmas/*`,
+`apps/*`, `tools/*.sx`) and can emit zero binaries in a pure Lemma workspace.
+`build --verify` (also used for a directory build without `-o`), `outline`,
+`seal`, and `publish` use read-only formatting checks. A build containing
+`{ ... }` skeleton stubs verifies the Bailiwick and exits 4 without
+emitting binaries. `seal` and `publish` refuse stubs with exit 7. Unknown
+subcommands such as `check` return usage exit 2.
+Repository-private tools such as `tools/guard.sx` run as
 `./simplex guard`. Repository tools exercise the public commands and resulting
 binaries. The original nine-domain corpus supplies the migration baseline for
 acceptance, refusal, diagnostic positions and formatting. Transfer those checks

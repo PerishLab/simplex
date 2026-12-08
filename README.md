@@ -39,16 +39,20 @@ binding payload empty for Wharf to bind offline. Windows builds also carry
 
 The workspace manifest selects the fifteen acyclic compiler Lemmas (`ir`, `site`, `syntax`, `ink`, `pack`, `model`, `check`, `flow`, `lower`, `ssa`, `machine`, `arm`, `intel`, `object`, `cli`), the Simplex app and the `guard`, `profile` and `smoke` tools. With a schema-only manifest, the driver discovers Lemmas under
 `lemmas/`, app entries at `apps/*/main.sx` and private tools at `tools/*.sx`.
-Daily lifecycle verbs are `build`, `seal` and `publish`. A root `build`
-verifies the whole-Bailiwick shared graph (`lemmas/*`, `apps/*`, `tools/*.sx`),
-formats valid sources in place with zero redundant writes, leaves parse-failing
-files unchanged, writes each application to the workspace root, and exits 0 in
-a pure Lemma with no `apps/`. When `{ ... }` skeleton stubs (`#153`) are present,
-`build` formats valid files in place, verifies the Bailiwick without emitting
-binaries, and exits 4, while `seal` and `publish` refuse stubs with exit 7.
-`seal` and `publish` keep the worktree
-read-only and refuse unformatted files with `surface.format` (exit 7).
-Unknown subcommands including `check` and `format` return usage exit 2.
+Run `simplex format [--check] [PATH]` to format the current workspace, a
+directory, or a single `.sx` file. `format` writes changed files only.
+`format --check` leaves files untouched and reports `surface.format` (exit 7)
+if a source needs formatting. Unknown subcommands such as `check` return
+usage exit 2.
+
+Local builds, `run`, and repository tools apply or check canonical formatting
+before topology and frontend checks. A root build verifies the shared graph
+(`lemmas/*`, `apps/*`, `tools/*.sx`) and writes application binaries to the
+workspace root. A pure Lemma workspace can build successfully without apps.
+`build --verify`, a directory build without `-o`, `outline`, `seal`, and
+`publish` check formatting without writing sources. Builds containing
+`{ ... }` skeleton stubs complete verification and exit 4 without emitting
+binaries. `seal` and `publish` refuse stubs with exit 7.
 Repository-private tools such as `tools/guard.sx` still run as `./simplex guard`.
 `--target` accepts `linux-x86_64`, `windows-x86_64` and `darwin-aarch64`.
 
