@@ -1,22 +1,50 @@
 import command.report
 import command.spec
 import ink.format
+import ink.state
 import site.file.manifest
 import site.file.paths
-import site.file.platform
 import site.file.query
 import site.file.select
 import site.file.store
 import site.host
 import site.text.operators
 import workspace.layout
+import workspace.topology
+
+const block: usize = 131072
+const cells: usize = 8192
+const chunk: usize = 4096
+const slots: usize = 256
 
 view Sweep {
     path: &[u8]
     check: bool
+    tools: bool
 }
 
 Sweep : Copy {}
+
+view Bench {
+    chamber: &var [u8]
+    lexemes: &var [state.Talon]
+    haven: &var [u8]
+}
+
+fn skipped(path: &[u8]) -> bool {
+    let at: usize = 0
+    loop {
+        early at >= path.len() => break false
+        const tail = &path[at..]
+        early tail[0] == 0x74 && topology.exempt(tail) => break true
+        loop {
+            early at >= path.len() => break
+            const slash = path[at] == 0x2f
+            at += 1
+            early slash => break
+        }
+    }
+}
 
 fn read(path: &[u8], chamber: store.Buffer) -> i64 {
     let handle = host.open(path, 0)
@@ -29,96 +57,166 @@ fn read(path: &[u8], chamber: store.Buffer) -> i64 {
 pub fn load(path: &[u8], chamber: store.Buffer, missing: i64) -> Result<usize, i64> {
     const limit = operators.cap(chamber.haven.len(), spec.sizes().bound.reserve)
     const mode = chamber.haven[chamber.haven.len() - 1]
+    const clean = chamber.haven[chamber.haven.len() - 2] != 0
     let size = read(path, store.Buffer { haven: &var chamber.haven[..limit], at: chamber.at })
     early size < 0 => Result.err(spec.failed(size, missing))
-    early mode == 1 || mode == 6 => Result.ok(size.as<usize>())
+    early ((clean || mode == 3) && !skipped(path)) || mode == 1 || mode == 6 => Result.ok(size.as<usize>())
     const home = spec.sizes().extra.room + spec.sizes().bound.limit * 2
     early format.sealed(store.Clip { left: path, right: &chamber.haven[home..home + spec.sizes().bound.limit] }) => Result.ok(size.as<usize>())
     format.revise(path, &var chamber.haven[chamber.at..limit], size.as<usize>(), mode != 4)
 }
 
-fn press(sweep: Sweep, handle: i64, cap: usize) -> i64 {
-    early cap == 0 => 5
-    let chamber = List.filled(cap, spec.blank)
-    early chamber.len() != cap => 8
-    let size = report.fill(handle, store.Buffer { haven: &var chamber[..cap], at: 0 })
-    early size < 0 => spec.failed(size, 2)
-    const done = format.revise(sweep.path, &var chamber[..cap], size.as<usize>(), sweep.check)
+fn settle(done: Result<usize, i64>, cap: usize) -> i64 {
     switch done {
         Result.ok(used) => operators.pick(used <= cap, 0, 8).as<i64>()
         Result.err(code) => code
     }
 }
 
-fn file(sweep: Sweep) -> i64 {
+fn press(sweep: Sweep, size: i64, bench: &var Bench) -> i64 {
+    early size < 0 => spec.failed(size, 2)
+    settle(
+        format.apply(format.Target {
+            path: sweep.path,
+            source: bench.chamber,
+            size: size.as<usize>(),
+            check: sweep.check,
+            lexemes: bench.lexemes,
+            haven: bench.haven,
+        }),
+        bench.chamber.len(),
+    )
+}
+
+fn attempt(sweep: Sweep, cap: usize, bench: &var Bench) -> i64 {
+    let room = List.filled(cap, spec.blank)
+    early room.len() != cap => 8
     const handle = host.open(sweep.path, 0)
     early handle < 0 => 2
-    const size = platform.size(handle, false)
-    const cap = operators.pick(size < 0, 0, size.as<usize>() * 4 + 128)
-    const code = press(sweep, handle, cap)
+    const size = report.fill(handle, store.Buffer { haven: &var room, at: 0 })
     host.close(handle)
-    code
+    early size == -2 => -2
+    early size < 0 => spec.failed(size, 2)
+    const used = size.as<usize>()
+    early !sweep.check && used * 4 + 128 > cap => -2
+    settle(
+        format.apply(format.Target {
+            path: sweep.path,
+            source: &var room,
+            size: used,
+            check: sweep.check,
+            lexemes: bench.lexemes,
+            haven: bench.haven,
+        }),
+        cap,
+    )
 }
 
-fn visit(pair: store.Clip, check: bool, tools: bool) -> i64 {
-    early tools && (pair.right == "corpus" || pair.right == "host") => 0
-    const cap = pair.left.len() + pair.right.len() + 2
-    let path = List.filled(cap, spec.blank)
-    early path.len() != cap => 8
-    const end = manifest.jaggy(pair, &var path[..cap])
+fn large(sweep: Sweep, bench: &var Bench) -> i64 {
+    const ceiling: usize = 1073741824
+    let cap = block * 2
+    loop {
+        const code = attempt(sweep, cap, bench)
+        early code != -2 => break code
+        early cap >= ceiling => break 8
+        const next = cap * 2
+        cap = operators.pick(next <= ceiling, next, ceiling)
+    }
+}
+
+fn file(sweep: Sweep, bench: &var Bench) -> i64 {
+    const handle = host.open(sweep.path, 0)
+    early handle < 0 => 2
+    const size = report.fill(handle, store.Buffer { haven: bench.chamber, at: 0 })
+    host.close(handle)
+    early size == -2 || (!sweep.check && size > 0 && size.as<usize>() * 4 + 128 > bench.chamber.len()) => large(sweep, bench)
+    press(sweep, size, bench)
+}
+
+fn tooling(path: &[u8]) -> bool {
+    const size = path.len()
+    early size < 5 => false
+    early size == 5 => path == "tools"
+    path[size - 6] == 0x2f && &path[size - 5..] == "tools"
+}
+
+fn visit(pair: store.Clip, sweep: Sweep, bench: &var Bench) -> i64 {
+    early sweep.tools && (pair.right == "corpus" || pair.right == "host") => 0
+    let path: [u8; 1024] = [spec.blank; 1024]
+    const end = manifest.jaggy(pair, &var path)
     early end == 0 => 8
     const child = &path[..end]
-    early store.folder(child, 3) && layout.nested(child) => seats(Sweep { path: child, check })
-    early store.folder(child, 3) => tree(Sweep { path: child, check }, false)
+    const next = Sweep { path: child, check: sweep.check, tools: false }
+    const folder = store.folder(child, 3)
+    early folder && layout.nested(child) => seats(next, bench)
+    early folder => tree(next, false, bench)
     early !paths.hover(child) => 0
-    file(Sweep { path: child, check })
+    file(next, bench)
 }
 
-fn walk(sweep: Sweep, table: store.Cursor, spans: &[usize], tools: bool) -> i64 {
+fn walk(sweep: Sweep, table: store.Cursor, spans: &[usize], bench: &var Bench) -> i64 {
     for i in 0..table.index {
         const at = spans[i * 2]
         const end = at + spans[i * 2 + 1]
-        const code = visit(store.Clip { left: sweep.path, right: &table.text[at..end] }, sweep.check, tools)
+        const code = visit(store.Clip { left: sweep.path, right: &table.text[at..end] }, sweep, bench)
         early code != 0 => code
     }
     0
 }
 
-fn tree(sweep: Sweep, quiet: bool) -> i64 {
-    early quiet && !store.folder(sweep.path, 3) => 0
+fn broad(sweep: Sweep, quiet: bool, bench: &var Bench) -> i64 {
     let names = List.filled(store.plait, spec.blank)
     let spans = List.filled(store.pools, 0)
     early names.len() != store.plait || spans.len() != store.pools => 8
     const count = select.lists(sweep.path, store.Table { data: &var names[..store.plait], spans: &var spans[..store.pools] })
     early count == store.overflow => 8
-    const tools = quiet && sweep.path ~ `(?:^|/)tools$`
-    walk(sweep, store.Cursor { text: &names[..store.plait], index: count }, &spans[..store.pools], tools)
+    const tools = quiet && tooling(sweep.path)
+    walk(Sweep { tools, ..sweep }, store.Cursor { text: &names[..store.plait], index: count }, &spans[..store.pools], bench)
 }
 
-fn container(sweep: Sweep, stem: Text) -> i64 {
+fn tree(sweep: Sweep, quiet: bool, bench: &var Bench) -> i64 {
+    early quiet && !store.folder(sweep.path, 3) => 0
+    let names = List.filled(chunk, spec.blank)
+    let spans = List.filled(slots, 0)
+    early names.len() != chunk || spans.len() != slots => 8
+    const count = select.lists(sweep.path, store.Table { data: &var names[..chunk], spans: &var spans[..slots] })
+    early count == store.overflow => broad(sweep, quiet, bench)
+    const tools = quiet && tooling(sweep.path)
+    walk(Sweep { tools, ..sweep }, store.Cursor { text: &names[..chunk], index: count }, &spans[..slots], bench)
+}
+
+fn container(sweep: Sweep, stem: Text, bench: &var Bench) -> i64 {
     let word: [u8; 8] = [spec.blank; 8]
     const used = stem.write(&var word, 0)
-    const cap = sweep.path.len() + used + 2
-    let path = List.filled(cap, spec.blank)
-    early path.len() != cap => 8
-    const end = manifest.jaggy(store.Clip { left: sweep.path, right: &word[..used] }, &var path[..cap])
-    tree(Sweep { path: &path[..end], ..sweep }, true)
+    let path: [u8; 1024] = [spec.blank; 1024]
+    const end = manifest.jaggy(store.Clip { left: sweep.path, right: &word[..used] }, &var path)
+    early end == 0 => 8
+    tree(Sweep { path: &path[..end], ..sweep }, true, bench)
 }
 
-fn seats(sweep: Sweep) -> i64 {
-    const first = container(sweep, "apps")
+fn seats(sweep: Sweep, bench: &var Bench) -> i64 {
+    const first = container(sweep, "apps", bench)
     early first != 0 => first
-    const second = container(sweep, "lemmas")
+    const second = container(sweep, "lemmas", bench)
     early second != 0 => second
-    container(sweep, "tools")
+    container(sweep, "tools", bench)
+}
+
+fn route(sweep: Sweep, bench: &var Bench) -> i64 {
+    const folder = store.folder(sweep.path, 3)
+    early folder && layout.nested(sweep.path) => seats(sweep, bench)
+    early folder => tree(sweep, false, bench)
+    early !paths.hover(sweep.path) => 2
+    file(sweep, bench)
 }
 
 pub fn target(path: &[u8], check: bool) -> i64 {
-    const folder = store.folder(path, 3)
-    early folder && layout.nested(path) => seats(Sweep { path, check })
-    early folder => tree(Sweep { path, check }, false)
-    early !paths.hover(path) => 2
-    file(Sweep { path, check })
+    let chamber = List.filled(block, spec.blank)
+    let lexemes = format.tokens(cells)
+    let haven = List.filled(block, spec.blank)
+    early chamber.len() != block || lexemes.len() != cells || haven.len() != block => 8
+    let bench = Bench { chamber: &var chamber, lexemes: &var lexemes, haven: &var haven }
+    route(Sweep { path, check, tools: false }, &var bench)
 }
 
 pub fn workspace(check: bool) -> i64 {
@@ -149,25 +247,34 @@ pub fn run(token: &var [u8], entry: &var [u8]) -> i64 {
     target(&entry[..length], check)
 }
 
-pub fn parcel(root: &[u8], source: &[u8], path: &var [u8]) -> i64 {
-    early !store.folder(root, 3) => 0
-    early source.len() != 0 => member(store.Clip { left: root, right: source }, path)
+fn member(pair: store.Clip, path: &var [u8], bench: &var Bench) -> i64 {
+    const size = manifest.jaggy(pair, path)
+    early size == 0 => 8
+    const item = &path[..size]
+    early !paths.hover(item) || !manifest.exists(item) => 0
+    route(Sweep { path: item, check: true, tools: false }, bench)
+}
+
+fn scan(root: &[u8], path: &var [u8], bench: &var Bench) -> i64 {
     let index: usize = 0
     loop {
         let leaf: [u8; 4096] = [spec.blank; 4096]
         const used = query.reread(root, index, &var leaf)
         early used == 0 => break 0
         early used > leaf.len() => break 8
-        const code = member(store.Clip { left: root, right: &leaf[..used] }, path)
+        const code = member(store.Clip { left: root, right: &leaf[..used] }, path, bench)
         early code != 0 => break code
         index += 1
     }
 }
 
-fn member(pair: store.Clip, path: &var [u8]) -> i64 {
-    const size = manifest.jaggy(pair, path)
-    early size == 0 => 8
-    const file = &path[..size]
-    early !paths.hover(file) || !manifest.exists(file) => 0
-    target(file, true)
+pub fn parcel(root: &[u8], source: &[u8], path: &var [u8]) -> i64 {
+    early !store.folder(root, 3) => 0
+    let chamber = List.filled(block, spec.blank)
+    let lexemes = format.tokens(cells)
+    let haven = List.filled(block, spec.blank)
+    early chamber.len() != block || lexemes.len() != cells || haven.len() != block => 8
+    let bench = Bench { chamber: &var chamber, lexemes: &var lexemes, haven: &var haven }
+    early source.len() != 0 => member(store.Clip { left: root, right: source }, path, &var bench)
+    scan(root, path, &var bench)
 }
