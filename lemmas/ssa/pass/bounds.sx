@@ -1,0 +1,214 @@
+import graph
+import pass.control.dominate
+import site.text.operators
+
+const absent: u64 = 0xffffffff
+const empty: u64 = 0xffffffffffffffff
+const flag: u64 = 1 << 32
+
+struct Layout {
+    order: usize
+    rank: usize
+    parent: usize
+    guard: usize
+    spans: usize
+    facts: usize
+}
+
+Layout : Copy {}
+
+struct Query {
+    block: usize
+    target: u64
+}
+
+Query : Copy {}
+
+enum Check {
+    checked
+    other
+}
+
+bucket classify(opcode: u64) -> Check on opcode {
+    50 | 51 | 60 | 62 | 66 => Check.checked
+    _ => Check.other
+}
+
+enum Relation {
+    less
+    latch
+    greater
+    genus
+    other
+}
+
+bucket relation(opcode: u64) -> Relation on opcode {
+    6 => Relation.less
+    7 => Relation.latch
+    8 => Relation.greater
+    9 => Relation.genus
+    _ => Relation.other
+}
+
+fn pair(index: u64, length: u64) -> u64 {
+    (index & 0xffffffff) | (length << 32)
+}
+
+fn extract(opcode: u64, left: u64, right: u64, positive: bool) -> u64 {
+    switch relation(opcode) {
+        Relation.less => operators.widen(positive, pair(left, right), empty)
+        Relation.genus => operators.widen(!positive, pair(left, right), empty)
+        Relation.greater => operators.widen(positive, pair(right, left), empty)
+        Relation.latch => operators.widen(!positive, pair(right, left), empty)
+        Relation.other => empty
+    }
+}
+
+fn derive(routine: &graph.Routine, value: u64, truth: bool) -> u64 {
+    let cursor = value
+    let positive = truth
+    let depth: usize = 0
+    loop {
+        early depth >= 4 => break empty
+        const index = cursor.as<usize>()
+        early index >= routine.tally.values => break empty
+        const owner = routine.arena.scratch[index]
+        early owner == absent => break empty
+        const item = graph.node(routine.arena.nodes, owner.as<usize>())
+        early item.opcode == 0 => break empty
+        const inverted = item.opcode == 32 && item.inputs.count == 1
+        early !inverted && item.inputs.count != 2 => break empty
+        early !inverted => break extract(item.opcode, routine.arena.inputs[item.inputs.start], routine.arena.inputs[item.inputs.start + 1], positive)
+        cursor = routine.arena.inputs[item.inputs.start]
+        positive = !positive
+        depth += 1
+    }
+}
+
+fn predicate(routine: &graph.Routine, entry: graph.Block, fall: bool) -> u64 {
+    early entry.term.raw() < 4 => derive(routine, entry.condition, (entry.term == graph.Term.nonzero) != fall)
+    early fall => empty
+    const pair = graph.unpack(entry.condition)
+    early entry.term == graph.Term.below => graph.pack(pair)
+    early entry.term == graph.Term.above => graph.pack(graph.Range { start: pair.count, count: pair.start })
+    empty
+}
+
+fn guards(routine: &var graph.Routine, layout: Layout, reached: usize) {
+    const blocks = routine.tally.blocks
+    const counts = layout.spans
+    const origin = layout.facts
+    for block in 0..blocks {
+        routine.arena.scratch[layout.guard + block] = empty
+        routine.arena.scratch[counts + block] = 0
+        routine.arena.scratch[origin + block] = 0
+    }
+    for cursor in 0..reached {
+        const block = routine.arena.scratch[layout.order + cursor].as<usize>()
+        const entry = graph.block(routine.arena.blocks, block)
+        early entry.term.raw() == 0 => continue
+        const one = entry.taken.target
+        routine.arena.scratch[counts + one] += 1
+        routine.arena.scratch[origin + one] = block.as<u64>()
+        early entry.term.raw() < 2 => continue
+        const two = entry.fall.target
+        routine.arena.scratch[counts + two] += 1
+        routine.arena.scratch[origin + two] = block.as<u64>() | flag
+    }
+    for block in 1..blocks {
+        early routine.arena.scratch[counts + block] != 1 => continue
+        const packed = routine.arena.scratch[origin + block]
+        const parent = (packed & 0xffffffff).as<usize>()
+        const fall = (packed >> 32) != 0
+        const entry = graph.block(routine.arena.blocks, parent)
+        early entry.term.raw() < 2 || entry.taken.target == entry.fall.target => continue
+        routine.arena.scratch[layout.guard + block] = predicate(routine, entry, fall)
+    }
+}
+
+fn contains(scratch: &[u64], base: usize, span: graph.Range, target: u64) -> bool {
+    let offset: usize = 0
+    loop {
+        early offset >= span.count => break false
+        early scratch[base + span.start + offset] == target => break true
+        offset += 1
+    }
+}
+
+fn covers(scratch: &[u64], layout: Layout, query: Query) -> bool {
+    let cursor = query.block
+    loop {
+        early scratch[layout.guard + cursor] == query.target => break true
+        early cursor != query.block && contains(scratch, layout.facts, graph.unpack(scratch[layout.spans + cursor]), query.target) => break true
+        early cursor == 0 => break false
+        const next = scratch[layout.parent + cursor]
+        early next == absent => break false
+        cursor = next.as<usize>()
+    }
+}
+
+fn rewrite(routine: &var graph.Routine, index: usize, item: graph.Node, known: bool) -> bool {
+    early !known || (item.flags & graph.safe) != 0 => false
+    graph.write(routine.arena.nodes, index, graph.Node { flags: item.flags | graph.safe, ..item })
+    true
+}
+
+fn scan(routine: &var graph.Routine, layout: Layout, reached: usize) -> bool {
+    let filled: usize = 0
+    let changed = false
+    for block in 0..routine.tally.blocks { routine.arena.scratch[layout.spans + block] = 0 }
+    for cursor in 0..reached {
+        const block = routine.arena.scratch[layout.order + cursor].as<usize>()
+        const entry = graph.block(routine.arena.blocks, block)
+        const start = filled
+        let added: usize = 0
+        for step in 0..entry.nodes.count {
+            const index = entry.nodes.start + step
+            const item = graph.node(routine.arena.nodes, index)
+            early item.opcode == 0 => continue
+            const checked = switch classify(item.opcode) {
+                Check.checked => true
+                Check.other => false
+            }
+            early !checked || item.inputs.count < 3 => continue
+            const length = routine.arena.inputs[item.inputs.start + 1]
+            const offset = routine.arena.inputs[item.inputs.start + 2]
+            const fact = pair(offset, length)
+            const known = contains(routine.arena.scratch, layout.facts, graph.Range { start, count: added }, fact) || covers(routine.arena.scratch, layout, Query { block, target: fact })
+            changed = rewrite(routine, index, item, known) || changed
+            early known || filled >= routine.tally.nodes => continue
+            routine.arena.scratch[layout.facts + filled] = fact
+            filled += 1
+            added += 1
+        }
+        routine.arena.scratch[layout.spans + block] = graph.pack(graph.Range { start, count: added })
+    }
+    changed
+}
+
+pub fn run(routine: &var graph.Routine) -> bool {
+    const values = routine.tally.values
+    const blocks = routine.tally.blocks
+    const nodes = routine.tally.nodes
+    early blocks == 0 || nodes == 0 => false
+    const tail = values + blocks * 5
+    const need = tail + nodes + blocks * 2
+    early need > routine.arena.scratch.len() => false
+    const layout = Layout {
+        order: values,
+        rank: values + blocks,
+        parent: values + blocks * 3,
+        guard: values + blocks * 2,
+        spans: values + blocks * 4,
+        facts: tail,
+    }
+    for value in 0..values { routine.arena.scratch[value] = absent }
+    for index in 0..nodes {
+        const item = graph.node(routine.arena.nodes, index)
+        early item.opcode == 0 => continue
+        for offset in 0..item.outputs.count { routine.arena.scratch[item.outputs.start + offset] = index.as<u64>() }
+    }
+    const reached = dominate.parents(routine, graph.Range { start: layout.order, count: layout.parent })
+    guards(routine, layout, reached)
+    scan(routine, layout, reached)
+}

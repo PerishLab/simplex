@@ -1,0 +1,191 @@
+import ir.layout.memory
+import machine.plan.call.plan
+import machine.plan.call.table
+import machine.plan.machine.code
+import machine.plan.machine.operand
+import select.cursor
+import select.opcode
+import ssa.catalog
+import ssa.graph
+
+fn mask(count: usize) -> u64 {
+    early count == 0 => 0
+    (1 << count.as<u64>()) - 1
+}
+
+fn stage(tape: &var cursor.Tape, inputs: &[u64], item: graph.Node, arity: usize) {
+    for index in 0..arity {
+        const source = cursor.input(inputs, item, index)
+        cursor.copy(tape, operand.fixed(index.as<u64>()), operand.virtual(source))
+        cursor.hint(tape, source, index.as<u64>())
+    }
+}
+
+fn collect(tape: &var cursor.Tape, item: graph.Node, radio: usize) {
+    for index in 0..radio {
+        const target = item.outputs.start + index
+        cursor.copy(tape, operand.virtual(target), operand.fixed(index.as<u64>()))
+        cursor.hint(tape, target, index.as<u64>())
+    }
+}
+
+fn direct(tape: &var cursor.Tape, inputs: &[u64], item: graph.Node, target: catalog.Entry) {
+    const arity = target.header.arity.as<usize>()
+    const radio = target.header.radio.as<usize>()
+    stage(tape, inputs, item, arity)
+    cursor.push(tape, code.Code {
+        left: operand.literal(item.operand),
+        effect: code.Effect { reads: mask(arity), writes: mask(radio), hazard: opcode.clobber, reuse: false },
+        ..code.plain(opcode.Code.direct.raw())
+    })
+    collect(tape, item, radio)
+}
+
+fn indirect(tape: &var cursor.Tape, inputs: &[u64], item: graph.Node, target: catalog.Entry) {
+    const arity = target.header.arity.as<usize>()
+    const radio = target.header.radio.as<usize>()
+    const bytes = ((radio * 8 + 15) & 0xfffffffffffffff0).as<u64>()
+    stage(tape, inputs, item, arity)
+    cursor.push(tape, code.Code {
+        left: operand.literal(item.operand),
+        right: operand.literal(bytes),
+        effect: code.Effect { reads: mask(arity), writes: 0, hazard: opcode.clobber, reuse: false },
+        ..code.plain(opcode.Code.indirect.raw())
+    })
+    for index in 0..radio {
+        cursor.push(tape, code.Code {
+            target: operand.virtual(item.outputs.start + index),
+            left: operand.literal((index * 8).as<u64>()),
+            ..code.plain(opcode.Code.take.raw())
+        })
+    }
+    cursor.push(tape, code.Code {
+        left: operand.literal(bytes),
+        ..code.plain(opcode.Code.drop.raw())
+    })
+}
+
+fn stacked(tape: &var cursor.Tape, inputs: &[u64], item: graph.Node, target: catalog.Entry) {
+    const arity = target.header.arity.as<usize>()
+    const radio = target.header.radio.as<usize>()
+    cursor.push(tape, code.Code {
+        left: operand.literal((arity * 16).as<u64>()),
+        ..code.plain(opcode.Code.reserve.raw())
+    })
+    for index in 0..arity {
+        cursor.push(tape, code.Code {
+            left: operand.virtual(cursor.input(inputs, item, index)),
+            right: operand.literal(((arity - 1 - index) * 16).as<u64>()),
+            ..code.plain(opcode.Code.push.raw())
+        })
+    }
+    const returned = mask(radio) & 3
+    cursor.push(tape, code.Code {
+        left: operand.literal(item.operand),
+        effect: code.Effect { reads: 0, writes: returned, hazard: opcode.clobber, reuse: false },
+        ..code.plain(opcode.Code.stacked.raw())
+    })
+    early radio <= 2 && capture(tape, item, radio)
+    for index in 0..radio {
+        cursor.push(tape, code.Code {
+            target: operand.virtual(item.outputs.start + index),
+            left: operand.literal(((radio - 1 - index) * 16).as<u64>()),
+            ..code.plain(opcode.Code.take.raw())
+        })
+    }
+    cursor.push(tape, code.Code {
+        left: operand.literal((radio * 16).as<u64>()),
+        ..code.plain(opcode.Code.drop.raw())
+    })
+}
+
+fn capture(tape: &var cursor.Tape, item: graph.Node, radio: usize) -> bool {
+    collect(tape, item, radio)
+    true
+}
+
+pub fn invoke(tape: &var cursor.Tape, entries: &[u64], inputs: &[u64], item: graph.Node) {
+    const ordinal = item.operand.as<usize>()
+    const target = catalog.entry(entries, ordinal)
+    switch table.read(entries, ordinal).mode {
+        plan.Mode.registers => direct(tape, inputs, item, target)
+        plan.Mode.indirect => indirect(tape, inputs, item, target)
+        plan.Mode.stack => stacked(tape, inputs, item, target)
+    }
+}
+
+pub fn dynamic(tape: &var cursor.Tape, inputs: &[u64], item: graph.Node) {
+    const arity = item.operand.as<usize>()
+    const radio = item.outputs.count
+    cursor.push(tape, code.Code {
+        left: operand.literal((arity * 16).as<u64>()),
+        ..code.plain(opcode.Code.reserve.raw())
+    })
+    for index in 0..arity {
+        cursor.push(tape, code.Code {
+            left: operand.virtual(cursor.input(inputs, item, index)),
+            right: operand.literal(((arity - 1 - index) * 16).as<u64>()),
+            ..code.plain(opcode.Code.push.raw())
+        })
+    }
+    cursor.push(tape, code.Code {
+        left: operand.virtual(cursor.input(inputs, item, arity)),
+        effect: code.Effect { reads: 0, writes: mask(radio) & 3, hazard: opcode.clobber, reuse: false },
+        ..code.plain(opcode.Code.dynamic.raw())
+    })
+    collect(tape, item, radio)
+}
+
+fn anchor(meta: &[u64], kind: u64) -> usize {
+    early kind < 9 => 3 + kind.as<usize>()
+    16 + (meta[2].as<usize>() + meta[3].as<usize>()) * 8 + (kind - 9).as<usize>()
+}
+
+pub fn host(tape: &var cursor.Tape, meta: &[u64], inputs: &[u64], item: graph.Node) {
+    const arity = memory.henna(item.operand)
+    stage(tape, inputs, item, arity)
+    cursor.push(tape, code.Code {
+        left: operand.literal(anchor(meta, item.operand).as<u64>()),
+        effect: code.Effect { reads: mask(arity), writes: 1, hazard: opcode.clobber, reuse: false },
+        ..code.plain(opcode.Code.runtime.raw())
+    })
+    collect(tape, item, 1)
+}
+
+pub fn allocate(tape: &var cursor.Tape, item: graph.Node) {
+    cursor.push(tape, code.Code {
+        target: operand.fixed(0),
+        left: operand.literal(item.operand),
+        ..code.plain(opcode.Code.literal.raw())
+    })
+    cursor.push(tape, code.Code {
+        left: operand.literal(12),
+        effect: code.Effect { reads: 1, writes: 3, hazard: opcode.clobber, reuse: false },
+        ..code.plain(opcode.Code.runtime.raw())
+    })
+    collect(tape, item, 2)
+}
+
+pub fn fill(tape: &var cursor.Tape, inputs: &[u64], item: graph.Node) {
+    stage(tape, inputs, item, 2)
+    cursor.push(tape, code.Code {
+        target: operand.fixed(2),
+        left: operand.literal(item.operand),
+        ..code.plain(opcode.Code.literal.raw())
+    })
+    cursor.push(tape, code.Code {
+        left: operand.literal(13),
+        effect: code.Effect { reads: 7, writes: 3, hazard: opcode.clobber, reuse: false },
+        ..code.plain(opcode.Code.runtime.raw())
+    })
+    collect(tape, item, 2)
+}
+
+pub fn release(tape: &var cursor.Tape, inputs: &[u64], item: graph.Node) {
+    stage(tape, inputs, item, 2)
+    cursor.push(tape, code.Code {
+        left: operand.literal(14),
+        effect: code.Effect { reads: 3, writes: 0, hazard: opcode.clobber, reuse: false },
+        ..code.plain(opcode.Code.runtime.raw())
+    })
+}

@@ -37,7 +37,7 @@ target determines the origin triple. The compiler leaves the commit and
 binding payload empty for Wharf to bind offline. Windows builds also carry
 `IMAGE_DEBUG_TYPE_REPRO`.
 
-The workspace manifest selects the eight acyclic compiler Lemmas (`ir`, `site`, `front`, `back`, `ink`, `object`, `pack`, `cli`), the Simplex app and the `guard`, `profile` and `smoke` tools. With a schema-only manifest, the driver discovers Lemmas under
+The workspace manifest selects the fifteen acyclic compiler Lemmas (`ir`, `site`, `syntax`, `ink`, `pack`, `model`, `check`, `flow`, `lower`, `ssa`, `machine`, `arm`, `intel`, `object`, `cli`), the Simplex app and the `guard`, `profile` and `smoke` tools. With a schema-only manifest, the driver discovers Lemmas under
 `lemmas/`, app entries at `apps/*/main.sx` and private tools at `tools/*.sx`.
 Daily lifecycle verbs are `build`, `seal` and `publish`. A root `build`
 verifies the whole-Bailiwick shared graph (`lemmas/*`, `apps/*`, `tools/*.sx`),
@@ -85,8 +85,10 @@ use one common instruction total. See [the measurement contract](DESIGN.md#nativ
 The native guard reads tools/corpus/list. A pass row checks an executable,
 a read row checks the native frontend grammar, a reject row checks a numeric
 rule and byte offset, and a fail row requires exit 7 from the compiler.
-Issue #139 makes `file <= 300` and `fanout <= 10` hard gates on loaded
-sources and on `lemmas`, `apps` and `tools` directories. Issue #140 adds
+Issue #139 and Issue #326 enforce two-tier workspace topology: top-level
+`lemmas/`, `apps/` and `tools/` member containers require exact directory/file
+shapes (`module.layout`, `112`) and are exempt from `module.fanout`, while
+member subdirectories enforce `file <= 300`, `fanout <= 10` and `path <= 3`. Issue #140 adds
 first-class fixed-size value arrays `[T; N]` (`[e1, e2, ...]` and `[v; N]`
 unconditionally produce `[T; N]`, never `List<T>`) and enforces `field <= 6`
 (`model.field`) on every `struct` declaration. Issue #142 adds compile-time

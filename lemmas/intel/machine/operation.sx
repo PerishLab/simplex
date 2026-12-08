@@ -1,0 +1,231 @@
+import abi.runtime
+import abi.select
+import encode
+import encoding
+import machine.address
+import machine.arithmetic
+import machine.frame
+import machine.mantissa
+import machine.plan.emit.patch
+import machine.plan.emit.trap
+import machine.register.pool
+import slab
+import ssa.graph
+
+fn call(frame: select.Frame, item: graph.Node) {
+    let ordinal = item.operand.as<usize>()
+    early select.route(frame, item, ordinal)
+    select.invoke(frame, item, ordinal)
+}
+
+fn wrap(code: u8) -> encoding.Register {
+    encoding.Register { code }
+}
+
+pub fn constant(stream: patch.Stream, word: encoding.Word, value: u64) {
+    early word.owned == pool.absent
+    const target = encode.placed(word.owned)
+    early target < 16 && encode.immediate(stream, wrap(target), value)
+    early !pool.spilled(word.owned)
+    const offset = encode.home(word)
+    early encoding.fits(value) && direct(stream, offset, value)
+    patch.put(stream, &[0x53])
+    encode.immediate(stream, wrap(3), value)
+    encode.store(stream, wrap(3), offset)
+    patch.put(stream, &[0x5b])
+}
+
+fn literal(frame: select.Frame, item: graph.Node) {
+    early item.outputs.count == 0
+    constant(frame.stream, encoding.Word { owned: frame.homes[item.outputs.start], depth: frame.mode.depth }, item.operand)
+}
+
+fn direct(stream: patch.Stream, offset: u64, value: u64) -> bool {
+    encode.access(stream, encode.Access { opcode: 0xc7, code: 0 }, offset)
+    patch.little(stream, 4, value)
+    true
+}
+
+fn argument(state: select.Frame, item: graph.Node) {
+    early state.mode.fast
+    const owned = state.homes[item.outputs.start]
+    early encoding.incoming(owned)
+    const word = encoding.Word { owned, depth: state.mode.depth }
+    slab.intake(state.stream, word, slab.Address { base: 5, offset: frame.argument(state.mode.arity - item.operand - 1) })
+}
+
+fn local(state: select.Frame, slot: u64) -> u64 {
+    frame.local(state.mode.depth, slot)
+}
+
+fn reference(frame: select.Frame, item: graph.Node) {
+    let target = select.goal(frame, wrap(11), item, 0)
+    encode.access(frame.stream, encode.Access { opcode: 0x8d, code: target }, local(frame, item.operand))
+    select.flush(frame, wrap(target), item, 0)
+}
+
+fn load(frame: select.Frame, item: graph.Node) {
+    let target = wrap(select.goal(frame, wrap(11), item, 0))
+    encode.load(frame.stream, target, local(frame, item.operand))
+    select.flush(frame, target, item, 0)
+}
+
+fn store(frame: select.Frame, item: graph.Node) {
+    let source = select.pull(frame, wrap(11), item, 0)
+    encode.store(frame.stream, wrap(source), local(frame, item.operand))
+}
+
+fn increment(frame: select.Frame, item: graph.Node) {
+    let source = select.pull(frame, wrap(11), item, 0)
+    encode.access(frame.stream, encode.Access { opcode: 0x01, code: source }, local(frame, item.operand))
+}
+
+fn floating(frame: select.Frame, item: graph.Node) {
+    select.both(frame, item)
+    mantissa.binary(frame.stream, item.operand)
+    select.keep(frame, 0, item, 0)
+}
+
+fn convert(frame: select.Frame, item: graph.Node) {
+    select.read(frame, 0, item, 0)
+    mantissa.convert(frame.stream, item.operand)
+    select.keep(frame, 0, item, 0)
+}
+
+enum Kind {
+    literal
+    argument
+    local
+    load
+    store
+    increment
+    compare(u8)
+    logic(u8)
+    add
+    subtract
+    shift(u8)
+    divide
+    remainder
+    select
+    invert
+    product
+    mask
+    extend
+    floating
+    convert
+    text
+    pointer
+    call
+    host
+    record
+    slice
+    span
+    row
+    read
+    address
+    write
+    index
+    element
+    allocate
+    fill
+    free
+    indirect
+    apply
+    other
+}
+
+bucket kind(opcode: u64) -> Kind on opcode {
+    2 => Kind.literal
+    3 => Kind.argument
+    63 => Kind.local
+    17 => Kind.load
+    16 => Kind.store
+    18 => Kind.increment
+    4 => Kind.compare(4)
+    5 => Kind.compare(5)
+    6 => Kind.compare(6)
+    7 => Kind.compare(7)
+    8 => Kind.compare(8)
+    9 => Kind.compare(9)
+    10 => Kind.logic(0x21)
+    11 => Kind.logic(0x09)
+    67 => Kind.logic(0x31)
+    31 => Kind.add
+    30 => Kind.subtract
+    54 => Kind.shift(0xe8)
+    55 => Kind.shift(0xe0)
+    68 => Kind.shift(0xf8)
+    56 => Kind.divide
+    57 => Kind.remainder
+    13 => Kind.select
+    32 => Kind.invert
+    48 => Kind.product
+    49 => Kind.mask
+    69 => Kind.extend
+    73 => Kind.floating
+    74 => Kind.convert
+    37 => Kind.text
+    70 => Kind.pointer
+    12 | 35 | 47 => Kind.call
+    64 => Kind.host
+    62 => Kind.record
+    52 => Kind.slice
+    65 => Kind.span
+    66 => Kind.row
+    50 => Kind.read
+    60 => Kind.address
+    51 => Kind.write
+    19 => Kind.index
+    33 => Kind.element
+    53 => Kind.allocate
+    58 => Kind.fill
+    59 => Kind.free
+    71 => Kind.indirect
+    72 => Kind.apply
+    _ => Kind.other
+}
+
+pub fn lower(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
+    early item.opcode == 0
+    switch kind(item.opcode) {
+        Kind.literal => literal(frame, item)
+        Kind.argument => argument(frame, item)
+        Kind.local => reference(frame, item)
+        Kind.load => load(frame, item)
+        Kind.store => store(frame, item)
+        Kind.increment => increment(frame, item)
+        Kind.compare(code) => arithmetic.relate(frame, item, code)
+        Kind.logic(opcode) => arithmetic.combine(frame, item, opcode, arithmetic.literal(frame, item))
+        Kind.add => arithmetic.combine(frame, item, 0x01, arithmetic.literal(frame, item))
+        Kind.subtract => arithmetic.combine(frame, item, 0x29, arithmetic.literal(frame, item))
+        Kind.shift(opcode) => arithmetic.shift(frame, item, opcode)
+        Kind.divide => arithmetic.divide(frame, item, false, pad)
+        Kind.remainder => arithmetic.divide(frame, item, true, pad)
+        Kind.select => arithmetic.choose(frame, item)
+        Kind.invert => arithmetic.invert(frame, item)
+        Kind.product => arithmetic.product(frame, item)
+        Kind.mask => arithmetic.mask(frame, item)
+        Kind.extend => arithmetic.extend(frame, item)
+        Kind.floating => floating(frame, item)
+        Kind.convert => convert(frame, item)
+        Kind.text => select.text(frame, item)
+        Kind.pointer => select.pointer(frame, item.operand.as<usize>(), item)
+        Kind.call => call(frame, item)
+        Kind.host => select.host(frame, item)
+        Kind.record => address.record(frame, item, pad)
+        Kind.slice => address.bytes(frame, item, item.extra, pad)
+        Kind.span => address.bytes(frame, item, 0, pad)
+        Kind.row => address.row(frame, item, pad)
+        Kind.read => address.reach(frame, item, false, pad)
+        Kind.address => address.reach(frame, item, true, pad)
+        Kind.write => address.write(frame, item, pad)
+        Kind.index => address.locate(frame, item, false, pad)
+        Kind.element => address.locate(frame, item, true, pad)
+        Kind.allocate => runtime.allocate(frame, item)
+        Kind.fill => runtime.fill(frame, item)
+        Kind.free => runtime.free(frame, item)
+        Kind.indirect => select.indirect(frame, item, 1)
+        Kind.apply => select.indirect(frame, item, 0)
+        Kind.other => {}
+    }
+}
