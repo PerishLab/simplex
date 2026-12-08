@@ -1,0 +1,141 @@
+import encoding
+import machine.plan.call.plan
+import machine.plan.drive.unit
+import machine.plan.emit.patch
+import machine.register.pool
+import site.text.operators
+import ssa.graph
+
+pub const link: u8 = 0
+pub const bridge: u8 = 8
+pub const resume: u8 = 16
+
+pub struct Layout {
+    pub depth: u64
+    pub anchor: u64
+    pub mask: u64
+    pub saved: u64
+    pub bytes: u64
+    pub turn: bool
+}
+
+Layout : Copy {}
+
+pub fn argument(slot: u64) -> u64 {
+    resume.as<u64>() + 8 + slot * 8
+}
+
+fn below(words: u64) -> u64 {
+    0 - words * 8
+}
+
+pub fn local(depth: u64, slot: u64) -> u64 {
+    below(depth - slot)
+}
+
+pub fn spill(word: encoding.Word) -> u64 {
+    below(word.depth + pool.slot(word.owned).as<u64>() + 1)
+}
+
+fn active(mask: u64, slot: usize) -> bool {
+    (mask & (1 << slot.as<u64>())) != 0
+}
+
+pub fn layout(header: graph.Header, score: unit.Score, extra: u64) -> Layout {
+    const mask = score.saved & 0x17
+    let saved: u64 = 0
+    for slot in 0..5 {
+        early !active(mask, slot) => continue
+        saved += 1
+    }
+    const depth = saved + header.slots
+    const floor = depth + score.spills.as<u64>()
+    const tail = operators.widen(!score.pact.leaf && score.pact.mode == plan.Mode.indirect, 1, 0)
+    const anchor = operators.widen(tail != 0, below(floor + 1), 0)
+    const total = (floor + tail + extra) | 1
+    Layout { depth, anchor, mask, saved, bytes: (total - saved) * 8, turn: (score.saved & 8) != 0 }
+}
+
+fn shrink(stream: patch.Stream, opcode: u8, value: u64) -> bool {
+    patch.put(stream, &[0x48, 0x83, opcode, value.as<u8>()])
+    true
+}
+
+fn stack(stream: patch.Stream, slot: usize, opcode: u8) {
+    const code = encoding.machine(slot)
+    encoding.extra(stream, code)
+    patch.byte(stream, opcode + (code & 7))
+}
+
+pub fn enter(stream: patch.Stream, layout: Layout) -> bool {
+    patch.put(stream, &[0x41, 0x56, 0x55, 0x48, 0x89, 0xe5])
+    for slot in 0..5 {
+        early !active(layout.mask, slot) => continue
+        stack(stream, slot, 0x50)
+    }
+    const bytes = layout.bytes
+    early bytes == 0 => true
+    early encoding.short(bytes) => shrink(stream, 0xec, bytes)
+    patch.put(stream, &[0x48, 0x81, 0xec])
+    patch.little(stream, 4, bytes)
+    true
+}
+
+fn plain(stream: patch.Stream) -> bool {
+    patch.byte(stream, 0xc9)
+    true
+}
+
+fn rewind(stream: patch.Stream, layout: Layout) {
+    early layout.bytes == 0
+    patch.put(stream, &[0x48, 0x8d, 0x65, below(layout.saved).as<u8>()])
+}
+
+fn unwind(stream: patch.Stream, layout: Layout) {
+    early layout.mask == 0 && plain(stream)
+    rewind(stream, layout)
+    for index in 0..5 {
+        const slot = 4 - index
+        early !active(layout.mask, slot) => continue
+        stack(stream, slot, 0x58)
+    }
+    patch.byte(stream, 0x5d)
+}
+
+pub fn leave(stream: patch.Stream, layout: Layout, arity: u64) -> bool {
+    unwind(stream, layout)
+    patch.put(stream, &[0x41, 0x5e])
+    early arity == 0 => done(stream)
+    patch.byte(stream, 0xc2)
+    patch.little(stream, 2, arity * 8)
+    true
+}
+
+pub fn done(stream: patch.Stream) -> bool {
+    patch.byte(stream, 0xc3)
+    true
+}
+
+pub fn bump(stream: patch.Stream, delta: u64) -> bool {
+    early delta == 0 => true
+    early encoding.short(delta) => shrink(stream, 0xc4, delta)
+    patch.put(stream, &[0x48, 0x81, 0xc4])
+    patch.little(stream, 4, delta)
+    true
+}
+
+pub fn pad(stream: patch.Stream, bytes: u64) -> bool {
+    early bytes != 8 => bump(stream, 0 - bytes)
+    patch.byte(stream, 0x50)
+    true
+}
+
+pub fn reload(stream: patch.Stream, layout: Layout) {
+    let words: u64 = 0
+    for slot in 0..5 {
+        early !active(layout.mask, slot) => continue
+        words += 1
+        const site = encoding.Memory { base: 5, offset: below(words), width: 8 }
+        encoding.displaced(stream, site, encoding.Notch { goal: encoding.machine(slot), opcode: 0x8b })
+    }
+}

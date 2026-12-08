@@ -1,0 +1,295 @@
+import words.cursor
+import words.sense
+import words.table.masks
+
+struct Frame {
+    prior: cursor.Token
+    dotted: bool
+    guard: bool
+    open: bool
+}
+
+Frame : Copy {}
+
+fn grant(source: &[u8], token: cursor.Token, ledger: &var cursor.Ledger, shape: u32) {
+    early token.kind != 3
+    cursor.check(ledger, cursor.Query { word: &source[token.start..token.end], at: token.start, shape })
+}
+
+fn generics(stream: &var cursor.Stream, ledger: &var cursor.Ledger) {
+    let saved = cursor.state(stream)
+    let first = cursor.step(stream)
+    early !cursor.symbol(stream.source, first, 0x3c) && cursor.restore(stream, saved)
+    clauses(stream, ledger)
+}
+
+fn named(source: &[u8], token: cursor.Token, ledger: &var cursor.Ledger, shape: u32) -> bool {
+    grant(source, token, ledger, shape)
+    false
+}
+
+fn advance(stream: &cursor.Stream, token: cursor.Token, expect: bool, ledger: &var cursor.Ledger) -> bool {
+    early expect && token.kind == 3 => named(stream.source, token, ledger, masks.Code.other.raw())
+    early cursor.symbol(stream.source, token, 0x2c) => true
+    expect
+}
+
+fn clauses(stream: &var cursor.Stream, ledger: &var cursor.Ledger) {
+    let expect = true
+    loop {
+        let token = cursor.step(stream)
+        early token.kind == 0 || cursor.symbol(stream.source, token, 0x3e) => break
+        expect = advance(stream, token, expect, ledger)
+    }
+}
+
+fn parameters(stream: &var cursor.Stream, ledger: &var cursor.Ledger) {
+    let saved = cursor.state(stream)
+    let open = cursor.step(stream)
+    early !cursor.symbol(stream.source, open, 0x28) && cursor.restore(stream, saved)
+    arguments(stream, ledger)
+}
+
+fn arguments(stream: &var cursor.Stream, ledger: &var cursor.Ledger) {
+    loop {
+        let token = cursor.step(stream)
+        early token.kind == 0 || cursor.symbol(stream.source, token, 0x29) => break
+        early token.kind == 2 || cursor.symbol(stream.source, token, 0x2c) || cursor.same(stream.source, token, "comptime") => continue
+        early token.kind != 3 => continue
+        let found = sense.hint(stream)
+        grant(stream.source, token, ledger, sense.dress(false, found.bits))
+        let after = cursor.peek(stream)
+        early !cursor.symbol(stream.source, after, 0x3a) => continue
+        cursor.step(stream)
+        cursor.shape(stream, 0x29)
+    }
+}
+
+fn field(stream: &var cursor.Stream, mode: usize) -> bool {
+    early mode != 1 => false
+    cursor.shape(stream, 0x7d)
+    true
+}
+
+fn assigned(stream: &var cursor.Stream, token: cursor.Token) -> bool {
+    early !cursor.symbol(stream.source, token, 0x3d) => false
+    cursor.step(stream)
+    cursor.shape(stream, 0x7d)
+    true
+}
+
+fn tail(stream: &var cursor.Stream, mode: usize) {
+    early field(stream, mode)
+    let next = cursor.peek(stream)
+    early assigned(stream, next)
+    early !cursor.symbol(stream.source, next, 0x28)
+    cursor.step(stream)
+    cursor.group(stream, cursor.Bounds { open: 0x28, close: 0x29 })
+}
+
+fn member(stream: &var cursor.Stream, ledger: &var cursor.Ledger, mode: usize) -> bool {
+    let saved = cursor.state(stream)
+    let brace = cursor.step(stream)
+    early kind(mode) == 2 && cursor.symbol(stream.source, brace, 0x3a) => backed(stream, ledger, mode)
+    early !cursor.symbol(stream.source, brace, 0x7b) && cursor.restore(stream, saved) => true
+    entries(stream, ledger, mode)
+    true
+}
+
+fn backed(stream: &var cursor.Stream, ledger: &var cursor.Ledger, mode: usize) -> bool {
+    cursor.shape(stream, 0x7b)
+    let saved = cursor.state(stream)
+    let brace = cursor.step(stream)
+    early !cursor.symbol(stream.source, brace, 0x7b) && cursor.restore(stream, saved) => true
+    entries(stream, ledger, mode)
+    true
+}
+
+fn skip(found: bool, stream: &var cursor.Stream) -> bool {
+    early !found => false
+    cursor.line(stream)
+    true
+}
+
+fn raised(mode: usize, source: &[u8], token: cursor.Token) -> bool {
+    mode == 1 && cursor.same(source, token, "pub")
+}
+
+fn shape(mode: usize, open: bool, exposed: bool, extra: u32) -> u32 {
+    early mode == 2 && open => masks.Code.exposed.raw()
+    early mode == 2 => masks.Code.other.raw()
+    sense.dress(exposed, masks.Code.field.raw() + extra)
+}
+
+fn kind(mode: usize) -> usize {
+    early mode >= 4 => mode - 4
+    mode
+}
+
+fn opened(mode: usize) -> bool {
+    mode >= 4
+}
+
+fn entries(stream: &var cursor.Stream, ledger: &var cursor.Ledger, mode: usize) {
+    let exposed = false
+    let base = kind(mode)
+    loop {
+        let token = cursor.step(stream)
+        early token.kind == 0 || cursor.symbol(stream.source, token, 0x7d) => break
+        early token.kind == 2 => continue
+        let pubbed = raised(base, stream.source, token)
+        exposed = pubbed || exposed
+        early pubbed || skip(cursor.symbol(stream.source, token, 0x40), stream) => continue
+        early token.kind != 3 => continue
+        let found = sense.hint(stream)
+        grant(stream.source, token, ledger, shape(base, opened(mode), exposed, found.bits))
+        tail(stream, base)
+        exposed = false
+    }
+}
+
+fn closure(source: &[u8], start: cursor.Cursor, ledger: &var cursor.Ledger) -> bool {
+    let check = cursor.Stream { source, at: start.at, spaced: start.spaced }
+    cursor.group(&var check, cursor.Bounds { open: 0x28, close: 0x29 })
+    let after = cursor.step(&var check)
+    let body = cursor.symbol(source, after, 0x7b) || cursor.pair(source, after, 0x2d, 0x3e) ||
+        cursor.same(source, after, "bucket") || cursor.same(source, after, "switch") || cursor.same(source, after, "loop")
+    early !body => true
+    let walk = cursor.Stream { source, at: start.at, spaced: start.spaced }
+    loop {
+        let token = cursor.step(&var walk)
+        early token.kind == 0 || cursor.symbol(source, token, 0x29) => break true
+        early token.kind == 2 || cursor.symbol(source, token, 0x2c) => continue
+        early token.kind != 3 => continue
+        let found = sense.hint(&walk)
+        grant(source, token, ledger, sense.dress(false, found.bits))
+        let next = cursor.peek(&walk)
+        early !cursor.symbol(source, next, 0x3a) => continue
+        cursor.step(&var walk)
+        cursor.shape(&var walk, 0x29)
+    }
+}
+
+fn binder(source: &[u8], start: cursor.Cursor) -> bool {
+    let stream = cursor.Stream { source, at: start.at, spaced: start.spaced }
+    let expect = true
+    loop {
+        let token = cursor.step(&var stream)
+        early token.kind == 0 => break false
+        early cursor.symbol(source, token, 0x29) => break cursor.pair(source, cursor.step(&var stream), 0x3d, 0x3e)
+        let ok = (expect && token.kind == 3) || (!expect && cursor.symbol(source, token, 0x2c))
+        early !ok => break false
+        expect = !expect
+    }
+}
+
+fn pattern(source: &[u8], start: cursor.Cursor, ledger: &var cursor.Ledger) {
+    early !binder(source, start)
+    let stream = cursor.Stream { source, at: start.at, spaced: start.spaced }
+    loop {
+        let token = cursor.step(&var stream)
+        early token.kind == 0 || cursor.symbol(source, token, 0x29) => break
+        early token.kind != 3 => continue
+        let byte = source[token.start]
+        early byte >= 0x41 && byte <= 0x5a => continue
+        grant(source, token, ledger, masks.Code.other.raw())
+    }
+}
+
+fn leader(source: &[u8], prior: cursor.Token) -> bool {
+    early prior.kind == 0 || prior.kind == 2 || cursor.same(source, prior, "async") => true
+    cursor.symbol(source, prior, 0x3d) || cursor.symbol(source, prior, 0x28) || cursor.symbol(source, prior, 0x2c) ||
+        cursor.symbol(source, prior, 0x7b) || cursor.pair(source, prior, 0x3d, 0x3e)
+}
+
+fn routine(stream: &var cursor.Stream, ledger: &var cursor.Ledger, exposed: bool, mark: bool) -> bool {
+    let next = cursor.peek(stream)
+    early next.kind != 3 => true
+    let name = cursor.step(stream)
+    grant(stream.source, name, ledger, sense.signature(stream, exposed, mark))
+    generics(stream, ledger)
+    parameters(stream, ledger)
+    true
+}
+
+fn binding(stream: &var cursor.Stream, ledger: &var cursor.Ledger, exposed: bool) -> bool {
+    let name = cursor.step(stream)
+    early name.kind != 3 => true
+    let found = sense.hint(stream)
+    grant(stream.source, name, ledger, sense.dress(exposed, found.bits))
+    true
+}
+
+fn title(mode: usize) -> u32 {
+    early mode == 0 => masks.Code.interface.raw()
+    masks.Code.nominal.raw()
+}
+
+fn nominal(stream: &var cursor.Stream, ledger: &var cursor.Ledger, mode: usize, open: bool) -> bool {
+    let name = cursor.step(stream)
+    early name.kind != 3 => true
+    grant(stream.source, name, ledger, title(mode))
+    generics(stream, ledger)
+    early mode == 0 || mode == 3 => true
+    early open && member(stream, ledger, mode + 4) => true
+    member(stream, ledger, mode)
+    true
+}
+
+fn word(stream: &var cursor.Stream, ledger: &var cursor.Ledger, token: cursor.Token, frame: Frame) -> bool {
+    early token.kind != 3 => false
+    let open = frame.open
+    let size = token.end - token.start
+    early size < 2 || size > 9 => true
+    let first = stream.source[token.start]
+    early first == 0x6c && cursor.same(stream.source, token, "let") => binding(stream, ledger, false)
+    early first == 0x63 && cursor.same(stream.source, token, "const") => binding(stream, ledger, open)
+    early first == 0x66 && ((cursor.same(stream.source, token, "fn") && routine(stream, ledger, open, false)) || (cursor.same(stream.source, token, "for") && binding(stream, ledger, false))) => true
+    early first == 0x69 && (skip(cursor.same(stream.source, token, "import"), stream) || (cursor.same(stream.source, token, "interface") && nominal(stream, ledger, 0, false))) => true
+    early first == 0x73 && cursor.same(stream.source, token, "struct") => nominal(stream, ledger, 1, false)
+    early first == 0x76 && cursor.same(stream.source, token, "view") => nominal(stream, ledger, 1, false)
+    early first == 0x65 && cursor.same(stream.source, token, "enum") => nominal(stream, ledger, 2, open)
+    early first == 0x72 && cursor.same(stream.source, token, "refine") => nominal(stream, ledger, 0, false)
+    early first == 0x74 && cursor.same(stream.source, token, "type") => nominal(stream, ledger, 3, false)
+    early first == 0x62 && cursor.same(stream.source, token, "bucket") => routine(stream, ledger, open, true)
+    true
+}
+
+fn dispatch(stream: &var cursor.Stream, ledger: &var cursor.Ledger, token: cursor.Token, frame: Frame) {
+    early word(stream, ledger, token, frame)
+    early !cursor.symbol(stream.source, token, 0x28)
+    early leader(stream.source, frame.prior) && closure(stream.source, cursor.state(stream), ledger)
+    early !(!frame.guard && frame.dotted && frame.prior.kind == 3)
+    pattern(stream.source, cursor.state(stream), ledger)
+}
+
+fn guarded(source: &[u8], token: cursor.Token, current: bool) -> bool {
+    let reset = token.kind == 2 || cursor.symbol(source, token, 0x7b) || cursor.symbol(source, token, 0x7d)
+    early reset => false
+    early cursor.same(source, token, "early") => true
+    current
+}
+
+fn carry(source: &[u8], token: cursor.Token, open: bool) -> bool {
+    early cursor.same(source, token, "pub") => true
+    early open && cursor.same(source, token, "dylib") => true
+    early open && cursor.same(source, token, "async") => true
+    early open && cursor.same(source, token, "inline") => true
+    false
+}
+
+pub fn file(path: &[u8], source: &[u8], ledger: &var cursor.Ledger) {
+    early sense.spared(path)
+    sense.paths(path, ledger)
+    early (*ledger.tally).rule != 0
+    let stream = cursor.Stream { source, at: 0, spaced: true }
+    let frame = Frame { prior: cursor.Token { kind: 0, start: 0, end: 0 }, dotted: false, guard: false, open: false }
+    loop {
+        early (*ledger.tally).rule != 0 => break
+        let token = cursor.step(&var stream)
+        early token.kind == 0 => break
+        dispatch(&var stream, ledger, token, frame)
+        let guard = guarded(source, token, frame.guard)
+        frame = Frame { prior: token, dotted: cursor.symbol(source, frame.prior, 0x2e), guard, open: carry(source, token, frame.open) }
+    }
+}

@@ -1,0 +1,235 @@
+import encoding
+import machine.frame
+import machine.plan.emit.patch
+import machine.register.pool
+import ssa.graph
+
+pub struct Move {
+    pub goal: u8
+    pub source: u8
+}
+Move : Copy {}
+
+pub struct Access {
+    pub opcode: u8
+    pub code: u8
+}
+Access : Copy {}
+
+pub fn machine(index: usize) -> u8 {
+    encoding.machine(index)
+}
+pub fn placed(owned: u64) -> u8 {
+    encoding.placed(owned)
+}
+pub fn across(stream: patch.Stream, move: Move, opcode: u8) {
+    patch.byte(stream, encoding.marker(move.source, move.goal))
+    patch.byte(stream, opcode)
+    patch.byte(stream, 0xc0 + ((move.source & 7) << 3) + (move.goal & 7))
+}
+pub fn reverse(stream: patch.Stream, move: Move, opcode: u8) {
+    patch.byte(stream, encoding.marker(move.goal, move.source))
+    patch.put(stream, &[0x0f, opcode, 0xc0 + ((move.goal & 7) << 3) + (move.source & 7)])
+}
+pub fn copy(stream: patch.Stream, move: Move) {
+    early move.goal == move.source
+    across(stream, move, 0x89)
+}
+pub fn immediate(stream: patch.Stream, goal: encoding.Register, value: u64) -> bool {
+    encoding.immediate(stream, goal, value)
+}
+fn displaced(stream: patch.Stream, mode: u8, offset: u64) -> bool {
+    patch.put(stream, &[mode, offset.as<u8>()])
+    true
+}
+pub fn access(stream: patch.Stream, access: Access, offset: u64) -> bool {
+    patch.byte(stream, encoding.marker(access.code, 0))
+    patch.byte(stream, access.opcode)
+    early encoding.short(offset) => displaced(stream, 0x45 + ((access.code & 7) << 3), offset)
+    patch.byte(stream, 0x85 + ((access.code & 7) << 3))
+    patch.little(stream, 4, offset)
+    true
+}
+pub fn load(stream: patch.Stream, goal: encoding.Register, offset: u64) {
+    access(stream, Access { opcode: 0x8b, code: goal.code }, offset)
+}
+pub fn store(stream: patch.Stream, source: encoding.Register, offset: u64) {
+    access(stream, Access { opcode: 0x89, code: source.code }, offset)
+}
+fn base(stream: patch.Stream, code: u8) -> bool {
+    patch.put(stream, &[0x04 + ((code & 7) << 3), 0x24])
+    true
+}
+fn near(stream: patch.Stream, access: Access, offset: u64) -> bool {
+    patch.put(stream, &[0x44 + ((access.code & 7) << 3), 0x24, offset.as<u8>()])
+    true
+}
+pub fn stack(stream: patch.Stream, access: Access, offset: u64) -> bool {
+    patch.byte(stream, encoding.marker(access.code, 0))
+    patch.byte(stream, access.opcode)
+    early offset == 0 => base(stream, access.code)
+    early encoding.short(offset) => near(stream, access, offset)
+    patch.put(stream, &[0x84 + ((access.code & 7) << 3), 0x24])
+    patch.little(stream, 4, offset)
+    true
+}
+pub fn recall(stream: patch.Stream, goal: encoding.Register, offset: u64) {
+    stack(stream, Access { opcode: 0x8b, code: goal.code }, offset)
+}
+pub fn plant(stream: patch.Stream, source: encoding.Register, offset: u64) {
+    stack(stream, Access { opcode: 0x89, code: source.code }, offset)
+}
+pub fn transfer(stream: patch.Stream, target: patch.Target, opcode: u8) {
+    patch.byte(stream, opcode)
+    patch.reserve(stream, target)
+}
+pub fn ring(stream: patch.Stream, target: patch.Target, bridge: bool) {
+    turn(stream, bridge)
+    transfer(stream, target, 0xe8)
+    turn(stream, bridge)
+}
+pub fn turn(stream: patch.Stream, bridge: bool) {
+    early !bridge
+    patch.put(stream, &[0x4c, 0x87, 0x75, frame.bridge])
+}
+pub fn fault(stream: patch.Stream) {
+    patch.put(stream, &[0x0f, 0x0b])
+}
+fn snap(stream: patch.Stream) -> bool {
+    patch.put(stream, &[0x48, 0x3b, 0x1c, 0x24, 0x5b])
+    true
+}
+fn weigh(stream: patch.Stream, right: u8) -> bool {
+    early right == 3 => snap(stream)
+    across(stream, Move { goal: 3, source: right }, 0x39)
+    patch.put(stream, &[0x5b])
+    true
+}
+fn paired(stream: patch.Stream, left: u8, right: u8) -> bool {
+    early !(left < 16 && right < 16) => false
+    across(stream, Move { goal: left, source: right }, 0x39)
+    true
+}
+pub fn compare(stream: patch.Stream, pair: [encoding.Word; 2]) {
+    let left = placed(pair[0].owned)
+    let right = placed(pair[1].owned)
+    early paired(stream, left, right)
+    early left < 16 && access(stream, Access { opcode: 0x3b, code: left }, home(pair[1]))
+    early right < 16 && right != 3 && access(stream, Access { opcode: 0x39, code: right }, home(pair[0]))
+    patch.put(stream, &[0x53])
+    load(stream, encoding.Register { code: 3 }, home(pair[0]))
+    early right < 16 && weigh(stream, right)
+    access(stream, Access { opcode: 0x3b, code: 3 }, home(pair[1]))
+    patch.put(stream, &[0x5b])
+}
+pub fn condition(stream: patch.Stream, term: graph.Term, pair: [encoding.Word; 2]) -> u8 {
+    early term == graph.Term.zero || term == graph.Term.nonzero => probe(stream, pair[0], term)
+    compare(stream, pair)
+    branch(term)
+}
+pub fn branch(term: graph.Term) -> u8 {
+    const codes: [u8; 6] = [0x84, 0x85, 0x82, 0x87, 0x8c, 0x8f]
+    codes[(term.raw() - 4).as<usize>()]
+}
+fn probe(stream: patch.Stream, word: encoding.Word, term: graph.Term) -> u8 {
+    let code = placed(word.owned)
+    early code >= 16 => buried(stream, word, term)
+    across(stream, Move { goal: code, source: code }, 0x85)
+    early term == graph.Term.zero => 0x84
+    0x85
+}
+fn buried(stream: patch.Stream, word: encoding.Word, term: graph.Term) -> u8 {
+    access(stream, Access { opcode: 0x83, code: 7 }, home(word))
+    patch.byte(stream, 0)
+    early term == graph.Term.zero => 0x84
+    0x85
+}
+pub fn predicate(code: u8) -> u8 {
+    early code == 4 => 0x94
+    early code == 5 => 0x95
+    early code == 6 => 0x92
+    early code == 7 => 0x96
+    early code == 8 => 0x97
+    0x93
+}
+pub fn combine(stream: patch.Stream, goal: encoding.Register, opcode: u8) {
+    patch.put(stream, &[encoding.marker(0, goal.code), 0xd3, opcode + (goal.code & 7)])
+}
+pub fn divide(stream: patch.Stream) {
+    patch.put(stream, &[0x31, 0xd2, 0x48, 0xf7, 0xf1])
+}
+pub fn tie(stream: patch.Stream, at: usize, target: usize) {
+    early at >= stream.bytes.len()
+    stream.bytes[at] = (target - at - 1).as<u8>()
+}
+pub fn open(stream: patch.Stream, opcode: u8) -> usize {
+    patch.byte(stream, opcode)
+    patch.byte(stream, 0)
+    stream.cursor[0] - 1
+}
+pub fn home(word: encoding.Word) -> u64 {
+    early encoding.incoming(word.owned) => word.owned - 0x80000000
+    frame.spill(word)
+}
+fn relay(stream: patch.Stream, move: Move, flag: bool) -> bool {
+    early !flag => false
+    copy(stream, move)
+    true
+}
+pub fn fetch(stream: patch.Stream, goal: encoding.Register, word: encoding.Word) {
+    let code = placed(word.owned)
+    early relay(stream, Move { goal: goal.code, source: code }, code < 16)
+    early !pool.spilled(word.owned)
+    load(stream, goal, home(word))
+}
+pub fn settle(stream: patch.Stream, source: encoding.Register, word: encoding.Word) {
+    let code = placed(word.owned)
+    early relay(stream, Move { goal: code, source: source.code }, code < 16)
+    early !pool.spilled(word.owned)
+    store(stream, source, home(word))
+}
+pub fn glide(stream: patch.Stream, into: encoding.Word, from: encoding.Word) -> bool {
+    early into.owned == from.owned => true
+    let source = placed(from.owned)
+    let goal = placed(into.owned)
+    early source < 16 && goal < 16 => relay(stream, Move { goal, source }, true)
+    early source < 16 && pool.spilled(into.owned) => access(stream, Access { opcode: 0x89, code: source }, home(into))
+    early goal < 16 && pool.spilled(from.owned) => access(stream, Access { opcode: 0x8b, code: goal }, home(from))
+    access(stream, Access { opcode: 0xff, code: 6 }, home(from))
+    access(stream, Access { opcode: 0x8f, code: 0 }, home(into))
+}
+struct Slot {
+    code: u8
+    offset: u64
+}
+Slot : Copy {}
+fn exchange(stream: patch.Stream, slot: Slot) -> bool {
+    patch.byte(stream, encoding.marker(slot.code, 0))
+    patch.byte(stream, 0x87)
+    early encoding.short(slot.offset) => displaced(stream, 0x45 + ((slot.code & 7) << 3), slot.offset)
+    patch.byte(stream, 0x85 + ((slot.code & 7) << 3))
+    patch.little(stream, 4, slot.offset)
+    true
+}
+fn flip(stream: patch.Stream, move: Move) -> bool {
+    patch.put(stream, &[encoding.marker(move.goal, move.source), 0x87, 0xc0 + ((move.goal & 7) << 3) + (move.source & 7)])
+    true
+}
+pub fn swap(stream: patch.Stream, left: u64, right: u64, depth: u64) -> bool {
+    early left == right => true
+    let first = placed(left)
+    let second = placed(right)
+    early first < 16 && second < 16 => flip(stream, Move { goal: first, source: second })
+    early first < 16 && pool.spilled(right) => exchange(stream, Slot { code: first, offset: home(encoding.Word { owned: right, depth }) })
+    early second < 16 && pool.spilled(left) => exchange(stream, Slot { code: second, offset: home(encoding.Word { owned: left, depth }) })
+    patch.put(stream, &[0x53])
+    load(stream, encoding.Register { code: 3 }, home(encoding.Word { owned: left, depth }))
+    exchange(stream, Slot { code: 3, offset: home(encoding.Word { owned: right, depth }) })
+    store(stream, encoding.Register { code: 3 }, home(encoding.Word { owned: left, depth }))
+    patch.put(stream, &[0x5b])
+    true
+}
+pub fn fork(stream: patch.Stream, target: patch.Target, opcode: u8) {
+    patch.byte(stream, 0x0f)
+    transfer(stream, target, opcode)
+}

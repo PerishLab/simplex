@@ -959,7 +959,11 @@ Simplex and to a repository using Simplex.
 | `tools/` | Repository-local programs written in Simplex | Run a tool by name in the workspace. Application builds and package archives exclude these programs. |
 
 The compiler CLI lives in `apps/simplex/` and consumes compiler modules from
-the workspace Lemmas under `lemmas/`. A repository can add an API server or a worker by adding
+fifteen strictly acyclic (0-back-edge DAG) workspace Lemmas under `lemmas/`:
+foundational and formatting (`ir`, `site`, `ink`), manifest and Create-Only S3
+packaging (`pack`), five front-end pipeline stages (`syntax -> model -> check ->
+flow -> lower`), four back-end pipeline stages (`ssa -> machine -> {arm,
+intel}`), tri-OS binary emission (`object`), and CLI orchestration (`cli`). A repository can add an API server or a worker by adding
 another application. Each has its own entry and output and may share the same
 Lemma. Changing a worker must allow building and running that worker alone.
 

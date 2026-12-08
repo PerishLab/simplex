@@ -1,0 +1,127 @@
+import emit.encode
+import machine.plan.emit.patch
+import machine.plan.emit.trap
+import machine.plan.machine.code
+import operand
+import site.text.operators
+
+fn operation(raw: u64) -> usize {
+    early raw == 10 => 0x8a000000
+    early raw == 11 => 0xaa000000
+    early raw == 67 => 0xca000000
+    early raw == 30 => 0xcb000000
+    early raw == 31 => 0x8b000000
+    early raw == 48 => 0x9b007c00
+    early raw == 54 => 0x9ac02400
+    early raw == 55 => 0x9ac02000
+    early raw == 68 => 0x9ac02800
+    0
+}
+
+pub fn binary(frame: operand.Frame, item: code.Code) {
+    const left = operand.pull(frame, item.left, 16)
+    const right = operand.pull(frame, item.right, 17)
+    const target = operand.goal(frame, item.target, 16)
+    encode.emit(frame.stream, operation(item.extra.word) | (right << 16) | (left << 5) | target.code)
+    operand.keep(frame, item.target, target)
+}
+
+pub fn immediate(frame: operand.Frame, item: code.Code, sub: bool) {
+    const left = operand.pull(frame, item.left, 16)
+    const target = operand.goal(frame, item.target, 16)
+    const base = operators.pick(sub, 0xd1000000, 0x91000000)
+    encode.emit(frame.stream, base | ((item.right.word.as<usize>() & 4095) << 10) | (left << 5) | target.code)
+    operand.keep(frame, item.target, target)
+}
+
+fn shifted(kind: u64, amount: usize, left: usize, target: usize) -> usize {
+    early kind == 55 => 0xd3400000 | (((64 - amount) & 63) << 16) | ((63 - amount) << 10) | (left << 5) | target
+    const base = operators.pick(kind == 68, 0x9340fc00, 0xd340fc00)
+    base | (amount << 16) | (left << 5) | target
+}
+
+pub fn shift(frame: operand.Frame, item: code.Code) {
+    const left = operand.pull(frame, item.left, 16)
+    const target = operand.goal(frame, item.target, 16)
+    const amount = item.right.word.as<usize>() & 63
+    early amount == 0 && relay(frame, item, left, target)
+    encode.emit(frame.stream, shifted(item.extra.word, amount, left, target.code))
+    operand.keep(frame, item.target, target)
+}
+
+fn relay(frame: operand.Frame, item: code.Code, left: usize, target: encode.Register) -> bool {
+    encode.move(frame.stream, target, encode.Register { code: left })
+    operand.keep(frame, item.target, target)
+    true
+}
+
+pub fn compare(frame: operand.Frame, item: code.Code) {
+    const left = operand.pull(frame, item.left, 16)
+    const right = operand.pull(frame, item.right, 17)
+    const flags: [usize; 6] = [1, 0, 2, 8, 9, 3]
+    const flag = flags[(item.extra.word - 4).as<usize>()]
+    const target = operand.goal(frame, item.target, 16)
+    encode.emit(frame.stream, 0xeb00001f | (right << 16) | (left << 5))
+    encode.emit(frame.stream, 0x9a9f07e0 | (flag << 12) | target.code)
+    operand.keep(frame, item.target, target)
+}
+
+pub fn equal(frame: operand.Frame, item: code.Code) {
+    const left = operand.pull(frame, item.left, 16)
+    const flags: [usize; 6] = [1, 0, 2, 8, 9, 3]
+    const flag = flags[(item.extra.word - 4).as<usize>()]
+    const target = operand.goal(frame, item.target, 16)
+    encode.emit(frame.stream, 0xf100001f | ((item.right.word.as<usize>() & 4095) << 10) | (left << 5))
+    encode.emit(frame.stream, 0x9a9f07e0 | (flag << 12) | target.code)
+    operand.keep(frame, item.target, target)
+}
+
+pub fn choose(frame: operand.Frame, item: code.Code) {
+    const condition = operand.pull(frame, item.left, 8)
+    const yes = operand.pull(frame, item.right, 16)
+    const no = operand.pull(frame, item.extra, 17)
+    const target = operand.goal(frame, item.target, 16)
+    encode.emit(frame.stream, 0xf100001f | (condition << 5))
+    encode.emit(frame.stream, 0x9a801000 | (no << 16) | (yes << 5) | target.code)
+    operand.keep(frame, item.target, target)
+}
+
+pub fn invert(frame: operand.Frame, item: code.Code) {
+    const source = operand.pull(frame, item.left, 16)
+    const target = operand.goal(frame, item.target, 16)
+    encode.emit(frame.stream, 0xf100001f | (source << 5))
+    encode.emit(frame.stream, 0x9a9f17e0 | target.code)
+    operand.keep(frame, item.target, target)
+}
+
+pub fn divide(frame: operand.Frame, item: code.Code, pad: trap.Trap) {
+    const modulo = (item.extra.word & 1) != 0
+    const left = operand.pull(frame, item.left, 16)
+    const right = operand.pull(frame, item.right, 17)
+    const target = operand.goal(frame, item.target, 16)
+    const quotient = operators.pick(modulo, 8, target.code)
+    encode.guard(frame.stream, pad, encode.Cause { opcode: 0xb4000000 | right, reason: trap.cause(4, item.extra.word) })
+    encode.emit(frame.stream, 0x9ac00800 | (right << 16) | (left << 5) | quotient)
+    const reduced = modulo && remainder(frame.stream, target, left | (right << 5))
+    operand.keep(frame, item.target, target)
+}
+
+fn remainder(stream: patch.Stream, target: encode.Register, pair: usize) -> bool {
+    encode.emit(stream, 0x9b008100 | ((pair & 31) << 10) | ((pair >> 5) << 16) | target.code)
+    true
+}
+
+pub fn mask(frame: operand.Frame, item: code.Code) {
+    const left = operand.pull(frame, item.left, 16)
+    const target = operand.goal(frame, item.target, 16)
+    encode.immediate(frame.stream, encode.Register { code: 17 }, item.right.word)
+    encode.emit(frame.stream, 0x8a110000 | (left << 5) | target.code)
+    operand.keep(frame, item.target, target)
+}
+
+pub fn extend(frame: operand.Frame, item: code.Code) {
+    const source = operand.pull(frame, item.left, 16)
+    const target = operand.goal(frame, item.target, 16)
+    encode.emit(frame.stream, 0x93400000 | ((item.right.word.as<usize>() - 1) << 10) | (source << 5) | target.code)
+    operand.keep(frame, item.target, target)
+}

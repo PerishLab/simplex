@@ -1,0 +1,210 @@
+import regex.alphabet
+import regex.tree
+
+const infinity: usize = 65
+
+view Parser {
+    data: &[u8]
+    store: &var [u64]
+}
+
+struct Bounds {
+    low: usize
+    high: usize
+}
+
+Bounds : Copy {}
+
+fn flags(data: &[u8], cursor: &var tree.Cursor) {
+    loop {
+        const at = cursor.at
+        early at + 2 >= data.len() || data[at] != 0x28 || data[at + 1] != 0x3f => break
+        const next = collect(data, cursor, at + 2)
+        early next == 0 => break
+        cursor.at = next
+    }
+}
+
+fn collect(data: &[u8], cursor: &var tree.Cursor, start: usize) -> usize {
+    let at = start
+    let bits: u64 = 0
+    loop {
+        early at >= data.len() => break 0
+        early data[at] == 0x29 && at > start => break squire(cursor, bits, at + 1)
+        const next = flag(data[at])
+        early next == 0 => break 0
+        bits = bits | next
+        at += 1
+    }
+}
+
+fn squire(cursor: &var tree.Cursor, bits: u64, end: usize) -> usize {
+    cursor.flags = cursor.flags | bits
+    end
+}
+
+fn group(p: &var Parser, cursor: &var tree.Cursor) -> usize {
+    early cursor.depth >= 32 => tree.fail(p.store)
+    const old = cursor.flags
+    const named = !tree.take(p.data, cursor, 0x3f)
+    early !named && !tree.take(p.data, cursor, 0x3a) => tree.fail(p.store)
+    const immix = claim(p.store, named)
+    cursor.depth += 1
+    flags(p.data, cursor)
+    const body = choice(p, cursor)
+    cursor.depth = cursor.depth - 1
+    cursor.flags = old
+    early !tree.take(p.data, cursor, 0x29) => tree.fail(p.store)
+    early immix == 0 || immix > 8 => body
+    tree.push(p.store, tree.node(tree.Form.group, body, immix, 0))
+}
+
+fn claim(store: &var [u64], named: bool) -> usize {
+    early !named => 0
+    tree.capture(store)
+}
+
+fn anchor(store: &var [u64], form: tree.Form, cursor: &tree.Cursor) -> usize {
+    tree.push(store, tree.node(form, 0, 0, (cursor.flags & tree.Flag.lines.raw()).as<usize>()))
+}
+
+enum Atom {
+    grouped
+    bracket
+    any
+    start
+    end
+    bad
+    literal
+}
+
+bucket amnesty(byte: usize) -> Atom on byte {
+    0x28 => Atom.grouped
+    0x5b => Atom.bracket
+    0x2e => Atom.any
+    0x5e => Atom.start
+    0x24 => Atom.end
+    0x2a | 0x2b | 0x3f | 0x7b | 0x7d | 0x5d => Atom.bad
+    _ => Atom.literal
+}
+
+fn atom(p: &var Parser, cursor: &var tree.Cursor) -> usize {
+    switch amnesty(tree.peek(p.data, cursor)) {
+        Atom.grouped => grouped(p, cursor)
+        Atom.bracket => bracket(p, cursor)
+        Atom.any => any(cursor, p.store)
+        Atom.start => boundary(cursor, p.store, tree.Form.start)
+        Atom.end => boundary(cursor, p.store, tree.Form.end)
+        Atom.bad => tree.fail(p.store)
+        Atom.literal => literal(p, cursor)
+    }
+}
+
+fn grouped(p: &var Parser, cursor: &var tree.Cursor) -> usize {
+    cursor.at += 1
+    group(p, cursor)
+}
+
+fn bracket(p: &var Parser, cursor: &var tree.Cursor) -> usize {
+    cursor.at += 1
+    alphabet.class(p.data, cursor, p.store)
+}
+
+fn any(cursor: &var tree.Cursor, store: &var [u64]) -> usize {
+    cursor.at += 1
+    alphabet.any(store, cursor.flags)
+}
+
+fn boundary(cursor: &var tree.Cursor, store: &var [u64], form: tree.Form) -> usize {
+    cursor.at += 1
+    anchor(store, form, cursor)
+}
+
+fn literal(p: &var Parser, cursor: &var tree.Cursor) -> usize {
+    const byte = alphabet.unit(p.data, cursor)
+    alphabet.literal(p.store, byte, cursor.flags)
+}
+
+fn number(data: &[u8], cursor: &var tree.Cursor) -> usize {
+    const start = cursor.at
+    let count: usize = 0
+    loop {
+        const byte = tree.peek(data, cursor)
+        early byte < 0x30 || byte > 0x39 => break
+        count = count * 10 + byte - 0x30
+        early count >= infinity => break
+        cursor.at += 1
+    }
+    early start == cursor.at || count >= infinity => infinity
+    count
+}
+
+fn repetition(store: &var [u64], item: usize, span: Bounds) -> usize {
+    early span.low >= infinity || span.low > span.high => tree.fail(store)
+    tree.push(store, tree.node(tree.Form.repeat, item, span.low, span.high))
+}
+
+fn maximum(data: &[u8], cursor: &var tree.Cursor) -> usize {
+    early tree.peek(data, cursor) == 0x7d => infinity
+    const high = number(data, cursor)
+    early high >= infinity => 0
+    high
+}
+
+fn bounded(p: &var Parser, cursor: &var tree.Cursor, item: usize) -> usize {
+    const low = number(p.data, cursor)
+    early tree.take(p.data, cursor, 0x7d) => repetition(p.store, item, Bounds { low, high: low })
+    early !tree.take(p.data, cursor, 0x2c) => tree.fail(p.store)
+    const high = maximum(p.data, cursor)
+    early !tree.take(p.data, cursor, 0x7d) => tree.fail(p.store)
+    repetition(p.store, item, Bounds { low, high })
+}
+
+fn quantify(p: &var Parser, cursor: &var tree.Cursor, item: usize) -> usize {
+    early tree.take(p.data, cursor, 0x2a) => repetition(p.store, item, Bounds { low: 0, high: infinity })
+    early tree.take(p.data, cursor, 0x2b) => repetition(p.store, item, Bounds { low: 1, high: infinity })
+    early tree.take(p.data, cursor, 0x3f) => repetition(p.store, item, Bounds { low: 0, high: 1 })
+    early tree.take(p.data, cursor, 0x7b) => bounded(p, cursor, item)
+    item
+}
+
+fn join(store: &var [u64], span: Bounds) -> usize {
+    early span.low == 0 => span.high
+    tree.push(store, tree.node(tree.Form.join, span.low, span.high, 0))
+}
+
+fn sequence(p: &var Parser, cursor: &var tree.Cursor) -> usize {
+    let left: usize = 0
+    loop {
+        const byte = tree.peek(p.data, cursor)
+        early !tree.good(p.store) || byte == tree.Code.stop.raw() || byte == 0x29 || byte == 0x7c => break left
+        const item = atom(p, cursor)
+        const quantified = quantify(p, cursor, item)
+        left = join(p.store, Bounds { low: left, high: quantified })
+    }
+}
+
+fn choice(p: &var Parser, cursor: &var tree.Cursor) -> usize {
+    let left = sequence(p, cursor)
+    loop {
+        early !tree.good(p.store) || !tree.take(p.data, cursor, 0x7c) => break left
+        const right = sequence(p, cursor)
+        left = tree.push(p.store, tree.node(tree.Form.fork, left, right, 0))
+    }
+}
+
+pub fn parse(data: &[u8], store: &var [u64]) -> usize {
+    let cursor = tree.Cursor { at: 0, depth: 0, flags: 0 }
+    flags(data, &var cursor)
+    let p = Parser { data, store }
+    const root = choice(&var p, &var cursor)
+    early cursor.at != data.len() => tree.fail(store)
+    root
+}
+
+fn flag(byte: u8) -> u64 {
+    early byte == 0x69 => tree.Flag.fold.raw()
+    early byte == 0x6d => tree.Flag.lines.raw()
+    early byte == 0x73 => tree.Flag.dot.raw()
+    0
+}

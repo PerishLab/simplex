@@ -1,0 +1,193 @@
+import frame.word
+import machine.plan.emit.patch
+import machine.plan.emit.trap
+import machine.register.pool
+import site.text.operators
+
+pub struct Register {
+    pub code: usize
+}
+
+Register : Copy {}
+
+pub struct Lanes {
+    pub low: usize
+    pub high: usize
+}
+
+Lanes : Copy {}
+
+pub struct Slot {
+    pub base: usize
+    pub offset: u64
+}
+
+Slot : Copy {}
+
+pub struct Home {
+    pub owned: u64
+    pub slots: u64
+}
+
+Home : Copy {}
+
+pub fn emit(stream: patch.Stream, opcode: usize) {
+    patch.little(stream, 4, opcode.as<u64>())
+}
+
+pub fn register(home: u64) -> usize {
+    early home == pool.bridge => 8
+    early !pool.machine(home) => 32
+    pool.slot(home)
+}
+
+pub fn move(stream: patch.Stream, target: Register, source: Register) {
+    early target.code == source.code
+    emit(stream, word.misdo(target.code, source.code))
+}
+
+pub fn immediate(stream: patch.Stream, target: Register, value: u64) {
+    emit(stream, word.march(target.code, word.Immediate { value: value.as<usize>(), shift: 0, base: 0xd2800000 }))
+    for shift in 1..4 {
+        const part = value >> (shift * 16).as<u64>()
+        early (part & 0xffff) == 0 => continue
+        emit(stream, word.march(target.code, word.Immediate { value: part.as<usize>(), shift, base: 0xf2800000 }))
+    }
+}
+
+pub fn address(stream: patch.Stream, target: Register, slot: Slot) {
+    const small = slot.offset.as<usize>()
+    early slot.offset < 4096 && direct(stream, target, slot, small)
+    early slot.offset >= 0xfffffffffffff001 && direct(stream, target, slot, (0 - slot.offset).as<usize>() | 4096)
+    immediate(stream, Register { code: 17 }, slot.offset)
+    emit(stream, 0x8b316000 | (slot.base << 5) | target.code)
+}
+
+fn direct(stream: patch.Stream, target: Register, slot: Slot, delta: usize) -> bool {
+    const opcode = operators.pick(delta >= 4096, 0xd1000000, 0x91000000)
+    emit(stream, opcode | ((delta & 4095) << 10) | (slot.base << 5) | target.code)
+    true
+}
+
+fn memory(stream: patch.Stream, register: Register, slot: Slot, load: bool) {
+    const flag = operators.pick(load, 0x00400000, 0)
+    early slot.offset < 32768 && (slot.offset & 7) == 0 && access(stream, register, slot.base, 0xf9000000 | flag | ((slot.offset.as<usize>() / 8) << 10))
+    early slot.offset < 256 && access(stream, register, slot.base, 0xf8000000 | flag | (slot.offset.as<usize>() << 12))
+    early slot.offset >= 0xffffffffffffff00 && access(stream, register, slot.base, 0xf8000000 | flag | ((slot.offset.as<usize>() & 511) << 12))
+    address(stream, Register { code: 17 }, slot)
+    access(stream, register, 17, 0xf9000000 | flag)
+}
+
+fn access(stream: patch.Stream, register: Register, base: usize, opcode: usize) -> bool {
+    emit(stream, opcode | (base << 5) | register.code)
+    true
+}
+
+fn paired(stream: patch.Stream, pair: Lanes, slot: Slot, load: bool) {
+    const base = operators.pick(load, 0xa9400000, 0xa9000000)
+    const aligned = (slot.offset & 7) == 0 && (slot.offset <= 504 || slot.offset >= 0xfffffffffffffe00)
+    early aligned && place(stream, pair, slot.base, base | ((((slot.offset >> 3) & 127).as<usize>()) << 15))
+    address(stream, Register { code: 17 }, slot)
+    place(stream, pair, 17, base)
+}
+
+fn place(stream: patch.Stream, pair: Lanes, base: usize, opcode: usize) -> bool {
+    emit(stream, opcode | (pair.high << 10) | (base << 5) | pair.low)
+    true
+}
+
+pub fn load(stream: patch.Stream, target: Register, slot: Slot) {
+    memory(stream, target, slot, true)
+}
+
+pub fn store(stream: patch.Stream, source: Register, slot: Slot) {
+    memory(stream, source, slot, false)
+}
+
+pub fn save(stream: patch.Stream, pair: Lanes, slot: Slot) {
+    paired(stream, pair, slot, false)
+}
+
+pub fn restore(stream: patch.Stream, pair: Lanes, slot: Slot) {
+    paired(stream, pair, slot, true)
+}
+
+fn spill(home: Home) -> Slot {
+    Slot { base: 29, offset: 0 - (home.slots + pool.slot(home.owned).as<u64>() + 1) * 8 }
+}
+
+pub fn fetch(stream: patch.Stream, target: Register, home: Home) {
+    const code = register(home.owned)
+    early code < 32 && relay(stream, target, Register { code })
+    early !pool.spilled(home.owned) && patch.reject(stream)
+    load(stream, target, spill(home))
+}
+
+fn relay(stream: patch.Stream, target: Register, source: Register) -> bool {
+    move(stream, target, source)
+    true
+}
+
+pub fn keep(stream: patch.Stream, source: Register, home: Home) {
+    const code = register(home.owned)
+    early code < 32 && relay(stream, Register { code }, source)
+    early home.owned == pool.absent
+    early !pool.spilled(home.owned) && patch.reject(stream)
+    store(stream, source, spill(home))
+}
+
+pub fn glide(stream: patch.Stream, target: Home, source: Home) {
+    early target.owned == pool.absent
+    const code = register(source.owned)
+    early code < 32 && settle(stream, target, Register { code })
+    const scratch = Register { code: 16 }
+    fetch(stream, scratch, source)
+    keep(stream, scratch, target)
+}
+
+fn settle(stream: patch.Stream, target: Home, source: Register) -> bool {
+    keep(stream, source, target)
+    true
+}
+
+pub fn adjust(stream: patch.Stream, offset: u64) {
+    early offset == 0
+    address(stream, Register { code: 31 }, Slot { base: 31, offset })
+}
+
+pub fn transfer(stream: patch.Stream, target: patch.Target, opcode: usize) {
+    const at = stream.cursor[0]
+    patch.reserve(stream, target)
+    early stream.cursor[0] > stream.bytes.len()
+    word.inlay(stream.bytes, at, opcode)
+}
+
+pub fn page(stream: patch.Stream, target: patch.Target, register: Register) {
+    transfer(stream, target, 0x90000000 | register.code)
+    emit(stream, 0x91000000 | (register.code << 5) | register.code)
+}
+
+fn halt(stream: patch.Stream) {
+    emit(stream, 0xd4200020)
+}
+
+pub struct Cause {
+    pub opcode: usize
+    pub reason: u64
+}
+
+Cause : Copy {}
+
+pub fn guard(stream: patch.Stream, pad: trap.Trap, cause: Cause) {
+    const at = stream.cursor[0]
+    emit(stream, cause.opcode)
+    early stream.cursor[0] > stream.bytes.len()
+    early trap.clasp(pad, trap.Site { at, width: 4 }, cause.reason)
+    const flip = operators.pick((cause.opcode & 0xff000000) == 0xb4000000, 0x01000000, 1)
+    word.inlay(stream.bytes, at, (cause.opcode ^ flip) | 0x40)
+    halt(stream)
+}
+
+pub fn close(stream: patch.Stream, pad: trap.Trap, fault: usize, leaf: bool) -> bool {
+    trap.seal(pad, stream, operators.pick(leaf, 3, 1), fault)
+}

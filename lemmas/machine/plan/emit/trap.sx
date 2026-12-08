@@ -1,0 +1,295 @@
+import plan.emit.patch
+import site.text.operators
+
+pub struct Site {
+    pub at: usize
+    pub width: usize
+}
+
+Site : Copy {}
+
+pub view Trap {
+    pub sites: &var [u64]
+    pub tally: &var [usize]
+    pub origin: &var [usize]
+}
+
+pub fn reset(pad: Trap) {
+    pad.tally[0] = 0
+    pad.origin[0] = 0
+}
+
+pub fn cause(kind: usize, flags: u64) -> u64 {
+    kind.as<u64>() | (((flags >> 1) & 0x7fff) << 8) | (flags & 0xffffffff00000000)
+}
+
+pub fn clasp(pad: Trap, site: Site, reason: u64) -> bool {
+    const base = pad.tally[0] * 2
+    const low = reason & 0xffffffff
+    early base + 1 >= pad.sites.len() => false
+    early site.width == 0 || site.width > 4 || low == 0 || low > 0x7fffff => false
+    pad.sites[base] = site.at.as<u64>() | (site.width.as<u64>() << 32)
+    pad.sites[base + 1] = reason
+    pad.tally[0] = pad.tally[0] + 1
+    true
+}
+
+fn mask(ordinal: usize) -> usize {
+    (1 << (ordinal % 64).as<u64>()).as<usize>()
+}
+
+fn note(pad: Trap, ordinal: usize) {
+    early ordinal >= 256 || pad.origin.len() < 5
+    let place = 1 + ordinal / 64
+    pad.origin[place] = pad.origin[place] | mask(ordinal)
+}
+
+fn long(pad: Trap, ordinal: usize) -> bool {
+    early ordinal >= 256 || pad.origin.len() < 5 => false
+    let place = 1 + ordinal / 64
+    (pad.origin[place] & mask(ordinal)) != 0
+}
+
+fn relay(pad: Trap, stream: patch.Stream, opcode: u8, reason: u64) -> bool {
+    early stream.cursor[0] + 6 > stream.bytes.len() => false
+    patch.byte(stream, 0x0f)
+    patch.byte(stream, opcode)
+    const at = stream.cursor[0]
+    patch.little(stream, 4, 0)
+    clasp(pad, Site { at, width: 4 }, reason)
+}
+
+fn leap(pad: Trap, stream: patch.Stream, reason: u64) -> bool {
+    patch.byte(stream, 0xe9)
+    const at = stream.cursor[0]
+    patch.little(stream, 4, 0)
+    clasp(pad, Site { at, width: 4 }, reason)
+}
+
+pub fn jump(pad: Trap, stream: patch.Stream, opcode: u8, reason: u64) -> bool {
+    early pad.tally[0] * 2 + 1 >= pad.sites.len() => false
+    early long(pad, pad.tally[0]) => relay(pad, stream, opcode, reason)
+    early stream.cursor[0] + 2 > stream.bytes.len() => false
+    patch.byte(stream, (opcode.as<usize>() - 0x10).as<u8>())
+    const at = stream.cursor[0]
+    patch.byte(stream, 0)
+    clasp(pad, Site { at, width: 1 }, reason)
+}
+
+pub fn hop(pad: Trap, stream: patch.Stream, reason: u64) -> bool {
+    early pad.tally[0] * 2 + 1 >= pad.sites.len() => false
+    early long(pad, pad.tally[0]) && stream.cursor[0] + 5 <= stream.bytes.len() => leap(pad, stream, reason)
+    early long(pad, pad.tally[0]) => false
+    early stream.cursor[0] + 2 > stream.bytes.len() => false
+    patch.byte(stream, 0xeb)
+    const at = stream.cursor[0]
+    patch.byte(stream, 0)
+    clasp(pad, Site { at, width: 1 }, reason)
+}
+
+pub struct Gap {
+    pub at: usize
+    pub into: usize
+    pub span: usize
+}
+
+Gap : Copy {}
+
+pub struct Jump {
+    pub from: usize
+    pub into: usize
+    pub rest: usize
+    pub span: usize
+    pub trim: usize
+}
+
+Jump : Copy {}
+
+pub fn delta(gap: Gap) -> u64 {
+    gap.into.as<u64>() - (gap.at + gap.span).as<u64>()
+}
+
+pub fn reach(gap: Gap, bits: usize) -> bool {
+    const value = delta(gap)
+    early bits < 2 || bits > 32 => false
+    early (bits == 19 || bits == 26) && (value & 3) != 0 => false
+    const unit: u64 = 1
+    const bound = unit << (bits - 1).as<u64>()
+    value < bound || value >= (0 - bound)
+}
+
+fn probe(marks: &[usize], jump: Jump) -> Gap {
+    Gap { at: marks[jump.from] + jump.rest, into: marks[jump.into], span: jump.trim }
+}
+
+pub fn ready(marks: &[usize], jump: Jump) -> bool {
+    early jump.from >= marks.len() || jump.into >= marks.len() => false
+    early jump.trim == 0 || jump.trim > jump.span => false
+    const gap = probe(marks, jump)
+    early jump.trim <= 2 => reach(gap, 8)
+    reach(gap, 32)
+}
+
+pub fn pull(marks: &var [usize], jump: Jump) {
+    early jump.from >= marks.len() || jump.span <= jump.trim
+    const at = marks[jump.from] + jump.rest
+    const save = jump.span - jump.trim
+    for index in 0..marks.len() {
+        early marks[index] <= at => continue
+        marks[index] = marks[index] - save
+    }
+}
+
+pub fn pass(marks: &var [usize], work: &var [Jump], bound: usize) -> usize {
+    let total: usize = 0
+    let round: usize = 0
+    loop {
+        early round >= bound => break total
+        let cut: usize = 0
+        for index in 0..work.len() {
+            const jump = work[index]
+            early jump.span <= jump.trim => continue
+            early !ready(marks, jump) => continue
+            pull(marks, jump)
+            work[index] = Jump { span: jump.trim, ..jump }
+            cut += jump.span - jump.trim
+        }
+        early cut == 0 => break total
+        total += cut
+        round += 1
+    }
+    total
+}
+
+fn seen(pad: Trap, limit: usize, reason: u64) -> bool {
+    let index: usize = 0
+    loop {
+        early index >= limit => break false
+        early pad.sites[index * 2 + 1] == reason => break true
+        index += 1
+    }
+}
+
+fn word(bytes: &[u8], at: usize) -> u64 {
+    let value: u64 = 0
+    for index in 0..4 {
+        let byte = bytes[at + index].as<u64>()
+        value = value | (byte << (index * 8).as<u64>())
+    }
+    value
+}
+
+fn near(bytes: &var [u8], site: Site, seal: Seal) -> bool {
+    let next = site.at + site.width
+    early next > bytes.len() => false
+    let apart = seal.stub.as<u64>() - next.as<u64>()
+    early site.width == 1 && (apart + 128) >= 256 => false
+    patch.write(bytes, site.at, site.width, apart)
+    true
+}
+
+fn aim(bytes: &var [u8], at: usize, seal: Seal) -> bool {
+    early at + 4 > bytes.len() || !seal.wide => false
+    const gap = Gap { at, into: seal.stub, span: 0 }
+    early !reach(gap, 19) => false
+    const mask = (delta(gap) >> 2) & 0x7ffff
+    patch.write(bytes, at, 4, word(bytes, at) | (mask << 5))
+    true
+}
+
+struct Seal {
+    stub: usize
+    reason: u64
+    wide: bool
+}
+
+Seal : Copy {}
+
+struct Stub {
+    fault: usize
+    reason: u64
+    mode: usize
+}
+
+Stub : Copy {}
+
+fn touch(bytes: &var [u8], packed: u64, seal: Seal) -> bool {
+    const at = (packed & 0xffffffff).as<usize>()
+    early seal.wide => aim(bytes, at, seal)
+    near(bytes, Site { at, width: ((packed >> 32) & 255).as<usize>() }, seal)
+}
+
+fn retouch(pad: Trap, bytes: &var [u8], seal: Seal) -> bool {
+    let index: usize = 0
+    let fine = true
+    loop {
+        early index >= pad.tally[0] => break fine
+        const hit = pad.sites[index * 2 + 1] != seal.reason || touch(bytes, pad.sites[index * 2], seal)
+        note(pad, operators.pick(hit, 256, index))
+        fine = hit && fine
+        index += 1
+    }
+}
+
+fn saved(stream: patch.Stream, leaf: bool) {
+    early leaf => patch.put(stream, &[0x48, 0x8b, 0x14, 0x24])
+    patch.put(stream, &[0x31, 0xd2])
+}
+
+fn short(stream: patch.Stream, reason: u64) -> bool {
+    patch.byte(stream, 0xb8)
+    patch.little(stream, 4, reason)
+    true
+}
+
+fn load(stream: patch.Stream, reason: u64) {
+    early (reason >> 32) == 0 && short(stream, reason)
+    patch.put(stream, &[0x48, 0xb8])
+    patch.little(stream, 8, reason)
+}
+
+fn intel(stream: patch.Stream, stub: Stub) -> bool {
+    early stream.cursor[0] + 19 > stream.bytes.len() => false
+    load(stream, stub.reason)
+    saved(stream, (stub.mode & 2) != 0)
+    patch.byte(stream, 0xe8)
+    patch.little(stream, 4, stub.fault.as<u64>() - (stream.cursor[0] + 4).as<u64>())
+    stream.cursor[0] <= stream.bytes.len()
+}
+
+fn chunk(stream: patch.Stream, bits: u64, shift: u64) {
+    early bits == 0
+    patch.little(stream, 4, 0xf2800000 | (shift << 21) | ((bits & 0xffff) << 5))
+}
+
+fn limb(stream: patch.Stream, stub: Stub) -> bool {
+    early stream.cursor[0] + 24 > stream.bytes.len() => false
+    patch.little(stream, 4, 0xd2800000 | ((stub.reason & 0xffff) << 5))
+    chunk(stream, (stub.reason >> 16) & 0xffff, 1)
+    chunk(stream, (stub.reason >> 32) & 0xffff, 2)
+    chunk(stream, (stub.reason >> 48) & 0xffff, 3)
+    patch.little(stream, 4, operators.widen((stub.mode & 2) != 0, 0xaa1e03e1, 0xd2800001))
+    const gap = stub.fault.as<u64>() - stream.cursor[0].as<u64>()
+    patch.little(stream, 4, 0x94000000 | ((gap >> 2) & 0x3ffffff))
+    stream.cursor[0] <= stream.bytes.len()
+}
+
+fn once(pad: Trap, stream: patch.Stream, stub: Stub) -> bool {
+    const at = stream.cursor[0]
+    early (stub.mode & 1) != 0 => limb(stream, stub) && retouch(pad, stream.bytes, Seal { stub: at, reason: stub.reason, wide: true })
+    early !intel(stream, stub) => false
+    retouch(pad, stream.bytes, Seal { stub: at, reason: stub.reason, wide: false })
+}
+
+pub fn seal(pad: Trap, stream: patch.Stream, mode: usize, fault: usize) -> bool {
+    early pad.tally[0] == 0 => true
+    let index: usize = 0
+    let fine = true
+    loop {
+        early index >= pad.tally[0] => break fine
+        const reason = pad.sites[index * 2 + 1]
+        const hit = seen(pad, index, reason) || once(pad, stream, Stub { fault, reason, mode })
+        fine = hit && fine
+        index += 1
+    }
+}

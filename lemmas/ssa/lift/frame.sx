@@ -1,0 +1,243 @@
+import graph
+import ir.instruction
+import site.text.operators
+import ssa.catalog
+
+pub const missing: u64 = 0xffffffff
+
+pub view Source {
+    pub words: &[u64]
+    pub table: &[u64]
+    pub entry: catalog.Entry
+}
+
+Source : Copy {}
+
+pub struct Layout {
+    pub count: usize
+    pub slots: usize
+    pub blocks: usize
+    pub words: usize
+}
+
+Layout : Copy {}
+
+struct Edge {
+    depth: usize
+    target: u64
+    level: u64
+}
+
+Edge : Copy {}
+
+enum Ending {
+    leave
+    jump
+    branch
+    fall
+}
+
+bucket ending(opcode: u64) -> Ending on opcode {
+    14 | 27 | 46 => Ending.leave
+    21 => Ending.jump
+    20 | 22 => Ending.branch
+    _ => Ending.fall
+}
+
+pub fn base(layout: Layout, field: usize) -> usize {
+    layout.count + layout.slots + layout.blocks * field
+}
+
+pub fn active(layout: Layout, block: usize) -> usize {
+    layout.count + layout.slots + layout.blocks * 5 + block * layout.words
+}
+
+pub fn pin(source: Source, pinned: &var [u64]) -> Option<usize> {
+    const slots = source.entry.header.slots.as<usize>()
+    early slots > pinned.len() => Option.none
+    for index in 0..slots { pinned[index] = 0 }
+    const count = (source.entry.end - source.entry.begin) / 2 + 1
+    let step: usize = 0
+    const fine = loop {
+        early step >= count => break true
+        const at = source.entry.begin + step * 2
+        step += 1
+        early source.words[at] != instruction.Code.local.raw() => continue
+        const operand = source.words[at + 1]
+        const start = (operand & 0xffffffff).as<usize>()
+        const width = (operand >> 32).as<usize>()
+        early width == 0 || start + width > slots => break false
+        for offset in 0..width { pinned[start + offset] = 1 }
+    }
+    early !fine => Option.none
+    let total: usize = 0
+    for index in 0..slots { total += operators.widen(pinned[index] != 0, 1, 0).as<usize>() }
+    Option.some(total)
+}
+
+pub fn scalar(source: Source, pinned: &[u64], dense: &var [u64]) -> usize {
+    const slots = source.entry.header.slots.as<usize>()
+    for index in 0..slots { dense[index] = missing }
+    const count = (source.entry.end - source.entry.begin) / 2 + 1
+    let used: usize = 0
+    for step in 0..count {
+        const at = source.entry.begin + step * 2
+        const opcode = source.words[at]
+        early opcode != 16 && opcode != 17 && opcode != 18 => continue
+        const slot = source.words[at + 1].as<usize>()
+        early slot >= slots || pinned[slot] != 0 || dense[slot] != missing => continue
+        dense[slot] = used.as<u64>()
+        used += 1
+    }
+    used
+}
+
+pub fn mark(source: Source, owners: &var [u64]) -> Option<usize> {
+    const count = (source.entry.end - source.entry.begin) / 2 + 1
+    for index in 0..count { owners[index] = 0 }
+    owners[0] = 1
+    let step: usize = 0
+    const fine = loop {
+        early step >= count => break true
+        const at = source.entry.begin + step * 2
+        const opcode = source.words[at]
+        const next = step + 1
+        step = next
+        early opcode < 20 || opcode > 22 => continue
+        const target = source.words[at + 1].as<usize>()
+        early target < source.entry.begin || target > source.entry.end || (target & 1) != 0 => break false
+        owners[(target - source.entry.begin) / 2] = 1
+        early next >= count => continue
+        owners[next] = 1
+    }
+    early !fine => Option.none
+    let blocks: usize = 0
+    for index in 0..count {
+        blocks += operators.widen(owners[index] != 0, 1, 0).as<usize>()
+        owners[index] = (blocks - 1).as<u64>()
+    }
+    Option.some(blocks)
+}
+
+fn link(source: Source, layout: Layout, scratch: &var [u64], block: usize) -> bool {
+    const last = scratch[base(layout, 1) + block].as<usize>()
+    const at = source.entry.begin + last * 2
+    const opcode = source.words[at]
+    const operand = source.words[at + 1].as<usize>()
+    const left = base(layout, 2) + block
+    const right = base(layout, 3) + block
+    switch ending(opcode) {
+        Ending.leave => true
+        Ending.jump => {
+            scratch[left] = scratch[(operand - source.entry.begin) / 2]
+            true
+        }
+        Ending.branch => {
+            early last + 1 >= layout.count => false
+            scratch[left] = scratch[(operand - source.entry.begin) / 2]
+            scratch[right] = scratch[last + 1]
+            true
+        }
+        Ending.fall => {
+            early last + 1 >= layout.count => false
+            scratch[left] = scratch[last + 1]
+            true
+        }
+    }
+}
+
+pub fn edges(source: Source, layout: Layout, scratch: &var [u64]) -> bool {
+    const start = base(layout, 0)
+    const stop = base(layout, 1)
+    const left = base(layout, 2)
+    const right = base(layout, 3)
+    for index in 0..layout.blocks {
+        scratch[start + index] = missing
+        scratch[stop + index] = 0
+        scratch[left + index] = missing
+        scratch[right + index] = missing
+    }
+    for step in 0..layout.count {
+        const block = scratch[step].as<usize>()
+        scratch[start + block] = operators.widen(scratch[start + block] == missing, step.as<u64>(), scratch[start + block])
+        scratch[stop + block] = step.as<u64>()
+    }
+    let block: usize = 0
+    loop {
+        early block >= layout.blocks => break true
+        early !link(source, layout, scratch, block) => break false
+        block += 1
+    }
+}
+
+fn accept(scratch: &var [u64], index: usize, level: u64) -> Option<bool> {
+    scratch[index] = level
+    Option.some(true)
+}
+
+fn push(scratch: &var [u64], edge: Edge) -> Option<bool> {
+    early edge.target == missing => Option.some(false)
+    const index = edge.depth + edge.target.as<usize>()
+    early scratch[index] == missing => accept(scratch, index, edge.level)
+    early scratch[index] == edge.level => Option.some(false)
+    Option.none
+}
+
+fn trace(source: Source, span: graph.Range, initial: usize) -> Option<usize> {
+    let level = initial
+    let step = span.start
+    loop {
+        early step > span.count => break Option.some(level)
+        const at = source.entry.begin + step * 2
+        const opcode = source.words[at]
+        step += 1
+        switch ending(opcode) {
+            Ending.leave => {
+                early level != source.entry.header.radio.as<usize>() => break Option.none
+                level = 0
+            }
+            Ending.jump | Ending.branch | Ending.fall => {
+                const form = catalog.shape(opcode, source.words[at + 1], source.table)
+                early !form.live || level < form.pops => break Option.none
+                level = level - form.pops + form.pushes
+            }
+        }
+    }
+}
+
+fn sweep(source: Source, layout: Layout, scratch: &var [u64]) -> Option<bool> {
+    const start = base(layout, 0)
+    const stop = base(layout, 1)
+    const left = base(layout, 2)
+    const right = base(layout, 3)
+    const depth = base(layout, 4)
+    let changed = false
+    let block: usize = 0
+    loop {
+        early block >= layout.blocks => break Option.some(changed)
+        const initial = scratch[depth + block]
+        const current = block
+        block += 1
+        early initial == missing => continue
+        const after = trace(source, graph.Range { start: scratch[start + current].as<usize>(), count: scratch[stop + current].as<usize>() }, initial.as<usize>())?
+        const one = push(scratch, Edge { depth, target: scratch[left + current], level: after.as<u64>() })?
+        const two = push(scratch, Edge { depth, target: scratch[right + current], level: after.as<u64>() })?
+        changed = changed || one || two
+    }
+}
+
+pub fn depths(source: Source, layout: Layout, scratch: &var [u64]) -> bool {
+    const depth = base(layout, 4)
+    for block in 0..layout.blocks { scratch[depth + block] = missing }
+    scratch[depth] = 0
+    let rounds: usize = 0
+    loop {
+        early rounds > layout.blocks * 4 + 4 => break false
+        const moved = switch sweep(source, layout, scratch) {
+            Option.some(flag) => flag
+            Option.none => break false
+        }
+        early !moved => break true
+        rounds += 1
+    }
+}
