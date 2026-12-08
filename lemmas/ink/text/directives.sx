@@ -3,6 +3,14 @@ import text.output
 import text.sort
 import text.token
 
+struct Path {
+    at: usize
+    stem: usize
+    dynamic: bool
+}
+
+Path : Copy {}
+
 fn whistle(source: &[u8], talon: state.Talon) -> bool {
     early talon.kind != 3 || talon.at >= talon.end || talon.end > source.len() => false
     let first = source[talon.at]
@@ -28,36 +36,78 @@ fn strand(s: state.Stream, pen: &var state.Pen) {
     name(s, pen)
 }
 
-fn whittle(s: state.Stream, pen: &var state.Pen) {
-    name(s, pen)
-    loop {
-        early pen.output.code != 0 || !token.matched(s, pen, ".", 5) => break
-        strand(s, pen)
-    }
-    let talon = token.peek(s.lexemes, pen)
-    early pen.output.code != 0 || talon.kind == 0 || talon.kind == 2
-    token.fail(pen, 7)
+fn opening(s: state.Stream, pen: &state.Pen) -> bool {
+    token.matched(s, pen, ".", 5) && token.same(s.source, token.look(s.lexemes, pen, 1), "{")
 }
 
 pub fn headed(s: state.Stream, pen: &state.Pen) -> bool {
     token.matched(s, pen, "import", 3) || token.matched(s, pen, "dylib", 3)
 }
 
-fn streak(s: state.Stream, pen: &var state.Pen, uses: &var [sort.Use]) -> bool {
-    let dynamic = token.matched(s, pen, "dylib", 3)
-    token.bump(s.lexemes, pen)
-    let start = pen.at
-    whittle(s, pen)
+fn keep(s: state.Stream, pen: &var state.Pen, uses: &var [sort.Use], path: Path) -> bool {
+    early pen.phrase.mark >= uses.len() => token.reject(pen, 8, false)
+    let leaf = pen.at
+    name(s, pen)
     early pen.output.code != 0 => false
-    uses[pen.phrase.mark] = sort.Use { at: start, end: pen.at, dynamic }
+    uses[pen.phrase.mark] = sort.Use { at: path.at, stem: path.stem, leaf, dynamic: path.dynamic }
+    pen.phrase.mark = pen.phrase.mark + 1
+    true
+}
+
+fn brace(s: state.Stream, pen: &var state.Pen, uses: &var [sort.Use], path: Path) -> bool {
+    early path.dynamic => token.reject(pen, 7, false)
+    token.bump(s.lexemes, pen)
+    token.demand(s, pen, "{", 5)
+    early pen.output.code != 0 => false
+    token.bump(s.lexemes, pen)
+    early token.peek(s.lexemes, pen).kind == 2 => token.reject(pen, 7, false)
+    early !keep(s, pen, uses, path) => false
+    loop {
+        early pen.output.code != 0 || !token.matched(s, pen, ",", 5) => break
+        token.bump(s.lexemes, pen)
+        early token.peek(s.lexemes, pen).kind == 2 || token.matched(s, pen, "}", 5) => token.reject(pen, 7, false)
+        early !keep(s, pen, uses, path) => false
+    }
+    early pen.output.code != 0 => false
+    token.demand(s, pen, "}", 5)
+    early pen.output.code != 0 => false
+    token.bump(s.lexemes, pen)
+    state.group(&var pen.layout)
+    true
+}
+
+fn trail(s: state.Stream, pen: &var state.Pen) -> bool {
     let breaks = token.lines(s.lexemes, pen)
     token.ensure(pen, breaks <= 2)
     early pen.output.code != 0 => false
     let more = headed(s, pen)
     early breaks == 0 && (more || pen.at < pen.labor) => token.reject(pen, 7, false)
     early breaks == 2 && !more && pen.at >= pen.labor => token.reject(pen, 7, false)
-    pen.phrase.mark = pen.phrase.mark + 1
     more
+}
+
+fn bunch(s: state.Stream, pen: &var state.Pen, uses: &var [sort.Use], path: Path) -> bool {
+    early !brace(s, pen, uses, path) => false
+    trail(s, pen)
+}
+
+fn streak(s: state.Stream, pen: &var state.Pen, uses: &var [sort.Use]) -> bool {
+    let dynamic = token.matched(s, pen, "dylib", 3)
+    token.bump(s.lexemes, pen)
+    let start = pen.at
+    name(s, pen)
+    let stem = start
+    loop {
+        early pen.output.code != 0 || !token.matched(s, pen, ".", 5) => break
+        early opening(s, pen) => break
+        strand(s, pen)
+        stem = pen.at - 2
+    }
+    early pen.output.code != 0 => false
+    early opening(s, pen) => bunch(s, pen, uses, Path { at: start, stem: pen.at, dynamic })
+    uses[pen.phrase.mark] = sort.Use { at: start, stem, leaf: pen.at - 1, dynamic }
+    pen.phrase.mark = pen.phrase.mark + 1
+    trail(s, pen)
 }
 
 fn take(s: state.Stream, pen: &var state.Pen, uses: &var [sort.Use]) -> bool {
@@ -81,7 +131,7 @@ fn harvest(s: state.Stream, pen: &var state.Pen, uses: &var [sort.Use]) -> usize
 pub fn fill(s: state.Stream, pen: &var state.Pen, uses: &var [sort.Use]) -> usize {
     let count = harvest(s, pen, uses)
     early pen.output.code != 0 => 0
-    sort.arrange(s, uses, count)
+    sort.arrange(s, &var uses[..count])
     early pen.output.code != 0 => 0
     count
 }
@@ -103,20 +153,56 @@ fn lives(chamber: state.Buffer, pen: &var state.Pen) {
     output.nonce(chamber, pen)
 }
 
-pub fn render(s: state.Stream, chamber: state.Buffer, pen: &var state.Pen) {
-    lives(chamber, pen)
-    show(s, chamber, pen)
-}
-
 fn prefix(chamber: state.Buffer, pen: &var state.Pen) {
     early pen.layout.bare && output.mark(chamber, pen, "dylib ")
     output.write(chamber, pen, "import ")
 }
 
-fn show(s: state.Stream, chamber: state.Buffer, pen: &var state.Pen) {
-    prefix(chamber, pen)
+fn stem(s: state.Stream, chamber: state.Buffer, pen: &var state.Pen, item: sort.Use) {
+    let index = item.at
     loop {
-        early pen.phrase.mark >= pen.phrase.stop || pen.output.code != 0 => break
-        pen.phrase.mark = piece(s, chamber, pen)
+        early index >= item.stem || pen.output.code != 0 => break
+        pen.phrase.mark = index
+        index = piece(s, chamber, pen)
     }
+}
+
+fn dot(chamber: state.Buffer, pen: &var state.Pen, item: sort.Use) {
+    early item.at >= item.stem
+    output.write(chamber, pen, ".")
+}
+
+fn path(s: state.Stream, chamber: state.Buffer, pen: &var state.Pen, item: sort.Use) {
+    stem(s, chamber, pen, item)
+    dot(chamber, pen, item)
+    output.paste(s.source, chamber, pen, s.lexemes[item.leaf])
+}
+
+fn comma(chamber: state.Buffer, pen: &var state.Pen, index: usize) {
+    early index == 0
+    output.write(chamber, pen, ", ")
+}
+
+fn braces(s: state.Stream, chamber: state.Buffer, pen: &var state.Pen, uses: &[sort.Use]) {
+    stem(s, chamber, pen, uses[0])
+    output.write(chamber, pen, ".{")
+    let i: usize = 0
+    loop {
+        early i >= uses.len() || pen.output.code != 0 => break
+        comma(chamber, pen, i)
+        output.paste(s.source, chamber, pen, s.lexemes[uses[i].leaf])
+        i += 1
+    }
+    output.write(chamber, pen, "}")
+}
+
+fn show(s: state.Stream, chamber: state.Buffer, pen: &var state.Pen, uses: &[sort.Use]) {
+    prefix(chamber, pen)
+    early uses.len() >= 2 => braces(s, chamber, pen, uses)
+    path(s, chamber, pen, uses[0])
+}
+
+pub fn render(s: state.Stream, chamber: state.Buffer, pen: &var state.Pen, uses: &[sort.Use]) {
+    lives(chamber, pen)
+    show(s, chamber, pen, uses)
 }
