@@ -1,0 +1,173 @@
+import check.clone.census
+import cli.entropy.bond
+import cli.entropy.coupling
+import cli.entropy.measure
+import cli.entropy.quota
+import cli.entropy.report
+import cli.entropy.tree
+import pack.record.surface
+import site.text.operators
+import syntax.graph.modules
+
+pub view Survey {
+    pub nodes: &[census.Node]
+    pub edges: &[census.Edge]
+    pub imports: &[u8]
+    pub initial: usize
+    pub machine: bool
+}
+
+Survey : Copy {}
+
+view Gauge {
+    graph: modules.Graph
+    scope: coupling.Scope
+    nodes: &[census.Node]
+    edges: &[census.Edge]
+    words: quota.Words
+    scores: &var [report.Score]
+}
+
+view Work {
+    members: &var [usize]
+    merge: &var [usize]
+    masses: &var [usize]
+    words: &var [u64]
+}
+
+const blank: u8 = 0
+const zero: u64 = 0
+
+fn public(graph: modules.Graph, unit: tree.Unit, exposed: usize) -> usize {
+    early unit.file >= graph.files.len() => exposed
+    const file = graph.files[unit.file]
+    exposed + surface.weight(&graph.data[file.source..file.end])
+}
+
+struct Branch {
+    count: usize
+    weights: usize
+    sum: usize
+    surface: usize
+    mix: f64
+}
+
+Branch : Copy {}
+
+fn mix(branch: Branch, value: f64) -> f64 {
+    early branch.weights == 1 => value
+    measure.combine(branch.mix, value)
+}
+
+fn compact(masses: &var [usize]) -> usize {
+    let used: usize = 0
+    for index in 1..masses.len() {
+        early masses[index] == 0 => continue
+        masses[used] = masses[index]
+        used += 1
+    }
+    used
+}
+
+fn shape(weights: &var [usize], branch: Branch, mass: bond.Mass) -> f64 {
+    early branch.count != 0 => measure.shape(&var weights[..branch.weights], branch.sum)
+    const used = compact(weights)
+    measure.shape(&var weights[..used], mass.steps)
+}
+
+fn contract(g: modules.Graph, unit: tree.Unit, branch: Branch, exposed: usize) -> usize {
+    early unit.app && unit.parent == 0 => 0
+    early branch.count > 0 => branch.surface
+    public(g, unit, exposed)
+}
+
+Gauge : Self {
+    fn include(self: &Self, work: &var Work, index: usize) {
+        for leaf in 0..self.scope.files.len() {
+            work.members[leaf] = operators.pick(tree.inside(self.scope.units, self.scope.files[leaf], index), 1, 0)
+        }
+    }
+    fn gather(self: &Self, work: &var Work, index: usize, mass: bond.Mass) -> Branch {
+        let branch = Branch { count: 0, weights: 0, sum: 0, surface: 0, mix: 0.0 }
+        for child in index + 1..self.scope.units.len() {
+            early self.scope.units[child].parent != index => continue
+            branch.count += 1
+            const score = self.scores[child]
+            branch.surface += score.surface
+            early score.mass == 0 => continue
+            work.masses[branch.weights] = score.mass
+            branch.weights += 1
+            branch.sum += score.mass
+            const value = score.aggregate * measure.bit + measure.log(score.mass.as<f64>() / mass.steps.as<f64>())
+            branch.mix = mix(branch, value)
+        }
+        branch
+    }
+    fn capacity(self: &Self, work: &var Work, unit: tree.Unit, count: usize) -> f64 {
+        const base = quota.structure(self.graph, unit, count)
+        early unit.path.limit != 0 => base
+        base + measure.barrier(self.words.count, 20) + quota.vocabulary(self.graph, &work.members, self.words, work.words)
+    }
+    fn store(self: &var Self, work: &var Work, index: usize) {
+        self.include(work, index)
+        const mass = bond.survey(bond.Scope { nodes: self.nodes, edges: self.edges, files: &work.members }, work.merge, work.masses)
+        const unit = self.scope.units[index]
+        const branch = self.gather(work, index, mass)
+        const surface = contract(self.graph, unit, branch, mass.exposed)
+        const cap = self.capacity(work, unit, mass.constants)
+        const size = operators.pick(unit.parent != 0 && unit.file >= self.graph.files.len(), branch.count, 0)
+        const shallow = measure.shallow(mass.steps, surface, mass.hollow, size)
+        const extent = operators.pick(branch.count == 0, self.nodes.len(), branch.weights)
+        const form = shape(&var work.masses[..extent], branch, mass)
+        const link = coupling.pressure(self.scope, index, mass.steps)
+        const parts: [f64; 5] = [cap, shallow, form, mass.fragments, link]
+        self.scores[index] = score(parts, branch, mass, surface)
+    }
+}
+
+fn aggregate(total: f64, branch: Branch) -> f64 {
+    early branch.weights == 0 => total
+    measure.combine(total, branch.mix) - measure.bit
+}
+
+fn score(parts: [f64; 5], branch: Branch, mass: bond.Mass, surface: usize) -> report.Score {
+    const total = parts[0] + parts[1] + parts[2] + parts[3] + parts[4]
+    const bits: [f64; 5] = [parts[0] / measure.bit, parts[1] / measure.bit, parts[2] / measure.bit, parts[3] / measure.bit, parts[4] / measure.bit]
+    report.Score { parts: bits, total: total / measure.bit, aggregate: aggregate(total, branch) / measure.bit, mass: mass.steps, surface }
+}
+
+fn tally(g: modules.Graph, survey: Survey, scope: coupling.Scope) -> bool {
+    const size = scope.units.len()
+    const nodes = survey.nodes.len()
+    let raw = List.filled(size, 0)
+    let scores = raw.map((mass) { report.Score { parts: [0.0; 5], total: 0.0, aggregate: 0.0, mass, surface: 0 } })
+    let members = List.filled(scope.files.len(), 0)
+    let merge = List.filled(4 * nodes, 0)
+    const extent = nodes + size
+    let masses = List.filled(extent, 0)
+    let words = List.filled(16384, zero)
+    early scores.len() != size || members.len() != scope.files.len() || merge.len() != 4 * nodes || masses.len() != extent || words.len() != 16384 => false
+    let lexicon: [u8; 320] = [blank; 320]
+    const count = quota.lexicon(&var lexicon)
+    let gauge = Gauge { graph: g, scope, nodes: survey.nodes, edges: survey.edges, words: quota.Words { data: &lexicon[..count * 16], count }, scores: &var scores[..size] }
+    let work = Work { members: &var members[..scope.files.len()], merge: &var merge[..4 * nodes], masses: &var masses[..extent], words: &var words[..16384] }
+    for offset in 0..size {
+        gauge.store(&var work, size - offset - 1)
+    }
+    const balance = coupling.balance(scope)
+    report.show(report.Report { data: g.data, units: scope.units, scores: &scores[..size], balance, machine: survey.machine }, g.files.len())
+}
+
+pub fn probe(g: modules.Graph, survey: Survey) -> bool {
+    const size = 1 + survey.initial * 5
+    const count = g.files.len()
+    let raw = List.filled(size, count)
+    let units = raw.map((file) { tree.empty(file) })
+    let files = List.filled(count, 0)
+    let order = List.filled(survey.initial, 0)
+    early units.len() != size || files.len() != count || order.len() != survey.initial => false
+    let grove = tree.Grove { units: &var units[..size], files: &var files[..count], used: 1 }
+    tree.build(g, &var grove, &var order[..survey.initial])
+    const used = grove.used
+    tally(g, survey, coupling.Scope { units: &units[..used], files: &files[..count], imports: survey.imports })
+}
