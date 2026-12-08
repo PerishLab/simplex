@@ -13,8 +13,9 @@ Simplex（正式封域 / Standing Bailiwick，`Project #13 · Simplex · Native`
 ### 工作区拓扑与原生自举
 
 - 根 `simplex.toml`（`schema = "simplex.workspace/v1"`）命名工作区：`lemmas/<name>/` 为带自身 `simplex.toml` 的可复用包；`apps/<name>/main.sx` 为可独立构建、运行与交付的程序；`tools/<name>.sx` 为按名运行、可导入 Lemma 的仓内私有工具（工作区 `build` 不发射 `tools` 产物），`tools/<subdir>/` 承载仓内私有支撑套件（`tools/corpus`、`tools/host` 豁免 `.sx` 模块检查；含 `simplex.workspace/v1` 的子目录按嵌套工作区递归核验）。顶层 `lemmas/`、`apps/`、`tools/` 容器在磁盘上均按需可选；若根 `simplex.toml` 显式声明 `lemmas = [...]`、`apps = [...]` 或 `tools = [...]`（裸词干，不带 `.sx`），磁盘席位须与声明清单 1:1 无重无漏双向匹配，违者报 `module.layout`（`112`，退出 `7`）。
-- 裸名在 `apps/<name>/main.sx` 存在时打开它，否则打开 `tools/<name>.sx`；含 `/` 或以 `.sx` 结尾的路径视为文件。无入口参数的 `build` 在工作区根目录为每个 `app` 写出可执行体，并核验整封域共享图（`lemmas/*`、`apps/*`、`tools/*.sx`），对合法源码原地零冗余格式化（解析失败文件保持原样）；无 `apps/` 的纯 Lemma 工作区仍以退出码 `0` 完成。
-- `build --verify`（同义 `--front`）对工作区或指定目录/入口做单遍封域模块图加载：原地格式化合法源码，跑完全部前端与模块级门禁（类型、借用、`{ ... }` 骨架桩退出 `4`、词法/词表/扇出/文件定律、`module.signature`、全封域 SSA `module.clone` 退出 `7`），跳过 `SSA -> Machine -> RegAlloc -> Encode -> Object` 且不发射二进制。无 `-o` 的目录目标 `build <dir>` 走同一单遍零代码生成路径。并行分支合入 `main` 前须对已同步的 `main` 跑通 `./simplex build --verify`，以免跨 PR 的 `module.clone` / `module.signature` 碰撞漏入主干。
+- 裸名在 `apps/<name>/main.sx` 存在时打开它，否则打开 `tools/<name>.sx`；含 `/` 或以 `.sx` 结尾的路径视为文件。无入口参数的 `build` 在工作区根目录为每个 `app` 写出可执行体，并核验整封域共享图（`lemmas/*`、`apps/*`、`tools/*.sx`），在拓扑检查及源码加载前对合法源码原地零冗余格式化（解析失败文件保持原样）；无 `apps/` 的纯 Lemma 工作区仍以退出码 `0` 完成。
+- `build --verify`（同义 `--front`）对工作区或指定目录/入口先只读检查格式（不规范报 `surface.format`，退出 `7`），再做单遍封域模块图加载，跑完全部前端与模块级门禁（类型、借用、`{ ... }` 骨架桩退出 `4`、词法/词表/扇出/文件定律、`module.signature`、全封域 SSA `module.clone` 退出 `7`），跳过 `SSA -> Machine -> RegAlloc -> Encode -> Object` 且不发射二进制。无 `-o` 的目录目标 `build <dir>` 走同一单遍零代码生成路径。并行分支合入 `main` 前须对已同步的 `main` 跑通 `./simplex build --verify`，以免跨 PR 的 `module.clone` / `module.signature` 碰撞漏入主干。
+- `simplex format [--check] [path]` 默认处理当前工作区，也接受单个 `.sx` 文件或目录。默认仅写入发生变化的文件，`--check` 全程只读且以 `surface.format`（退出 `7`）拒绝不规范源码。普通构建、`run` 与工具执行在读取源码时先应用或检查规范格式，使文件行数、诊断位置和编译均以规范字节为准。
 - 当加载源码含 `{ ... }` 骨架桩（`fn` 或 `struct`/`enum`/`view`）时，`build` 原地格式化合法源码，执行整封域类型、借用、契约、词法与克隆检查，在 `stderr` 输出 `path:line:col: skeleton stub` 且不发射二进制，以退出码 `4` 结束；`seal` 与 `publish` 以退出码 `7` 拒绝 `{ ... }` 骨架桩。
 - 生产成员为 15 个严格无环（0-back-edge DAG）编译器工作区 Lemma——基础与排版层 `ir`、`site`、`ink`，封印分发层 `pack`，前端五阶段 `syntax -> model -> check -> flow -> lower`，后端四阶段 `ssa -> machine -> {arm, intel}`，三端二进制发射层 `object`，以及顶层驱动 `cli`（自举入口 `lemmas/cli/process.sx`）——连同 `simplex` 应用及 `guard`、`profile`、`smoke` 仓内工具；`tools/workspace` 下含共享 `witness.mark` 的双程序、参数计数工具与私有封印夹具。
 - 干净检出由 Wharf 当前稳定版（`https://releases.simplex.perish.uk`）已安装的 `simplex` 驱动完成三阶段确定性原生自举：
@@ -23,7 +24,7 @@ Simplex（正式封域 / Standing Bailiwick，`Project #13 · Simplex · Native`
   ./sxc build simplex -o ./simplex
   ./simplex build simplex -o ./simplex2
   ```
-  同一源码连续构建字节级完全一致，可观测源码变动则产物随之变化。`apps/simplex` 内嵌 `RELEASE.IDENT.V2` 发行槽位，`simplex --version`（`-V`）输出 Wharf 绑定发行标识（未绑定本地构建输出 `simplex 0.0.0`）。驱动默认取宿主机目标，支持显式 `--target`（`linux-x86_64`、`windows-x86_64`、`darwin-aarch64`），三端均零系统链接器直出二进制。日常生命周期动词为 `build`、`seal`、`publish`（未知子命令含 `check`、`format` 返回用法退出码 `2`；仓内工具如 `tools/guard.sx` 仍按 `./simplex guard` 运行）。
+  同一源码连续构建字节级完全一致，可观测源码变动则产物随之变化。`apps/simplex` 内嵌 `RELEASE.IDENT.V2` 发行槽位，`simplex --version`（`-V`）输出 Wharf 绑定发行标识（未绑定本地构建输出 `simplex 0.0.0`）。驱动默认取宿主机目标，支持显式 `--target`（`linux-x86_64`、`windows-x86_64`、`darwin-aarch64`），三端均零系统链接器直出二进制。日常生命周期动词为 `format`、`build`、`seal`、`publish`（未知子命令含 `check` 返回用法退出码 `2`；仓内工具如 `tools/guard.sx` 仍按 `./simplex guard` 运行）。
 - 导入搜索依次尝试导入文件所在目录、入口目录、同级 `pass/` 目录、所属 Lemma 根（`lemmas/<name>/`）及 `lemmas/` 加点分路径（如 `import witness.mark` 打开 `lemmas/witness/mark.sx`）；外部依赖从 `--home` 或 `SIMPLEX_HOME` 解析并在解包至 `<home>/cache` 前校验归档摘要。常量池超 `limits.bytes` 时 `build` 打印 `emit.pool` 及所需/可用字节数并退出 `7`；源码定位的编译拒绝输出 `path:line:col: rule` 并退出 `7`（含未归类类型/借用回退码 `model.type` 与内存池/输出缓冲溢出 `module.capacity`）；`seal` 与 `publish` 保持工作树只读并以 `surface.format`（退出 `7`）拒绝未格式化文件；未解析导入退出 `9`；字节缓冲的 `List.filled` 须传 `u8` 填充值，裸整数 `0` 不是 `[u8]` 切片。
 
 ### 核心对象
@@ -80,6 +81,7 @@ Simplex（正式封域 / Standing Bailiwick，`Project #13 · Simplex · Native`
 
 日常 Linux 验证通过原生 `.sx` 驱动执行：
 ```sh
+./simplex format --check
 ./simplex build --verify
 ./simplex build
 ./simplex prove
