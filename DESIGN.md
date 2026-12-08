@@ -105,7 +105,11 @@ accumulate.
   initializer may depend on runtime inputs. A single `.sx` file admits at most
   6 module-level `const` declarations (`#149`); a seventh reports
   `module.constant` (`102`, exit 7) at that `const` keyword. `const` inside a
-  function does not count. A `let` binding permits reassignment.
+  function does not count. The staged `surface.constant` check also refuses
+  zero-argument functions whose body returns only a literal scalar, array,
+  tuple, or record construction. It is active in the control and model stage
+  corpus directories. The production transition flag is disabled by default.
+  A `let` binding permits reassignment.
   Both accept an optional type annotation. `comptime` selects compile-time
   evaluation, and `&var` denotes a mutable borrow.
 - **Bounded topology and canonical form**: Compiler limits cap block nesting
@@ -196,6 +200,44 @@ exemption list. Executable and dynamic-library emission
   place, runs full whole-Bailiwick type, borrow, contract, vocabulary and clone
   verification, prints `path:line:col: skeleton stub` on stderr without writing a
   binary, and exits `4`, while `seal` and `publish` refuse `{ ... }` stubs (`exit 7`).
+
+#### Structural entropy telemetry (#340)
+
+Run `simplex entropy` at a workspace root to rank structural hotspots after
+read-only front-end verification. The probe formats source in memory before
+measuring it. `simplex entropy --json` reports the
+workspace, Lemma and App seats, internal directories, and source files. Each
+row reports the local score and the subtree score in bits, its five components,
+the dominant component, semantic mass, and public contract surface. The
+workspace report includes directed modularity with seats as communities.
+
+- `cap` rises as each applicable quota fills. It compares use with one more
+  than the hard quota, then applies the Burg capacity barrier. File rows
+  include canonical structural lines and module constants. Directory rows
+  include fanout, and seat-relative paths include depth. Terms and the
+  vocabulary budget belong to the workspace.
+- `shallow` compares normalized public declarations and single-use
+  forwarding deficits with semantic mass. The mass comes from the clone
+  checker's local-alias normalization. An application's seat has zero public
+  contract surface. An internal directory with one child adds a shallow
+  penalty.
+- `shape` compares descending child mass shares with the ordered broken-stick
+  centroid using symmetric Jeffreys divergence. Only children with semantic
+  mass enter the distribution. A file uses its declarations as children.
+- `frag` measures Shannon entropy across connected components of the local
+  declaration graph. Direct calls and nominal domain types shared through
+  signatures or fields provide connections. Primitive types and private constants do not join components.
+- `coup` measures incoming and outgoing import pressure relative to mass,
+  plus the share of child dependency edges that are depth-first back edges.
+  The child graph contracts each immediate child and deduplicates its edges.
+
+The subtree score uses a mass-weighted log-sum-exp over children, then gives
+equal weight to the local potential and the children's aggregate. The report
+ranks by subtree score. The existing Boolean gates reject invalid source.
+Continuous scores and modularity have no passing threshold. Use
+`simplex cookbook module.entropy` to inspect the leading component and actual
+consumers with the four questions. Follow `workshop` to raise genuine domain
+overload with `@coordinator` or a `hanlin --tier leader` review.
 
 ### 3. Types, abstraction, memory and control
 

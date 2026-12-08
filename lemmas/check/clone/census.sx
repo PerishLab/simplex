@@ -1,0 +1,191 @@
+import fiber.abi
+import graph
+import ir.instruction
+import lift
+import model.frame.arena
+import model.frame.frame
+import model.frame.index
+import model.frame.lens
+import model.frame.table
+import site.text.operators
+import syntax.graph.modules
+
+pub struct Node {
+    pub file: usize
+    pub mass: usize
+    pub core: usize
+    pub arity: usize
+    pub routine: bool
+    pub constant: bool
+}
+
+Node : Copy {}
+
+pub struct Edge {
+    pub from: usize
+    pub into: usize
+    pub call: bool
+}
+
+Edge : Copy {}
+
+pub view Survey {
+    pub nodes: &var [Node]
+    pub edges: &var [Edge]
+    pub imports: &var [u8]
+    pub files: &[modules.File]
+    pub used: usize
+}
+
+struct Range {
+    base: usize
+    stride: usize
+    end: usize
+}
+
+Range : Copy {}
+
+struct Routine {
+    row: usize
+    ordinal: usize
+    live: bool
+}
+
+Routine : Copy {}
+
+const blank: u64 = 0
+
+pub fn count(left: &lens.Left) -> usize {
+    (lens.ceiling(left) - lens.symbols(left)).as<usize>() / arena.tape().right.scale.stride
+}
+
+fn nominal(form: u64) -> bool {
+    form == 3 || form == 4 || form == 12 || form == 32 || form == 46
+}
+
+fn edge(survey: &var Survey, link: Edge) {
+    early link.from == link.into || survey.used >= survey.edges.len()
+    survey.edges[survey.used] = link
+    survey.used += 1
+}
+
+fn ordinal(range: Range, row: usize) -> usize {
+    early row < range.base || row >= range.end => 0
+    const offset = row - range.base
+    early offset % range.stride != 0 => 0
+    1 + offset / range.stride
+}
+
+fn domain(words: &[u64], range: Range, kind: usize) -> usize {
+    let cursor = kind
+    loop {
+        early cursor < 32 => break 0
+        const row = cursor - 32
+        early row >= range.end => break 0
+        const form = words[row]
+        early nominal(form) => break ordinal(range, row)
+        early form != 7 && form != 10 => break 0
+        const next = operators.pick(form == 7, words[row + 3].as<usize>(), words[row + 4].as<usize>() + 32)
+        early next == cursor => break 0
+        cursor = next
+    }
+}
+
+fn connect(words: &[u64], range: Range, survey: &var Survey, pair: lens.Bounds) {
+    const into = domain(words, range, pair.high)
+    early into == 0
+    edge(survey, Edge { from: pair.low, into, call: false })
+}
+
+fn members(words: &[u64], range: Range, survey: &var Survey, routine: Routine) -> usize {
+    let row = routine.row + range.stride
+    let count: usize = 0
+    loop {
+        early row >= range.end || words[row + 7].as<usize>() != routine.row => break count
+        const form = words[row]
+        const field = form == 5 || form == 6
+        count += operators.pick(field, 1, 0)
+        const kind = operators.pick(field, words[row + 3].as<usize>(), 0)
+        connect(words, range, survey, lens.Bounds { low: routine.ordinal, high: kind })
+        row += range.stride
+    }
+}
+
+fn calls(cells: lens.Slab, range: Range, survey: &var Survey, routine: Routine) -> usize {
+    early !routine.live || routine.row == 0 => 0
+    const span = cells.cells[routine.row + 14]
+    const start = lens.origin(cells.left).as<usize>() + (span >> 32).as<usize>()
+    const count = (span & 4294967295).as<usize>()
+    early start + count > cells.cells.len() => 0
+    let calls: usize = 0
+    for step in 0..count / 2 {
+        const kind = cells.cells[start + step * 2]
+        const target = kind == instruction.Code.call.raw() || kind == instruction.Code.dual.raw() || kind == instruction.Code.invoke.raw()
+        early !target => continue
+        const row = table.routine(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, index.plain(kind, cells.cells[start + step * 2 + 1]).as<usize>())
+        const into = ordinal(range, row)
+        early into == 0 => continue
+        calls += 1
+        edge(survey, Edge { from: routine.ordinal, into, call: true })
+    }
+    calls
+}
+
+fn weight(cells: lens.Slab, row: usize, scratch: &var [u64], live: bool) -> usize {
+    early !live || row == 0 => 0
+    const seed = graph.Digest { low: 0, high: 0, steps: 0 }
+    lift.digest(seed, cells, lens.Bounds { low: row, high: row }, scratch).steps
+}
+
+fn declared(cells: lens.Slab, file: modules.File, item: usize) -> bool {
+    const name = cells.cells[item + 2].as<usize>()
+    early name == 0 => false
+    const mark = frame.mark(cells, name)
+    mark.start >= file.source && mark.end <= file.end && mark.end > mark.start
+}
+
+fn submit(cells: lens.Slab, range: Range, survey: &var Survey, scratch: &var [u64]) {
+    for index in 1..survey.nodes.len() {
+        const row = range.base + (index - 1) * range.stride
+        const home = cells.cells[row + 1].as<usize>()
+        const form = cells.cells[row]
+        early home >= survey.files.len() => continue
+        early !declared(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, survey.files[home], row) => continue
+        early imported(survey, lens.Bounds { low: home, high: cells.cells[row + 4].as<usize>() }, form == 1) => continue
+        const routine = form == 2 && cells.cells[row + 12] != 2 && (cells.cells[row + 13] & 4) == 0
+        const constant = form == 8
+        const named = nominal(form)
+        let node = Node { file: home, mass: 0, core: 0, arity: cells.cells[row + 8].as<usize>(), routine, constant }
+        early !routine && !constant && !named => continue
+        survey.nodes[index] = node
+        early constant => continue
+        const item = Routine { row, ordinal: index, live: routine }
+        const fields = members(&cells.cells, range, survey, item)
+        connect(&cells.cells, range, survey, lens.Bounds { low: index, high: cells.cells[row + 3].as<usize>() })
+        node.arity = fields
+        const body = operators.pick(routine && abi.impede(&cells.cells, row), cells.cells[row + 14].as<usize>(), row)
+        const direct = calls(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, range, survey, Routine { row: body, ..item })
+        const mass = weight(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, body, scratch, routine)
+        node.mass = operators.pick(named, 1 + fields, mass)
+        const shells = direct + 1
+        node.core = operators.pick(mass > shells, mass - shells, 0)
+        survey.nodes[index] = node
+    }
+}
+
+fn imported(survey: &var Survey, pair: lens.Bounds, live: bool) -> bool {
+    early !live => false
+    early pair.high >= survey.files.len() || pair.low == pair.high => true
+    survey.imports[pair.low * survey.files.len() + pair.high] = 1
+    true
+}
+
+pub fn collect(cells: lens.Slab, survey: &var Survey) -> bool {
+    const base = lens.symbols(cells.left).as<usize>()
+    const end = lens.ceiling(cells.left).as<usize>()
+    const range = Range { base, stride: arena.tape().right.scale.stride, end }
+    let scratch = List.filled(65536, blank)
+    early scratch.len() != 65536 => false
+    submit(cells, range, survey, &var scratch[..65536])
+    true
+}
