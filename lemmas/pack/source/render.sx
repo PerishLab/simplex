@@ -1,72 +1,88 @@
 import ink.format
 import site.file.store
-import source.model
-import source.spelling
+import site.text.operators
+import source.{model, spelling}
 import syntax.words.table.terms
 
-fn quoted(chamber: model.Buffer, text: &[u8], span: model.Span) -> usize {
-    const base = chamber.at
-    const haven = chamber.bytes
-    let body = span.end - span.start
-    let next = base + body + 2
-    early next > haven.len() || span.start > span.end => 0
-    spelling.copy(&var haven[base..], &text[span.start..span.end])
-    haven[next - 2] = 0x22
-    haven[next - 1] = 0x0a
-    next
+view Writer {
+    bytes: &var [u8]
+    at: usize
 }
 
-fn field(chamber: model.Buffer, key: Text, text: &[u8], span: model.Span) -> usize {
-    const base = chamber.at
-    const haven = chamber.bytes
-    let knurl = store.inscribe(haven, base, key)
-    quoted(model.Buffer { bytes: haven, at: knurl }, text, span)
-}
-
-fn line(chamber: model.Buffer, text: &[u8]) -> usize {
-    let store: [u8; 320] = [model.blank; 320]
-    let roster = terms.parse(text, &var store)
-    early !roster.valid => 0
-    early roster.end <= roster.start => chamber.at
-    let size = roster.end - roster.start
-    early chamber.at + size > chamber.bytes.len() => 0
-    spelling.copy(&var chamber.bytes[chamber.at..], &text[roster.start..roster.end])
-    chamber.at + size
-}
-
-fn tail(chamber: model.Buffer, text: &[u8], lemma: model.Lemma) -> usize {
-    const base = chamber.at
-    const haven = chamber.bytes
-    let version = field(model.Buffer { bytes: haven, at: base }, "version = \"", text, lemma.version)
-    early version == 0 => 0
-    let channel = field(model.Buffer { bytes: haven, at: version }, "channel = \"", text, lemma.channel)
-    early channel == 0 => 0
-    line(model.Buffer { bytes: haven, at: channel }, text)
-}
-
-fn named(chamber: model.Buffer, text: &[u8], lemma: model.Lemma) -> usize {
-    const base = chamber.at
-    const haven = chamber.bytes
-    let name = field(model.Buffer { bytes: haven, at: base }, "name = \"", text, lemma.name)
-    early name == 0 => 0
-    tail(model.Buffer { bytes: haven, at: name }, text, lemma)
-}
-
-fn rest(chamber: model.Buffer, text: &[u8], lemma: model.Lemma) -> usize {
-    const base = chamber.at
-    const haven = chamber.bytes
-    let scope = field(model.Buffer { bytes: haven, at: base }, "scope = \"", text, lemma.scope)
-    early scope == 0 => 0
-    named(model.Buffer { bytes: haven, at: scope }, text, lemma)
-}
-
-fn lords(chamber: model.Buffer, text: &[u8], lemma: model.Lemma) -> usize {
-    const base = chamber.at
-    const haven = chamber.bytes
-    let head = store.inscribe(haven, base, "[lemma]")
-    early head + 1 >= haven.len() => 0
-    haven[head] = 0x0a
-    rest(model.Buffer { bytes: haven, at: head + 1 }, text, lemma)
+Writer : Self {
+    fn quoted(self: &var Self, text: &[u8], span: model.Span) -> usize {
+        let base = self.at
+        let body = span.end - span.start
+        let next = base + body + 2
+        early next > self.bytes.len() || span.start > span.end => 0
+        spelling.copy(&var self.bytes[base..], &text[span.start..span.end])
+        self.bytes[next - 2] = 0x22
+        self.bytes[next - 1] = 0x0a
+        next
+    }
+    fn field(self: &var Self, key: Text, text: &[u8], span: model.Span) -> usize {
+        let knurl = store.inscribe(self.bytes, self.at, key)
+        let inner = Writer { bytes: self.bytes, at: knurl }
+        inner.quoted(text, span)
+    }
+    fn line(self: &var Self, text: &[u8]) -> usize {
+        let store: [u8; 320] = [model.blank; 320]
+        let roster = terms.parse(text, &var store)
+        early !roster.valid => 0
+        early roster.end <= roster.start => self.at
+        let size = roster.end - roster.start
+        early self.at + size > self.bytes.len() => 0
+        spelling.copy(&var self.bytes[self.at..], &text[roster.start..roster.end])
+        self.at + size
+    }
+    fn body(self: &var Self, text: &[u8], lemma: model.Lemma) -> usize {
+        let head = store.inscribe(self.bytes, self.at, "[lemma]")
+        early head + 1 >= self.bytes.len() => 0
+        self.bytes[head] = 0x0a
+        self.at = head + 1
+        let scope = self.field("scope = \"", text, lemma.scope)
+        early scope == 0 => 0
+        self.at = scope
+        let name = self.field("name = \"", text, lemma.name)
+        early name == 0 => 0
+        self.at = name
+        let version = self.field("version = \"", text, lemma.version)
+        early version == 0 => 0
+        self.at = version
+        let channel = self.field("channel = \"", text, lemma.channel)
+        early channel == 0 => 0
+        self.at = channel
+        self.line(text)
+    }
+    fn section(self: &Self, cursor: usize) -> bool {
+        early cursor >= self.at || self.bytes[cursor] != 0x5b => false
+        let bound = cursor + 7
+        !(bound <= self.at && &self.bytes[cursor..bound] == "[lemma]")
+    }
+    fn locate(self: &Self) -> usize {
+        let at: usize = 0
+        loop {
+            early at >= self.at || at >= self.bytes.len() => break self.at
+            let cursor = at
+            loop {
+                early cursor >= self.at || cursor >= self.bytes.len() => break
+                early self.bytes[cursor] != 0x20 && self.bytes[cursor] != 0x09 => break
+                cursor += 1
+            }
+            early self.section(cursor) => break at
+            loop {
+                early at >= self.at || at >= self.bytes.len() => break
+                let byte = self.bytes[at]
+                at += 1
+                early byte == 0x0a => break
+            }
+        }
+    }
+    fn gap(self: &Self, roster: terms.Roster, base: usize) -> usize {
+        early roster.end > roster.start || base == 0 || base > self.bytes.len() => 0
+        early self.bytes[base - 1] == 0x0a => 0
+        1
+    }
 }
 
 pub fn render(text: &[u8], lemma: model.Lemma, haven: &var [u8]) -> usize {
@@ -74,60 +90,23 @@ pub fn render(text: &[u8], lemma: model.Lemma, haven: &var [u8]) -> usize {
     early at + 2 >= haven.len() => 0
     haven[at] = 0x0a
     haven[at + 1] = 0x0a
-    lords(model.Buffer { bytes: haven, at: at + 2 }, text, lemma)
-}
-
-fn locate(chamber: model.Buffer, mark: usize) -> usize {
-    let text = chamber.bytes
-    let at: usize = 0
-    loop {
-        early at >= mark || at >= text.len() => break mark
-        let cursor = at
-        loop {
-            early cursor >= mark || cursor >= text.len() => break
-            early text[cursor] != 0x20 && text[cursor] != 0x09 => break
-            cursor += 1
-        }
-        let bound = cursor + 7
-        let head = bound <= mark && bound <= text.len() && &text[cursor..bound] == "[lemma]"
-        early cursor < mark && cursor < text.len() && text[cursor] == 0x5b && !head => break at
-        loop {
-            early at >= mark || at >= text.len() => break
-            let byte = text[at]
-            at += 1
-            early byte == 0x0a => break
-        }
-    }
-}
-
-fn origin(roster: terms.Roster, mark: usize) -> usize {
-    early roster.end <= roster.start => mark
-    roster.start
-}
-
-fn close(roster: terms.Roster, mark: usize) -> usize {
-    early roster.end <= roster.start => mark
-    roster.end
-}
-
-fn gap(chamber: model.Buffer, roster: terms.Roster, mark: usize) -> usize {
-    early roster.end > roster.start || mark == 0 || mark > chamber.bytes.len() => 0
-    early chamber.bytes[mark - 1] == 0x0a => 0
-    1
+    let out = Writer { bytes: haven, at: at + 2 }
+    out.body(text, lemma)
 }
 
 pub fn blend(chamber: model.Buffer, projected: &[u8], mark: usize) -> usize {
     let size = format.zipper(projected)
-    early size == 0 => mark
+    early size == 0 || mark > chamber.bytes.len() => mark
     let store: [u8; 320] = [model.blank; 320]
-    early mark > chamber.bytes.len() => mark
     let roster = terms.parse(&chamber.bytes[..mark], &var store)
     early !roster.valid => mark
-    let base = locate(chamber, mark)
-    let start = origin(roster, base)
-    let end = close(roster, base)
+    let out = Writer { bytes: chamber.bytes, at: mark }
+    let base = out.locate()
+    let empty = roster.end <= roster.start
+    let start = operators.pick(empty, base, roster.start)
+    let end = operators.pick(empty, base, roster.end)
     early end > mark || start > mark => mark
-    let pad = gap(chamber, roster, base)
+    let pad = out.gap(roster, base)
     let text = chamber.bytes
     let next = start + pad + size + (mark - end)
     let room = model.sizes().cap.page - (model.sizes().cap.slot * 5)
@@ -135,12 +114,7 @@ pub fn blend(chamber: model.Buffer, projected: &[u8], mark: usize) -> usize {
     let fresh = List.filled(room, model.blank)
     early fresh.len() != room => 0
     spelling.copy(&var fresh, &text[..start])
-    let step: usize = 0
-    loop {
-        early step >= pad => break
-        fresh[start + step] = 0x0a
-        step += 1
-    }
+    for step in 0..pad { fresh[start + step] = 0x0a }
     let body = start + pad
     spelling.copy(&var fresh[body..], &projected[..size])
     spelling.copy(&var fresh[body + size..], &text[end..mark])

@@ -1,10 +1,5 @@
 import site.host
-import source.model
-import source.spelling
-
-fn stopped(cursor: model.Cursor, code: i64) -> model.Cursor {
-    model.Cursor { code, ..cursor }
-}
+import source.{model, spelling}
 
 pub struct Marks {
     pub index: i64
@@ -16,32 +11,29 @@ pub struct Marks {
 
 Marks : Copy {}
 
-pub fn moved(cursor: model.Cursor, marks: Marks) -> model.Cursor {
-    model.Cursor {
-        code: 0,
-        index: marks.index,
-        paths: model.Paths { root: marks.root, home: marks.home, source: marks.source, out: marks.out },
-        ..cursor
-    }
+enum Slot: usize {
+    home = 1
+    source = 2
+    out = 3
+    base = 4
 }
 
-fn rehear(cursor: model.Cursor, index: i64, audit: model.Audit) -> model.Cursor {
-    model.Cursor {
-        code: 0,
-        index,
-        audit,
-        ..cursor
-    }
+enum Flag {
+    home
+    baseline
+    epoch
+    source
+    output
+    bad
 }
 
-fn assign(cursor: model.Cursor, pair: model.Span, index: i64) -> model.Cursor {
-    const kind = pair.start
-    const got = pair.end
-    early kind == 4 => rehear(cursor, index, model.Audit { base: got, epoch: cursor.audit.epoch })
-    early kind == 1 => moved(cursor, Marks { index, root: cursor.paths.root, home: got, source: cursor.paths.source, out: cursor.paths.out })
-    early kind == 2 => moved(cursor, Marks { index, root: cursor.paths.root, home: cursor.paths.home, source: got, out: cursor.paths.out })
-    early kind == 3 => moved(cursor, Marks { index, root: cursor.paths.root, home: cursor.paths.home, source: cursor.paths.source, out: got })
-    stopped(cursor, 2)
+bucket flag(token: &[u8]) -> Flag {
+    token == "--home" => Flag.home
+    token == "--baseline" => Flag.baseline
+    token == "--epoch" => Flag.epoch
+    token == "--source" => Flag.source
+    token == "--output" => Flag.output
+    _ => Flag.bad
 }
 
 fn grab(index: i64, haven: &var [u8]) -> i64 {
@@ -50,49 +42,81 @@ fn grab(index: i64, haven: &var [u8]) -> i64 {
     host.argument(index.as<usize>(), haven)
 }
 
-fn kept(chamber: model.Buffer, cursor: model.Cursor, next: i64) -> model.Cursor {
-    const kind = chamber.at
-    let at = kind * model.sizes().cap.slot
-    let got = grab(next, &var chamber.bytes[at..at + model.sizes().cap.slot])
-    early got <= 0 => stopped(cursor, 2)
-    assign(cursor, model.Span { start: kind, end: got.as<usize>() }, next + 1)
+view Parser {
+    arena: &var [u8]
+    cursor: model.Cursor
 }
 
-fn keep(chamber: model.Buffer, cursor: model.Cursor) -> model.Cursor {
-    let next = cursor.index + 1
-    early next >= host.count() => stopped(cursor, 2)
-    kept(chamber, cursor, next)
+Parser : Self {
+    fn stopped(self: &Self, code: i64) -> model.Cursor {
+        model.Cursor { code, ..self.cursor }
+    }
+    fn moved(self: &Self, marks: Marks) -> model.Cursor {
+        model.Cursor {
+            code: 0,
+            index: marks.index,
+            paths: model.Paths { root: marks.root, home: marks.home, source: marks.source, out: marks.out },
+            ..self.cursor
+        }
+    }
+    fn rehear(self: &Self, index: i64, audit: model.Audit) -> model.Cursor {
+        model.Cursor { code: 0, index, audit, ..self.cursor }
+    }
+    fn assign(self: &Self, kind: Slot, got: usize, index: i64) -> model.Cursor {
+        let p = self.cursor.paths
+        switch kind {
+            Slot.base => self.rehear(index, model.Audit { base: got, epoch: self.cursor.audit.epoch })
+            Slot.home => self.moved(Marks { index, root: p.root, home: got, source: p.source, out: p.out })
+            Slot.source => self.moved(Marks { index, root: p.root, home: p.home, source: got, out: p.out })
+            Slot.out => self.moved(Marks { index, root: p.root, home: p.home, source: p.source, out: got })
+        }
+    }
+    fn occupied(self: &var Self, kind: Slot, prior: usize) -> model.Cursor {
+        early prior != 0 => self.stopped(2)
+        let next = self.cursor.index + 1
+        early next >= host.count() => self.stopped(2)
+        let at = kind.raw() * model.sizes().cap.slot
+        let got = grab(next, &var self.arena[at..at + model.sizes().cap.slot])
+        early got <= 0 => self.stopped(2)
+        self.assign(kind, got.as<usize>(), next + 1)
+    }
+    fn option(self: &var Self, token: &[u8]) -> model.Cursor {
+        switch flag(token) {
+            Flag.home => self.occupied(Slot.home, self.cursor.paths.home)
+            Flag.baseline => self.occupied(Slot.base, self.cursor.audit.base)
+            Flag.epoch => self.rehear(self.cursor.index + 1, model.Audit { base: self.cursor.audit.base, epoch: 1 })
+            Flag.source => self.occupied(Slot.source, self.cursor.paths.source)
+            Flag.output => self.occupied(Slot.out, self.cursor.paths.out)
+            Flag.bad => self.stopped(2)
+        }
+    }
+    fn place(self: &var Self, token: &[u8]) -> model.Cursor {
+        early self.cursor.paths.root != 0 || token.len() == 0 || token.len() >= model.sizes().cap.slot => self.stopped(2)
+        spelling.copy(&var self.arena[..model.sizes().cap.slot], token)
+        let p = self.cursor.paths
+        self.moved(Marks { index: self.cursor.index + 1, root: token.len(), home: p.home, source: p.source, out: p.out })
+    }
+    fn classify(self: &var Self, token: &var [u8]) -> model.Cursor {
+        let count = grab(self.cursor.index, token)
+        early count <= 0 => self.stopped(2)
+        let slice = &token[..count.as<usize>()]
+        early slice ~ `^-` => self.option(slice)
+        self.place(slice)
+    }
 }
 
-fn occupied(chamber: model.Buffer, cursor: model.Cursor, prior: usize) -> model.Cursor {
-    early prior != 0 => stopped(cursor, 2)
-    keep(chamber, cursor)
-}
-
-fn flag(arena: &var [u8], cursor: model.Cursor, token: &[u8]) -> model.Cursor {
-    early token == "--home" => occupied(model.Buffer { bytes: arena, at: 1 }, cursor, cursor.paths.home)
-    early token == "--baseline" => occupied(model.Buffer { bytes: arena, at: 4 }, cursor, cursor.audit.base)
-    early token == "--epoch" => rehear(cursor, cursor.index + 1, model.Audit { base: cursor.audit.base, epoch: 1 })
-    early token == "--source" => occupied(model.Buffer { bytes: arena, at: 2 }, cursor, cursor.paths.source)
-    early token == "--output" => occupied(model.Buffer { bytes: arena, at: 3 }, cursor, cursor.paths.out)
-    stopped(cursor, 2)
-}
-
-fn place(arena: &var [u8], cursor: model.Cursor, token: &[u8]) -> model.Cursor {
-    early cursor.paths.root != 0 || token.len() == 0 || token.len() >= model.sizes().cap.slot => stopped(cursor, 2)
-    spelling.copy(&var arena[..model.sizes().cap.slot], token)
-    moved(cursor, Marks { index: cursor.index + 1, root: token.len(), home: cursor.paths.home, source: cursor.paths.source, out: cursor.paths.out })
-}
-
-fn classify(arena: &var [u8], cursor: model.Cursor, token: &var [u8]) -> model.Cursor {
-    let count = grab(cursor.index, token)
-    early count <= 0 => stopped(cursor, 2)
-    early (&token[..count.as<usize>()]) ~ `^-` => flag(arena, cursor, &token[..count.as<usize>()])
-    place(arena, cursor, &token[..count.as<usize>()])
+pub fn moved(marks: Marks, cursor: model.Cursor) -> model.Cursor {
+    model.Cursor {
+        code: 0,
+        index: marks.index,
+        paths: model.Paths { root: marks.root, home: marks.home, source: marks.source, out: marks.out },
+        ..cursor
+    }
 }
 
 pub fn one(arena: &var [u8], cursor: model.Cursor) -> model.Cursor {
     let token = List.filled(model.sizes().cap.slot, model.blank)
-    early token.len() != model.sizes().cap.slot => stopped(cursor, 8)
-    classify(arena, cursor, &var token[..model.sizes().cap.slot])
+    early token.len() != model.sizes().cap.slot => model.Cursor { code: 8, ..cursor }
+    let parser = Parser { arena, cursor }
+    parser.classify(&var token[..model.sizes().cap.slot])
 }
