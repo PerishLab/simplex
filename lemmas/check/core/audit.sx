@@ -1,27 +1,208 @@
 import core.generic
-import model.frame.arena
-import model.frame.frame
-import model.frame.index
-import model.frame.lens
-import site.text.operators
+import model.frame.{arena, frame, index, lens}
+import model.mold.constraint
 
-pub fn prepare(focus: &var lens.Charter, bounds: lens.Bounds) {
-    focus.cells[bounds.low + 5] = bounds.high.as<u64>()
-    early !frame.spells(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, bounds.high, "Self")
-    focus.cells[bounds.low + 12] = 1
-    let name = arena.cell(focus.cells, bounds.low + 2)
-    early !frame.spells(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, name + 1, "<")
-    focus.cells[bounds.low + 10] = (name + 2).as<u64>()
+pub view Frame {
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
 }
 
-pub fn inherit(focus: &var lens.Charter, item: usize) {
-    let parent = arena.cell(focus.cells, item + 7)
-    early !(parent > 0 && focus.cells[parent] == 14 && focus.cells[parent + 12] == 1 && focus.cells[parent + 10] > 0)
-    let saved = lens.position(focus.left)
-    focus.cells[item] = 19
-    arena.seek(focus.left, arena.cell(focus.cells, parent + 10))
-    generic.trust(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, item)
-    arena.position(focus.left, saved)
+pub interface Visibility {
+    fn visible(self: &var Self, row: usize) -> usize
+}
+
+Frame : Visibility {
+    fn visible(self: &var Frame, row: usize) -> usize {
+        early row == 0 => 0
+        const parent = arena.cell(self.cells, row + Field.parent.raw())
+        early self.cells[parent] != 14 => row
+        early self.cells[parent + Field.mode.raw()] != 1 => row
+        early self.cells[row + Field.owner.raw()] == lens.owner(self.left).as<u64>() => row
+        early self.cells[row + Field.exposed.raw()] == 1 => row
+        0
+    }
+}
+
+enum Field: usize {
+    owner = 1
+    subject = 4
+    start = 5
+    stop = 6
+    parent = 7
+    exposed = 8
+    token = 10
+    mode = 12
+    flags = 13
+}
+
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+pub interface Symbols {
+    fn prepare(self: &var Self, bounds: lens.Bounds)
+    fn inherit(self: &var Self, item: usize)
+    fn claim(self: &var Self, row: usize) -> bool
+    fn apply(self: &var Self, item: usize)
+}
+
+Scope : Self {
+    pub fn names(self: &var Self) {
+        let row = lens.symbols(self.left).as<usize>()
+        let step = arena.tape().right.scale.stride
+        loop {
+            early !arena.good(self.left) || row >= lens.ceiling(self.left).as<usize>() => break
+            early self.active(row) && self.method(row)
+            row += step
+        }
+    }
+    fn active(self: &var Self, row: usize) -> bool {
+        self.cells[row] == 14 && self.cells[row + Field.mode.raw()] == 1
+    }
+    fn bytes(self: &var Self, bounds: lens.Bounds) -> bool {
+        let left = frame.mark(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, bounds.low)
+        let right = frame.mark(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, bounds.high)
+        early left.end - left.start != right.end - right.start => false
+        let at: usize = 0
+        loop {
+            early at >= left.end - left.start => break true
+            early self.data[left.start + at] != self.data[right.start + at] => break false
+            at += 1
+        }
+    }
+    fn local(self: &var Self, row: usize) -> usize {
+        let token = arena.cell(self.cells, row + 2)
+        let file = self.cells[row + Field.owner.raw()]
+        let at = lens.symbols(self.left).as<usize>()
+        let step = arena.tape().right.scale.stride
+        loop {
+            early !arena.good(self.left) || at >= lens.ceiling(self.left).as<usize>() => break 0
+            const named = self.candidate(at, row, file) && self.bytes(lens.Bounds { low: arena.cell(self.cells, at + 2), high: token })
+            early named => break at
+            at += step
+        }
+    }
+    fn candidate(self: &var Self, at: usize, row: usize, file: u64) -> bool {
+        early at == row => false
+        early self.cells[at + Field.owner.raw()] != file => false
+        shape(self.cells[at])
+    }
+    fn prior(self: &var Self, bounds: lens.Bounds) -> bool {
+        let at = lens.symbols(self.left).as<usize>()
+        let step = arena.tape().right.scale.stride
+        loop {
+            early !arena.good(self.left) || at >= lens.ceiling(self.left).as<usize>() => break false
+            early self.marked(at, bounds) => break true
+            at += step
+        }
+    }
+    fn marked(self: &var Self, at: usize, bounds: lens.Bounds) -> bool {
+        early at == bounds.low => false
+        early self.cells[at] != 14 => false
+        early self.cells[at + Field.mode.raw()] != 1 => false
+        self.cells[at + Field.subject.raw()] == bounds.high.as<u64>()
+    }
+    fn context(self: &var Self, item: usize) -> u64 {
+        let value = home(self.cells, item)
+        early value > 0 => value
+        early self.cells[item] != 20 => 0
+        let form = arena.cell(self.cells, item + 7)
+        let inputs = generic.collect(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, item)
+        generic.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.host(form, inputs)
+    }
+    fn named(self: &var Self, bounds: lens.Bounds) -> bool {
+        let row = lens.symbols(self.left).as<usize>()
+        let step = arena.tape().right.scale.stride
+        loop {
+            early !arena.good(self.left) || row >= lens.ceiling(self.left).as<usize>() => break false
+            early self.member(row, bounds) => break true
+            row += step
+        }
+    }
+    fn member(self: &var Self, row: usize, bounds: lens.Bounds) -> bool {
+        early self.cells[row + Field.parent.raw()] != bounds.low.as<u64>() => false
+        const form = self.cells[row]
+        early form != 13 && form != 36 => false
+        frame.equal(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: arena.cell(self.cells, row + 2), high: bounds.high })
+    }
+    fn clash(self: &var Self, group: lens.Group) -> bool {
+        let at = lens.symbols(self.left).as<usize>()
+        let step = arena.tape().right.scale.stride
+        loop {
+            early !arena.good(self.left) || at >= lens.ceiling(self.left).as<usize>() => break false
+            early self.duplicate(at, group) => break true
+            at += step
+        }
+    }
+    fn duplicate(self: &var Self, at: usize, group: lens.Group) -> bool {
+        early at == group.low => false
+        early self.cells[at] != 14 => false
+        early self.cells[at + Field.mode.raw()] == 1 => false
+        early self.cells[at + Field.subject.raw()] != group.last.as<u64>() => false
+        self.named(lens.Bounds { low: arena.cell(self.cells, at + Field.stop.raw()), high: group.high })
+    }
+    fn method(self: &var Self, row: usize) -> bool {
+        let subject = arena.cell(self.cells, row + 4)
+        let at = lens.symbols(self.left).as<usize>()
+        let step = arena.tape().right.scale.stride
+        loop {
+            early !arena.good(self.left) || at >= lens.ceiling(self.left).as<usize>() => break false
+            let token = arena.cell(self.cells, at + 2)
+            early self.routine(at, row) && self.conflict(lens.Group { low: row, high: token, last: subject }) => break true
+            at += step
+        }
+    }
+    fn routine(self: &var Self, at: usize, parent: usize) -> bool {
+        early self.cells[at + Field.parent.raw()] != parent.as<u64>() => false
+        const form = self.cells[at]
+        form == 2 || form == 19
+    }
+    fn conflict(self: &var Self, group: lens.Group) -> bool {
+        early !self.clash(group) => false
+        frame.diagnose(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, group.high, 54) == 0
+    }
+}
+
+Scope : Symbols {
+    fn prepare(self: &var Scope, bounds: lens.Bounds) {
+        self.cells[bounds.low + Field.start.raw()] = bounds.high.as<u64>()
+        early !frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, bounds.high, "Self")
+        self.cells[bounds.low + Field.mode.raw()] = 1
+        let name = arena.cell(self.cells, bounds.low + 2)
+        early !frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, name + 1, "<")
+        self.cells[bounds.low + Field.token.raw()] = (name + 2).as<u64>()
+    }
+    fn inherit(self: &var Scope, item: usize) {
+        let parent = arena.cell(self.cells, item + 7)
+        early parent == 0
+        early self.cells[parent] != 14
+        early self.cells[parent + Field.mode.raw()] != 1
+        early self.cells[parent + Field.token.raw()] == 0
+        let saved = lens.position(self.left)
+        self.cells[item] = 19
+        arena.seek(self.left, arena.cell(self.cells, parent + 10))
+        generic.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.trust(item)
+        arena.position(self.left, saved)
+    }
+    fn claim(self: &var Scope, row: usize) -> bool {
+        early !(self.cells[row] == 14 && self.cells[row + Field.mode.raw()] == 1) => false
+        early self.cells[row + Field.subject.raw()] != 0 && self.cells[row + Field.stop.raw()] == 0 => true
+        let subject = self.local(row)
+        let site = arena.cell(self.cells, row + 5)
+        let again = self.prior(lens.Bounds { low: row, high: subject })
+        early (subject == 0 || again) && frame.diagnose(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, site, 54) == 0 => true
+        self.cells[row + Field.subject.raw()] = subject.as<u64>()
+        self.cells[row + Field.stop.raw()] = 0
+        index.adjudge(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Group { low: lens.impound(self.left).as<usize>(), high: row, last: subject })
+        true
+    }
+    fn apply(self: &var Scope, item: usize) {
+        arena.context(self.left, self.context(item))
+    }
 }
 
 fn shape(kind: u64) -> bool {
@@ -29,138 +210,47 @@ fn shape(kind: u64) -> bool {
     kind == 32 || kind == 33
 }
 
-fn bytes(focus: lens.Charter, bounds: lens.Bounds) -> bool {
-    let left = frame.mark(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, bounds.low)
-    let right = frame.mark(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, bounds.high)
-    early left.end - left.start != right.end - right.start => false
-    let at: usize = 0
-    loop {
-        early at >= left.end - left.start => break true
-        early focus.data[left.start + at] != focus.data[right.start + at] => break false
-        at += 1
-    }
-}
-
-fn local(focus: lens.Charter, row: usize) -> usize {
-    let token = arena.cell(focus.cells, row + 2)
-    let file = focus.cells[row + 1]
-    let at = lens.symbols(focus.left).as<usize>()
-    let step = arena.tape().right.scale.stride
-    loop {
-        early !arena.good(focus.left) || at >= lens.ceiling(focus.left).as<usize>() => break 0
-        let form = focus.cells[at]
-        let named = at != row && focus.cells[at + 1] == file && shape(form) && bytes(focus, lens.Bounds { low: arena.cell(focus.cells, at + 2), high: token })
-        early named => break at
-        at += step
-    }
-}
-
-fn prior(focus: lens.Charter, bounds: lens.Bounds) -> bool {
-    let at = lens.symbols(focus.left).as<usize>()
-    let step = arena.tape().right.scale.stride
-    loop {
-        early !arena.good(focus.left) || at >= lens.ceiling(focus.left).as<usize>() => break false
-        let marked = focus.cells[at] == 14 && focus.cells[at + 12] == 1
-        let same = focus.cells[at + 4] == bounds.high.as<u64>() && at != bounds.low
-        early marked && same => break true
-        at += step
-    }
-}
-
-pub fn claim(focus: lens.Charter, row: usize) -> bool {
-    early !(focus.cells[row] == 14 && focus.cells[row + 12] == 1) => false
-    early focus.cells[row + 4] != 0 && focus.cells[row + 6] == 0 => true
-    let subject = local(focus, row)
-    let site = arena.cell(focus.cells, row + 5)
-    let again = prior(focus, lens.Bounds { low: row, high: subject })
-    early (subject == 0 || again) && frame.diagnose(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, site, 54) == 0 => true
-    focus.cells[row + 4] = subject.as<u64>()
-    focus.cells[row + 6] = 0
-    index.adjudge(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Group { low: lens.impound(focus.left).as<usize>(), high: row, last: subject })
-    true
-}
-
 pub fn home(cells: &[u64], item: usize) -> u64 {
     early cells[item] != 2 => 0
-    let claim = cells[item + 7].as<usize>()
-    early !(claim > 0 && cells[claim] == 14 && cells[claim + 12] == 1) => 0
-    cells[claim + 4]
-}
-
-fn context(focus: &var lens.Charter, item: usize) -> u64 {
-    let value = home(focus.cells, item)
-    early value > 0 => value
-    early focus.cells[item] != 20 => 0
-    let form = arena.cell(focus.cells, item + 7)
-    let inputs = generic.collect(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, item)
-    generic.host(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, form, inputs)
-}
-
-pub fn apply(focus: &var lens.Charter, item: usize) {
-    arena.context(focus.left, context(focus, item))
-}
-
-pub fn visible(slab: lens.Slab, row: usize) -> usize {
-    let parent = operators.pick(row > 0, arena.cell(slab.cells, row + 7), 0)
-    let home = lens.owner(slab.left).as<u64>()
-    early row > 0 && slab.cells[parent] == 14 && slab.cells[parent + 12] == 1 && slab.cells[row + 1] != home && slab.cells[row + 8] != 1 => 0
-    row
+    let claim = cells[item + Field.parent.raw()].as<usize>()
+    early !(claim > 0 && cells[claim] == 14 && cells[claim + Field.mode.raw()] == 1) => 0
+    cells[claim + Field.subject.raw()]
 }
 
 pub fn origin(cells: &[u64], item: usize) -> usize {
     early !(cells[item] == 3 || cells[item] == 4) => 0
-    let base = cells[item + 12].as<usize>()
-    early base > 0 && (cells[base] == 32 || cells[base] == 33) => base
+    let base = cells[item + Field.mode.raw()].as<usize>()
+    early base == 0 => 0
+    early cells[base] == 32 || cells[base] == 33 => base
     0
 }
 
-fn named(focus: lens.Charter, bounds: lens.Bounds) -> bool {
-    let row = lens.symbols(focus.left).as<usize>()
-    let step = arena.tape().right.scale.stride
-    loop {
-        early !arena.good(focus.left) || row >= lens.ceiling(focus.left).as<usize>() => break false
-        let form = focus.cells[row]
-        let child = focus.cells[row + 7] == bounds.low.as<u64>() && (form == 13 || form == 36)
-        early child && frame.equal(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: arena.cell(focus.cells, row + 2), high: bounds.high }) => break true
-        row += step
+Frame : Self {
+    pub fn status(self: &var Self, pair: lens.Bounds) -> Status {
+        early pair.low == 0 => Status.missing
+        early self.cells[pair.low] != 13 => Status.missing
+        const expect = self.cells[pair.low + Field.flags.raw()] & 1
+        const actual = self.cells[pair.high + Field.flags.raw()] & 1
+        early expect != actual => Status.conflict
+        Status.ready
+    }
+    pub fn misplaced(self: &var Self, bounds: lens.Bounds) -> bool {
+        early bounds.low == 0 => false
+        const form = self.cells[bounds.low]
+        early form != 3 && form != 4 => false
+        frame.diagnose(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, bounds.high, 37) == 0
+    }
+    pub fn associate(self: &var Self, bounds: lens.Bounds) -> bool {
+        early bounds.low == 0 || bounds.high == 0 => false
+        early self.cells[bounds.high] != 12 => false
+        const form = self.cells[bounds.low]
+        early form != 3 && form != 4 => false
+        constraint.claim(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, bounds) == 0
     }
 }
 
-fn clash(focus: lens.Charter, group: lens.Group) -> bool {
-    let at = lens.symbols(focus.left).as<usize>()
-    let step = arena.tape().right.scale.stride
-    loop {
-        early !arena.good(focus.left) || at >= lens.ceiling(focus.left).as<usize>() => break false
-        let other = at != group.low && focus.cells[at] == 14
-        let marked = focus.cells[at + 12] != 1 && focus.cells[at + 4] == group.last.as<u64>()
-        early other && marked && named(focus, lens.Bounds { low: arena.cell(focus.cells, at + 6), high: group.high }) => break true
-        at += step
-    }
-}
-
-fn method(focus: lens.Charter, row: usize) -> bool {
-    let subject = arena.cell(focus.cells, row + 4)
-    let at = lens.symbols(focus.left).as<usize>()
-    let step = arena.tape().right.scale.stride
-    loop {
-        early !arena.good(focus.left) || at >= lens.ceiling(focus.left).as<usize>() => break false
-        let token = arena.cell(focus.cells, at + 2)
-        let child = (focus.cells[at] == 2 || focus.cells[at] == 19) && focus.cells[at + 7] == row.as<u64>()
-        early child && clash(focus, lens.Group { low: row, high: token, last: subject }) && frame.diagnose(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, token, 54) == 0 => break true
-        at += step
-    }
-}
-
-fn walk(data: &[u8], focus: lens.Charter) {
-    let row = lens.symbols(focus.left).as<usize>()
-    let step = arena.tape().right.scale.stride
-    loop {
-        early !arena.good(focus.left) || row >= lens.ceiling(focus.left).as<usize>() => break
-        early focus.cells[row] == 14 && focus.cells[row + 12] == 1 && method(focus, row)
-        row += step
-    }
-}
-
-pub fn names(data: &[u8], cells: lens.Slab) {
-    walk(data, lens.Charter { data, cells: cells.cells, left: cells.left, edge: cells.edge })
+pub enum Status: u8 {
+    ready = 1
+    conflict = 2
+    missing = 0
 }

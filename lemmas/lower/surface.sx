@@ -1,8 +1,70 @@
-import model.frame.arena
-import model.frame.lens
+import model.frame.{arena, lens}
 import site.text.operators
-import syntax.surface.clause
-import syntax.surface.marks
+import syntax.surface.{clause, marks}
+
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+pub interface Surface {
+    fn take(self: &var Self, tokens: &var Pool<marks.Mark>, cursor: &var Cursor)
+    fn walk(self: &var Self, tokens: &var Pool<marks.Mark>, cursor: &var Cursor)
+    fn decide(self: &var Self, words: &[marks.Mark], cursor: Cursor) -> bool
+    fn finish(self: &var Self, tokens: &Pool<marks.Mark>, cursor: Cursor) -> bool
+    fn settle(self: &var Self, spec: Spec) -> bool
+}
+
+Scope : Surface {
+    fn take(self: &var Scope, tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
+        let piece = Piece {
+            start: arena.load(self.cells, arena.tape().right.tail.header + 3 * (cursor.band.slot)),
+            end: arena.load(self.cells, arena.tape().right.tail.header + 3 * (cursor.band.slot) + 1),
+            kind: arena.tag(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, cursor.band.slot),
+        }
+        early piece.kind == 0
+        let start = piece.start
+        gap(self.data, tokens, cursor, start)
+        let ok = cursor.more && cursor.owned(&piece)
+        keep(ok, tokens, cursor, piece)
+        early ok
+        cursor.deny()
+    }
+    fn walk(self: &var Scope, tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
+        loop {
+            early !(cursor.more && cursor.band.slot < cursor.band.last) => break
+            self.take(tokens, cursor)
+            cursor.band.slot += 1
+        }
+        let stop = cursor.band.stop
+        early !(cursor.more)
+        gap(self.data, tokens, cursor, stop)
+    }
+    fn decide(self: &var Scope, words: &[marks.Mark], cursor: Cursor) -> bool {
+        let f = judged(marks.Stream { data: self.data, words })
+        note(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, cursor, f)
+    }
+    fn finish(self: &var Scope, tokens: &Pool<marks.Mark>, cursor: Cursor) -> bool {
+        early cursor.count == 0 => true
+        let span = tokens.all()
+        self.decide(tokens[span], cursor)
+    }
+    fn settle(self: &var Scope, spec: Spec) -> bool {
+        let tokens: Pool<marks.Mark> = Pool.empty()
+        let cursor = Cursor {
+            at: spec.source,
+            spaced: true,
+            count: 0,
+            more: true,
+            band: Tokens { slot: spec.from, last: spec.to, file: spec.index, source: spec.source, stop: spec.end },
+        }
+        self.walk(&var tokens, &var cursor)
+        early cursor.more => self.finish(&tokens, cursor)
+        false
+    }
+}
 
 pub struct Band {
     pub source: usize
@@ -50,51 +112,14 @@ pub struct Piece {
     pub kind: usize
 }
 
-pub fn push(tokens: &var Pool<marks.Mark>, cursor: &Cursor, piece: Piece) -> usize {
-    early piece.end < piece.start => cursor.count
-    let tag = piece.kind.as<u64>() | operators.widen(cursor.spaced, 1, 0) << 8
-    let pushed = tokens <- marks.Mark { start: piece.start, end: piece.end, tag }
-    pushed.index() + 1
-}
-
-pub fn newline(tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
-    let piece = Piece { start: cursor.at, end: cursor.at + 1, kind: 2 }
-    let next = push(tokens, cursor, piece)
-    cursor.more = next > cursor.count
-    cursor.count = next
-    cursor.at += 1
-    cursor.spaced = true
-}
-
-fn blank(cursor: &var Cursor) {
-    cursor.spaced = true
-    cursor.at += 1
-}
-
-fn gaping(ok: bool, cursor: &var Cursor) {
-    early !ok
-    blank(cursor)
-}
-
-fn smutch(ok: bool, cursor: &var Cursor) {
-    early ok
-    deny(cursor)
-}
-
-pub fn space(cursor: &var Cursor, value: u8) {
-    let gap = value == 0x20 || value == 0x09
-    gaping(gap, cursor)
-    smutch(gap, cursor)
-}
-
 fn beware(ok: bool, tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
     early !ok
-    newline(tokens, cursor)
+    cursor.newline(tokens)
 }
 
 fn rest(skip: bool, cursor: &var Cursor, value: u8) {
     early skip
-    space(cursor, value)
+    cursor.space(value)
 }
 
 pub fn split(data: &[u8], tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
@@ -104,19 +129,9 @@ pub fn split(data: &[u8], tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
     rest(nonce, cursor, value)
 }
 
-fn feed(ok: bool, data: &[u8], tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
-    early !ok
-    split(data, tokens, cursor)
-}
-
-fn unless(ok: bool, cursor: &var Cursor) {
-    smutch(ok, cursor)
-}
-
 pub fn consume(data: &[u8], tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
-    let ready = cursor.at < data.len()
-    feed(ready, data, tokens, cursor)
-    smutch(ready, cursor)
+    early cursor.at >= data.len() => cursor.deny()
+    split(data, tokens, cursor)
 }
 
 pub fn gap(data: &[u8], tokens: &var Pool<marks.Mark>, cursor: &var Cursor, stop: usize) {
@@ -126,52 +141,9 @@ pub fn gap(data: &[u8], tokens: &var Pool<marks.Mark>, cursor: &var Cursor, stop
     }
 }
 
-pub fn place(tokens: &var Pool<marks.Mark>, cursor: &var Cursor, piece: Piece) {
-    let stop = piece.end
-    let next = push(tokens, cursor, piece)
-    cursor.more = next > cursor.count
-    cursor.count = next
-    cursor.at = stop
-    cursor.spaced = false
-}
-
-pub fn owned(cursor: &Cursor, piece: &Piece) -> bool {
-    piece.start >= cursor.at && piece.start >= cursor.band.source && piece.end > piece.start &&
-        piece.end <= cursor.band.stop
-}
-
-pub fn deny(cursor: &var Cursor) {
-    cursor.more = false
-}
-
-pub fn take(focus: &var lens.Charter, tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
-    let piece = Piece {
-        start: arena.load(focus.cells, arena.tape().right.tail.header + 3 * (cursor.band.slot)),
-        end: arena.load(focus.cells, arena.tape().right.tail.header + 3 * (cursor.band.slot) + 1),
-        kind: arena.tag(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, cursor.band.slot),
-    }
-    early piece.kind == 0
-    let start = piece.start
-    gap(focus.data, tokens, cursor, start)
-    let ok = cursor.more && owned(cursor, &piece)
-    keep(ok, tokens, cursor, piece)
-    unless(ok, cursor)
-}
-
 fn keep(ok: bool, tokens: &var Pool<marks.Mark>, cursor: &var Cursor, piece: Piece) {
     early !ok
-    place(tokens, cursor, piece)
-}
-
-pub fn walk(focus: &var lens.Charter, tokens: &var Pool<marks.Mark>, cursor: &var Cursor) {
-    loop {
-        early !(cursor.more && cursor.band.slot < cursor.band.last) => break
-        take(focus, tokens, cursor)
-        cursor.band.slot += 1
-    }
-    let stop = cursor.band.stop
-    early !(cursor.more)
-    gap(focus.data, tokens, cursor, stop)
+    cursor.place(tokens, piece)
 }
 
 fn carry(found: marks.Fault) -> Fault {
@@ -188,31 +160,6 @@ pub fn note(cells: lens.Slab, cursor: Cursor, fault: Fault) -> bool {
     false
 }
 
-pub fn decide(focus: &var lens.Charter, words: &[marks.Mark], cursor: Cursor) -> bool {
-    let f = judged(marks.Stream { data: focus.data, words })
-    note(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, cursor, f)
-}
-
-pub fn finish(focus: &var lens.Charter, tokens: &Pool<marks.Mark>, cursor: Cursor) -> bool {
-    early cursor.count == 0 => true
-    let span = tokens.all()
-    decide(focus, tokens[span], cursor)
-}
-
-pub fn settle(focus: &var lens.Charter, spec: Spec) -> bool {
-    let tokens: Pool<marks.Mark> = Pool.empty()
-    let cursor = Cursor {
-        at: spec.source,
-        spaced: true,
-        count: 0,
-        more: true,
-        band: Tokens { slot: spec.from, last: spec.to, file: spec.index, source: spec.source, stop: spec.end },
-    }
-    walk(focus, &var tokens, &var cursor)
-    early cursor.more => finish(focus, &tokens, cursor)
-    false
-}
-
 pub fn audit(data: &[u8], cells: lens.Slab, band: Band) -> bool {
     let spec = Spec {
         source: band.source,
@@ -221,15 +168,53 @@ pub fn audit(data: &[u8], cells: lens.Slab, band: Band) -> bool {
         to: band.to,
         index: band.index,
     }
-    early !(spec.source <= spec.end && spec.from <= spec.to &&
-        spec.to <= lens.tokens(cells.left).as<usize>() && lens.notice(cells.left) == 0) => false
+    early spec.source > spec.end || spec.from > spec.to => false
+    early spec.to > lens.tokens(cells.left).as<usize>() || lens.notice(cells.left) != 0 => false
     let focus = lens.Charter { data, cells: cells.cells, left: cells.left, edge: cells.edge }
-    settle(&var focus, spec)
+    Scope { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }.settle(spec)
 }
 
 Band : Copy {}
 
 Cursor : Copy {}
+
+Cursor : Self {
+    fn push(self: &Self, tokens: &var Pool<marks.Mark>, piece: Piece) -> usize {
+        early piece.end < piece.start => self.count
+        let tag = piece.kind.as<u64>() | operators.widen(self.spaced, 1, 0) << 8
+        let pushed = tokens <- marks.Mark { start: piece.start, end: piece.end, tag }
+        pushed.index() + 1
+    }
+    fn newline(self: &var Self, tokens: &var Pool<marks.Mark>) {
+        let piece = Piece { start: self.at, end: self.at + 1, kind: 2 }
+        let next = self.push(tokens, piece)
+        self.more = next > self.count
+        self.count = next
+        self.at += 1
+        self.spaced = true
+    }
+    fn space(self: &var Self, value: u8) {
+        early value != 0x20 && value != 0x09 => self.deny()
+        self.spaced = true
+        self.at += 1
+    }
+    fn place(self: &var Self, tokens: &var Pool<marks.Mark>, piece: Piece) {
+        let stop = piece.end
+        let next = self.push(tokens, piece)
+        self.more = next > self.count
+        self.count = next
+        self.at = stop
+        self.spaced = false
+    }
+    fn owned(self: &Self, piece: &Piece) -> bool {
+        early piece.start < self.at => false
+        early piece.start < self.band.source => false
+        piece.end > piece.start && piece.end <= self.band.stop
+    }
+    fn deny(self: &var Self) {
+        self.more = false
+    }
+}
 
 Piece : Copy {}
 

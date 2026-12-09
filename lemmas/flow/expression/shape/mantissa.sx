@@ -1,119 +1,173 @@
 import ir.instruction
-import model.frame.arena
-import model.frame.frame
-import model.frame.lens
-import model.frame.stack
-import model.frame.table
-import model.kind.array
-import model.kind.kinds
-import model.kind.seed
+import model.frame.{arena, frame, lens, stack, table}
+import model.kind.{array, kinds, seed}
 import site.text.operators
 import syntax.lex.decimal
 
-pub fn literal(focus: lens.Charter, token: usize) -> usize {
-    const value = decode(focus, token)
-    early value.kind == 0 => 0
-    frame.emit(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, instruction.Code.literal.raw(), value.bits)
-    value.kind
+pub view Number {
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
 }
 
-fn refuse(slab: lens.Slab) -> usize {
-    frame.diagnose(slab, lens.position(slab.left).as<usize>() - 1, 63)
+pub interface Arithmetic {
+    fn negate(self: &var Self, kind: usize) -> usize
+    fn operation(self: &var Self, pair: lens.Bounds, code: u64) -> usize
+    fn list(self: &var Self, kind: usize) -> usize
 }
 
-pub fn negate(slab: lens.Slab, kind: usize) -> usize {
-    frame.emit(slab, instruction.Code.literal.raw(), operators.widen(kind == 20, 1 << 31, 1 << 63))
-    frame.emit(slab, instruction.Code.xor.raw(), 0)
-    kind
+Number : Self {
+    fn refuse(self: &var Self) -> usize {
+        frame.diagnose(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.position(self.left).as<usize>() - 1, 63)
+    }
+    fn raw(self: &var Self, pair: lens.Bounds) -> usize {
+        early pair.low == pair.high => self.refuse()
+        const left = layout(pair.low)
+        early left != Layout.other && left == layout(pair.high) => pair.high
+        self.refuse()
+    }
+    fn convert(self: &var Self, pair: lens.Bounds) -> usize {
+        early !operand(pair.low) => self.refuse()
+        early !target(pair.high) => self.refuse()
+        early pair.low == pair.high => pair.high
+        const signed = seed.signed(pair.low) || arena.loose(pair.low)
+        const flags = operators.widen(signed, 1 << 16, 0) | operators.widen(seed.signed(pair.high), 1 << 17, 0)
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.convert.raw(), pair.low.as<u64>() | (pair.high.as<u64>() << 8) | flags)
+        stack.clip(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, pair.high)
+        pair.high
+    }
+    fn count(self: &var Self, slot: usize) {
+        stack.load(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: slot, high: 3 })
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.literal.raw(), 1)
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.right.raw(), 0)
+        stack.load(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: slot, high: 3 })
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.mask.raw(), 1)
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.add.raw(), 0)
+    }
+    fn wide(self: &var Self) -> usize {
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.fill.raw(), 8)
+        array.ledge(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, 21)
+    }
 }
 
-fn calculate(code: u64) -> bool {
-    code == instruction.Code.add.raw() || code == instruction.Code.subtract.raw() ||
-        code == instruction.Code.multiply.raw() || code == instruction.Code.divide.raw()
+enum Layout: u8 {
+    narrow = 1
+    wide = 2
+    other = 0
 }
 
-pub fn operation(slab: lens.Slab, pair: lens.Bounds, code: u64) -> usize {
-    const compare = code >= instruction.Code.equal.raw() && code <= instruction.Code.genus.raw()
-    early pair.low != pair.high || !(compare || calculate(code)) => refuse(slab)
-    frame.emit(slab, instruction.Code.floating.raw(), code | ((pair.low.as<u64>() - 20) << 8))
-    operators.pick(compare, 1, pair.low)
+bucket layout(kind: usize) -> Layout on kind {
+    20 => Layout.narrow
+    13 => Layout.narrow
+    21 => Layout.wide
+    7 => Layout.wide
+    _ => Layout.other
 }
 
-fn raw(slab: lens.Slab, pair: lens.Bounds) -> usize {
-    early (pair.low == 20 && pair.high == 13) || (pair.low == 13 && pair.high == 20) ||
-        (pair.low == 21 && pair.high == 7) || (pair.low == 7 && pair.high == 21) => pair.high
-    refuse(slab)
+Number : Arithmetic {
+    fn negate(self: &var Number, kind: usize) -> usize {
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.literal.raw(), operators.widen(kind == 20, 1 << 31, 1 << 63))
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.xor.raw(), 0)
+        kind
+    }
+    fn operation(self: &var Number, pair: lens.Bounds, code: u64) -> usize {
+        early pair.low != pair.high => self.refuse()
+        const mode = operation(code)
+        early mode == Operator.other => self.refuse()
+        const compare = mode == Operator.compare
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.floating.raw(), code | ((pair.low.as<u64>() - 20) << 8))
+        operators.pick(compare, 1, pair.low)
+    }
+    fn list(self: &var Number, kind: usize) -> usize {
+        early kind == 21 => self.wide()
+        const depth = lens.names(self.left).as<usize>()
+        const value = stack.local(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: 0, high: 3 })
+        const length = stack.local(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: 0, high: 3 })
+        stack.store(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: value, high: 3 })
+        stack.store(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: length, high: 3 })
+        self.count(length)
+        stack.load(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: value, high: 3 })
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.literal.raw(), 32)
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.left.raw(), 0)
+        stack.load(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: value, high: 3 })
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.or.raw(), 0)
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.fill.raw(), 8)
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.literal.raw(), 0)
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.unequal.raw(), 0)
+        stack.load(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: length, high: 3 })
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.multiply.raw(), 0)
+        table.restore(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, depth)
+        array.ledge(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, kind)
+    }
 }
 
-fn convert(slab: lens.Slab, pair: lens.Bounds) -> usize {
-    early !(arena.floating(pair.low) || arena.numeric(pair.low)) ||
-        !(arena.floating(pair.high) || arena.wheel(pair.high)) => refuse(slab)
-    early pair.low == pair.high => pair.high
-    const signed = seed.signed(pair.low) || arena.loose(pair.low)
-    const flags = operators.widen(signed, 1 << 16, 0) | operators.widen(seed.signed(pair.high), 1 << 17, 0)
-    frame.emit(slab, instruction.Code.convert.raw(), pair.low.as<u64>() | (pair.high.as<u64>() << 8) | flags)
-    stack.clip(slab, pair.high)
-    pair.high
+enum Operator: u8 {
+    calculate = 1
+    compare = 2
+    other = 0
 }
 
-pub fn cast(focus: lens.Charter, kind: usize, pattern: bool) -> usize {
-    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "<")
-    const into = kinds.annotation(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
-    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, ">")
-    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "(")
-    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, ")")
-    early pattern => raw(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: kind, high: into })
-    early arena.floating(kind) || arena.floating(into) => convert(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: kind, high: into })
-    let source = stack.width(focus.cells, kind)
-    let target = stack.width(focus.cells, into)
-    let from = arena.numeric(kind) || lens.tagged(lens.Words { cells: focus.cells }, lens.Bounds { low: kind, high: 3 })
-    early !(source == 1 && target == 1 && from && arena.numeric(into)) => refuse(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
-    stack.clip(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, into)
-    into
+bucket operation(code: u64) -> Operator on code {
+    4 => Operator.compare
+    5 => Operator.compare
+    6 => Operator.compare
+    7 => Operator.compare
+    8 => Operator.compare
+    9 => Operator.compare
+    30 => Operator.calculate
+    31 => Operator.calculate
+    48 => Operator.calculate
+    56 => Operator.calculate
+    _ => Operator.other
 }
 
-fn count(slab: lens.Slab, slot: usize) {
-    stack.load(slab, lens.Bounds { low: slot, high: 3 })
-    frame.emit(slab, instruction.Code.literal.raw(), 1)
-    frame.emit(slab, instruction.Code.right.raw(), 0)
-    stack.load(slab, lens.Bounds { low: slot, high: 3 })
-    frame.emit(slab, instruction.Code.mask.raw(), 1)
-    frame.emit(slab, instruction.Code.add.raw(), 0)
+fn operand(kind: usize) -> bool {
+    arena.floating(kind) || arena.numeric(kind)
 }
 
-pub fn list(slab: lens.Slab, kind: usize) -> usize {
-    early kind == 21 => wide(slab)
-    const depth = lens.names(slab.left).as<usize>()
-    const value = stack.local(slab, lens.Bounds { low: 0, high: 3 })
-    const length = stack.local(slab, lens.Bounds { low: 0, high: 3 })
-    stack.store(slab, lens.Bounds { low: value, high: 3 })
-    stack.store(slab, lens.Bounds { low: length, high: 3 })
-    count(slab, length)
-    stack.load(slab, lens.Bounds { low: value, high: 3 })
-    frame.emit(slab, instruction.Code.literal.raw(), 32)
-    frame.emit(slab, instruction.Code.left.raw(), 0)
-    stack.load(slab, lens.Bounds { low: value, high: 3 })
-    frame.emit(slab, instruction.Code.or.raw(), 0)
-    frame.emit(slab, instruction.Code.fill.raw(), 8)
-    frame.emit(slab, instruction.Code.literal.raw(), 0)
-    frame.emit(slab, instruction.Code.unequal.raw(), 0)
-    stack.load(slab, lens.Bounds { low: length, high: 3 })
-    frame.emit(slab, instruction.Code.multiply.raw(), 0)
-    table.restore(slab, depth)
-    array.ledge(slab, kind)
+fn target(kind: usize) -> bool {
+    arena.floating(kind) || arena.wheel(kind)
 }
 
-fn wide(slab: lens.Slab) -> usize {
-    frame.emit(slab, instruction.Code.fill.raw(), 8)
-    array.ledge(slab, 21)
+pub view Parser {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
 }
 
-pub fn decode(focus: lens.Charter, token: usize) -> decimal.Literal {
-    const at = arena.tape().right.tail.header + 3 * token
-    const start = arena.load(focus.cells, at)
-    const stop = arena.load(focus.cells, at + 1)
-    const kind = operators.pick(lens.hint(focus.left) == 20, 20, 21)
-    const text = &focus.data[start..stop]
-    early !decimal.floating(text) => decimal.Literal { kind: 0, bits: 0 }
-    decimal.Literal { kind, bits: decimal.bits(text, kind == 20) }
+Parser : Self {
+    pub fn literal(self: &var Self, token: usize) -> usize {
+        const value = self.decode(token)
+        early value.kind == 0 => 0
+        frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, instruction.Code.literal.raw(), value.bits)
+        value.kind
+    }
+    pub fn cast(self: &var Self, kind: usize, pattern: bool) -> usize {
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "<")
+        const into = kinds.annotation(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ">")
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "(")
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ")")
+        early pattern => (Number { cells: self.cells, left: self.left, edge: self.edge }).raw(lens.Bounds { low: kind, high: into })
+        early arena.floating(kind) || arena.floating(into) => (Number { cells: self.cells, left: self.left, edge: self.edge }).convert(lens.Bounds { low: kind, high: into })
+        early !self.scalar(lens.Bounds { low: kind, high: into }) => (Number { cells: self.cells, left: self.left, edge: self.edge }).refuse()
+        stack.clip(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, into)
+        into
+    }
+    pub fn decode(self: &var Self, token: usize) -> decimal.Literal {
+        const at = arena.tape().right.tail.header + 3 * token
+        const start = arena.load(self.cells, at)
+        const stop = arena.load(self.cells, at + 1)
+        const kind = operators.pick(lens.hint(self.left) == 20, 20, 21)
+        const text = &self.data[start..stop]
+        early !decimal.floating(text) => decimal.Literal { kind: 0, bits: 0 }
+        decimal.Literal { kind, bits: decimal.bits(text, kind == 20) }
+    }
+    fn scalar(self: &var Self, pair: lens.Bounds) -> bool {
+        early stack.width(self.cells, pair.low) != 1 => false
+        early stack.width(self.cells, pair.high) != 1 => false
+        early !arena.numeric(pair.high) => false
+        arena.numeric(pair.low) || lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: pair.low, high: 3 })
+    }
 }
