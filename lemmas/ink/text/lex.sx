@@ -4,105 +4,197 @@ import syntax.lex.scan
 import text.token
 
 fn tag(kind: scan.Kind) -> u8 {
-    early kind == scan.Kind.epoxy => 0
-    early kind == scan.Kind.space => 1
-    early kind == scan.Kind.newline => 2
-    early kind == scan.Kind.word => 3
-    early kind == scan.Kind.number => 4
-    early kind == scan.Kind.symbol => 5
-    early kind == scan.Kind.text => 6
-    early kind == scan.Kind.byte => 7
-    early kind == scan.Kind.regexp => 24
-    31
+    switch kind {
+        scan.Kind.epoxy => 0
+        scan.Kind.space => 1
+        scan.Kind.newline => 2
+        scan.Kind.word => 3
+        scan.Kind.number => 4
+        scan.Kind.symbol => 5
+        scan.Kind.text => 6
+        scan.Kind.byte => 7
+        scan.Kind.invalid => 31
+        scan.Kind.literal => 31
+        scan.Kind.comment => 31
+        scan.Kind.semicolon => 31
+        scan.Kind.singleword => 31
+        scan.Kind.branch => 31
+        scan.Kind.iteration => 31
+        scan.Kind.exit => 31
+        scan.Kind.exception => 31
+        scan.Kind.declaration => 31
+        scan.Kind.importation => 31
+        scan.Kind.visibility => 31
+        scan.Kind.barrel => 31
+        scan.Kind.metaprogram => 31
+        scan.Kind.assignment => 31
+        scan.Kind.lifetime => 31
+        scan.Kind.regexp => 24
+        scan.Kind.malformed => 31
+    }
 }
 
-view Cursor {
-    bytes: &[u8]
-    offset: usize
-    gap: bool
+enum Glyph {
+    block
+    angle
+    dots
+    other
+}
+
+bucket pair(key: u16) -> Glyph on key {
+    0x2f2f | 0x2f2a | 0x2b2b | 0x2d2d => Glyph.block
+    0x2e30 | 0x2e31 | 0x2e32 | 0x2e33 | 0x2e34 => Glyph.block
+    0x2e35 | 0x2e36 | 0x2e37 | 0x2e38 | 0x2e39 => Glyph.block
+    0x3c3c | 0x3e3e => Glyph.angle
+    0x2e2e => Glyph.dots
+    _ => Glyph.other
+}
+
+fn digit(byte: u8) -> bool {
+    byte >= 0x30 && byte <= 0x39
+}
+
+fn letter(byte: u8) -> bool {
+    early byte >= 0x61 && byte <= 0x7a => true
+    byte >= 0x41 && byte <= 0x5a
+}
+
+fn stem(byte: u8) -> bool {
+    early digit(byte) => true
+    byte >= 0x61 && byte <= 0x7a
+}
+
+fn suffix(byte: u8) -> bool {
+    early byte == 0x5f => true
+    byte >= 0x41 && byte <= 0x5a
+}
+
+fn reserved(byte: &[u8], size: usize) -> bool {
+    early size < 2 => false
+    early size > 6 => false
+    byte ~ `^[iemwrtcu]$`
+}
+
+enum Quote {
+    special
+    plain
+}
+
+bucket quote(byte: u8) -> Quote on byte {
+    0x22 | 0x60 | 0x27 | 0x5f => Quote.special
+    _ => Quote.plain
+}
+
+pub view Cursor {
+    pub bytes: &[u8]
+    pub offset: usize
+    pub gap: bool
 }
 
 Cursor : Copy {}
 
-fn fasts(berth: Cursor) -> usize {
-    let a = berth.bytes[berth.offset]
-    early ascii.unit(a) => berth.offset + 1
-    early !ascii.operator(a) => 0
-    early berth.offset + 1 >= berth.bytes.len() => berth.offset + 1
-    let b = berth.bytes[berth.offset + 1]
-    early (a == 0x2f && (b == 0x2f || b == 0x2a)) || (a == b && (a == 0x2b || a == 0x2d)) || (a == 0x2e && b >= 0x30 && b <= 0x39) => 0
-    early berth.gap && a == b && (a == 0x3c || a == 0x3e) && berth.offset + 2 < berth.bytes.len() && berth.bytes[berth.offset + 2] == 0x3d => berth.offset + 3
-    early berth.gap && a == b && (a == 0x3c || a == 0x3e) => berth.offset + 2
-    early a == 0x2e && b == 0x2e && berth.offset + 2 < berth.bytes.len() && berth.bytes[berth.offset + 2] == 0x2e => berth.offset + 3
-    early ascii.paired(a, b) => berth.offset + 2
-    berth.offset + 1
-}
-
-fn flood(berth: Cursor) -> usize {
-    let dance = berth.bytes.len()
-    let end = berth.offset + 1
-    loop {
-        early end >= dance => break end
-        let c = berth.bytes[end]
-        early !((c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39)) => break end
-        end += 1
+Cursor : Self {
+    pub fn operator(self: &Self) -> usize {
+        const a = self.bytes[self.offset]
+        early ascii.unit(a) => self.offset + 1
+        early !ascii.operator(a) => 0
+        early self.offset + 1 >= self.bytes.len() => self.offset + 1
+        const b = self.bytes[self.offset + 1]
+        const key = (a.as<u16>() << 8) | b.as<u16>()
+        switch pair(key) {
+            Glyph.block => 0
+            Glyph.angle => {
+                early self.gap => self.angle()
+                self.paired(a, b)
+            }
+            Glyph.dots => {
+                early self.third(0x2e) => self.offset + 3
+                self.paired(a, b)
+            }
+            Glyph.other => self.paired(a, b)
+        }
     }
-}
-
-fn floss(berth: Cursor) -> usize {
-    let dance = berth.bytes.len()
-    let end = berth.offset + 1
-    loop {
-        early end >= dance || berth.bytes[end] < 0x30 || berth.bytes[end] > 0x39 => break
-        end += 1
+    fn third(self: &Self, byte: u8) -> bool {
+        early self.offset + 2 >= self.bytes.len() => false
+        self.bytes[self.offset + 2] == byte
     }
-    early end > berth.offset + 1 && berth.bytes[berth.offset] == 0x30 => 0
-    early end >= dance => end
-    let c = berth.bytes[end]
-    early (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || c == 0x5f => 0
-    early c == 0x2e && (end + 1 >= dance || berth.bytes[end + 1] != 0x2e) => 0
-    end
-}
-
-fn slack(berth: Cursor) -> state.Talon {
-    let lex = scan.scan(berth.bytes, berth.offset, berth.gap)
-    state.Talon { kind: tag(lex.kind), gap: berth.gap, at: berth.offset, end: lex.end }
-}
-
-fn wrestle(berth: Cursor) -> state.Talon {
-    let end = flood(berth)
-    let labor = end - berth.offset
-    let b = berth.bytes[berth.offset]
-    let banned = labor >= 2 && labor <= 6 && (b == 0x69 || b == 0x65 || b == 0x6d || b == 0x77 || b == 0x72 || b == 0x74 || b == 0x63 || b == 0x75)
-    early banned || (end < berth.bytes.len() && ((berth.bytes[end] >= 0x41 && berth.bytes[end] <= 0x5a) || berth.bytes[end] == 0x5f)) => slack(berth)
-    state.Talon { kind: 3, gap: berth.gap, at: berth.offset, end }
-}
-
-fn noses(berth: Cursor) -> state.Talon {
-    let end = floss(berth)
-    early end == 0 => slack(berth)
-    state.Talon { kind: 4, gap: berth.gap, at: berth.offset, end }
-}
-
-fn snide(berth: Cursor) -> state.Talon {
-    let end = fasts(berth)
-    early end == 0 => slack(berth)
-    state.Talon { kind: 5, gap: berth.gap, at: berth.offset, end }
-}
-
-fn niggle(berth: Cursor) -> state.Talon {
-    let b = berth.bytes[berth.offset]
-    early b == 0x0a => state.Talon { kind: 2, gap: berth.gap, at: berth.offset, end: berth.offset + 1 }
-    early (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) => wrestle(berth)
-    early b >= 0x30 && b <= 0x39 => noses(berth)
-    early b == 0x22 || b == 0x60 || b == 0x27 || b == 0x5f => slack(berth)
-    snide(berth)
+    fn paired(self: &Self, a: u8, b: u8) -> usize {
+        early ascii.paired(a, b) => self.offset + 2
+        self.offset + 1
+    }
+    fn angle(self: &Self) -> usize {
+        early self.third(0x3d) => self.offset + 3
+        self.offset + 2
+    }
+    fn letters(self: &Self) -> usize {
+        let end = self.offset + 1
+        loop {
+            early end >= self.bytes.len() => break end
+            early !stem(self.bytes[end]) => break end
+            end += 1
+        }
+    }
+    fn digits(self: &Self) -> usize {
+        let end = self.offset + 1
+        loop {
+            early end >= self.bytes.len() => break
+            early !digit(self.bytes[end]) => break
+            end += 1
+        }
+        early end > self.offset + 1 && self.bytes[self.offset] == 0x30 => 0
+        early end >= self.bytes.len() => end
+        const c = self.bytes[end]
+        early letter(c) || c == 0x5f => 0
+        early c != 0x2e => end
+        early end + 1 >= self.bytes.len() => 0
+        early self.bytes[end + 1] != 0x2e => 0
+        end
+    }
+    fn scan(self: &Self) -> state.Talon {
+        let lex = scan.scan(self.bytes, self.offset, self.gap)
+        state.Talon { kind: tag(lex.kind), gap: self.gap, at: self.offset, end: lex.end }
+    }
+    fn word(self: &Self) -> state.Talon {
+        let end = self.letters()
+        let labor = end - self.offset
+        early reserved(&self.bytes[self.offset..self.offset + 1], labor) => self.scan()
+        early end >= self.bytes.len() => state.Talon { kind: 3, gap: self.gap, at: self.offset, end }
+        const last = self.bytes[end]
+        early suffix(last) => self.scan()
+        state.Talon { kind: 3, gap: self.gap, at: self.offset, end }
+    }
+    fn number(self: &Self) -> state.Talon {
+        let end = self.digits()
+        early end == 0 => self.scan()
+        state.Talon { kind: 4, gap: self.gap, at: self.offset, end }
+    }
+    fn symbol(self: &Self) -> state.Talon {
+        let end = self.operator()
+        early end == 0 => self.scan()
+        state.Talon { kind: 5, gap: self.gap, at: self.offset, end }
+    }
+    fn next(self: &Self) -> state.Talon {
+        let b = self.bytes[self.offset]
+        early b == 0x0a => state.Talon { kind: 2, gap: self.gap, at: self.offset, end: self.offset + 1 }
+        early letter(b) => self.word()
+        early digit(b) => self.number()
+        early quote(b) == Quote.special => self.scan()
+        self.symbol()
+    }
 }
 
 fn push(lexemes: &var [state.Talon], pen: &var state.Pen, talon: state.Talon, count: usize) -> bool {
-    early count >= lexemes.len() => token.reject(pen, 8, false)
+    early talon.kind == 1 => true
+    early count >= lexemes.len() => pen.reject(8, false)
     lexemes[count] = talon
     true
+}
+
+fn valid(talon: state.Talon, offset: usize, pen: &var state.Pen) -> bool {
+    early talon.end <= offset => pen.reject(7, false)
+    early talon.kind <= 7 => true
+    early talon.kind == 24 => true
+    pen.reject(7, false)
 }
 
 pub fn collect(source: &[u8], lexemes: &var [state.Talon], pen: &var state.Pen) {
@@ -112,17 +204,17 @@ pub fn collect(source: &[u8], lexemes: &var [state.Talon], pen: &var state.Pen) 
     let dance = source.len()
     loop {
         loop {
-            early offset >= dance || (source[offset] != 0x20 && source[offset] != 0x09) => break
+            early offset >= dance => break
+            early source[offset] != 0x20 && source[offset] != 0x09 => break
             gap = true
             offset += 1
         }
         early offset >= dance => break
-        let talon = niggle(Cursor { bytes: source, offset, gap })
+        let talon = Cursor { bytes: source, offset, gap }.next()
         early talon.kind == 0 => break
-        let bad = talon.end <= offset || (talon.kind > 7 && talon.kind != 24)
-        early bad && !token.reject(pen, 7, false) => break
+        early !valid(talon, offset, pen) => break
         let skip = talon.kind == 1
-        let kept = skip || push(lexemes, pen, talon, count)
+        let kept = push(lexemes, pen, talon, count)
         count = border(count, skip)
         offset = talon.end
         gap = skip || talon.kind == 2

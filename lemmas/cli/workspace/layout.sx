@@ -1,8 +1,5 @@
-import site.file.manifest
-import site.file.output
-import site.file.store
-import site.host
-import site.rules
+import site.file.{manifest, output, store}
+import site.{host, rules}
 import syntax.graph.notice
 
 const page: usize = 4096
@@ -12,6 +9,7 @@ enum Kind {
     apps
     root
 }
+
 Kind : Copy {}
 
 view Frame {
@@ -19,6 +17,7 @@ view Frame {
     file: &[u8]
     body: &[u8]
 }
+
 Frame : Copy {}
 
 view Sheet {
@@ -26,6 +25,7 @@ view Sheet {
     spans: &[usize]
     count: usize
 }
+
 Sheet : Copy {}
 
 view Scope {
@@ -77,10 +77,6 @@ pub fn nested(path: &[u8]) -> bool {
     got > 0 && (&text[..got.as<usize>()]) ~ `simplex\.workspace/v1`
 }
 
-fn gap(berth: store.Cursor) -> usize {
-    berth.index + berth.text.prefixat(berth.index, `(?:[ \t\r\n]|#[^\n]*)+`)
-}
-
 fn listed(sheet: Sheet, item: &[u8]) -> bool {
     let at: usize = 0
     loop {
@@ -91,39 +87,38 @@ fn listed(sheet: Sheet, item: &[u8]) -> bool {
     }
 }
 
-fn closed(berth: store.Cursor) -> usize {
-    const tail = berth.index + berth.text.prefixat(berth.index, `[ \t]+`)
-    early !((&berth.text[tail..]) ~ `^(?:#[^\n]*)?(?:\r?\n|$)`) => berth.text.len() + 1
-    store.after(store.Cursor { text: berth.text, index: store.emend(berth.text, tail) })
+fn add(scope: &var Scope, item: &[u8], keep: bool) -> usize {
+    early !keep => 0
+    early listed(Sheet { bytes: &scope.bytes, spans: &scope.spans, count: scope.pool.count }, item) => 1
+    early record(item, scope) != 0 => 2
+    0
 }
 
 fn items(open: usize, scope: &var Scope, keep: bool) -> usize {
     const body = scope.target
     const bad = body.len() + 1
-    let at = gap(store.Cursor { text: body, index: open + 1 })
-    early at < body.len() && body[at] == 0x5d => closed(store.Cursor { text: body, index: at + 1 })
+    let at = Header { text: body, index: open + 1 }.gap()
+    early Header { text: body, index: at }.has(0x5d) => Header { text: body, index: at + 1 }.closed()
     loop {
-        early at >= body.len() || body[at] != 0x22 => break bad
-        const width = body.prefixat(at + 1, `[^."\r\n\\/][^"\r\n\\/]*`)
-        early width == 0 || at + 1 + width >= body.len() || body[at + 1 + width] != 0x22 => break bad
+        const width = Header { text: body, index: at }.member()
+        early width == 0 => break bad
         const item = &body[at + 1..at + 1 + width]
-        const repeat = keep && listed(Sheet { bytes: &scope.bytes, spans: &scope.spans, count: scope.pool.count }, item)
-        early repeat => break bad
-        early keep && record(item, scope) != 0 => break bad + 1
-        const mark = gap(store.Cursor { text: body, index: at + 2 + width })
-        early mark < body.len() && body[mark] == 0x5d => break closed(store.Cursor { text: body, index: mark + 1 })
-        early mark >= body.len() || body[mark] != 0x2c => break bad
-        at = gap(store.Cursor { text: body, index: mark + 1 })
-        early at < body.len() && body[at] == 0x5d => break closed(store.Cursor { text: body, index: at + 1 })
+        const code = add(scope, item, keep)
+        early code != 0 => break body.len() + code
+        const mark = Header { text: body, index: at + 2 + width }.gap()
+        early Header { text: body, index: mark }.has(0x5d) => break Header { text: body, index: mark + 1 }.closed()
+        early !Header { text: body, index: mark }.has(0x2c) => break bad
+        at = Header { text: body, index: mark + 1 }.gap()
+        early Header { text: body, index: at }.has(0x5d) => break Header { text: body, index: at + 1 }.closed()
     }
 }
 
 fn line(at: usize, seen: &var i64, scope: &var Scope) -> usize {
     const body = scope.target
-    const head = gap(store.Cursor { text: body, index: at })
+    const head = Header { text: body, index: at }.gap()
     early head >= body.len() => body.len()
     const schema = body.prefixat(head, `schema[ \t]*=[ \t]*"simplex\.workspace/v1"`)
-    early schema != 0 => closed(store.Cursor { text: body, index: head + schema })
+    early schema != 0 => Header { text: body, index: head + schema }.closed()
     const width = body.prefixat(head, `(?:lemmas|apps|terms)[ \t]*=[ \t]*\[`)
     early width == 0 => body.len() + 1
     const keep = headed(scope.kind, &body[head..])
@@ -286,4 +281,32 @@ pub fn check(root: &[u8]) -> i64 {
     const got = manifest.load(file, &var body[..store.plait])
     early got < 0 || got.as<usize>() >= store.plait => fail(file)
     suite(Frame { root, file, body: &body[..got.as<usize>()] })
+}
+
+view Header {
+    text: &[u8]
+    index: usize
+}
+
+Header : Self {
+    fn has(self: &Self, byte: u8) -> bool {
+        early self.index >= self.text.len() => false
+        self.text[self.index] == byte
+    }
+    fn member(self: &Self) -> usize {
+        early !self.has(0x22) => 0
+        const width = self.text.prefixat(self.index + 1, `[^."\r\n\\/][^"\r\n\\/]*`)
+        const end = self.index + 1 + width
+        early end >= self.text.len() => 0
+        early self.text[end] != 0x22 => 0
+        width
+    }
+    fn gap(self: &Self) -> usize {
+        self.index + self.text.prefixat(self.index, `(?:[ \t\r\n]|#[^\n]*)+`)
+    }
+    fn closed(self: &Self) -> usize {
+        const tail = self.index + self.text.prefixat(self.index, `[ \t]+`)
+        early !((&self.text[tail..]) ~ `^(?:#[^\n]*)?(?:\r?\n|$)`) => self.text.len() + 1
+        store.after(store.Cursor { text: self.text, index: store.emend(self.text, tail) })
+    }
 }

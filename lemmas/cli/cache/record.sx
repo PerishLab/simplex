@@ -1,0 +1,107 @@
+import cache.store
+import object.parallel.{front, vault}
+import site.file.paths
+import syntax.graph.modules
+
+const blank: u8 = 0
+
+pub struct Tape {
+    pub words: List<u64>
+    pub offsets: List<usize>
+    pub counts: List<usize>
+    pub used: usize
+}
+
+fn locate(address: store.Address, room: store.Room) -> usize {
+    let base = List.filled(1024, blank)
+    early base.len() != 1024 => 0
+    const used = store.root(address.base, store.Room { bytes: &var base[..1024] })
+    early used == 0 => 0
+    store.locate(store.Address { base: &base[..used], key: address.key }, "lemmas", room)
+}
+
+Tape : Self {
+    fn unpack(self: &var Self, raw: &[u8], expected: &[u8], files: &[usize]) -> bool {
+        early raw.len() < 40 || !paths.same(&raw[..32], expected) => false
+        const count = vault.number(raw, 32)
+        const tokens = vault.number(raw, 36)
+        early count != files.len() || self.used + tokens * 3 > self.words.len() => false
+        let cursor: usize = 40
+        let used = self.used
+        let index: usize = 0
+        let ok = true
+        loop {
+            early !ok || index >= count => break
+            early cursor + 4 > raw.len() => break
+            const n = vault.number(raw, cursor)
+            cursor += 4
+            ok = n > 0 && cursor + n * 24 <= raw.len() && used + n * 3 <= self.words.len()
+            early !ok => break
+            const owner = files[index]
+            self.offsets[owner] = used
+            self.counts[owner] = n
+            for w in 0..(n * 3) { self.words[used + w] = vault.read(raw, cursor + w * 8) }
+            cursor += n * 24
+            used += n * 3
+            index += 1
+        }
+        early !ok || index != count || cursor != raw.len() => false
+        self.used = used
+        true
+    }
+    pub fn restore(self: &var Self, address: store.Address, files: &[usize]) -> bool {
+        let path = List.filled(1024, blank)
+        early path.len() != 1024 => false
+        const length = locate(address, store.Room { bytes: &var path[..1024] })
+        early length == 0 => false
+        const cap: usize = 4194304
+        let raw = List.filled(cap, blank)
+        early raw.len() != cap => false
+        const got = store.load(&path[..length], store.Room { bytes: &var raw[..cap] })
+        early got < 40 => false
+        self.unpack(&raw[..got.as<usize>()], address.key, files)
+    }
+    fn measure(self: &Self, files: &[usize]) -> usize {
+        let total: usize = 0
+        let index: usize = 0
+        loop {
+            early index >= files.len() => break total
+            const n = self.counts[files[index]]
+            early n == 0 => break 0
+            total += n
+            index += 1
+        }
+    }
+    pub fn persist(self: &Self, address: store.Address, files: &[usize]) {
+        const total = self.measure(files)
+        early total == 0
+        const size = 40 + files.len() * 4 + total * 24
+        let raw = List.filled(size, blank)
+        early raw.len() != size
+        for i in 0..32 { raw[i] = address.key[i] }
+        vault.encode(&var raw, 32, files.len())
+        vault.encode(&var raw, 36, total)
+        let cursor: usize = 40
+        for i in 0..files.len() {
+            const owner = files[i]
+            const n = self.counts[owner]
+            const start = self.offsets[owner]
+            vault.encode(&var raw, cursor, n)
+            cursor += 4
+            for w in 0..(n * 3) { vault.write(&var raw, cursor + w * 8, self.words[start + w]) }
+            cursor += n * 24
+        }
+        let path = List.filled(1024, blank)
+        early path.len() != 1024
+        const length = locate(address, store.Room { bytes: &var path[..1024] })
+        early length == 0
+        store.save(&path[..length], &raw[..size])
+    }
+    pub fn run(self: &var Self, g: modules.Graph, files: &[usize]) -> usize {
+        const cap = self.words.len()
+        const total = g.files.len()
+        let chamber = front.Buffer { words: &var self.words[..cap], offsets: &var self.offsets[..total], counts: &var self.counts[..total], used: self.used }
+        front.wave(g, files, &var chamber)
+        chamber.used
+    }
+}

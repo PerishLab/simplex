@@ -1,28 +1,50 @@
-import expression.leading
-import expression.postfix
+import expression.{leading, postfix}
 import state
-import text.output
-import text.token
+import text.{output, token}
+
+enum Rank: u8 {
+    none = 0
+    insert = 1
+    choice = 2
+    joint = 3
+    compare = 4
+    range = 5
+    union = 6
+    parity = 7
+    mask = 8
+    shift = 9
+    sum = 10
+    product = 11
+}
+
+bucket precedence(symbol: &[u8]) -> Rank {
+    symbol == "<-" => Rank.insert
+    symbol == "||" => Rank.choice
+    symbol == "&&" => Rank.joint
+    symbol == "==" => Rank.compare
+    symbol == "!=" => Rank.compare
+    symbol == "~" => Rank.compare
+    symbol == ".." => Rank.range
+    symbol == "|" => Rank.union
+    symbol == "^" => Rank.parity
+    symbol == "&" => Rank.mask
+    symbol == "<<" => Rank.shift
+    symbol == ">>" => Rank.shift
+    symbol == "<" => Rank.compare
+    symbol == "<=" => Rank.compare
+    symbol == ">" => Rank.compare
+    symbol == ">=" => Rank.compare
+    symbol == "+" => Rank.sum
+    symbol == "-" => Rank.sum
+    symbol == "*" => Rank.product
+    symbol == "/" => Rank.product
+    symbol == "%" => Rank.product
+    _ => Rank.none
+}
 
 fn power(source: &[u8], talon: state.Talon) -> u8 {
     early talon.kind != 5 || talon.at >= talon.end || talon.end > source.len() => 0
-    let first = source[talon.at]
-    let labor = talon.end - talon.at
-    early first == 0x3c && labor == 2 && source[talon.at + 1] == 0x2d => 1
-    early first == 0x7c && labor == 2 && source[talon.at + 1] == 0x7c => 2
-    early first == 0x2e && labor == 2 && source[talon.at + 1] == 0x2e => 5
-    early first == 0x7c && labor == 1 => 6
-    early first == 0x26 && labor == 2 && source[talon.at + 1] == 0x26 => 3
-    early first == 0x26 && labor == 1 => 8
-    early first == 0x7e && labor == 1 => 4
-    early (first == 0x3d || first == 0x21) && labor == 2 && source[talon.at + 1] == 0x3d => 4
-    early first == 0x3c && labor == 2 && source[talon.at + 1] == 0x3c => 9
-    early first == 0x3e && labor == 2 && source[talon.at + 1] == 0x3e => 9
-    early (first == 0x3c || first == 0x3e) && (labor == 1 || (labor == 2 && source[talon.at + 1] == 0x3d)) => 4
-    early first == 0x5e && labor == 1 => 7
-    early (first == 0x2b || first == 0x2d) && labor == 1 => 10
-    early (first == 0x2a || first == 0x2f || first == 0x25) && labor == 1 => 11
-    0
+    precedence(&source[talon.at..talon.end]).raw()
 }
 
 fn noons(rank: u8) -> u8 {
@@ -30,76 +52,87 @@ fn noons(rank: u8) -> u8 {
     rank + 1
 }
 
-pub fn educe(s: state.Stream, chamber: state.Buffer, driver: &var state.Driver, pen: &var state.Pen) {
-    let saved = pen.phrase.minimum
-    let parked = pen.phrase.stop
-    pen.phrase.stop = saved.as<usize>()
-    leading.prefix(s, state.Buffer { haven: chamber.haven }, driver, pen)
-    postfix.postfix(s, state.Buffer { haven: chamber.haven }, driver, pen)
-    let more = true
-    loop {
-        early !more || pen.output.code != 0 => break
-        more = infix(s, state.Buffer { haven: chamber.haven }, driver, pen)
+pub view Scribe {
+    pub stream: state.Stream
+    pub haven: &var [u8]
+    pub pen: &var state.Pen
+}
+
+Scribe : Self {
+    fn gap(self: &var Self, rank: u8) {
+        early rank == 5
+        output.Writer { haven: self.haven, pen: self.pen }.write(" ")
     }
-    pen.phrase.minimum = saved
-    pen.phrase.stop = parked
-    early !token.matched(s, pen, "?", 5)
-    token.fail(pen, 7)
+    pub fn educe(self: &var Self, driver: &var state.Driver) {
+        let saved = (*self.pen).phrase.minimum
+        let parked = (*self.pen).phrase.stop
+        self.pen.limit(saved.as<usize>())
+        leading.Scribe { stream: self.stream, haven: self.haven, pen: self.pen }.prefix(driver)
+        postfix.Scribe { stream: self.stream, haven: self.haven, pen: self.pen }.postfix(driver)
+        let more = true
+        loop {
+            early !more || (*self.pen).output.code != 0 => break
+            more = self.infix(driver)
+        }
+        self.pen.rank(saved)
+        self.pen.limit(parked)
+        early !token.Probe { stream: self.stream, pen: self.pen }.matched("?", 5)
+        self.pen.fail(7)
+    }
+    pub fn value(self: &var Self, driver: &var state.Driver) {
+        let saved = (*self.pen).phrase.minimum
+        self.pen.rank(0)
+        self.educe(driver)
+        self.pen.rank(saved)
+    }
+    fn harden(self: &var Self, driver: &var state.Driver) -> bool {
+        output.Writer { haven: self.haven, pen: self.pen }.nonce()
+        self.pen.indent((*self.pen).layout.dent + 1)
+        output.Writer { haven: self.haven, pen: self.pen }.margin()
+        self.educe(driver)
+        self.pen.indent((*self.pen).layout.dent - 1)
+        true
+    }
+    fn soften(self: &var Self, driver: &var state.Driver) {
+        self.gap((*self.pen).phrase.minimum - 1)
+        self.educe(driver)
+    }
+    fn follow(self: &var Self, driver: &var state.Driver) {
+        let wrapped = token.lines(self.stream.lexemes, self.pen) > 0
+        early wrapped && self.harden(driver)
+        self.soften(driver)
+    }
+    fn apply(self: &var Self, driver: &var state.Driver) {
+        let talon = token.peek(self.stream.lexemes, self.pen)
+        let rank = power(self.stream.source, talon)
+        token.bump(self.stream.lexemes, self.pen)
+        self.gap(rank)
+        output.Writer { haven: self.haven, pen: self.pen }.paste(self.stream.source, talon)
+        self.pen.rank(noons(rank))
+        self.follow(driver)
+        self.pen.rank((*self.pen).phrase.stop.as<u8>())
+    }
+    fn infix(self: &var Self, driver: &var state.Driver) -> bool {
+        let talon = token.peek(self.stream.lexemes, self.pen)
+        let rank = power(self.stream.source, talon)
+        early (*self.pen).output.code != 0 => false
+        early rank == 0 => false
+        early rank < (*self.pen).phrase.minimum => false
+        early Probe { stream: self.stream, pen: self.pen }.trailing(rank) => false
+        self.apply(driver)
+        true
+    }
 }
 
-pub fn value(s: state.Stream, chamber: state.Buffer, driver: &var state.Driver, pen: &var state.Pen) {
-    let saved = pen.phrase.minimum
-    pen.phrase.minimum = 0
-    educe(s, chamber, driver, pen)
-    pen.phrase.minimum = saved
+view Probe {
+    stream: state.Stream
+    pen: &state.Pen
 }
 
-fn harden(s: state.Stream, chamber: state.Buffer, driver: &var state.Driver, pen: &var state.Pen) -> bool {
-    output.nonce(state.Buffer { haven: chamber.haven }, pen)
-    pen.layout.dent += 1
-    output.margin(state.Buffer { haven: chamber.haven }, pen)
-    educe(s, chamber, driver, pen)
-    pen.layout.dent = pen.layout.dent - 1
-    true
-}
-
-fn gap(chamber: state.Buffer, pen: &var state.Pen, rank: u8) {
-    early rank == 5
-    output.write(chamber, pen, " ")
-}
-
-fn soften(s: state.Stream, chamber: state.Buffer, driver: &var state.Driver, pen: &var state.Pen) {
-    gap(state.Buffer { haven: chamber.haven }, pen, pen.phrase.minimum - 1)
-    educe(s, chamber, driver, pen)
-}
-
-fn follow(s: state.Stream, chamber: state.Buffer, driver: &var state.Driver, pen: &var state.Pen) {
-    let wrapped = token.lines(s.lexemes, pen) > 0
-    early wrapped && harden(s, state.Buffer { haven: chamber.haven }, driver, pen)
-    soften(s, chamber, driver, pen)
-}
-
-fn apply(s: state.Stream, chamber: state.Buffer, driver: &var state.Driver, pen: &var state.Pen) {
-    let talon = token.peek(s.lexemes, pen)
-    let rank = power(s.source, talon)
-    token.bump(s.lexemes, pen)
-    gap(state.Buffer { haven: chamber.haven }, pen, rank)
-    output.paste(s.source, state.Buffer { haven: chamber.haven }, pen, talon)
-    pen.phrase.minimum = noons(rank)
-    follow(s, chamber, driver, pen)
-    pen.phrase.minimum = pen.phrase.stop.as<u8>()
-}
-
-fn trailing(s: state.Stream, pen: &state.Pen, rank: u8) -> bool {
-    early rank != 5 => false
-    const next = token.look(s.lexemes, pen, 1)
-    next.kind == 5 && token.same(s.source, next, "]")
-}
-
-fn infix(s: state.Stream, chamber: state.Buffer, driver: &var state.Driver, pen: &var state.Pen) -> bool {
-    let talon = token.peek(s.lexemes, pen)
-    let rank = power(s.source, talon)
-    early pen.output.code != 0 || rank == 0 || rank < pen.phrase.minimum || trailing(s, pen, rank) => false
-    apply(s, chamber, driver, pen)
-    true
+Probe : Self {
+    fn trailing(self: &Self, rank: u8) -> bool {
+        early rank != 5 => false
+        const next = token.look(self.stream.lexemes, self.pen, 1)
+        next.kind == 5 && token.same(self.stream.source, next, "]")
+    }
 }

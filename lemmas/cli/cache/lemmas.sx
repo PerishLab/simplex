@@ -1,9 +1,6 @@
-import cache.entry
-import cache.key
-import cache.store
-import lower.ingest.tape
-import lower.ingest.tiers
-import object.parallel.front
+import cache.{entry, key, record, store}
+import command.spec
+import lower.ingest.{tape, tiers}
 import object.parallel.vault
 import site.file.paths
 import site.text.operators
@@ -12,13 +9,6 @@ import syntax.graph.modules
 const blank: u8 = 0
 const zero: u64 = 0
 
-pub struct Tape {
-    pub words: List<u64>
-    pub offsets: List<usize>
-    pub counts: List<usize>
-    pub used: usize
-}
-
 pub struct Vault {
     pub root: List<u8>
     pub compiler: [u8; 32]
@@ -26,7 +16,7 @@ pub struct Vault {
 }
 
 pub struct Session {
-    pub tape: Tape
+    pub tape: record.Tape
     pub keys: List<u8>
     pub owners: List<u8>
     pub hits: [u8; 64]
@@ -36,7 +26,7 @@ pub struct Session {
 
 pub fn empty() -> Session {
     Session {
-        tape: Tape { words: List.filled(0, zero), offsets: List.filled(0, 0), counts: List.filled(0, 0), used: 0 },
+        tape: record.Tape { words: List.filled(0, zero), offsets: List.filled(0, 0), counts: List.filled(0, 0), used: 0 },
         keys: List.filled(0, blank),
         owners: List.filled(0, tiers.none),
         hits: [blank; 64],
@@ -45,34 +35,8 @@ pub fn empty() -> Session {
     }
 }
 
-pub fn stream(session: &Session) -> tape.Tape {
-    tape.Tape { words: &session.tape.words[..session.tape.used], offsets: &session.tape.offsets, counts: &session.tape.counts }
-}
-
-pub fn feed(session: &Session, target: u64, mode: u64) -> vault.Feed {
-    vault.Feed {
-        tape: stream(session),
-        store: vault.Store { root: &session.vault.root, compiler: &session.vault.compiler, target, mode, active: session.vault.active },
-    }
-}
-
-pub fn cached(session: &Session, file: usize) -> bool {
-    early file >= session.owners.len() => false
-    const unit = session.owners[file].as<usize>()
-    unit < 64 && session.hits[unit] == 1
-}
-
-pub fn dirty(session: &Session, g: modules.Graph, out: &var [modules.File]) -> usize {
-    let count: usize = 0
-    for i in 0..g.files.len() {
-        early cached(session, i) || count >= out.len() => continue
-        out[count] = g.files[i]
-        count += 1
-    }
-    count
-}
-
-fn before(g: modules.Graph, pair: modules.Route) -> bool {
+fn before(catalog: &spec.Source, pair: modules.Route) -> bool {
+    const g = catalog.graph()
     const a = &g.data[g.files[pair.owner].path..g.files[pair.owner].start]
     const b = &g.data[g.files[pair.entry].path..g.files[pair.entry].start]
     const bound = operators.pick(a.len() < b.len(), a.len(), b.len())
@@ -84,7 +48,8 @@ fn before(g: modules.Graph, pair: modules.Route) -> bool {
     }
 }
 
-fn members(g: modules.Graph, owners: &[u8], unit: u8, out: &var [usize]) -> usize {
+fn members(catalog: &spec.Source, owners: &[u8], unit: u8, out: &var [usize]) -> usize {
+    const g = catalog.graph()
     let count: usize = 0
     for i in 0..g.files.len() {
         early owners[i] != unit || count >= out.len() => continue
@@ -95,7 +60,7 @@ fn members(g: modules.Graph, owners: &[u8], unit: u8, out: &var [usize]) -> usiz
         let j = i
         loop {
             early j == 0 => break
-            early !before(g, modules.Route { owner: out[j], entry: out[j - 1] }) => break
+            early !before(catalog, modules.Route { owner: out[j], entry: out[j - 1] }) => break
             const saved = out[j - 1]
             out[j - 1] = out[j]
             out[j] = saved
@@ -126,140 +91,8 @@ fn folder(data: &[u8], unit: tiers.Unit, rooted: bool) -> &[u8] {
     &data[unit.start + skip..unit.end]
 }
 
-fn digest(g: modules.Graph, unit: Unit, seeds: Seeds, haven: &var [u8]) -> bool {
-    const need = 160 + unit.files.len() * 64 + 64 * 32
-    let chamber = List.filled(need, blank)
-    early chamber.len() != need => false
-    chamber[..32].copy(seeds.compiler)
-    chamber[32..64].copy(seeds.root)
-    let at: usize = 64
-    const name = folder(g.data, unit.item, seeds.rooted)
-    early !store.hash(name, &var chamber[at..at + 32]) => false
-    at += 32
-    at = key.stamp(key.Cursor { bytes: &var chamber[..need], at }, name, "simplex.toml")
-    at = key.stamp(key.Cursor { bytes: &var chamber[..need], at }, name, "seal.toml")
-    let ok = true
-    let index: usize = 0
-    loop {
-        early !ok || index >= unit.files.len() => break
-        const f = g.files[unit.files[index]]
-        ok = at + 64 <= need && store.hash(&g.data[f.path..f.start], &var chamber[at..at + 32]) && store.hash(&g.data[f.source..f.end], &var chamber[at + 32..at + 64])
-        at += 64
-        index += 1
-    }
-    early !ok => false
-    for edge in 0..64 {
-        early ((unit.item.edges >> edge.as<u64>()) & 1) == 0 || at + 32 > need => continue
-        for k in 0..32 { chamber[at + k] = seeds.keys[edge * 32 + k] }
-        at += 32
-    }
-    store.hash(&chamber[..at], haven)
-}
-
-fn locate(address: store.Address, room: store.Room) -> usize {
-    let base = List.filled(1024, blank)
-    early base.len() != 1024 => 0
-    const used = store.root(address.base, store.Room { bytes: &var base[..1024] })
-    early used == 0 => 0
-    store.locate(store.Address { base: &base[..used], key: address.key }, "lemmas", room)
-}
-
-fn unpack(raw: &[u8], expected: &[u8], files: &[usize], tape: &var Tape) -> bool {
-    early raw.len() < 40 || !paths.same(&raw[..32], expected) => false
-    const count = vault.number(raw, 32)
-    const tokens = vault.number(raw, 36)
-    early count != files.len() || tape.used + tokens * 3 > tape.words.len() => false
-    let cursor: usize = 40
-    let used = tape.used
-    let index: usize = 0
-    let ok = true
-    loop {
-        early !ok || index >= count => break
-        early cursor + 4 > raw.len() => break
-        const n = vault.number(raw, cursor)
-        cursor += 4
-        ok = n > 0 && cursor + n * 24 <= raw.len() && used + n * 3 <= tape.words.len()
-        early !ok => break
-        const owner = files[index]
-        tape.offsets[owner] = used
-        tape.counts[owner] = n
-        for w in 0..(n * 3) { tape.words[used + w] = vault.read(raw, cursor + w * 8) }
-        cursor += n * 24
-        used += n * 3
-        index += 1
-    }
-    early !ok || index != count || cursor != raw.len() => false
-    tape.used = used
-    true
-}
-
-fn restore(address: store.Address, files: &[usize], tape: &var Tape) -> bool {
-    let path = List.filled(1024, blank)
-    early path.len() != 1024 => false
-    const length = locate(address, store.Room { bytes: &var path[..1024] })
-    early length == 0 => false
-    const cap: usize = 4194304
-    let raw = List.filled(cap, blank)
-    early raw.len() != cap => false
-    const got = store.load(&path[..length], store.Room { bytes: &var raw[..cap] })
-    early got < 40 => false
-    unpack(&raw[..got.as<usize>()], address.key, files, tape)
-}
-
-fn measure(files: &[usize], tape: &Tape) -> usize {
-    let total: usize = 0
-    let index: usize = 0
-    loop {
-        early index >= files.len() => break total
-        const n = tape.counts[files[index]]
-        early n == 0 => break 0
-        total += n
-        index += 1
-    }
-}
-
-fn persist(address: store.Address, files: &[usize], tape: &Tape) {
-    const total = measure(files, tape)
-    early total == 0
-    const size = 40 + files.len() * 4 + total * 24
-    let raw = List.filled(size, blank)
-    early raw.len() != size
-    for i in 0..32 { raw[i] = address.key[i] }
-    vault.encode(&var raw, 32, files.len())
-    vault.encode(&var raw, 36, total)
-    let cursor: usize = 40
-    for i in 0..files.len() {
-        const owner = files[i]
-        const n = tape.counts[owner]
-        const start = tape.offsets[owner]
-        vault.encode(&var raw, cursor, n)
-        cursor += 4
-        for w in 0..(n * 3) { vault.write(&var raw, cursor + w * 8, tape.words[start + w]) }
-        cursor += n * 24
-    }
-    let path = List.filled(1024, blank)
-    early path.len() != 1024
-    const length = locate(address, store.Room { bytes: &var path[..1024] })
-    early length == 0
-    const ignored = store.save(&path[..length], &raw[..size])
-}
-
-fn gather(source: &[usize], target: &var [usize], at: usize) -> usize {
-    let cursor = at
-    for i in 0..source.len() {
-        early cursor >= target.len() => break
-        target[cursor] = source[i]
-        cursor += 1
-    }
-    cursor
-}
-
-fn record(unit: Unit, ready: bool, address: store.Address, tape: &var Tape) -> u8 {
-    early unit.item.kind == 1 && ready && restore(address, unit.files, tape) => 1
-    operators.pick(unit.item.kind == 1 && ready, 2, 0).as<u8>()
-}
-
-pub fn prepare(g: modules.Graph, rooted: bool, home: &[u8]) -> Session {
+pub fn prepare(catalog: &spec.Source, rooted: bool, home: &[u8]) -> Session {
+    const g = catalog.graph()
     early g.files.len() == 0 => empty()
     let units: [tiers.Unit; 64] = [tiers.empty(); 64]
     let owners = List.filled(g.files.len(), tiers.none)
@@ -268,7 +101,11 @@ pub fn prepare(g: modules.Graph, rooted: bool, home: &[u8]) -> Session {
     let words = List.filled(cap, zero)
     let offsets = List.filled(g.files.len(), 0)
     let counts = List.filled(g.files.len(), 0)
-    early owners.len() != g.files.len() || keys.len() != 64 * 32 || words.len() != cap || offsets.len() != g.files.len() || counts.len() != g.files.len() => empty()
+    early owners.len() != g.files.len() => empty()
+    early keys.len() != 64 * 32 => empty()
+    early words.len() != cap => empty()
+    early offsets.len() != g.files.len() => empty()
+    early counts.len() != g.files.len() => empty()
     const plan = tiers.build(g, &var units, &var owners[..g.files.len()])
     let binary: [u8; 32] = [blank; 32]
     let manifest: [u8; 32] = [blank; 32]
@@ -282,7 +119,7 @@ pub fn prepare(g: modules.Graph, rooted: bool, home: &[u8]) -> Session {
     (&var root[..used]).copy(&base[..used])
     store.shelf(&root[..used], "ir")
     store.shelf(&root[..used], "shards")
-    let tape = Tape { words, offsets, counts, used: 0 }
+    let tape = record.Tape { words, offsets, counts, used: 0 }
     let hits: [u8; 64] = [blank; 64]
     let files = List.filled(g.files.len(), 0)
     let wave = List.filled(g.files.len(), 0)
@@ -291,45 +128,100 @@ pub fn prepare(g: modules.Graph, rooted: bool, home: &[u8]) -> Session {
         let pending: usize = 0
         for u in 0..plan.units {
             early units[u].wave.as<usize>() != layer => continue
-            const found = members(g, &owners[..g.files.len()], u.as<u8>(), &var files[..g.files.len()])
+            const found = members(catalog, &owners[..g.files.len()], u.as<u8>(), &var files[..g.files.len()])
             early found == 0 => continue
             let sum: [u8; 32] = [blank; 32]
-            const ready = digest(g, Unit { item: units[u], files: &files[..found] }, Seeds { compiler: &binary, root: &manifest, keys: &keys, rooted }, &var sum)
+            const ready = Unit { item: units[u], files: &files[..found] }.digest(g, Seeds { compiler: &binary, root: &manifest, keys: &keys, rooted }, &var sum)
             for k in 0..32 { keys[u * 32 + k] = sum[k] }
-            const state = record(Unit { item: units[u], files: &files[..found] }, ready, store.Address { base: home, key: &sum }, &var tape)
+            const state = Unit { item: units[u], files: &files[..found] }.restore(&var tape, ready, store.Address { base: home, key: &sum })
             hits[u] = state
             early state == 1 => continue
-            pending = gather(&files[..found], &var wave[..g.files.len()], pending)
+            for i in 0..found {
+                early pending >= g.files.len() => break
+                wave[pending] = files[i]
+                pending += 1
+            }
         }
         early pending == 0 => continue
-        tape.used = run(g, &wave[..pending], &var tape)
+        tape.used = tape.run(g, &wave[..pending])
     }
     Session { tape, keys, owners, hits, plan, vault: Vault { root, compiler: binary, active: used > 0 } }
 }
 
-fn run(g: modules.Graph, files: &[usize], tape: &var Tape) -> usize {
-    const cap = tape.words.len()
-    const total = g.files.len()
-    let chamber = front.Buffer { words: &var tape.words[..cap], offsets: &var tape.offsets[..total], counts: &var tape.counts[..total], used: tape.used }
-    front.wave(g, files, &var chamber)
-    chamber.used
-}
-
-pub fn commit(session: &Session, g: modules.Graph, home: &[u8]) {
-    let files = List.filled(g.files.len(), 0)
-    early files.len() != g.files.len()
-    for u in 0..session.plan.units {
-        early session.hits[u] != 2 => continue
-        const found = members(g, &session.owners[..g.files.len()], u.as<u8>(), &var files[..g.files.len()])
-        early found == 0 => continue
-        persist(store.Address { base: home, key: &session.keys[u * 32..u * 32 + 32] }, &files[..found], &session.tape)
+Session : Self {
+    pub fn feed(self: &Self, target: u64, mode: u64) -> vault.Feed {
+        vault.Feed {
+            tape: tape.Tape { words: &self.tape.words[..self.tape.used], offsets: &self.tape.offsets, counts: &self.tape.counts },
+            store: vault.Store { root: &self.vault.root, compiler: &self.vault.compiler, target, mode, active: self.vault.active },
+        }
+    }
+    pub fn cached(self: &Self, file: usize) -> bool {
+        early file >= self.owners.len() => false
+        const unit = self.owners[file].as<usize>()
+        unit < 64 && self.hits[unit] == 1
+    }
+    pub fn dirty(self: &Self, g: modules.Graph, out: &var [modules.File]) -> usize {
+        let count: usize = 0
+        for i in 0..g.files.len() {
+            early self.cached(i) || count >= out.len() => continue
+            out[count] = g.files[i]
+            count += 1
+        }
+        count
+    }
+    pub fn commit(self: &Self, g: modules.Graph, home: &[u8]) {
+        early self.plan.units == 0
+        let files = List.filled(g.files.len(), 0)
+        early files.len() != g.files.len()
+        for u in 0..self.plan.units {
+            early self.hits[u] != 2 => continue
+            const catalog = spec.Catalog { data: g.data, files: g.files }
+            const found = members(&catalog, &self.owners[..g.files.len()], u.as<u8>(), &var files[..g.files.len()])
+            early found == 0 => continue
+            self.tape.persist(store.Address { base: home, key: &self.keys[u * 32..u * 32 + 32] }, &files[..found])
+        }
+    }
+    pub fn settle(self: &Self, g: modules.Graph, slot: &entry.Slot, code: i64) -> i64 {
+        early code != 0 => code
+        let empty: [u8; 1] = [blank; 1]
+        self.commit(g, &empty[..0])
+        slot.mark(&empty[..0])
+        0
     }
 }
 
-pub fn settle(session: &Session, g: modules.Graph, slot: &entry.Slot, code: i64) -> i64 {
-    early code != 0 => code
-    let empty: [u8; 1] = [blank; 1]
-    commit(session, g, &empty[..0])
-    entry.mark(slot, &empty[..0])
-    0
+Unit : Self {
+    fn restore(self: &Self, tape: &var record.Tape, ready: bool, address: store.Address) -> u8 {
+        early self.item.kind == 1 && ready && tape.restore(address, self.files) => 1
+        operators.pick(self.item.kind == 1 && ready, 2, 0).as<u8>()
+    }
+    fn digest(self: &Self, g: modules.Graph, seeds: Seeds, haven: &var [u8]) -> bool {
+        const need = 160 + self.files.len() * 64 + 64 * 32
+        let chamber = List.filled(need, blank)
+        early chamber.len() != need => false
+        chamber[..32].copy(seeds.compiler)
+        chamber[32..64].copy(seeds.root)
+        let at: usize = 64
+        const name = folder(g.data, self.item, seeds.rooted)
+        early !store.hash(name, &var chamber[at..at + 32]) => false
+        at += 32
+        at = key.Cursor { bytes: &var chamber[..need], at }.stamp(name, "simplex.toml")
+        at = key.Cursor { bytes: &var chamber[..need], at }.stamp(name, "seal.toml")
+        let ok = true
+        let index: usize = 0
+        loop {
+            early !ok || index >= self.files.len() => break
+            const f = g.files[self.files[index]]
+            ok = at + 64 <= need && store.hash(&g.data[f.path..f.start], &var chamber[at..at + 32]) && store.hash(&g.data[f.source..f.end], &var chamber[at + 32..at + 64])
+            at += 64
+            index += 1
+        }
+        early !ok => false
+        for edge in 0..64 {
+            early ((self.item.edges >> edge.as<u64>()) & 1) == 0 || at + 32 > need => continue
+            for k in 0..32 { chamber[at + k] = seeds.keys[edge * 32 + k] }
+            at += 32
+        }
+        store.hash(&chamber[..at], haven)
+    }
 }

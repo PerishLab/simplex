@@ -1,5 +1,4 @@
-import cli.entropy.measure
-import cli.entropy.tree
+import cli.entropy.{measure, tree}
 import site.text.operators
 
 pub view Scope {
@@ -50,81 +49,103 @@ fn retreat(matrix: &[u8], size: usize) -> usize {
     back
 }
 
-fn side(scope: Scope, child: &var [usize], unit: usize) -> Flow {
-    let flow = Flow { enters: 0, leaves: 0, inner: 0 }
-    const count = scope.files.len()
-    for from in 0..count {
-        const left = child[from] != 0
-        early scope.files[from] == 0 => continue
-        for into in 0..count {
-            early scope.imports[from * count + into] == 0 || scope.files[into] == 0 => continue
-            const right = child[into] != 0
-            flow.inner += operators.pick(left && right, 1, 0)
-            flow.leaves += operators.pick(left && !right, 1, 0)
-            flow.enters += operators.pick(!left && right, 1, 0)
+enum Arc {
+    inner
+    leaves
+    enters
+    outer
+}
+
+bucket arc(left: bool, right: bool) -> Arc {
+    left && right => Arc.inner
+    left => Arc.leaves
+    right => Arc.enters
+    _ => Arc.outer
+}
+
+Flow : Self {
+    fn count(self: &var Self, edge: Arc) {
+        switch edge {
+            Arc.inner => { self.inner += 1 }
+            Arc.leaves => { self.leaves += 1 }
+            Arc.enters => { self.enters += 1 }
+            Arc.outer => {}
         }
     }
-    flow
 }
 
-fn partition(scope: Scope, map: &var [usize], unit: usize) -> usize {
-    let count: usize = 0
-    for index in 1..scope.units.len() {
-        early scope.units[index].parent != unit => continue
-        count += 1
-        map[index] = count
-    }
-    count
-}
-
-fn links(scope: Scope, child: &[usize], matrix: &var [u8], size: usize) -> usize {
-    let edges: usize = 0
-    const count = scope.files.len()
-    for from in 0..count {
-        const left = child[from]
-        early left == 0 => continue
-        for into in 0..count {
-            const right = child[into]
-            early right == 0 || left == right || scope.imports[from * count + into] == 0 => continue
-            const index = (left - 1) * size + right - 1
-            early matrix[index] != 0 => continue
-            matrix[index] = 1
-            edges += 1
+Scope : Self {
+    fn side(self: &Self, child: &[usize]) -> Flow {
+        let flow = Flow { enters: 0, leaves: 0, inner: 0 }
+        const count = self.files.len()
+        for from in 0..count {
+            const left = child[from] != 0
+            early self.files[from] == 0 => continue
+            for into in 0..count {
+                early self.imports[from * count + into] == 0 || self.files[into] == 0 => continue
+                const right = child[into] != 0
+                flow.count(arc(left, right))
+            }
         }
+        flow
     }
-    edges
+    fn partition(self: &Self, map: &var [usize], unit: usize) -> usize {
+        let count: usize = 0
+        for index in 1..self.units.len() {
+            early self.units[index].parent != unit => continue
+            count += 1
+            map[index] = count
+        }
+        count
+    }
+    fn links(self: &Self, child: &[usize], matrix: &var [u8], size: usize) -> usize {
+        let edges: usize = 0
+        const count = self.files.len()
+        for from in 0..count {
+            const left = child[from]
+            early left == 0 => continue
+            for into in 0..count {
+                const right = child[into]
+                early right == 0 || left == right || self.imports[from * count + into] == 0 => continue
+                const index = (left - 1) * size + right - 1
+                early matrix[index] != 0 => continue
+                matrix[index] = 1
+                edges += 1
+            }
+        }
+        edges
+    }
+    pub fn pressure(self: &Self, unit: usize, mass: usize) -> f64 {
+        let members = List.filled(self.files.len(), 0)
+        let map = List.filled(self.units.len(), 0)
+        early members.len() != self.files.len() || map.len() != self.units.len() => 0.0
+        const size = self.partition(&var map[..self.units.len()], unit)
+        for index in 0..self.files.len() {
+            const leaf = self.files[index]
+            const branch = tree.branch(self.units, leaf, unit)
+            members[index] = operators.pick(leaf != 0 && leaf == unit, 1, map[branch])
+        }
+        const flow = self.side(&members)
+        const core = measure.denominator(mass)
+        const transfer = measure.log(1.0 + flow.enters.as<f64>() * flow.leaves.as<f64>() / core.as<f64>())
+        early size < 2 => transfer
+        const blank: u8 = 0
+        const extent = size * size
+        let matrix = List.filled(extent, blank)
+        early matrix.len() != extent => transfer
+        const edges = self.links(&members[..self.files.len()], &var matrix[..extent], size)
+        const back = retreat(&matrix[..extent], size)
+        transfer + measure.log((edges + 1).as<f64>() / (edges + 1 - back).as<f64>())
+    }
 }
 
-pub fn pressure(scope: Scope, unit: usize, mass: usize) -> f64 {
-    let members = List.filled(scope.files.len(), 0)
-    let map = List.filled(scope.units.len(), 0)
-    early members.len() != scope.files.len() || map.len() != scope.units.len() => 0.0
-    const size = partition(scope, &var map[..scope.units.len()], unit)
-    for index in 0..scope.files.len() {
-        const leaf = scope.files[index]
-        const branch = tree.branch(scope.units, leaf, unit)
-        members[index] = operators.pick(leaf != 0 && leaf == unit, 1, map[branch])
-    }
-    const flow = side(scope, &var members[..scope.files.len()], unit)
-    const core = measure.denominator(mass)
-    const transfer = measure.log(1.0 + flow.enters.as<f64>() * flow.leaves.as<f64>() / core.as<f64>())
-    early size < 2 => transfer
-    const blank: u8 = 0
-    const extent = size * size
-    let matrix = List.filled(extent, blank)
-    early matrix.len() != extent => transfer
-    const edges = links(scope, &members[..scope.files.len()], &var matrix[..extent], size)
-    const back = retreat(&matrix[..extent], size)
-    transfer + measure.log((edges + 1).as<f64>() / (edges + 1 - back).as<f64>())
-}
-
-pub fn balance(scope: Scope) -> f64 {
+pub fn balance(scope: &Scope) -> f64 {
     let child = List.filled(scope.files.len(), 0)
     early child.len() != scope.files.len() => 0.0
     for index in 0..scope.files.len() {
         child[index] = tree.branch(scope.units, scope.files[index], 0)
     }
-    const total = side(scope, &var child[..scope.files.len()], 0).inner.as<f64>()
+    const total = scope.side(&child).inner.as<f64>()
     early total == 0.0 => 0.0
     let balance: f64 = 0.0
     for seat in 1..scope.units.len() {
@@ -134,7 +155,7 @@ pub fn balance(scope: Scope) -> f64 {
             early tree.branch(scope.units, scope.files[index], 0) != seat => continue
             child[index] = 1
         }
-        const flow = side(scope, &var child[..scope.files.len()], seat)
+        const flow = scope.side(&child)
         const incoming = (flow.enters + flow.inner).as<f64>() / total
         const leaving = (flow.leaves + flow.inner).as<f64>() / total
         balance = balance + flow.inner.as<f64>() / total - incoming * leaving
