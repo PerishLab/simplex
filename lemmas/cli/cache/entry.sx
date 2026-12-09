@@ -1,0 +1,156 @@
+import cache.key
+import cache.store
+import command.driver.brush
+import command.report
+import command.spec
+import object.release.identity
+import site.file.paths
+import site.text.operators
+import syntax.graph.modules
+
+const blank: u8 = 0
+
+pub struct Slot {
+    pub ready: bool
+    pub digest: [u8; 32]
+    pub mode: u64
+}
+
+Slot : Copy {}
+
+pub fn empty() -> Slot {
+    Slot { ready: false, digest: [blank; 32], mode: 0 }
+}
+
+pub fn home(data: &[u8]) -> usize {
+    const start = spec.sizes().extra.room + spec.sizes().bound.limit * 2
+    const end = start + spec.sizes().bound.limit
+    early end > data.len() => 0
+    let at: usize = 0
+    loop {
+        early at >= spec.sizes().bound.limit || data[start + at] == 0 => break at
+        at += 1
+    }
+}
+
+pub fn slot(g: modules.Graph, words: &[u64]) -> Slot {
+    const mode = words[7]
+    early mode != 0 && mode != 3 && mode < 10 => empty()
+    const stamp = key.Stamp {
+        target: words[8],
+        shared: words[9],
+        mode: operators.widen(mode == 3, 3, 0),
+        release: operators.widen(mode != 3 && identity.entry(g, 0), 1, 0),
+    }
+    prepare(g, words[10] != 0, stamp)
+}
+
+pub fn prepare(g: modules.Graph, rooted: bool, stamp: key.Stamp) -> Slot {
+    let slot = empty()
+    early !key.build(g, rooted, stamp, &var slot.digest) => slot
+    Slot { ready: true, mode: stamp.mode, ..slot }
+}
+
+fn label(mode: u64) -> Text {
+    early mode == 20 => "specs"
+    early mode == 0 || mode >= 10 => "build"
+    "verify"
+}
+
+fn target(slot: &Slot, home: &[u8], room: store.Room) -> usize {
+    early !slot.ready => 0
+    let base = List.filled(1024, blank)
+    early base.len() != 1024 => 0
+    const used = store.root(home, store.Room { bytes: &var base[..1024] })
+    early used == 0 => 0
+    store.locate(store.Address { base: &base[..used], key: &slot.digest }, label(slot.mode), room)
+}
+
+pub fn checked(slot: &Slot, home: &[u8]) -> bool {
+    early !slot.ready => false
+    let path = List.filled(1024, blank)
+    early path.len() != 1024 => false
+    const length = target(slot, home, store.Room { bytes: &var path[..1024] })
+    early length == 0 => false
+    let body: [u8; 64] = [blank; 64]
+    const got = store.load(&path[..length], store.Room { bytes: &var body })
+    got == 32 && paths.same(&body[..32], &slot.digest)
+}
+
+pub fn mark(slot: &Slot, home: &[u8]) {
+    early !slot.ready
+    let path = List.filled(1024, blank)
+    early path.len() != 1024
+    const length = target(slot, home, store.Room { bytes: &var path[..1024] })
+    early length == 0
+    const ignored = store.save(&path[..length], &slot.digest)
+}
+
+pub fn fetch(slot: &Slot, home: &[u8], bytes: &var [u8]) -> i64 {
+    early !slot.ready => -1
+    let path = List.filled(1024, blank)
+    early path.len() != 1024 => -1
+    const length = target(slot, home, store.Room { bytes: &var path[..1024] })
+    early length == 0 => -1
+    store.load(&path[..length], store.Room { bytes })
+}
+
+pub fn keep(slot: &Slot, home: &[u8], bytes: &[u8]) {
+    early !slot.ready || bytes.len() == 0
+    let path = List.filled(1024, blank)
+    early path.len() != 1024
+    const length = target(slot, home, store.Room { bytes: &var path[..1024] })
+    early length == 0
+    const ignored = store.save(&path[..length], bytes)
+}
+
+pub fn formatted(daily: &[u8]) -> i64 {
+    early daily.len() == 0 => brush.workspace(true)
+    brush.target(daily, true)
+}
+
+pub fn audited(canvas: &var spec.Image, count: usize, rooted: bool) -> i64 {
+    const cap: usize = 65536
+    let scratch = List.filled(cap, spec.zero)
+    early scratch.len() != cap => 8
+    let cursor = spec.Cursor { count, used: canvas.words[0].as<usize>(), rooted, owner: 0, span: spec.Range { path: 0, mark: 0, end: 0 } }
+    let code: i64 = 0
+    loop {
+        early cursor.owner >= count || code != 0 => break code
+        code = report.inspect(0, spec.View { data: &canvas.data, table: &canvas.table, cursor }, &var scratch[..cap])
+        cursor.owner += 1
+    }
+}
+
+pub fn ready(g: modules.Graph, rooted: bool, release: u64) -> bool {
+    let empty: [u8; 1] = [blank; 1]
+    const slot = prepare(g, rooted, key.Stamp { target: 0, shared: 0, mode: 3, release })
+    checked(&slot, &empty[..0])
+}
+
+pub fn seal(slot: &Slot, pair: paths.Both) {
+    early !slot.ready || pair.right.len() != 32
+    let path = List.filled(1024, blank)
+    early path.len() != 1024
+    const length = target(slot, pair.left, store.Room { bytes: &var path[..1024] })
+    early length == 0
+    let body: [u8; 64] = [blank; 64]
+    for i in 0..32 {
+        body[i] = slot.digest[i]
+        body[32 + i] = pair.right[i]
+    }
+    const ignored = store.save(&path[..length], &body)
+}
+
+pub fn verify(slot: &Slot, pair: paths.Both) -> bool {
+    early !slot.ready || pair.right.len() == 0 => false
+    let path = List.filled(1024, blank)
+    early path.len() != 1024 => false
+    const length = target(slot, pair.left, store.Room { bytes: &var path[..1024] })
+    early length == 0 => false
+    let body: [u8; 96] = [blank; 96]
+    const got = store.load(&path[..length], store.Room { bytes: &var body })
+    early got != 64 || !paths.same(&body[..32], &slot.digest) => false
+    let actual: [u8; 32] = [blank; 32]
+    store.file(pair.right, store.Room { bytes: &var actual }) && paths.same(&actual, &body[32..64])
+}

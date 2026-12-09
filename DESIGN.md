@@ -1036,6 +1036,50 @@ binaries. The original nine-domain corpus supplies the migration baseline for
 acceptance, refusal, diagnostic positions and formatting. Transfer those checks
 to native verification as the top-level `cases/` convention is retired.
 
+### Demand-driven builds, hot cache, and zero-capability specs
+
+Targeting a single application or tool loads and compiles only the subgraph
+reachable from that entry through its import edges, so unrelated broken seats
+elsewhere in the workspace do not block an independent target build. Full
+workspace builds and verification continue to check the entire shared Bailiwick
+graph.
+
+Local incremental state lives outside the repository under the `cache`
+directory of the home path resolved from `--home` or `SIMPLEX_HOME`, leaving
+the workspace tree free of generated cache folders or lockfiles. Each reachable
+Lemma is keyed transitively by the compiler binary digest, workspace and
+package manifests, seal metadata, sorted unit sources, and dependency keys.
+Verified token tapes reside under `cache/lemmas`, verified semantic interfaces
+and lowered intermediate representations reside under `cache/ir`, and
+target-specific native machine-code shards reside under `cache/shards` keyed by
+target triple, build mode, runtime layout, routine span, and referenced
+intermediate code. Whole-target build and verification receipts sit under
+`cache/build` and `cache/verify`. Every cache file carries a trailing SHA-256
+integrity footer so truncated or altered files miss cleanly and trigger a
+deterministic rebuild. When an upstream Lemma hits its cached verified
+interface and native shard, the compiler reuses those artifacts directly and
+skips redundant frontend checking, lowering, register allocation, and encoding
+for that untouched package.
+
+Both frontend and backend stages schedule work along the topological waves of
+the acyclic Lemma dependency graph. Uncached sibling Lemmas in the same wave
+run concurrently on worker threads for lexing, surface auditing, type and
+borrow checking, lowering, and native machine-code generation, while the main
+thread merges chunks and writes cache artifacts in deterministic topological
+order. Because merging order and per-routine layout depend solely on the
+canonical graph order rather than thread completion timing, single-core runs,
+multi-core runs configured via `--jobs`, cold builds, and warm builds emit
+byte-for-byte identical binaries across Linux, Windows, and Apple Silicon.
+
+External unit specifications run through `simplex specs` over files placed
+under `specs` directories outside production seats. Compatible cases are
+batched into a minimal host executable cached under `cache/run` and sealed by a
+receipt under `cache/specs` that records both the input key and the on-disk
+executable digest; any truncation or byte modification forces a fresh rebuild
+before execution. Specification sources may call only public module interfaces
+and are refused with exit code seven if they import host capabilities, thread
+primitives, dynamic libraries, or foreign function declarations.
+
 ## Native image profiles
 
 `./simplex profile <binary>` uses the executable `PT_LOAD` and entry point for

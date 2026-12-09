@@ -24,8 +24,11 @@ Simplex（正式封域 / Standing Bailiwick，`Project #13 · Simplex · Native`
   ./sxc build simplex -o ./simplex
   ./simplex build simplex -o ./simplex2
   ```
-  同一源码连续构建字节级完全一致，可观测源码变动则产物随之变化。`apps/simplex` 内嵌 `RELEASE.IDENT.V2` 发行槽位，`simplex --version`（`-V`）输出 Wharf 绑定发行标识（未绑定本地构建输出 `simplex 0.0.0`）。驱动默认取宿主机目标，支持显式 `--target`（`linux-x86_64`、`windows-x86_64`、`darwin-aarch64`），三端均零系统链接器直出二进制。日常生命周期动词为 `format`、`build`、`seal`、`publish`（未知子命令含 `check` 返回用法退出码 `2`；仓内工具如 `tools/guard.sx` 仍按 `./simplex guard` 运行）。
+  同一源码连续构建字节级完全一致，可观测源码变动则产物随之变化。`apps/simplex` 内嵌 `RELEASE.IDENT.V2` 发行槽位，`simplex --version`（`-V`）输出 Wharf 绑定发行标识（未绑定本地构建输出 `simplex 0.0.0`）。驱动默认取宿主机目标，支持显式 `--target`（`linux-x86_64`、`windows-x86_64`、`darwin-aarch64`），三端均零系统链接器直出二进制。日常生命周期动词为 `format`、`build`、`specs`、`seal`、`publish`（未知子命令含 `check` 返回用法退出码 `2`；仓内工具如 `tools/guard.sx` 仍按 `./simplex guard` 运行）。
 - 导入搜索依次尝试导入文件所在目录、入口目录、同级 `pass/` 目录、所属 Lemma 根（`lemmas/<name>/`）及 `lemmas/` 加点分路径（如 `import witness.mark` 打开 `lemmas/witness/mark.sx`）；外部依赖从 `--home` 或 `SIMPLEX_HOME` 解析并在解包至 `<home>/cache` 前校验归档摘要。常量池超 `limits.bytes` 时 `build` 打印 `emit.pool` 及所需/可用字节数并退出 `7`；源码定位的编译拒绝输出 `path:line:col: rule` 并退出 `7`（含未归类类型/借用回退码 `model.type` 与内存池/输出缓冲溢出 `module.capacity`）；`seal` 与 `publish` 保持工作树只读并以 `surface.format`（退出 `7`）拒绝未格式化文件；未解析导入退出 `9`；字节缓冲的 `List.filled` 须传 `u8` 填充值，裸整数 `0` 不是 `[u8]` 切片。
+
+- 按需可达子图、逐包热缓存与拓扑波次并发：针对单个应用或工具的构建与核验仅加载并编译从该入口经导入边可达的源码子图，不会因为工作区内其他无关席位存在坏文件而受阻；无入口的全工作区构建与核验继续审查整封域共享图。本地热缓存统一落盘于 `SIMPLEX_HOME` 下的 `cache` 目录（可通过环境变量或 `--home` 覆盖），工作区仓库内不新增缓存目录或状态文件：其中 `lemmas` 分区按编译器自身摘要、工作区与包清单、印章、包内源码及上游依赖传递摘要存放已验词法带，`ir` 分区存放已验接口与降级后的中间表示，`shards` 分区按目标平台三元组、构建形态与例程区段存放原生机器码分片，`build` 与 `verify` 分区存放整图热命中回执与产物，所有条目均附带完整性摘要并在损坏或版本变动时自动重建。编译前后端均沿无环 Lemma 依赖图的拓扑波次推进，同一波次内无依赖关系的兄弟包由工作线程并发执行词法表层审计、类型与借用检查降级以及原生机器码生成，主线程按确定性拓扑顺序归并结果，确保单核与多核以及冷热缓存产出的三端二进制字节完全一致（可通过 `--jobs` 控制并发度）。
+- 零权能外部单测入口：`simplex specs [path]` 发现并运行独立于生产席位之外的 `specs` 目录单测文件，将同批兼容用例合编进极简零权能宿主机可执行体并缓存在 `SIMPLEX_HOME` 的 `cache/run` 与 `cache/specs` 中，热命中前逐字节核验缓存可执行体摘要并在截断或篡改时自动重建。单测只能经公开接口访问被测模块，严禁导入 `host`、`fs`、`net`、`process`、`clock`、`entropy`、`env`、`thread` 等宿主权能、动态库声明或外部函数，违者以退出码七拒绝。
 
 - `simplex entropy [--json]` 只读核验工作区，按子树势能排列文件、内部目录与 Lemma、App 席位，报告 `cap`、`shallow`、`shape`、`frag`、`coup`、主导分量与有向模块度。有效源码的连续评分仅作遥测，退出 `0`。既有布尔门禁继续裁决源码。遇结构热点时用 `simplex cookbook module.entropy` 四问核对实际消费者和责任边界，真实过载按 `workshop` 上报 `@coordinator` 或交由 `hanlin --tier leader` 审议。
 

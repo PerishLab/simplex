@@ -1,0 +1,116 @@
+import env
+import machine.plan.call.plan
+import machine.plan.drive.module
+import machine.plan.drive.shard
+import parallel.mail
+import site.host
+import ssa.graph
+import thread
+
+fn parse(bytes: &[u8]) -> usize {
+    early bytes.len() == 0 => 4
+    let value: usize = 0
+    for i in 0..bytes.len() {
+        const byte = bytes[i]
+        early byte < 0x30 || byte > 0x39 => 4
+        value = value * 10 + (byte - 0x30).as<usize>()
+        early value > 8 => 4
+    }
+    early value <= 1 => 1
+    early value >= 4 => 4
+    value
+}
+
+fn read(index: i64) -> usize {
+    let value: [u8; 16] = [0; 16]
+    const got = host.argument((index + 1).as<usize>(), &var value)
+    early got > 0 => parse(&value[..got.as<usize>()])
+    0
+}
+
+fn flag() -> usize {
+    let token: [u8; 16] = [0; 16]
+    const total = host.count()
+    let index: i64 = 2
+    loop {
+        early index + 1 >= total => break 0
+        const size = host.argument(index.as<usize>(), &var token)
+        early size == 6 && &token[..6] == "--jobs" => break read(index)
+        index += 1
+    }
+}
+
+pub fn limit() -> usize {
+    const cli = flag()
+    early cli > 0 => cli
+    let key: [u8; 16] = [0; 16]
+    let value: [u8; 16] = [0; 16]
+    const used = "SIMPLEX_JOBS".write(&var key, 0)
+    switch env.find(&key[..used], &var value) {
+        Result.ok(found) => switch found {
+            Option.some(size) => parse(&value[..size])
+            Option.none => 4
+        }
+        Result.err(fault) => 4
+    }
+}
+
+pub fn count(routines: usize) -> usize {
+    early routines < 32 => 1
+    const raw = limit()
+    early raw > routines => routines
+    raw
+}
+
+pub fn span(routines: usize, index: usize, total: usize) -> graph.Range {
+    const start = (routines * index) / total
+    const stop = (routines * (index + 1)) / total
+    graph.Range { start, count: stop - start }
+}
+
+pub fn share(total: usize, parts: usize, pad: usize) -> usize {
+    const part = total / parts + pad
+    early part < total => part
+    total
+}
+
+pub fn slot() -> Option<mail.Box> {
+    switch mail.create() {
+        Result.ok(item) => Option.some(item)
+        Result.err(fault) => Option.none
+    }
+}
+
+pub fn launch(task: &thread.Task, active: bool) -> Option<thread.Handle> {
+    early !active => Option.none
+    switch thread.spawn(task) {
+        Result.ok(handle) => Option.some(handle)
+        Result.err(fault) => Option.none
+    }
+}
+
+pub fn wait(handle: Option<thread.Handle>, active: bool) -> bool {
+    switch handle {
+        Option.some(item) => switch thread.join(item) {
+            Result.ok(code) => code == 0
+            Result.err(fault) => false
+        }
+        Option.none => !active
+    }
+}
+
+pub type Plan = module.Plan
+
+pub fn open(words: &[u64], meta: &[u64], table: &var [u64]) -> Option<Plan> {
+    module.open(words, meta, table, plan.Limits { passed: 6, returned: 4, indirect: true, leaf: true })
+}
+
+pub fn pull(box: &mail.Box, span: graph.Range, active: bool) -> shard.Shard {
+    early !active => shard.empty()
+    mail.receive(box, span)
+}
+
+pub fn step(built: &shard.Shard, meta: &[u64], span: shard.Step, merge: shard.Merge) -> Option<shard.Cursor> {
+    early !span.active => Option.some(span.at)
+    shard.join(built, meta, span, merge)
+}

@@ -1,0 +1,138 @@
+import lower.ingest.tape
+import site.file.digest
+import site.file.output
+import site.file.paths
+import site.file.platform
+import site.host
+
+const blank: u8 = 0
+const digits: [u8; 16] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66]
+
+pub view Store {
+    pub root: &[u8]
+    pub compiler: &[u8]
+    pub target: u64
+    pub mode: u64
+    pub active: bool
+}
+
+Store : Copy {}
+
+pub view Entry {
+    pub store: Store
+    pub shelf: Text
+    pub key: &[u8]
+}
+
+Entry : Copy {}
+
+pub view Feed {
+    pub tape: tape.Tape
+    pub store: Store
+}
+
+Feed : Copy {}
+
+pub fn none(empty: &[u8]) -> Store {
+    Store { root: &empty[..0], compiler: &empty[..0], target: 0, mode: 0, active: false }
+}
+
+pub fn hash(bytes: &[u8], sum: &var [u8]) -> bool {
+    early sum.len() != 32 => false
+    early platform.native() == 0 && platform.hash(bytes, sum) => true
+    digest.digest(bytes, sum)
+}
+
+pub fn write(out: &var [u8], at: usize, value: u64) {
+    for i in 0..8 { out[at + i] = ((value >> (i * 8).as<u64>()) & 255).as<u8>() }
+}
+
+pub fn read(source: &[u8], at: usize) -> u64 {
+    let value: u64 = 0
+    for i in 0..8 { value = value | (source[at + i].as<u64>() << (i * 8).as<u64>()) }
+    value
+}
+
+pub fn encode(out: &var [u8], at: usize, value: usize) {
+    for i in 0..4 { out[at + i] = ((value >> (i * 8)) & 255).as<u8>() }
+}
+
+pub fn number(source: &[u8], at: usize) -> usize {
+    let value: usize = 0
+    for i in 0..4 { value = value | (source[at + i].as<usize>() << (i * 8)) }
+    value
+}
+
+pub fn words(items: &[u64], sum: &var [u8]) -> bool {
+    early sum.len() != 32 => false
+    const total = items.len() * 8
+    let raw = List.filled(total, blank)
+    early raw.len() != total => false
+    for i in 0..items.len() { write(&var raw, i * 8, items[i]) }
+    hash(&raw[..total], sum)
+}
+
+pub fn hex(sum: &[u8], haven: &var [u8]) -> usize {
+    early sum.len() != 32 || haven.len() < 64 => 0
+    for i in 0..32 {
+        haven[i * 2] = digits[((sum[i] >> 4) & 15).as<usize>()]
+        haven[i * 2 + 1] = digits[(sum[i] & 15).as<usize>()]
+    }
+    64
+}
+
+fn locate(entry: Entry, haven: &var [u8]) -> usize {
+    const root = entry.store.root
+    early root.len() == 0 || entry.key.len() != 32 || root.len() + 96 > haven.len() => 0
+    for i in 0..root.len() { haven[i] = root[i] }
+    haven[root.len()] = 0x2f
+    const mid = entry.shelf.write(haven, root.len() + 1)
+    early mid + 66 > haven.len() => 0
+    haven[mid] = 0x2f
+    const tail = hex(entry.key, &var haven[mid + 1..])
+    early tail != 64 => 0
+    mid + 1 + tail
+}
+
+fn fill(handle: i64, haven: &var [u8]) -> i64 {
+    let used: usize = 0
+    loop {
+        early used >= haven.len() => break -1
+        const got = host.read(handle, &var haven[used..])
+        early got < 0 => break -1
+        early got == 0 => break used.as<i64>()
+        used += got.as<usize>()
+    }
+}
+
+pub fn save(entry: Entry, payload: &[u8]) -> bool {
+    early !entry.store.active || entry.store.root.len() == 0 || entry.key.len() != 32 => false
+    let path = List.filled(1024, blank)
+    early path.len() != 1024 => false
+    const length = locate(entry, &var path[..1024])
+    early length == 0 => false
+    const total = payload.len() + 32
+    let sealed = List.filled(total, blank)
+    early sealed.len() != total => false
+    sealed[..payload.len()].copy(payload)
+    early !hash(payload, &var sealed[payload.len()..total]) => false
+    output.store(&path[..length], &sealed, 5) == 0
+}
+
+pub fn load(entry: Entry, room: &var [u8]) -> i64 {
+    early !entry.store.active || entry.store.root.len() == 0 || entry.key.len() != 32 || room.len() < 32 => -1
+    let path = List.filled(1024, blank)
+    early path.len() != 1024 => -1
+    const length = locate(entry, &var path[..1024])
+    early length == 0 => -1
+    const handle = host.open(&path[..length], 0)
+    early handle < 0 => -1
+    const got = fill(handle, room)
+    host.close(handle)
+    early got < 32 => -1
+    const size = got.as<usize>() - 32
+    let check: [u8; 32] = [blank; 32]
+    early !hash(&room[..size], &var check) => -1
+    early !paths.same(&check, &room[size..size + 32]) => -1
+    size.as<i64>()
+}

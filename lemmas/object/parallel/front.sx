@@ -1,0 +1,229 @@
+import lower.ingest.tape
+import model.frame.arena
+import parallel.mail
+import parallel.workers
+import site.text.operators
+import syntax.graph.modules
+import syntax.parse.syntax
+import thread
+
+const zero: u64 = 0
+
+pub view Buffer {
+    pub words: &var [u64]
+    pub offsets: &var [usize]
+    pub counts: &var [usize]
+    pub used: usize
+}
+
+pub struct Chunk {
+    pub valid: bool
+    pub counts: List<usize>
+    pub words: List<u64>
+    pub used: usize
+}
+
+view Job {
+    g: modules.Graph
+    files: &[usize]
+    out: &mail.Box
+}
+
+pub fn empty() -> Chunk {
+    Chunk { valid: false, counts: List.filled(0, 0), words: List.filled(0, zero), used: 0 }
+}
+
+fn budget(g: modules.Graph, files: &[usize]) -> usize {
+    let bytes: usize = 0
+    for i in 0..files.len() {
+        const f = g.files[files[i]]
+        bytes += f.end - f.source + 16
+    }
+    bytes * 3 + 1024
+}
+
+fn single(source: &[u8], words: &var [u64], used: usize) -> usize {
+    const head = arena.tape().right.tail.header
+    const need = head + (source.len() + 4) * 3
+    let scratch = List.filled(need, zero)
+    early scratch.len() != need => 0
+    const tokens = tape.lex(source, &var scratch[..need])
+    early tokens == 0 || used + tokens * 3 > words.len() => 0
+    early !tape.check(source, &scratch[..tokens * 3], tokens) => 0
+    early syntax.inspect(source).stage != 0 => 0
+    for k in 0..(tokens * 3) { words[used + k] = scratch[k] }
+    tokens
+}
+
+fn process(g: modules.Graph, files: &[usize]) -> Chunk {
+    const cap = budget(g, files)
+    let words = List.filled(cap, zero)
+    let counts = List.filled(files.len(), 0)
+    early words.len() != cap || counts.len() != files.len() => empty()
+    let used: usize = 0
+    let valid = true
+    let index: usize = 0
+    loop {
+        early !valid || index >= files.len() => break Chunk { valid, counts, words, used }
+        const file = g.files[files[index]]
+        const tokens = single(&g.data[file.source..file.end], &var words[..cap], used)
+        early tokens == 0 => break empty()
+        counts[index] = tokens
+        used += tokens * 3
+        index += 1
+    }
+}
+
+fn pack(source: &[u64], at: usize) -> [u64; 5] {
+    let frame: [u64; 5] = [zero; 5]
+    for i in 0..5 {
+        early at + i >= source.len() => break
+        frame[i] = source[at + i]
+    }
+    frame
+}
+
+pub fn send(box: &mail.Box, chunk: &Chunk) -> i64 {
+    const ready = operators.widen(chunk.valid, 1, 0)
+    mail.push(box, &[ready, chunk.counts.len().as<u64>(), chunk.used.as<u64>(), 0, 0], 1)
+    early !chunk.valid => 0
+    let at: usize = 0
+    loop {
+        early at >= chunk.counts.len() => break
+        let frame: [u64; 5] = [zero; 5]
+        for i in 0..5 {
+            early at + i >= chunk.counts.len() => break
+            frame[i] = chunk.counts[at + i].as<u64>()
+        }
+        mail.push(box, &frame, 2)
+        at += 5
+    }
+    at = 0
+    loop {
+        early at >= chunk.used => break
+        const frame = pack(&chunk.words[..chunk.used], at)
+        mail.push(box, &frame, 3)
+        at += 5
+    }
+    const done: [u64; 5] = [zero; 5]
+    mail.push(box, &done, 9)
+    0
+}
+
+fn store(target: &var [usize], cursor: usize, frame: &[u64; 5], active: bool) -> usize {
+    early !active => cursor
+    let at = cursor
+    for i in 0..5 {
+        early at >= target.len() => break
+        target[at] = frame[i].as<usize>()
+        at += 1
+    }
+    at
+}
+
+fn copy(target: &var [u64], cursor: usize, frame: &[u64; 5], active: bool) -> usize {
+    early !active => cursor
+    let at = cursor
+    for i in 0..5 {
+        early at >= target.len() => break
+        target[at] = frame[i]
+        at += 1
+    }
+    at
+}
+
+pub fn receive(box: &mail.Box, active: bool) -> Chunk {
+    early !active => Chunk { valid: true, counts: List.filled(0, 0), words: List.filled(0, zero), used: 0 }
+    let frame: [u64; 5] = [zero; 5]
+    const tag = mail.pull(box, &var frame)
+    early tag != 1 || frame[0] == 0 => empty()
+    const files = frame[1].as<usize>()
+    const used = frame[2].as<usize>()
+    let counts = List.filled(files, 0)
+    let words = List.filled(used, zero)
+    early counts.len() != files || words.len() != used => empty()
+    let item: usize = 0
+    let word: usize = 0
+    loop {
+        const next = mail.pull(box, &var frame)
+        early next == 9 => break Chunk { valid: true, counts, words, used }
+        item = store(&var counts[..files], item, &frame, next == 2)
+        word = copy(&var words[..used], word, &frame, next == 3)
+    }
+}
+
+Job : thread.Task {
+    fn run(self: &Job) -> i64 {
+        const chunk = process(self.g, self.files)
+        send(self.out, &chunk)
+    }
+}
+
+fn merge(files: &[usize], chunk: &Chunk, chamber: &var Buffer) -> bool {
+    early !chunk.valid || chunk.counts.len() != files.len() => false
+    const start = chamber.used
+    early start + chunk.used > chamber.words.len() => false
+    for i in 0..chunk.used { chamber.words[start + i] = chunk.words[i] }
+    let offset = start
+    for i in 0..files.len() {
+        const owner = files[i]
+        const n = chunk.counts[i]
+        chamber.offsets[owner] = offset
+        chamber.counts[owner] = n
+        offset += n * 3
+    }
+    chamber.used = start + chunk.used
+    true
+}
+
+fn cut(total: usize, index: usize, parts: usize) -> usize {
+    operators.pick(index >= parts, total, (total * index) / parts)
+}
+
+fn parallel(g: modules.Graph, files: &[usize], chamber: &var Buffer, jobs: usize) -> Option<bool> {
+    const a = cut(files.len(), 1, jobs)
+    const b = cut(files.len(), 2, jobs)
+    const c = cut(files.len(), 3, jobs)
+    const head = &files[..a]
+    const one = &files[a..b]
+    const two = &files[b..c]
+    const three = &files[c..]
+    let west = workers.slot()?
+    let east = workers.slot()?
+    let south = workers.slot()?
+    const left = Job { g, files: one, out: &west }
+    const center = Job { g, files: two, out: &east }
+    const right = Job { g, files: three, out: &south }
+    const alpha = workers.launch(&left, jobs >= 2 && one.len() > 0)
+    const beta = workers.launch(&center, jobs >= 3 && two.len() > 0)
+    const gamma = workers.launch(&right, jobs >= 4 && three.len() > 0)
+    const first = process(g, head)
+    const second = receive(&west, jobs >= 2 && one.len() > 0)
+    const third = receive(&east, jobs >= 3 && two.len() > 0)
+    const fourth = receive(&south, jobs >= 4 && three.len() > 0)
+    const fine = workers.wait(alpha, jobs >= 2 && one.len() > 0)
+    const good = workers.wait(beta, jobs >= 3 && two.len() > 0)
+    const clean = workers.wait(gamma, jobs >= 4 && three.len() > 0)
+    early !fine || !good || !clean => Option.some(false)
+    early !merge(head, &first, chamber) => Option.some(false)
+    early jobs >= 2 && one.len() > 0 && !merge(one, &second, chamber) => Option.some(false)
+    early jobs >= 3 && two.len() > 0 && !merge(two, &third, chamber) => Option.some(false)
+    early jobs >= 4 && three.len() > 0 && !merge(three, &fourth, chamber) => Option.some(false)
+    Option.some(true)
+}
+
+fn direct(g: modules.Graph, files: &[usize], chamber: &var Buffer) -> bool {
+    const built = process(g, files)
+    merge(files, &built, chamber)
+}
+
+pub fn wave(g: modules.Graph, files: &[usize], chamber: &var Buffer) -> bool {
+    early files.len() == 0 => true
+    const raw = workers.limit()
+    const jobs = operators.pick(raw > files.len(), files.len(), raw)
+    early jobs <= 1 || files.len() < 4 => direct(g, files, chamber)
+    switch parallel(g, files, chamber, jobs) {
+        Option.some(done) => done
+        Option.none => direct(g, files, chamber)
+    }
+}
