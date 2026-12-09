@@ -1,10 +1,182 @@
 import check.domain.width
 import core.measure
-import model.frame.arena
-import model.frame.frame
-import model.frame.lens
-import model.frame.stack
-import model.frame.table
+import model.frame.{arena, frame, lens, stack, table}
+import site.text.operators
+
+enum Symbol: usize {
+    owner = 1
+}
+
+enum Field: usize {
+    value = 4
+    kind = 5
+    form = 6
+}
+
+enum Variant: usize {
+    value = 9
+}
+
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+pub interface Constant {
+    fn evaluate(self: &var Self)
+}
+
+Scope : Self {
+    fn resolve(self: &var Self, row: usize, active: bool) {
+        early !active
+        let saved = lens.position(self.left)
+        let owner = lens.owner(self.left)
+        arena.owner(self.left, self.cells[row + Symbol.owner.raw()])
+        arena.seek(self.left, arena.cell(self.cells, row + 4))
+        let got = self.construct()
+        arena.seek(self.left, saved.as<usize>())
+        arena.owner(self.left, owner)
+        early !arena.good(self.left)
+        let want = arena.cell(self.cells, row + 3)
+        let bad = want > 0 && want != got.kind
+        self.fault(lens.Bounds { low: arena.cell(self.cells, row + 2), high: 79 }, bad)
+        early bad
+        self.cells[row + Field.value.raw()] = got.bits
+        self.cells[row + Field.kind.raw()] = got.kind.as<u64>()
+        self.cells[row + Field.form.raw()] = 0
+    }
+    fn fault(self: &var Self, bounds: lens.Bounds, bad: bool) {
+        early !bad
+        frame.diagnose(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, bounds.low, bounds.high)
+    }
+    fn fail(self: &var Self, bounds: lens.Bounds) -> measure.Value {
+        frame.diagnose(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, bounds.low, bounds.high)
+        measure.Value { bits: 0, kind: 0 }
+    }
+    fn construct(self: &var Self) -> measure.Value {
+        let token = stack.name(lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
+        let item = table.lookup(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, token)
+        early item == 0 || self.cells[item] != 50 => self.fail(lens.Bounds { low: token, high: 79 })
+        let dot = table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".")
+        early dot => self.convert(item)
+        self.literal(lens.Bounds { low: item, high: token })
+    }
+    fn convert(self: &var Self, item: usize) -> measure.Value {
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "from")
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "(")
+        let start = lens.position(self.left).as<usize>()
+        let raw = measure.binary(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, 1)
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ")")
+        early !arena.good(self.left) => measure.Value { bits: 0, kind: 0 }
+        let backing = arena.cell(self.cells, item + 10)
+        early !arena.compatible(backing, raw.kind) => self.fail(lens.Bounds { low: start, high: 98 })
+        let total = arena.cell(self.cells, item + 9)
+        measure.Value { bits: raw.bits & width.cover(total), kind: item + 32 }
+    }
+    fn literal(self: &var Self, bounds: lens.Bounds) -> measure.Value {
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "{")
+        let state = Build { item: bounds.low, word: 0, base: 0, seen: 0, updated: 0, filled: false }
+        loop {
+            early !arena.good(self.left) => break
+            let closed = stack.reads(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "}")
+            early closed => break
+            self.entry(&var state)
+            let more = table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ",")
+            early !more => break
+        }
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "}")
+        early !arena.good(self.left) => measure.Value { bits: 0, kind: 0 }
+        self.finish(state, bounds.high)
+    }
+    fn entry(self: &var Self, state: &var Build) {
+        let spread = table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "..")
+        early spread => self.inherit(state)
+        let name = stack.name(lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
+        let member = table.variant(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: state.item + 32, high: name })
+        early member == 0 => self.fault(lens.Bounds { low: name, high: 85 }, true)
+        let index = (member - state.item) / width.step() - 1
+        let one: u64 = 1
+        let flag = one << index.as<u64>()
+        early (state.seen & flag) != 0 => self.fault(lens.Bounds { low: name, high: 85 }, true)
+        let colon = table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ":")
+        let start = lens.position(self.left).as<usize>()
+        self.rewind(name, colon)
+        let formal = arena.taper(self.cells, member)
+        let got = self.value(formal)
+        early !arena.good(self.left)
+        early !arena.compatible(formal, got.kind) => self.fault(lens.Bounds { low: name, high: 98 }, true)
+        let size = arena.cell(self.cells, member + 6)
+        let offset = arena.cell(self.cells, member + 4)
+        let mask = width.cover(size)
+        early got.bits > mask => self.fault(lens.Bounds { low: start, high: 98 }, true)
+        let span = mask << offset.as<u64>()
+        state.word = (state.word & (span ^ 0xffffffffffffffff)) | ((got.bits & mask) << offset.as<u64>())
+        state.seen = state.seen | flag
+        state.updated = state.updated | span
+    }
+    fn rewind(self: &var Self, name: usize, colon: bool) {
+        early colon
+        arena.seek(self.left, name)
+    }
+    fn inherit(self: &var Self, state: &var Build) {
+        let at = lens.position(self.left).as<usize>()
+        early state.filled => self.fault(lens.Bounds { low: at, high: 85 }, true)
+        let got = self.value(state.item + 32)
+        early !arena.good(self.left)
+        early got.kind != state.item + 32 => self.fault(lens.Bounds { low: at, high: 85 }, true)
+        state.base = got.bits
+        state.filled = true
+    }
+    fn value(self: &var Self, formal: usize) -> measure.Value {
+        early formal >= 32 && self.cells[formal - 32] == 50 => self.nested()
+        early formal >= 32 && self.cells[formal - 32] == 3 => self.choice(formal)
+        measure.binary(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, 1)
+    }
+    fn nested(self: &var Self) -> measure.Value {
+        let at = lens.position(self.left).as<usize>()
+        let direct = frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, at + 1, "{") ||
+            (frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, at + 1, ".") &&
+                frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, at + 2, "from"))
+        early direct => self.construct()
+        let token = stack.name(lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
+        let item = table.lookup(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, token)
+        early item > 0 && self.cells[item] == 8 && self.cells[item + Field.form.raw()] == 0 => measure.Value { bits: self.cells[item + Field.value.raw()], kind: arena.taper(self.cells, item) }
+        self.fail(lens.Bounds { low: token, high: 98 })
+    }
+    fn choice(self: &var Self, formal: usize) -> measure.Value {
+        let token = stack.name(lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
+        let item = table.lookup(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, token)
+        early item > 0 && self.cells[item] == 8 && self.cells[item + Field.form.raw()] == 0 => measure.Value { bits: self.cells[item + Field.value.raw()], kind: arena.taper(self.cells, item) }
+        early item + 32 != formal => self.fail(lens.Bounds { low: token, high: 98 })
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".")
+        let name = stack.name(lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
+        let member = table.variant(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: formal, high: name })
+        early member == 0 => self.fail(lens.Bounds { low: name, high: 98 })
+        measure.Value { bits: self.cells[member + Variant.value.raw()], kind: formal }
+    }
+    fn finish(self: &var Self, state: Build, token: usize) -> measure.Value {
+        let total = arena.cell(self.cells, state.item + 9)
+        early state.filled => measure.Value { bits: ((state.base & (state.updated ^ 0xffffffffffffffff)) | state.word) & width.cover(total), kind: state.item + 32 }
+        let count = (width.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).tally(state.item)
+        early state.seen != width.cover(count) => self.fail(lens.Bounds { low: token, high: 85 })
+        measure.Value { bits: state.word & width.cover(total), kind: state.item + 32 }
+    }
+}
+
+Scope : Constant {
+    fn evaluate(self: &var Scope) {
+        let row = lens.symbols(self.left).as<usize>()
+        let ceil = lens.ceiling(self.left).as<usize>()
+        loop {
+            early !arena.good(self.left) || row >= ceil => break
+            let pending = self.cells[row] == 8 && self.cells[row + Field.form.raw()] == 3
+            self.resolve(row, pending)
+            row += width.step()
+        }
+    }
+}
 
 struct Build {
     item: usize
@@ -17,164 +189,57 @@ struct Build {
 
 Build : Copy {}
 
-pub fn evaluate(focus: &var lens.Charter) {
-    let row = lens.symbols(focus.left).as<usize>()
-    let ceil = lens.ceiling(focus.left).as<usize>()
+enum Escape: u8 {
+    line = 10
+    back = 13
+    tab = 9
+    zero = 0
+    other = 255
+}
+
+bucket escaped(raw: u8) -> Escape on raw {
+    0x6e => Escape.line
+    0x72 => Escape.back
+    0x74 => Escape.tab
+    0x30 => Escape.zero
+    _ => Escape.other
+}
+
+fn escape(raw: u8) -> u8 {
+    const glyph = escaped(raw)
+    early glyph == Escape.other => raw
+    glyph.raw()
+}
+
+pub fn decode(data: &[u8], span: lens.Span, out: &var [u8]) -> usize {
+    let at = span.start
+    let written: usize = 0
     loop {
-        early !arena.good(focus.left) || row >= ceil => break
-        let pending = focus.cells[row] == 8 && focus.cells[row + 6] == 3
-        resolve(focus, row, pending)
-        row += width.step()
+        early at >= span.stop || written >= out.len() => break written
+        const slashed = data[at] == 0x5c && at + 1 < span.stop
+        out[written] = pick(slashed, data, at)
+        at += operators.pick(slashed, 2, 1)
+        written += 1
     }
 }
 
-fn resolve(focus: &var lens.Charter, row: usize, active: bool) {
-    early !active
-    let saved = lens.position(focus.left)
-    let owner = lens.owner(focus.left)
-    arena.owner(focus.left, focus.cells[row + 1])
-    arena.seek(focus.left, arena.cell(focus.cells, row + 4))
-    let got = construct(focus)
-    arena.seek(focus.left, saved.as<usize>())
-    arena.owner(focus.left, owner)
-    early !arena.good(focus.left)
-    let want = arena.cell(focus.cells, row + 3)
-    let bad = want > 0 && want != got.kind
-    fault(focus, lens.Bounds { low: arena.cell(focus.cells, row + 2), high: 79 }, bad)
-    early bad
-    focus.cells[row + 4] = got.bits
-    focus.cells[row + 5] = got.kind.as<u64>()
-    focus.cells[row + 6] = 0
+fn pick(slashed: bool, data: &[u8], at: usize) -> u8 {
+    early slashed => escape(data[at + 1])
+    data[at]
 }
 
-fn fault(focus: &var lens.Charter, bounds: lens.Bounds, bad: bool) {
-    early !bad
-    frame.diagnose(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, bounds.low, bounds.high)
-}
-
-fn empty() -> measure.Value {
-    measure.Value { bits: 0, kind: 0 }
-}
-
-fn fail(focus: &var lens.Charter, bounds: lens.Bounds) -> measure.Value {
-    frame.diagnose(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, bounds.low, bounds.high)
-    empty()
-}
-
-fn construct(focus: &var lens.Charter) -> measure.Value {
-    let token = stack.name(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
-    let item = table.lookup(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, token)
-    early item == 0 || focus.cells[item] != 50 => fail(focus, lens.Bounds { low: token, high: 79 })
-    let dot = table.take(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, ".")
-    early dot => convert(focus, item)
-    literal(focus, lens.Bounds { low: item, high: token })
-}
-
-fn convert(focus: &var lens.Charter, item: usize) -> measure.Value {
-    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "from")
-    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "(")
-    let start = lens.position(focus.left).as<usize>()
-    let raw = measure.binary(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, 1)
-    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, ")")
-    early !arena.good(focus.left) => empty()
-    let backing = arena.cell(focus.cells, item + 10)
-    early !arena.compatible(backing, raw.kind) => fail(focus, lens.Bounds { low: start, high: 98 })
-    let total = arena.cell(focus.cells, item + 9)
-    measure.Value { bits: raw.bits & width.cover(total), kind: item + 32 }
-}
-
-fn literal(focus: &var lens.Charter, bounds: lens.Bounds) -> measure.Value {
-    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "{")
-    let state = Build { item: bounds.low, word: 0, base: 0, seen: 0, updated: 0, filled: false }
+pub fn equal(data: &[u8], left: lens.Span, right: lens.Span) -> bool {
+    let one = left.start
+    let two = right.start
+    let cell: [u8; 1] = [0; 1]
+    let other: [u8; 1] = [0; 1]
     loop {
-        early !arena.good(focus.left) => break
-        let closed = stack.reads(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "}")
-        early closed => break
-        entry(focus, &var state)
-        let more = table.take(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, ",")
-        early !more => break
+        const a = decode(data, lens.Span { start: one, stop: left.stop }, &var cell)
+        const b = decode(data, lens.Span { start: two, stop: right.stop }, &var other)
+        early a != b => break false
+        early a == 0 => break true
+        early cell[0] != other[0] => break false
+        one += operators.pick(data[one] == 0x5c && one + 1 < left.stop, 2, 1)
+        two += operators.pick(data[two] == 0x5c && two + 1 < right.stop, 2, 1)
     }
-    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "}")
-    early !arena.good(focus.left) => empty()
-    finish(focus, state, bounds.high)
-}
-
-fn entry(focus: &var lens.Charter, state: &var Build) {
-    let spread = table.take(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, "..")
-    early spread => inherit(focus, state)
-    let name = stack.name(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
-    let member = table.variant(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: state.item + 32, high: name })
-    early member == 0 => fault(focus, lens.Bounds { low: name, high: 85 }, true)
-    let index = (member - state.item) / width.step() - 1
-    let one: u64 = 1
-    let flag = one << index.as<u64>()
-    early (state.seen & flag) != 0 => fault(focus, lens.Bounds { low: name, high: 85 }, true)
-    let colon = table.take(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, ":")
-    let start = lens.position(focus.left).as<usize>()
-    rewind(focus, name, colon)
-    let formal = arena.taper(focus.cells, member)
-    let got = value(focus, formal)
-    early !arena.good(focus.left)
-    early !arena.compatible(formal, got.kind) => fault(focus, lens.Bounds { low: name, high: 98 }, true)
-    let size = arena.cell(focus.cells, member + 6)
-    let offset = arena.cell(focus.cells, member + 4)
-    let mask = width.cover(size)
-    early got.bits > mask => fault(focus, lens.Bounds { low: start, high: 98 }, true)
-    let span = mask << offset.as<u64>()
-    state.word = (state.word & (span ^ 0xffffffffffffffff)) | ((got.bits & mask) << offset.as<u64>())
-    state.seen = state.seen | flag
-    state.updated = state.updated | span
-}
-
-fn rewind(focus: &var lens.Charter, name: usize, colon: bool) {
-    early colon
-    arena.seek(focus.left, name)
-}
-
-fn inherit(focus: &var lens.Charter, state: &var Build) {
-    let at = lens.position(focus.left).as<usize>()
-    early state.filled => fault(focus, lens.Bounds { low: at, high: 85 }, true)
-    let got = value(focus, state.item + 32)
-    early !arena.good(focus.left)
-    early got.kind != state.item + 32 => fault(focus, lens.Bounds { low: at, high: 85 }, true)
-    state.base = got.bits
-    state.filled = true
-}
-
-fn value(focus: &var lens.Charter, formal: usize) -> measure.Value {
-    early formal >= 32 && focus.cells[formal - 32] == 50 => nested(focus)
-    early formal >= 32 && focus.cells[formal - 32] == 3 => choice(focus, formal)
-    measure.binary(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, 1)
-}
-
-fn nested(focus: &var lens.Charter) -> measure.Value {
-    let at = lens.position(focus.left).as<usize>()
-    let direct = frame.spells(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, at + 1, "{") ||
-        (frame.spells(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, at + 1, ".") &&
-            frame.spells(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, at + 2, "from"))
-    early direct => construct(focus)
-    let token = stack.name(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
-    let item = table.lookup(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, token)
-    early item > 0 && focus.cells[item] == 8 && focus.cells[item + 6] == 0 => measure.Value { bits: focus.cells[item + 4], kind: arena.taper(focus.cells, item) }
-    fail(focus, lens.Bounds { low: token, high: 98 })
-}
-
-fn choice(focus: &var lens.Charter, formal: usize) -> measure.Value {
-    let token = stack.name(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
-    let item = table.lookup(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, token)
-    early item > 0 && focus.cells[item] == 8 && focus.cells[item + 6] == 0 => measure.Value { bits: focus.cells[item + 4], kind: arena.taper(focus.cells, item) }
-    early item + 32 != formal => fail(focus, lens.Bounds { low: token, high: 98 })
-    table.need(focus.data, lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, ".")
-    let name = stack.name(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge })
-    let member = table.variant(lens.Charter { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: formal, high: name })
-    early member == 0 => fail(focus, lens.Bounds { low: name, high: 98 })
-    measure.Value { bits: focus.cells[member + 9], kind: formal }
-}
-
-fn finish(focus: &var lens.Charter, state: Build, token: usize) -> measure.Value {
-    let total = arena.cell(focus.cells, state.item + 9)
-    early state.filled => measure.Value { bits: ((state.base & (state.updated ^ 0xffffffffffffffff)) | state.word) & width.cover(total), kind: state.item + 32 }
-    let count = width.tally(focus, state.item)
-    early state.seen != width.cover(count) => fail(focus, lens.Bounds { low: token, high: 85 })
-    measure.Value { bits: state.word & width.cover(total), kind: state.item + 32 }
 }

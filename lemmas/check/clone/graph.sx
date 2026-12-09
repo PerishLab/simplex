@@ -1,11 +1,90 @@
 import ir.instruction
 import ir.layout.memory
-import model.frame.arena
-import model.frame.frame
-import model.frame.index
-import model.frame.lens
-import model.frame.table
+import model.frame.{arena, frame, index, lens, table}
+import shape
 import site.text.operators
+
+pub view Source {
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+pub interface Trace {
+    fn step(self: &var Self, cursor: usize, machine: &var Machine) -> usize
+}
+
+Source : Self {
+    fn results(self: &var Self, oasis: u64, bounds: lens.Bounds) -> usize {
+        const start = lens.origin(self.left).as<usize>() + bounds.low
+        early oasis == instruction.Code.call.raw() => 1
+        early oasis == instruction.Code.dual.raw() => 2
+        early bounds.high >= 4 && start + 4 <= self.cells.len() && self.cells[start + shape.Header.results.raw()] == instruction.Code.results.raw() => self.cells[start + shape.Header.count.raw()].as<usize>()
+        1
+    }
+    fn target(self: &var Self, word: Word) -> u64 {
+        const item = table.routine(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, word.abase.as<usize>())
+        early item == 0 => 1
+        const origin = lens.origin(self.left).as<usize>()
+        const site = (self.cells[item + shape.Symbol.body.raw()] >> 32).as<usize>()
+        const length = (self.cells[item + shape.Symbol.body.raw()] & 4294967295).as<usize>()
+        const inputs = arity(self.cells, lens.Bounds { low: origin, high: site }, length)
+        const outputs = self.results(word.oasis, lens.Bounds { low: site, high: length })
+        inputs.as<u64>() | (outputs.as<u64>() << 16) | (item.as<u64>() << 32)
+    }
+    fn call(self: &var Self, machine: &var Machine) -> usize {
+        const word = Word { oasis: machine.work[512], abase: machine.work[513] }
+        const info = self.target(word)
+        const inputs = (info & 65535).as<usize>()
+        const outputs = ((info >> 16) & 65535).as<usize>()
+        const item = (info >> 32).as<usize>()
+        const label = recursion(lens.Bounds { low: item, high: machine.state.owner }, word.abase)
+        const mix = machine.drain(inputs, node(30, word.oasis, label))
+        for lane in 0..outputs { machine.push(node(31, mix, lane.as<u64>())) }
+        early outputs != 0 => 1
+        machine.effect(node(32, mix, 0))
+        1
+    }
+    fn parameter(self: &var Self, bounds: lens.Bounds) -> u64 {
+        const member = frame.member(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, bounds)
+        early member == 0 => 0
+        const kind = self.cells[member + shape.Symbol.kind.raw()].as<usize>()
+        early kind >= 32 && (self.cells[kind - 32] == 10 || self.cells[kind - 32] == 40) => 1
+        0
+    }
+    fn argument(self: &var Self, abase: u64, machine: &var Machine) -> usize {
+        const tag = self.parameter(lens.Bounds { low: machine.state.owner, high: abase.as<usize>() })
+        machine.tagged(Word { oasis: node(11, abase, 0), abase: tag })
+        0
+    }
+    fn invoking(self: &var Self, word: Word, machine: &var Machine) -> usize {
+        machine.work[512] = word.oasis
+        machine.work[513] = word.abase
+        self.call(machine)
+    }
+}
+
+Source : Trace {
+    fn step(self: &var Source, cursor: usize, machine: &var Machine) -> usize {
+        const base = lens.origin(self.left).as<usize>() + machine.state.site + cursor * 2
+        const word = Word { oasis: self.cells[base], abase: index.plain(self.cells[base], self.cells[base + shape.Header.operand.raw()]) }
+        const table = 520 + machine.state.slots * 2
+        early word.oasis == instruction.Code.literal.raw() || word.oasis == instruction.Code.pointer.raw() => literal(word.abase, machine)
+        early word.oasis == instruction.Code.text.raw() => text(word.abase, machine)
+        early word.oasis == instruction.Code.argument.raw() => self.argument(word.abase, machine)
+        early word.oasis == instruction.Code.load.raw() && word.abase.as<usize>() < machine.state.slots => machine.loading(lens.Bounds { low: word.abase.as<usize>(), high: table })
+        early word.oasis == instruction.Code.store.raw() && word.abase.as<usize>() < machine.state.slots => machine.storing(lens.Bounds { low: word.abase.as<usize>(), high: table })
+        early word.oasis == instruction.Code.increment.raw() && word.abase.as<usize>() < machine.state.slots => machine.bumping(lens.Bounds { low: word.abase.as<usize>(), high: table })
+        early word.oasis == instruction.Code.local.raw() => addressing(word.abase, machine)
+        early word.oasis == instruction.Code.pick.raw() => picking(word.abase.as<usize>(), machine)
+        early word.oasis == instruction.Code.drop.raw() => machine.dropping()
+        early shape.form(word.oasis) == shape.Form.unary => word.unary(machine)
+        early word.oasis == instruction.Code.select.raw() => selecting(word.oasis, machine)
+        early word.oasis == instruction.Code.call.raw() || word.oasis == instruction.Code.dual.raw() || word.oasis == instruction.Code.invoke.raw() => self.invoking(word, machine)
+        early word.oasis >= 50 && word.oasis <= 66 => word.region(machine)
+        word.binary(machine)
+    }
+}
 
 const basis: u64 = 14695981039346656037
 const anchored: u64 = 9223372036854775808
@@ -15,6 +94,7 @@ pub struct Digest {
     pub high: u64
     pub steps: usize
 }
+
 Digest : Copy {}
 
 pub struct State {
@@ -25,6 +105,7 @@ pub struct State {
     pub depth: usize
     pub effects: usize
 }
+
 State : Copy {}
 
 pub view Machine {
@@ -36,77 +117,162 @@ struct Word {
     oasis: u64
     abase: u64
 }
+
 Word : Copy {}
+
+pub interface Operands {
+    fn pull(self: &var Self) -> u64
+}
+
+Machine : Self {
+    fn tagged(self: &var Self, word: Word) {
+        early self.state.depth >= 256
+        self.work[self.state.depth] = word.oasis
+        self.work[256 + self.state.depth] = word.abase
+        self.state.depth += 1
+    }
+    fn push(self: &var Self, value: u64) {
+        self.tagged(Word { oasis: value, abase: 0 })
+    }
+    fn pop(self: &var Self) -> u64 {
+        early self.state.depth == 0 => 0
+        self.state.depth = self.state.depth - 1
+        self.work[self.state.depth]
+    }
+    fn metadata(self: &Self) -> u64 {
+        early self.state.depth == 0 => 0
+        self.work[256 + self.state.depth - 1]
+    }
+    fn drain(self: &var Self, count: usize, seed: u64) -> u64 {
+        let value = seed
+        for index in 0..count { value = lower(lower(value, index.as<u64>() + 1), self.pull()) }
+        value
+    }
+    fn effect(self: &var Self, value: u64) {
+        early self.state.effects >= 512
+        self.work[520 + self.state.slots * 2 + self.state.effects] = value
+        self.state.effects += 1
+    }
+    fn field(self: &var Self, seed: u64) -> u64 {
+        const second = self.metadata()
+        const index = self.pop()
+        const width = self.pop()
+        const first = self.metadata()
+        const base = self.pop()
+        const word = Word { oasis: first, abase: second }
+        lower(lower(lower(lower(seed, word.offset()), index), width), base)
+    }
+    fn dropping(self: &var Self) -> usize {
+        self.effect(node(15, self.pop(), 0))
+        0
+    }
+    fn loading(self: &var Self, bounds: lens.Bounds) -> usize {
+        self.tagged(Word { oasis: self.work[520 + bounds.low], abase: self.work[bounds.high + 512 + bounds.low] })
+        0
+    }
+    fn storing(self: &var Self, bounds: lens.Bounds) -> usize {
+        self.work[bounds.high + 512 + bounds.low] = self.metadata()
+        self.work[520 + bounds.low] = self.pop()
+        self.work[520 + self.state.slots + bounds.low] = 1
+        0
+    }
+    fn bumping(self: &var Self, bounds: lens.Bounds) -> usize {
+        self.work[bounds.high + 512 + bounds.low] = 0
+        self.work[520 + bounds.low] = node(instruction.Code.add.raw(), self.work[520 + bounds.low], self.pop())
+        self.work[520 + self.state.slots + bounds.low] = 1
+        1
+    }
+}
+
+Machine : Operands {
+    fn pull(self: &var Machine) -> u64 {
+        const tag = self.metadata()
+        stamp([self.pop(), tag])
+    }
+}
+
+Word : Self {
+    fn offset(self: &Self) -> u64 {
+        early self.oasis == 1 && self.abase >= 2 => self.abase
+        0
+    }
+    fn region(self: &Self, machine: &var Machine) -> usize {
+        early self.oasis == instruction.Code.read.raw() || self.oasis == instruction.Code.address.raw() => self.reading(machine)
+        early self.oasis == instruction.Code.write.raw() => self.writing(machine)
+        early self.oasis == instruction.Code.slice.raw() || self.oasis == instruction.Code.span.raw() => self.spanned(machine, 4, 42)
+        early self.oasis == instruction.Code.record.raw() => self.recording(machine)
+        early self.oasis == instruction.Code.row.raw() => self.rowing(machine)
+        early self.oasis == instruction.Code.allocate.raw() => twin([47, self.abase], machine, 1)
+        early self.oasis == instruction.Code.fill.raw() => self.spanned(machine, 2, 48)
+        early self.oasis == instruction.Code.free.raw() => freeing(self.oasis, machine)
+        self.hosting(machine)
+    }
+    fn reading(self: &Self, machine: &var Machine) -> usize {
+        machine.push(machine.field(node(40, self.oasis, self.abase)))
+        1
+    }
+    fn writing(self: &Self, machine: &var Machine) -> usize {
+        const value = machine.pull()
+        machine.effect(lower(machine.field(node(41, self.oasis, self.abase)), value))
+        1
+    }
+    fn spanned(self: &Self, machine: &var Machine, count: usize, base: u64) -> usize {
+        const mix = machine.drain(count, node(base, self.oasis, self.abase))
+        machine.push(node(base + 1, mix, 0))
+        machine.push(node(base + 1, mix, 1))
+        1
+    }
+    fn recording(self: &Self, machine: &var Machine) -> usize {
+        const mix = machine.field(node(44, self.oasis, self.abase))
+        for lane in 0..self.abase.as<usize>() { machine.push(node(45, mix, lane.as<u64>())) }
+        1
+    }
+    fn rowing(self: &Self, machine: &var Machine) -> usize {
+        machine.effect(machine.drain(3 + self.abase.as<usize>(), node(46, self.oasis, self.abase)))
+        1
+    }
+    fn hosting(self: &Self, machine: &var Machine) -> usize {
+        const mix = machine.drain(memory.henna(self.abase), node(51, self.oasis, self.abase))
+        machine.push(mix)
+        machine.effect(node(52, mix, 0))
+        1
+    }
+    fn unary(self: &Self, machine: &var Machine) -> usize {
+        const tag = machine.metadata()
+        machine.tagged(Word { oasis: node(self.oasis, self.abase, machine.pop()), abase: operators.widen(self.oasis == instruction.Code.mask.raw() && tag >= 2, tag, 0) })
+        1
+    }
+    fn binary(self: &Self, machine: &var Machine) -> usize {
+        const oasis = operators.widen(self.oasis == instruction.Code.floating.raw(), node(self.oasis, self.abase, 0), self.oasis)
+        early oasis == instruction.Code.equal.raw() || oasis == instruction.Code.unequal.raw() => compare(oasis, machine)
+        const right = machine.pop()
+        machine.push(node(oasis, machine.pop(), right))
+        1
+    }
+}
 
 pub fn lower(seed: u64, word: u64) -> u64 {
     ((seed ^ word) * 1099511628211) ^ (word >> 29)
 }
+
 pub fn fold(prior: Digest, word: u64) -> Digest {
     const high = ((prior.high + word + 11400714819323198485) * 14029467366897019727) ^ (prior.high >> 31)
     Digest { low: lower(prior.low, word), high, steps: prior.steps }
 }
+
 pub fn node(tag: u64, first: u64, second: u64) -> u64 {
     lower(lower(lower(basis, tag), first), second)
 }
 
-fn tagged(machine: &var Machine, word: Word) {
-    early machine.state.depth >= 256
-    machine.work[machine.state.depth] = word.oasis
-    machine.work[256 + machine.state.depth] = word.abase
-    machine.state.depth += 1
-}
-fn push(machine: &var Machine, value: u64) {
-    tagged(machine, Word { oasis: value, abase: 0 })
-}
-pub fn pop(machine: &var Machine) -> u64 {
-    early machine.state.depth == 0 => 0
-    machine.state.depth = machine.state.depth - 1
-    machine.work[machine.state.depth]
-}
 pub fn stamp(pair: [u64; 2]) -> u64 {
     early pair[1] >= 2 => lower(pair[0], pair[1])
     pair[0]
 }
-pub fn pull(machine: &var Machine) -> u64 {
-    const tag = metadata(machine)
-    stamp([pop(machine), tag])
-}
-fn metadata(machine: &Machine) -> u64 {
-    early machine.state.depth == 0 => 0
-    machine.work[256 + machine.state.depth - 1]
-}
-fn drain(machine: &var Machine, count: usize, seed: u64) -> u64 {
-    let value = seed
-    for index in 0..count { value = lower(lower(value, index.as<u64>() + 1), pull(machine)) }
-    value
-}
-pub fn effect(machine: &var Machine, value: u64) {
-    early machine.state.effects >= 512
-    machine.work[520 + machine.state.slots * 2 + machine.state.effects] = value
-    machine.state.effects += 1
-}
+
 fn arity(cells: &[u64], bounds: lens.Bounds, length: usize) -> usize {
     const start = bounds.low + bounds.high
-    early length >= 2 && start + 2 <= cells.len() && cells[start] == instruction.Code.frame.raw() => cells[start + 1].as<usize>()
+    early length >= 2 && start + 2 <= cells.len() && cells[start] == instruction.Code.frame.raw() => cells[start + shape.Header.operand.raw()].as<usize>()
     0
-}
-fn results(cells: lens.Slab, oasis: u64, bounds: lens.Bounds) -> usize {
-    const start = lens.origin(cells.left).as<usize>() + bounds.low
-    early oasis == instruction.Code.call.raw() => 1
-    early oasis == instruction.Code.dual.raw() => 2
-    early bounds.high >= 4 && start + 4 <= cells.cells.len() && cells.cells[start + 2] == instruction.Code.results.raw() => cells.cells[start + 3].as<usize>()
-    1
-}
-
-fn target(cells: lens.Slab, word: Word) -> u64 {
-    const item = table.routine(cells, word.abase.as<usize>())
-    early item == 0 => 1
-    const origin = lens.origin(cells.left).as<usize>()
-    const site = (cells.cells[item + 14] >> 32).as<usize>()
-    const length = (cells.cells[item + 14] & 4294967295).as<usize>()
-    const inputs = arity(cells.cells, lens.Bounds { low: origin, high: site }, length)
-    const outputs = results(cells, word.oasis, lens.Bounds { low: site, high: length })
-    inputs.as<u64>() | (outputs.as<u64>() << 16) | (item.as<u64>() << 32)
 }
 
 fn recursion(bounds: lens.Bounds, abase: u64) -> u64 {
@@ -114,185 +280,53 @@ fn recursion(bounds: lens.Bounds, abase: u64) -> u64 {
     abase
 }
 
-fn call(cells: lens.Slab, machine: &var Machine) -> usize {
-    const word = Word { oasis: machine.work[512], abase: machine.work[513] }
-    const info = target(cells, word)
-    const inputs = (info & 65535).as<usize>()
-    const outputs = ((info >> 16) & 65535).as<usize>()
-    const item = (info >> 32).as<usize>()
-    const label = recursion(lens.Bounds { low: item, high: machine.state.owner }, word.abase)
-    const mix = drain(machine, inputs, node(30, word.oasis, label))
-    for lane in 0..outputs { push(machine, node(31, mix, lane.as<u64>())) }
-    early outputs != 0 => 1
-    effect(machine, node(32, mix, 0))
-    1
-}
-
-fn offset(word: Word) -> u64 {
-    early word.oasis == 1 && word.abase >= 2 => word.abase
-    0
-}
-
-fn field(machine: &var Machine, seed: u64) -> u64 {
-    const second = metadata(machine)
-    const index = pop(machine)
-    const width = pop(machine)
-    const first = metadata(machine)
-    const base = pop(machine)
-    lower(lower(lower(lower(seed, offset(Word { oasis: first, abase: second })), index), width), base)
-}
-
-fn region(word: Word, machine: &var Machine) -> usize {
-    early word.oasis == instruction.Code.read.raw() || word.oasis == instruction.Code.address.raw() => reading(word, machine)
-    early word.oasis == instruction.Code.write.raw() => writing(word, machine)
-    early word.oasis == instruction.Code.slice.raw() || word.oasis == instruction.Code.span.raw() => spanned(word, machine, 4, 42)
-    early word.oasis == instruction.Code.record.raw() => recording(word, machine)
-    early word.oasis == instruction.Code.row.raw() => rowing(word, machine)
-    early word.oasis == instruction.Code.allocate.raw() => twin([47, word.abase], machine, 1)
-    early word.oasis == instruction.Code.fill.raw() => spanned(word, machine, 2, 48)
-    early word.oasis == instruction.Code.free.raw() => freeing(word.oasis, machine)
-    hosting(word, machine)
-}
-
-fn reading(word: Word, machine: &var Machine) -> usize {
-    push(machine, field(machine, node(40, word.oasis, word.abase)))
-    1
-}
-fn writing(word: Word, machine: &var Machine) -> usize {
-    const value = pull(machine)
-    effect(machine, lower(field(machine, node(41, word.oasis, word.abase)), value))
-    1
-}
-fn spanned(word: Word, machine: &var Machine, count: usize, base: u64) -> usize {
-    const mix = drain(machine, count, node(base, word.oasis, word.abase))
-    push(machine, node(base + 1, mix, 0))
-    push(machine, node(base + 1, mix, 1))
-    1
-}
-fn recording(word: Word, machine: &var Machine) -> usize {
-    const mix = field(machine, node(44, word.oasis, word.abase))
-    for lane in 0..word.abase.as<usize>() { push(machine, node(45, mix, lane.as<u64>())) }
-    1
-}
-fn rowing(word: Word, machine: &var Machine) -> usize {
-    effect(machine, drain(machine, 3 + word.abase.as<usize>(), node(46, word.oasis, word.abase)))
-    1
-}
 fn twin(pair: [u64; 2], machine: &var Machine, cost: usize) -> usize {
-    push(machine, node(pair[0], pair[1], 0))
-    push(machine, node(pair[0], pair[1], 1))
+    machine.push(node(pair[0], pair[1], 0))
+    machine.push(node(pair[0], pair[1], 1))
     cost
 }
+
 fn freeing(oasis: u64, machine: &var Machine) -> usize {
-    effect(machine, drain(machine, 2, node(50, oasis, 0)))
-    1
-}
-fn hosting(word: Word, machine: &var Machine) -> usize {
-    const mix = drain(machine, memory.henna(word.abase), node(51, word.oasis, word.abase))
-    push(machine, mix)
-    effect(machine, node(52, mix, 0))
+    machine.effect(machine.drain(2, node(50, oasis, 0)))
     1
 }
 
 fn text(abase: u64, machine: &var Machine) -> usize {
     early (abase & anchored) != 0 => twin([12, abase ^ anchored], machine, 0)
-    push(machine, node(13, 0, 0))
-    push(machine, node(13, 1, 0))
+    machine.push(node(13, 0, 0))
+    machine.push(node(13, 1, 0))
     0
 }
-fn parameter(cells: lens.Slab, bounds: lens.Bounds) -> u64 {
-    const member = frame.member(cells, bounds)
-    early member == 0 => 0
-    const kind = cells.cells[member + 3].as<usize>()
-    early kind >= 32 && (cells.cells[kind - 32] == 10 || cells.cells[kind - 32] == 40) => 1
-    0
-}
+
 fn small(abase: u64) -> u64 {
     early abase < 1024 => 2 + (abase << 2)
     (lower(basis, abase) << 2) | 3
 }
-pub fn step(cells: lens.Slab, cursor: usize, machine: &var Machine) -> usize {
-    const base = lens.origin(cells.left).as<usize>() + machine.state.site + cursor * 2
-    const word = Word { oasis: cells.cells[base], abase: index.plain(cells.cells[base], cells.cells[base + 1]) }
-    const table = 520 + machine.state.slots * 2
-    early word.oasis == instruction.Code.literal.raw() || word.oasis == instruction.Code.pointer.raw() => literal(word.abase, machine)
-    early word.oasis == instruction.Code.text.raw() => text(word.abase, machine)
-    early word.oasis == instruction.Code.argument.raw() => argument(cells, word.abase, machine)
-    early word.oasis == instruction.Code.load.raw() && word.abase.as<usize>() < machine.state.slots => loading(lens.Bounds { low: word.abase.as<usize>(), high: table }, machine)
-    early word.oasis == instruction.Code.store.raw() && word.abase.as<usize>() < machine.state.slots => storing(lens.Bounds { low: word.abase.as<usize>(), high: table }, machine)
-    early word.oasis == instruction.Code.increment.raw() && word.abase.as<usize>() < machine.state.slots => bumping(lens.Bounds { low: word.abase.as<usize>(), high: table }, machine)
-    early word.oasis == instruction.Code.local.raw() => addressing(word.abase, machine)
-    early word.oasis == instruction.Code.pick.raw() => picking(word.abase.as<usize>(), machine)
-    early word.oasis == instruction.Code.drop.raw() => dropping(machine)
-    early word.oasis == instruction.Code.invert.raw() || word.oasis == instruction.Code.mask.raw() || word.oasis == instruction.Code.extend.raw() ||
-        word.oasis == instruction.Code.index.raw() || word.oasis == instruction.Code.element.raw() || word.oasis == instruction.Code.convert.raw() => unary(word, machine)
-    early word.oasis == instruction.Code.select.raw() => selecting(word.oasis, machine)
-    early word.oasis == instruction.Code.call.raw() || word.oasis == instruction.Code.dual.raw() || word.oasis == instruction.Code.invoke.raw() => invoking(cells, word, machine)
-    early word.oasis >= 50 && word.oasis <= 66 => region(word, machine)
-    binary(word, machine)
-}
+
 fn literal(abase: u64, machine: &var Machine) -> usize {
-    tagged(machine, Word { oasis: node(10, 0, 0), abase: small(abase) })
+    machine.tagged(Word { oasis: node(10, 0, 0), abase: small(abase) })
     0
 }
-fn argument(cells: lens.Slab, abase: u64, machine: &var Machine) -> usize {
-    const tag = parameter(cells, lens.Bounds { low: machine.state.owner, high: abase.as<usize>() })
-    tagged(machine, Word { oasis: node(11, abase, 0), abase: tag })
-    0
-}
-fn loading(bounds: lens.Bounds, machine: &var Machine) -> usize {
-    tagged(machine, Word { oasis: machine.work[520 + bounds.low], abase: machine.work[bounds.high + 512 + bounds.low] })
-    0
-}
-fn storing(bounds: lens.Bounds, machine: &var Machine) -> usize {
-    machine.work[bounds.high + 512 + bounds.low] = metadata(machine)
-    machine.work[520 + bounds.low] = pop(machine)
-    machine.work[520 + machine.state.slots + bounds.low] = 1
-    0
-}
-fn bumping(bounds: lens.Bounds, machine: &var Machine) -> usize {
-    machine.work[bounds.high + 512 + bounds.low] = 0
-    machine.work[520 + bounds.low] = node(instruction.Code.add.raw(), machine.work[520 + bounds.low], pop(machine))
-    machine.work[520 + machine.state.slots + bounds.low] = 1
-    1
-}
+
 fn addressing(abase: u64, machine: &var Machine) -> usize {
     const slot = (abase & 4294967295).as<usize>()
-    tagged(machine, Word { oasis: node(14, machine.work[520 + slot], abase >> 32), abase: 1 })
+    machine.tagged(Word { oasis: node(14, machine.work[520 + slot], abase >> 32), abase: 1 })
     0
 }
+
 fn picking(index: usize, machine: &var Machine) -> usize {
     const slot = machine.state.depth - 1 - index
-    tagged(machine, Word { oasis: machine.work[slot], abase: machine.work[256 + slot] })
+    machine.tagged(Word { oasis: machine.work[slot], abase: machine.work[256 + slot] })
     0
 }
-fn dropping(machine: &var Machine) -> usize {
-    effect(machine, node(15, pop(machine), 0))
-    0
-}
-fn unary(word: Word, machine: &var Machine) -> usize {
-    const tag = metadata(machine)
-    tagged(machine, Word { oasis: node(word.oasis, word.abase, pop(machine)), abase: operators.widen(word.oasis == instruction.Code.mask.raw() && tag >= 2, tag, 0) })
-    1
-}
+
 fn selecting(oasis: u64, machine: &var Machine) -> usize {
-    push(machine, drain(machine, 3, node(oasis, 0, 0)))
+    machine.push(machine.drain(3, node(oasis, 0, 0)))
     1
 }
-fn invoking(cells: lens.Slab, word: Word, machine: &var Machine) -> usize {
-    machine.work[512] = word.oasis
-    machine.work[513] = word.abase
-    call(cells, machine)
-}
+
 fn compare(oasis: u64, machine: &var Machine) -> usize {
-    const right = pull(machine)
-    push(machine, node(oasis, pull(machine), right))
-    1
-}
-fn binary(word: Word, machine: &var Machine) -> usize {
-    const oasis = operators.widen(word.oasis == instruction.Code.floating.raw(), node(word.oasis, word.abase, 0), word.oasis)
-    early oasis == instruction.Code.equal.raw() || oasis == instruction.Code.unequal.raw() => compare(oasis, machine)
-    const right = pop(machine)
-    push(machine, node(oasis, pop(machine), right))
+    const right = machine.pull()
+    machine.push(node(oasis, machine.pull(), right))
     1
 }

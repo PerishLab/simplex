@@ -1,28 +1,54 @@
 import ir.limits
-import model.frame.arena
-import model.frame.frame
-import model.frame.lens
-import model.frame.stack
+import model.frame.{arena, frame, lens, stack}
 import model.kind.array
 
-pub fn diagnose(focus: &var lens.Charter, group: lens.Group) -> bool {
-    const limit = limits.locals.as<usize>()
-    early group.high <= limit && group.last <= limit - group.high => false
-    frame.diagnose(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, group.low, 80)
-    true
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
 }
 
-pub fn annotated(focus: &var lens.Charter, bounds: lens.Bounds) -> bool {
-    early bounds.high == 0 || !arena.good(focus.left) => false
-    const slot = lens.slots(focus.left).as<usize>()
-    const size = stack.width(focus.cells, bounds.high)
-    diagnose(focus, lens.Group { low: bounds.low, high: slot, last: size })
+pub interface Measure {
+    fn diagnose(self: &var Self, group: lens.Group) -> bool
+    fn annotated(self: &var Self, bounds: lens.Bounds) -> bool
+    fn parameter(self: &var Self, bounds: lens.Bounds) -> usize
+}
+
+Scope : Measure {
+    fn diagnose(self: &var Scope, group: lens.Group) -> bool {
+        const limit = limits.locals.as<usize>()
+        early group.high <= limit && group.last <= limit - group.high => false
+        frame.diagnose(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, group.low, 80)
+        true
+    }
+    fn annotated(self: &var Scope, bounds: lens.Bounds) -> bool {
+        early bounds.high == 0 || !arena.good(self.left) => false
+        const slot = lens.slots(self.left).as<usize>()
+        const size = stack.width(self.cells, bounds.high)
+        self.diagnose(lens.Group { low: bounds.low, high: slot, last: size })
+    }
+    fn parameter(self: &var Scope, bounds: lens.Bounds) -> usize {
+        const row = bounds.low
+        const offset = bounds.high
+        const parent = arena.cell(self.cells, row + 7)
+        const grand = arena.cell(self.cells, parent + 7)
+        early template(self.cells, parent) || template(self.cells, grand) => offset
+        const kind = arena.taper(self.cells, row)
+        const size = known(self.cells, kind, 0)
+        const owner = lens.owner(self.left)
+        arena.owner(self.left, self.cells[row + Symbol.owner.raw()])
+        const token = arena.cell(self.cells, row + 2)
+        early self.diagnose(lens.Group { low: token, high: offset, last: size }) => 0
+        arena.owner(self.left, owner)
+        offset + size
+    }
 }
 
 fn product(cells: &var [u64], kind: usize, depth: usize) -> usize {
     const row = kind - 32
-    const element = cells[row + 3].as<usize>()
-    const count = cells[row + 5].as<usize>()
+    const element = cells[row + Symbol.element.raw()].as<usize>()
+    const count = cells[row + Symbol.count.raw()].as<usize>()
     early element == 2 || element == 20 => array.weave(cells, lens.Bounds { low: element, high: count })
     const size = known(cells, element, depth + 1)
     early size > 0 && count == 0 => 1
@@ -34,30 +60,42 @@ fn product(cells: &var [u64], kind: usize, depth: usize) -> usize {
 fn known(cells: &var [u64], kind: usize, depth: usize) -> usize {
     early depth >= 64 => 0
     early kind < 32 => stack.width(cells, kind)
-    const form = cells[kind - 32]
-    early form == 37 => product(cells, kind, depth)
-    early form == 7 || form == 31 || form == 32 || form == 33 || form == 34 || form == 35 || form == 46 => 0
-    stack.width(cells, kind)
+    switch category(cells[kind - 32]) {
+        Category.array => product(cells, kind, depth)
+        Category.alias | Category.template => 0
+        Category.generic | Category.other => stack.width(cells, kind)
+    }
 }
 
 fn template(cells: &[u64], row: usize) -> bool {
     early row == 0 => false
-    const form = cells[row]
-    form == 19 || form == 31 || form == 32 || form == 33 || form == 34 || form == 35
+    const form = category(cells[row])
+    form == Category.generic || form == Category.template
 }
 
-pub fn parameter(focus: &var lens.Charter, bounds: lens.Bounds) -> usize {
-    const row = bounds.low
-    const offset = bounds.high
-    const parent = arena.cell(focus.cells, row + 7)
-    const grand = arena.cell(focus.cells, parent + 7)
-    early template(focus.cells, parent) || template(focus.cells, grand) => offset
-    const kind = arena.taper(focus.cells, row)
-    const size = known(focus.cells, kind, 0)
-    const owner = lens.owner(focus.left)
-    arena.owner(focus.left, focus.cells[row + 1])
-    const token = arena.cell(focus.cells, row + 2)
-    early diagnose(focus, lens.Group { low: token, high: offset, last: size }) => 0
-    arena.owner(focus.left, owner)
-    offset + size
+enum Symbol: usize {
+    owner = 1
+    element = 3
+    count = 5
+}
+
+enum Category: u8 {
+    array = 1
+    alias = 2
+    template = 3
+    generic = 4
+    other = 0
+}
+
+bucket category(form: u64) -> Category on form {
+    37 => Category.array
+    7 => Category.alias
+    46 => Category.alias
+    31 => Category.template
+    32 => Category.template
+    33 => Category.template
+    34 => Category.template
+    35 => Category.template
+    19 => Category.generic
+    _ => Category.other
 }
