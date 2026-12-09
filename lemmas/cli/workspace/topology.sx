@@ -12,7 +12,6 @@ import workspace.layout
 const blank: u8 = 0
 const page: usize = 4096
 const limit: usize = 10
-const depth: usize = 4
 
 enum Anchor {
     none
@@ -25,7 +24,6 @@ enum Phase {
     seat
     lemmas
     apps
-    tools
 }
 Phase : Copy {}
 
@@ -33,7 +31,6 @@ view Child {
     path: &[u8]
     name: &[u8]
     phase: Phase
-    level: usize
 }
 Child : Copy {}
 
@@ -74,7 +71,6 @@ fn prefix(tail: &[u8]) -> usize {
     early tail.len() < 5 => 0
     const first = tail[0]
     early first == 0x61 && &tail[..5] == "apps/" => 5
-    early first == 0x74 && tail.len() >= 6 && &tail[..6] == "tools/" => 6
     early first == 0x6c && tail.len() >= 7 && &tail[..7] == "lemmas/" => 7
     0
 }
@@ -92,27 +88,13 @@ fn bailiwick(tail: &[u8]) -> usize {
     }
 }
 
-pub fn exempt(tail: &[u8]) -> bool {
-    early tail.len() >= 13 && &tail[..13] == "tools/corpus/" => true
-    tail.len() >= 11 && &tail[..11] == "tools/host/"
-}
-
-fn inner(berth: store.Cursor) -> bool {
-    const tail = &berth.text[berth.index..]
-    early tail[0] != 0x74 => false
-    const cut = bailiwick(tail)
-    early cut >= tail.len() || !reside(&tail[cut..]) => false
-    &tail[..cut] == "tools/workspace/" || layout.nested(&berth.text[..berth.index + cut - 1])
-}
-
 fn scope(path: &[u8]) -> usize {
     let at: usize = 0
     loop {
         early at >= path.len() => break 0
         const tail = &path[at..]
         const hit = reside(tail)
-        early hit && tail[0] == 0x74 && exempt(tail) => break 0
-        early hit && !inner(store.Cursor { text: path, index: at }) => break at + 1
+        early hit => break at + 1
         loop {
             early at >= path.len() => break
             const slash = path[at] == 0x2f
@@ -133,7 +115,7 @@ fn slashes(tail: &[u8]) -> usize {
 fn buried(berth: store.Cursor, bytes: &[u8]) -> i64 {
     const tail = &berth.text[berth.index - 1..]
     const cut = bailiwick(tail)
-    early tail[0] != 0x74 && cut == tail.len() => layout.fail(berth.text)
+    early cut == tail.len() => layout.fail(berth.text)
     early slashes(&tail[cut..]) <= 3 => 0
     notice.report(berth.text, bytes, rules.Code.path.raw(), 0)
     7
@@ -182,7 +164,7 @@ fn width(path: &[u8], anchor: Anchor) -> usize {
 
 pub fn entries(path: &[u8], top: bool) -> usize {
     early path.len() == 0 => 0
-    width(path, tier(path[0], path, top))
+    width(path, anchor(path[0], top))
 }
 
 fn crowded(path: &[u8], anchor: Anchor) -> bool {
@@ -199,15 +181,11 @@ fn recook(path: &[u8], berth: store.Cursor) -> i64 {
     7
 }
 
-fn anchor(first: u8, folder: &[u8]) -> Anchor {
-    early first == 0x6c || (first == 0x74 && manifest.spend(folder)) => Anchor.lemma
+fn anchor(first: u8, top: bool) -> Anchor {
+    early !top => Anchor.none
+    early first == 0x6c => Anchor.lemma
     early first == 0x61 => Anchor.app
     Anchor.none
-}
-
-fn tier(first: u8, folder: &[u8], top: bool) -> Anchor {
-    early !top => Anchor.none
-    anchor(first, folder)
 }
 
 fn parents(seen: &var [u64], berth: store.Cursor) -> i64 {
@@ -220,7 +198,7 @@ fn parents(seen: &var [u64], berth: store.Cursor) -> i64 {
         const daily = &berth.text[..end - 1]
         const h = audit.hash(daily)
         early audit.seen(&seen, h) => break 0
-        early crowded(daily, tier(tail[0], daily, end == stop)) => break fanout(daily)
+        early crowded(daily, anchor(tail[0], end == stop)) => break fanout(daily)
         audit.remember(seen, h)
         end = paths.directory(daily)
     }
@@ -250,31 +228,21 @@ fn file(pair: store.Clip) -> i64 {
     buried(store.Cursor { text: pair.right, index: base }, &pair.right[..0])
 }
 
-fn tooling(pair: store.Clip, level: usize) -> i64 {
-    early pair.left == "corpus" || pair.left == "host" => 0
-    early layout.nested(pair.right) => seats(store.Cursor { text: pair.right, index: level + 1 })
-    tree(anchor(0x74, pair.right), store.Cursor { text: pair.right, index: 0 })
-}
-
 fn member(item: Child, child: &[u8]) -> i64 {
     const folder = store.folder(child, 3)
     const pair = store.Clip { left: item.name, right: child }
     switch item.phase {
         Phase.seat => {
-            early folder => tree(Anchor.none, store.Cursor { text: child, index: 0 })
+            early folder => tree(Anchor.none, child)
             file(pair)
         }
         Phase.lemmas => {
             early !folder => 0
-            tree(Anchor.lemma, store.Cursor { text: child, index: 0 })
+            tree(Anchor.lemma, child)
         }
         Phase.apps => {
             early !folder => 0
-            tree(Anchor.app, store.Cursor { text: child, index: 0 })
-        }
-        Phase.tools => {
-            early !folder => 0
-            tooling(pair, item.level)
+            tree(Anchor.app, child)
         }
     }
 }
@@ -306,41 +274,35 @@ fn walk(handle: i64, item: Child, raw: &var [u8]) -> i64 {
     }
 }
 
-fn children(path: &[u8], phase: Phase, level: usize) -> i64 {
+fn children(path: &[u8], phase: Phase) -> i64 {
     const handle = host.open(path, 0)
     early handle < 0 => 0
     let raw = List.filled(page, blank)
-    const code = walk(handle, Child { path, name: &path[..0], phase, level }, &var raw[..page])
+    const code = walk(handle, Child { path, name: &path[..0], phase }, &var raw[..page])
     host.close(handle)
     code
 }
 
-fn tree(anchor: Anchor, berth: store.Cursor) -> i64 {
-    early crowded(berth.text, anchor) => fanout(berth.text)
-    children(berth.text, Phase.seat, berth.index)
+fn tree(anchor: Anchor, path: &[u8]) -> i64 {
+    early crowded(path, anchor) => fanout(path)
+    children(path, Phase.seat)
 }
 
-fn container(root: &[u8], name: Text, phase: Phase, level: usize) -> i64 {
+fn container(root: &[u8], name: Text, phase: Phase) -> i64 {
     let word: [u8; 16] = [blank; 16]
     const size = name.write(&var word, 0)
     let path: [u8; 1024] = [blank; 1024]
     const end = manifest.jaggy(store.Clip { left: root, right: &word[..size] }, &var path)
     early end == 0 || !store.folder(&path[..end], 3) => 0
-    children(&path[..end], phase, level)
-}
-
-fn seats(berth: store.Cursor) -> i64 {
-    early berth.index > depth => layout.fail(berth.text)
-    const first = container(berth.text, "lemmas", Phase.lemmas, berth.index)
-    early first != 0 => first
-    const second = container(berth.text, "apps", Phase.apps, berth.index)
-    early second != 0 => second
-    container(berth.text, "tools", Phase.tools, berth.index)
+    children(&path[..end], phase)
 }
 
 pub fn workspace() -> i64 {
     let empty: [u8; 1] = [blank; 1]
-    const tier = layout.check(&empty[..0], 0)
+    const root = &empty[..0]
+    const tier = layout.check(root)
     early tier != 0 => tier
-    seats(store.Cursor { text: &empty[..0], index: 0 })
+    const first = container(root, "lemmas", Phase.lemmas)
+    early first != 0 => first
+    container(root, "apps", Phase.apps)
 }
