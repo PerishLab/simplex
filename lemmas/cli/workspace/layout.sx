@@ -5,13 +5,12 @@ import site.host
 import site.rules
 import syntax.graph.notice
 
-const depth: usize = 4
 const page: usize = 4096
 
-pub enum Kind {
+enum Kind {
     lemmas
     apps
-    tools
+    root
 }
 Kind : Copy {}
 
@@ -19,7 +18,6 @@ view Frame {
     root: &[u8]
     file: &[u8]
     body: &[u8]
-    level: usize
 }
 Frame : Copy {}
 
@@ -33,7 +31,6 @@ Sheet : Copy {}
 view Scope {
     target: &[u8]
     kind: Kind
-    level: usize
     bytes: &var [u8]
     spans: &var [usize]
     pool: store.Pool
@@ -48,7 +45,7 @@ fn label(kind: Kind) -> Text {
     switch kind {
         Kind.lemmas => "lemmas"
         Kind.apps => "apps"
-        Kind.tools => "tools"
+        Kind.root => "."
     }
 }
 
@@ -100,7 +97,7 @@ fn closed(berth: store.Cursor) -> usize {
     store.after(store.Cursor { text: berth.text, index: store.emend(berth.text, tail) })
 }
 
-fn items(open: usize, scope: &var Scope) -> usize {
+fn items(open: usize, scope: &var Scope, keep: bool) -> usize {
     const body = scope.target
     const bad = body.len() + 1
     let at = gap(store.Cursor { text: body, index: open + 1 })
@@ -110,14 +107,9 @@ fn items(open: usize, scope: &var Scope) -> usize {
         const width = body.prefixat(at + 1, `[^."\r\n\\/][^"\r\n\\/]*`)
         early width == 0 || at + 1 + width >= body.len() || body[at + 1 + width] != 0x22 => break bad
         const item = &body[at + 1..at + 1 + width]
-        const valid = switch scope.kind {
-            Kind.lemmas => true
-            Kind.apps => true
-            Kind.tools => !store.envoy(item)
-        }
-        const repeat = listed(Sheet { bytes: &scope.bytes, spans: &scope.spans, count: scope.pool.count }, item)
-        early !valid || repeat => break bad
-        early record(item, scope) != 0 => break bad + 1
+        const repeat = keep && listed(Sheet { bytes: &scope.bytes, spans: &scope.spans, count: scope.pool.count }, item)
+        early repeat => break bad
+        early keep && record(item, scope) != 0 => break bad + 1
         const mark = gap(store.Cursor { text: body, index: at + 2 + width })
         early mark < body.len() && body[mark] == 0x5d => break closed(store.Cursor { text: body, index: mark + 1 })
         early mark >= body.len() || body[mark] != 0x2c => break bad
@@ -128,13 +120,17 @@ fn items(open: usize, scope: &var Scope) -> usize {
 
 fn line(at: usize, seen: &var i64, scope: &var Scope) -> usize {
     const body = scope.target
-    const head = at + body.prefixat(at, `[ \t]+`)
-    early head < body.len() && body[head] == 0x5b => body.len()
-    early !headed(scope.kind, &body[head..]) => store.after(store.Cursor { text: body, index: store.emend(body, at) })
-    const width = body.prefixat(head, `(?:lemmas|apps|tools)[ \t]*=[ \t]*\[`)
-    early *seen != 0 || width == 0 => body.len() + 1
+    const head = gap(store.Cursor { text: body, index: at })
+    early head >= body.len() => body.len()
+    const schema = body.prefixat(head, `schema[ \t]*=[ \t]*"simplex\.workspace/v1"`)
+    early schema != 0 => closed(store.Cursor { text: body, index: head + schema })
+    const width = body.prefixat(head, `(?:lemmas|apps|terms)[ \t]*=[ \t]*\[`)
+    early width == 0 => body.len() + 1
+    const keep = headed(scope.kind, &body[head..])
+    early keep && *seen != 0 => body.len() + 1
+    early !keep => items(head + width - 1, scope, false)
     *seen = 1
-    items(head + width - 1, scope)
+    items(head + width - 1, scope, true)
 }
 
 fn declared(scope: &var Scope) -> i64 {
@@ -154,17 +150,6 @@ fn record(item: &[u8], scope: &var Scope) -> i64 {
     0
 }
 
-fn package(pair: store.Clip, level: usize) -> i64 {
-    early pair.right != "corpus" && pair.right != "host" && nested(pair.left) => check(pair.left, level + 1)
-    0
-}
-
-fn tooling(pair: store.Clip, scope: &var Scope) -> i64 {
-    early store.folder(pair.left, 3) => package(pair, scope.level)
-    early !manifest.exists(pair.left) || !store.envoy(pair.right) => fail(pair.left)
-    record(&pair.right[..pair.right.len() - 3], scope)
-}
-
 fn inspect(name: &[u8], scope: &var Scope) -> i64 {
     early name.len() == 0 || name[0] == 0x2e => 0
     let path: [u8; 1024] = [store.blank; 1024]
@@ -180,7 +165,10 @@ fn inspect(name: &[u8], scope: &var Scope) -> i64 {
             early !store.folder(child, 3) || !anchored(child) => fail(child)
             record(name, scope)
         }
-        Kind.tools => tooling(store.Clip { left: child, right: name }, scope)
+        Kind.root => {
+            early name == "lemmas" || name == "apps" || !store.folder(child, 3) => 0
+            fail(child)
+        }
     }
 }
 
@@ -216,27 +204,22 @@ fn entries(scope: &var Scope) -> i64 {
     code
 }
 
-fn blame(pair: store.Clip, kind: Kind) -> i64 {
+fn blame(pair: store.Clip) -> i64 {
     const cap = pair.left.len() + pair.right.len() + 8
     let path = List.filled(cap, store.blank)
     early path.len() != cap => 8
-    const mid = manifest.jaggy(pair, &var path[..cap])
-    const end = switch kind {
-        Kind.lemmas => mid
-        Kind.apps => mid
-        Kind.tools => store.plonk(&var path[..cap], mid, ".sx")
-    }
+    const end = manifest.jaggy(pair, &var path[..cap])
     early end == 0 => 8
     fail(&path[..end])
 }
 
-fn cover(folder: &[u8], kind: Kind, left: Sheet, right: Sheet) -> i64 {
+fn cover(folder: &[u8], left: Sheet, right: Sheet) -> i64 {
     let at: usize = 0
     loop {
         early at >= left.count => break 0
         const start = left.spans[at * 2]
         const item = &left.bytes[start..start + left.spans[at * 2 + 1]]
-        early !listed(right, item) => break blame(store.Clip { left: folder, right: item }, kind)
+        early !listed(right, item) => break blame(store.Clip { left: folder, right: item })
         at += 1
     }
 }
@@ -248,7 +231,7 @@ fn container(frame: Frame, kind: Kind) -> i64 {
     let slots = List.filled(store.pools, 0)
     early wanted.len() != store.plait || marks.len() != store.pools => 8
     early actual.len() != store.plait || slots.len() != store.pools => 8
-    let parser = Scope { target: frame.body, kind, level: frame.level, bytes: &var wanted[..store.plait], spans: &var marks[..store.pools], pool: store.Pool { used: 0, count: 0 } }
+    let parser = Scope { target: frame.body, kind, bytes: &var wanted[..store.plait], spans: &var marks[..store.pools], pool: store.Pool { used: 0, count: 0 } }
     const mode = declared(&var parser)
     const total = parser.pool.count
     early mode == -2 => 8
@@ -258,27 +241,38 @@ fn container(frame: Frame, kind: Kind) -> i64 {
     early path.len() != cap => 8
     const end = route(frame.root, label(kind), &var path[..cap])
     early end == 0 => 8
-    let scope = Scope { target: &path[..end], kind, level: frame.level, bytes: &var actual[..store.plait], spans: &var slots[..store.pools], pool: store.Pool { used: 0, count: 0 } }
+    let scope = Scope { target: &path[..end], kind, bytes: &var actual[..store.plait], spans: &var slots[..store.pools], pool: store.Pool { used: 0, count: 0 } }
     const scanned = entries(&var scope)
     const seen = scope.pool.count
     early scanned != 0 || mode == 0 => scanned
     const expected = Sheet { bytes: &wanted[..store.plait], spans: &marks[..store.pools], count: total }
     const disk = Sheet { bytes: &actual[..store.plait], spans: &slots[..store.pools], count: seen }
-    const miss = cover(&path[..end], kind, expected, disk)
+    const miss = cover(&path[..end], expected, disk)
     early miss != 0 => miss
-    cover(&path[..end], kind, disk, expected)
+    cover(&path[..end], disk, expected)
+}
+
+fn folders(root: &[u8]) -> i64 {
+    let dot: [u8; 1] = [0x2e]
+    const handle = host.open(&dot, 0)
+    early handle < 0 => fail(root)
+    let bytes: [u8; 1] = [store.blank]
+    let spans: [usize; 1] = [0]
+    let scope = Scope { target: root, kind: Kind.root, bytes: &var bytes, spans: &var spans, pool: store.Pool { used: 0, count: 0 } }
+    const code = drain(handle, &var scope)
+    host.close(handle)
+    code
 }
 
 fn suite(frame: Frame) -> i64 {
+    const roots = folders(frame.root)
+    early roots != 0 => roots
     const first = container(frame, Kind.lemmas)
     early first != 0 => first
-    const second = container(frame, Kind.apps)
-    early second != 0 => second
-    container(frame, Kind.tools)
+    container(frame, Kind.apps)
 }
 
-pub fn check(root: &[u8], level: usize) -> i64 {
-    early level > depth => fail(root)
+pub fn check(root: &[u8]) -> i64 {
     const cap = root.len() + 16
     let path = List.filled(cap, store.blank)
     early path.len() != cap => 8
@@ -286,10 +280,10 @@ pub fn check(root: &[u8], level: usize) -> i64 {
     early end == 0 => 8
     const file = &path[..end]
     early store.folder(file, 3) => fail(file)
-    early !manifest.exists(file) => suite(Frame { root, file, body: &file[..0], level })
+    early !manifest.exists(file) => suite(Frame { root, file, body: &file[..0] })
     let body = List.filled(store.plait, store.blank)
     early body.len() != store.plait => 8
     const got = manifest.load(file, &var body[..store.plait])
     early got < 0 || got.as<usize>() >= store.plait => fail(file)
-    suite(Frame { root, file, body: &body[..got.as<usize>()], level })
+    suite(Frame { root, file, body: &body[..got.as<usize>()] })
 }

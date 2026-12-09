@@ -107,54 +107,39 @@ accumulate.
   `module.constant` (`102`, exit 7) at that `const` keyword. `const` inside a
   function does not count. The staged `surface.constant` check also refuses
   zero-argument functions whose body returns only a literal scalar, array,
-  tuple, or record construction. It is active in the control and model stage
-  corpus directories. The production transition flag is disabled by default.
+  tuple, or record construction. The global transition flag controls this check
+  and is disabled by default.
   A `let` binding permits reassignment.
   Both accept an optional type annotation. `comptime` selects compile-time
   evaluation, and `&var` denotes a mutable borrow.
-- **Bounded topology and canonical form**: Compiler limits cap block nesting
-  depth (`block <= 4`), parameter count (`param <= 4`, reporting `module.arity`
-  (`89`) with zero exemptions), single-file unordered bare basic-parameter pair
-  repetition (`pair <= 2` per file piercing `type` aliases, reporting
-  `module.signature` (`90`) with `extern`, `Type : Interface` methods and
-  `@derive` exempt), `struct` and `view` field count (`field <= 6`, reporting
-  `model.field` (`76`) with zero exemptions), and member access chains
-  (`path <= 3`), refusing anonymous tuples across boundaries, paired with one
-  canonical formatting representation per syntax tree. A `build` admits at most
-  300 net structural lines (non-blank lines excluding module-header `import` and
-  `dylib` declarations) per `.sx` source, including imports, and reports
-  `module.file` (`77`, exit 7) at column 1 of the first line beyond 300.
-  Workspace directory topology is governed by two distinct tiers:
-  - **Tier 1 (Workspace container layout, `module.layout` (`112`, exit 7))**:
-    Top-level `lemmas/`, `apps/` and `tools/` containers are optional on disk
-    and exempt from `module.fanout`. When present, each must be a directory:
-    every non-hidden direct child of `lemmas/` must be a directory containing
-    `simplex.toml`; every non-hidden direct child of `apps/` must be a directory
-    containing `main.sx`; every top-level non-hidden file in `tools/` must end
-    in `.sx`, while top-level subdirectories under `tools/` host private support
-    suites (`tools/corpus` and `tools/host` are skipped from `.sx` module
-    inspection, and any `tools/<subdir>` whose `simplex.toml` declares
-    `schema = "simplex.workspace/v1"` is recursively validated as a nested
-    workspace up to depth 4). Stray `.sx` files directly at `lemmas/*.sx` or
-    `apps/*.sx` also report `module.layout`. Whenever root `simplex.toml`
-    explicitly declares `lemmas = [...]`, `apps = [...]`, or `tools = [...]`
-    (bare stems without `.sx`), on-disk members and declared names must match
-    1-to-1 with no duplicates, missing seats, or undeclared orphans.
-  - **Tier 2 (Member subdirectory layout, `module.fanout` (`78`, exit 7) and
-    `module.path` (`111`, exit 7))**: Every member seat directory
-    (`lemmas/<name>/**`, `apps/<name>/**`, `tools/<subdir>/**`) admits at most
-    10 direct non-hidden entries, skipping the seat anchor (`simplex.toml` at
-    `lemmas/<name>` or `tools/<subdir>`, `main.sx` at `apps/<name>`) at the seat
-    root and skipping nothing in nested subdirectories, and admits at most 3
-    subdirectory levels below `lemmas/<name>/`, `apps/<name>/`, or
-    `tools/<subdir>/`. Workspace builds walk active member trees, and targeted
-    loads check the source directory and its ancestors up to the owning seat
-    root. A directory under `apps/` or `lemmas/` stays checked even when its
-    path also contains `tools/corpus/` or `tools/host/`. `module.fanout` points
-    to line 1, column 1 of the offending directory. All topology diagnostics
-    exit 7. A seventh module-level `const` in one
-  `.sx` file reports `module.constant` (`102`, exit 7) at that keyword;
-  `const` nested in a function does not count.
+- **Bounded topology and canonical form**. The compiler allows at most four
+  levels of block nesting and four parameters per routine. The parameter
+  limit reports `module.arity` with rule code 89. A file may contain at most
+  two routines with the same unordered pair of bare basic parameter types
+  after resolving aliases. That rule reports `module.signature` with rule
+  code 90 and exempts external declarations, interface implementations and
+  derived methods. Structs and views admit at most six fields under
+  `model.field`. Member access chains are limited to three segments and
+  anonymous tuples are refused across boundaries. Each syntax tree has a
+  canonical source representation. Each `.sx` source is limited to three
+  hundred structural lines. The count excludes blank lines and top-level
+  import and dynamic library declarations. `module.file` reports the first
+  line beyond the limit with rule code 77 and exit code seven.
+  - **Workspace root layout**. The optional `lemmas/` and `apps/` containers
+    are the only visible directories allowed at the root and are exempt from
+    the member fanout limit. A visible Lemma seat requires a directory with
+    `simplex.toml`. A visible App seat requires a directory with `main.sx`.
+    Root files and hidden directories remain allowed. Root manifest keys are
+    limited to `schema`, `lemmas`, `apps` and `terms`. An explicit member
+    list must match the visible on-disk seats one for one. Violations report
+    `module.layout` with rule code 112 and exit code seven.
+  - **Member directory layout**. Each Lemma and App directory admits at most
+    ten direct visible entries. The count skips the seat anchor at the seat
+    root. Each seat admits at most three subdirectory levels. Workspace builds
+    walk active member trees. Targeted loads check the source directory and
+    its ancestors through the owning seat root. `module.fanout` reports rule
+    code 78 at the start of the offending directory. `module.path` reports
+    rule code 111. Both exit with code seven.
 
 #### Module-level const cap (#149)
 
@@ -184,17 +169,22 @@ exemption list. Executable and dynamic-library emission
   quantitative nouns used as `bool` report `lexical.role` (`96`). An invalid
   `simplex.toml` `terms` entry, a masked, compound, built-in or unused term, a `terms`
   quota above 20, a member term outside the workspace root, or a Bailiwick that
-  exceeds `V <= V0 + alpha * N` reports `module.vocabulary` (`94`).
-  Within each owning Bailiwick — resolved by
-  nearest `simplex.toml` precedence (`simplex.lemma/v1` Lemma roots and
-  `simplex.workspace/v1` `lemmas/<name>` / `apps/<name>` / `tools` members,
-  skipping only sealed external `<home>/cache/<scope>/<name>/<x.y.z>/<channel>`
-  and `<home>/store/<scope>/<name>/<x.y.z>/<channel>` package dependencies, never
-  cross-Lemma) — procedural routines, including single-expression functions
-  such as `x + 1`, are normalized to canonical SSA dataflow graphs (De Bruijn slot numbering,
-  abstracted literal constants, preserved nominal type identities and concrete
-  operators, and commuted independent block effects); duplicate graphs report
-  `module.clone` (`101`, exit 7) with zero path or symbol whitelist exemptions.
+  exceeds the vocabulary budget for its size reports `module.vocabulary` (`94`).
+  The clone gate derives the owning Bailiwick from paths held in memory.
+  Files under a Lemma or App seat share its full seat path, including those
+  in different subdirectories. Other paths use the entry directory for
+  local source and the containing directory for unrelated source.
+  Synthetic modules and empty paths are skipped. A non-entry file in a
+  versioned package under `cache/` or `store/` is skipped if its package
+  root differs from the entry's. The package path reads scope, package name,
+  version and channel in that order. The entry package remains subject to
+  the ordinary partition rules.
+
+  Within each Bailiwick, procedural routines are normalized to canonical SSA
+  dataflow graphs with De Bruijn slot numbering, abstracted literal constants,
+  preserved nominal types and concrete operators, and commuted independent
+  block effects. Duplicate graphs report `module.clone` with rule code 101
+  and exit code seven.
   Block routines and `struct`/`enum`/`view` declarations also admit `{ ... }`
   skeleton stub bodies during convergence: `build` formats valid `.sx` files in
   place, runs full whole-Bailiwick type, borrow, contract, vocabulary and clone
@@ -627,7 +617,6 @@ Linux uses direct syscalls with zero libc dependencies. Darwin binds
 `libSystem.B.dylib`. PE32+ binds the wide file and I/O APIs from
 `KERNEL32.dll` and uses `ntdll.dll` for directory-relative repair of
 malformed UTF-16 names. Native builds consume the checked-in shim encodings.
-`tools/host/filing` holds the shim and staged module sources.
 
 #### Network capability (#168)
 
@@ -641,7 +630,6 @@ is present. Windows IOCP stores a persistent `OVERLAPPED` and `WSABUF` in each
 of 32 wait slots (64 bytes plus leftover buffer space); Unix keeps 64 slots of
 32 bytes. Sub-millisecond remainders round up to at least 1 ms for epoll and
 `GetQueuedCompletionStatus`; kqueue keeps remaining nanoseconds on `timespec`.
-`tools/host/socket` holds the tri-OS reactor sources.
 
 #### Structured OS threads and Futex-family `Lock<T>` (#173)
 
@@ -669,7 +657,7 @@ bit `65536`):
   `thread.join(handle)` waits for completion, reclaims thread resources, and
   returns `Result<i64, Fault>`. Any unjoined `Handle` leaving scope is
   deterministically auto-joined before the enclosing stack frame tears down.
-- **Tri-OS native backends (`tools/host/thread`)**:
+- **Tri-OS native backends**
   - **Linux x86_64 (zero-`libc.so.6`)**: 3-state atomic `SYS_futex`
     (`FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE`) for `Lock<T>`, and direct
     `SYS_mmap` + `SYS_clone` (`CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID`)
@@ -783,14 +771,11 @@ interfaces and mutating void functions, imperative mutation verbs on nominals
 and `bucket` classifiers, prepositions on paths, nominals and interfaces, and
 quantitative nouns on explicit `bool` bindings. The scratch abbreviation `op` is refused on a published contract. `data` is refused when bound to a raw integer array, including a field such as `data: [usize; 4]`. A hit reports `lexical.role`
 (`96`). Zero-derivation nouns such as `span` and `lock`, and `bucket`
-classifiers `classify` and `decode`, stay legal. Corpus specimens outside
-`tools/corpus/vocabulary/` and `tools/corpus/cookbook/` keep their own syntax
-rules and are not role-audited. A path under `apps/` or `lemmas/` is always role-audited, even when it contains `tools/corpus/`.
+classifiers `classify` and `decode` stay legal. Role auditing applies to
+specification sources and production sources.
 
 Each Lemma, App and workspace `simplex.toml` may declare `terms` with at most
-20 domain words. The workspace root is the only pool. Members (`lemmas/*`,
-`apps/*`, `tools/*.sx`, excluding `tools/corpus/*`) inherit it and cannot add a
-word outside it. A root term is used when any member references it; one unused
+20 domain words. The workspace root is the only pool. Lemma and App members inherit the root pool. A root term is used when any member references it; one unused
 root term fails `build` once with `module.vocabulary` (`94`). Entries are
 lowercase single words. A compound, a lexicon stem (including a refusal-masked
 name such as `helper`, `legacy` or `context`), a duplicate, a quota greater
@@ -996,9 +981,8 @@ Simplex and to a repository using Simplex.
 
 | Source | Unit | How it is used |
 | --- | --- | --- |
-| `lemmas/<name>/` | A reusable library with its own Lemma manifest | Apps, tools and other Lemmas import modules under the existing dependency and visibility rules. |
+| `lemmas/<name>/` | A reusable library with its own Lemma manifest | Apps and other Lemmas import modules under the existing dependency and visibility rules. |
 | `apps/<name>/main.sx` | One executable with its own process entry | Build one named application or build all applications as separately runnable artifacts. |
-| `tools/` | Repository-local programs written in Simplex | Run a tool by name in the workspace. Application builds and package archives exclude these programs. |
 
 The compiler CLI lives in `apps/simplex/` and consumes compiler modules from
 fifteen strictly acyclic (0-back-edge DAG) workspace Lemmas under `lemmas/`:
@@ -1023,22 +1007,18 @@ The formatter writes changed files only and preserves parse-failing files.
 exit 7) and never writes source files.
 
 A local build formats or checks sources before topology, frontend checks,
-and emission. The workspace build loads the shared graph (`lemmas/*`,
-`apps/*`, `tools/*.sx`) and can emit zero binaries in a pure Lemma workspace.
+and emission. The workspace build loads the shared graph of Lemmas and Apps
+and can emit zero binaries in a pure Lemma workspace.
 `build --verify` (also used for a directory build without `-o`), `outline`,
 `seal`, and `publish` use read-only formatting checks. A build containing
 `{ ... }` skeleton stubs verifies the Bailiwick and exits 4 without
 emitting binaries. `seal` and `publish` refuse stubs with exit 7. Unknown
 subcommands such as `check` return usage exit 2.
-Repository-private tools such as `tools/guard.sx` run as
-`./simplex guard`. Repository tools exercise the public commands and resulting
-binaries. The original nine-domain corpus supplies the migration baseline for
-acceptance, refusal, diagnostic positions and formatting. Transfer those checks
-to native verification as the top-level `cases/` convention is retired.
+A bare entry name resolves to an App at `apps/<name>/main.sx`.
 
 ### Demand-driven builds, hot cache, and zero-capability specs
 
-Targeting a single application or tool loads and compiles only the subgraph
+Targeting a single application loads and compiles only the subgraph
 reachable from that entry through its import edges, so unrelated broken seats
 elsewhere in the workspace do not block an independent target build. Full
 workspace builds and verification continue to check the entire shared Bailiwick
@@ -1080,34 +1060,11 @@ before execution. Specification sources may call only public module interfaces
 and are refused with exit code seven if they import host capabilities, thread
 primitives, dynamic libraries, or foreign function declarations.
 
-## Native image profiles
-
-`./simplex profile <binary>` uses the executable `PT_LOAD` and entry point for
-sectionless ELF64, `.text` for PE32+, and `__TEXT,__text` for Mach-O 64. It
-follows the trap routine's reference to its map and reads the emitted code
-extent. `rx_bytes` and `load_rx_bytes` both report the file-backed executable
-extent from the load or section header. `code_bytes` counts the bytes decoded,
-including startup, host shims and emitted instruction padding. The tool
-excludes the trailing constant pool, trap tables and linker stubs, as well
-as embedded host data within the emitted extent. That data includes the Linux
-AF_ALG address, Windows trap import names and the Darwin socket shim’s
-literal table. The tool rejects images whose code boundary it cannot
-validate and reports the file offset of unsupported x86-64 instructions.
-
-The x86-64 decoder advances through prefixes, opcode, addressing and immediate
-bytes. The AArch64 decoder advances by one four-byte instruction. Counts are
-mutually exclusive and include `other`. `mov` counts move opcodes and aliases,
-`push_pop` counts explicit stack transfers, and `branch` includes jumps and
-returns. `call`, `arith_logic` and `trap_nop` count their corresponding opcode
-families. Percentages are truncated to two decimal places using all decoded
-instructions as the denominator.
-
-`./simplex smoke` runs machine and decoder units and executes one corpus case.
-Delivery runs three generations and compares the last two byte for byte,
-then runs `./simplex guard` and `./simplex guard tools/corpus/fault` with expected
-status 7 for the latter. The full guard compiles fixtures for all three targets
-and verifies that replacing their constant-pool bytes leaves the profiles
-identical. It also runs the cross-target, corpus and packaging checks.
+Plumb Guard obtains the specs suite from `https://specs.simplex.perish.uk`
+using the current stable baseline and runs `simplex specs .simplex/specs`.
+The source delivery gate is `plumb guard`. Seatrial exercises distributed
+binaries in black-box scenarios through their public interfaces. Native
+self-bootstrap compares the second and third generations byte for byte.
 
 ## Cold-start method
 
