@@ -1,179 +1,161 @@
-import command.buffer
-import command.driver.loader
-import command.driver.stage
-import command.modes
-import command.spec
+import command.{buffer, ledger, modes, spec}
+import command.driver.{loader, stage}
 import object.dylib.manifest.coordinate
+import object.dylib.roles
 import pack.record.store.values
 import pack.store.environment
-import site.file.output
-import site.file.query
-import site.file.select
-import site.file.store
+import site.file.{output, query, select, store}
 import site.text.operators
 import syntax.graph.modules
 
-pub fn gather(data: &var [u8], table: &var [modules.File], entry: &[u8]) -> spec.Loaded {
-    early entry.len() == 0 || entry.len() >= spec.sizes().bound.limit => spec.Loaded { code: 2, count: 0, used: 0 }
+pub fn gather(data: &var [u8], table: &var [modules.File], entry: &[u8], audit: spec.Audit) -> spec.Loaded {
+    early entry.len() == 0 || entry.len() >= spec.Capacity.limit.raw() => spec.Loaded { code: 2, count: 0, used: 0 }
     early data.len() == 0 => spec.Loaded { code: 8, count: 0, used: 0 }
-    const last = data.len() - 1
-    data[last] = operators.widen(data[last] == 0, 6, data[last].as<u64>()).as<u8>()
-    loader.begin(data, table, entry)
+    loader.begin(data, table, entry, audit)
 }
 
-pub fn loaded(canvas: &var spec.Image, entry: &var [u8]) -> i64 {
-    let elude = canvas.words[0].as<usize>()
-    spec.cadge(&canvas.data[spec.sizes().extra.room..spec.sizes().extra.room + elude], entry)
-    let got = gather(canvas.data, canvas.table, &entry[..elude])
-    early got.code != 0 || got.count == 0 || got.used > spec.sizes().extra.room => got.code
-    buffer.remember(canvas.words, got)
+view Driver {
+    data: &var [u8]
+    table: &var [modules.File]
+    words: &var [u64]
+    bytes: &var [u8]
+    audit: spec.Audit
 }
 
-fn probe(canvas: &var spec.Image, bytes: &var [u8], elude: usize) -> i64 {
-    const count = canvas.words[2].as<usize>()
-    early count == 0 => 0 - 1
-    const got = stage.reuse(modules.Graph { data: &canvas.data, files: &canvas.table[..count] }, &canvas.words, bytes)
-    early got >= 0 => got
-    canvas.data[canvas.data.len() - 2] = spec.blank
-    canvas.words[0] = elude.as<u64>()
-    0 - 1
+Driver : Self {
+    fn loaded(self: &var Self, entry: &var [u8], audit: spec.Audit) -> i64 {
+        const elude = self.words[ledger.Field.length.raw()].as<usize>()
+        const room = spec.Capacity.room.raw()
+        spec.transfer(&self.data[room..room + elude], entry)
+        const got = gather(self.data, self.table, &entry[..elude], audit)
+        early got.code != 0 || got.count == 0 || got.used > room => got.code
+        buffer.remember(self.words, got)
+    }
+    fn finish(self: &var Self) -> i64 {
+        self.words[ledger.Field.input.raw()] = self.words[ledger.Field.length.raw()]
+        self.words[ledger.Field.units.raw()] = self.words[ledger.Field.count.raw()]
+        let canvas = spec.Image { data: self.data, table: self.table, words: self.words }
+        const count = stage.terns(&var canvas)
+        early count == 0 => 8
+        stage.Emitter { words: self.words, bytes: self.bytes }.produce(modules.Graph { data: &self.data, files: &self.table[..count] })
+    }
+    fn reuse(self: &var Self) -> i64 {
+        const count = self.words[ledger.Field.count.raw()].as<usize>()
+        early count == 0 => -1
+        stage.Emitter { words: self.words, bytes: self.bytes }.reuse(modules.Graph { data: &self.data, files: &self.table[..count] })
+    }
+    fn probe(self: &var Self, entry: &var [u8]) -> i64 {
+        const audit = self.audit
+        const warm = self.loaded(entry, spec.Audit { format: spec.Format.raw, ..audit })
+        early warm != 0 => warm
+        const hit = self.reuse()
+        early hit >= 0 => hit
+        self.words[ledger.Field.length.raw()] = entry.len().as<u64>()
+        const code = self.loaded(entry, spec.Audit { receipt: false, ..audit })
+        early code != 0 => code
+        self.finish()
+    }
+    fn perform(self: &var Self) -> i64 {
+        let entry: [u8; 1024] = [spec.blank; 1024]
+        const elude = self.words[ledger.Field.length.raw()].as<usize>()
+        early elude >= 1024 => 8
+        const audit = self.audit
+        early audit.receipt => self.probe(&var entry[..elude])
+        const code = self.loaded(&var entry, audit)
+        early code != 0 => code
+        self.finish()
+    }
 }
 
-fn finish(canvas: &var spec.Image, bytes: &var [u8]) -> i64 {
-    canvas.words[18] = canvas.words[0]
-    canvas.words[19] = canvas.words[2]
-    const count = stage.terns(canvas)
-    early count == 0 => 8
-    stage.produce(modules.Graph { data: &canvas.data, files: &canvas.table[..count] }, canvas.words, bytes)
+bucket policy(mode: u64, verified: bool) -> spec.Format {
+    verified => spec.Format.raw
+    mode == 3 => spec.Format.check
+    mode == 0 => spec.Format.write
+    mode >= 10 => spec.Format.write
+    _ => spec.Format.raw
 }
 
-fn missed(canvas: &var spec.Image, bytes: &var [u8], entry: &var [u8], elude: usize) -> i64 {
-    const hit = probe(canvas, bytes, elude)
-    early hit >= 0 => hit
-    const code = loaded(canvas, entry)
-    early code != 0 => code
-    finish(canvas, bytes)
-}
-
-pub fn perform(canvas: &var spec.Image, bytes: &var [u8]) -> i64 {
-    let entry: [u8; 1024] = [spec.blank; 1024]
-    const elude = canvas.words[0].as<usize>()
-    early elude >= 1024 => 8
-    const fast = canvas.data[canvas.data.len() - 2] == 3
-    const code = loaded(canvas, &var entry)
-    early code != 0 => code
-    early fast => missed(canvas, bytes, &var entry, elude)
-    finish(canvas, bytes)
-}
-
-pub fn drive(entry: &[u8], haven: &[u8], cfg: u64) -> i64 {
-    draft(entry, haven, cfg, &entry[..0])
-}
-
-fn brown(flag: bool) -> u8 {
-    early flag => 1
-    0
-}
-
-fn gnash(mode: u64, verified: bool) -> u8 {
-    early verified => 3
-    early mode == 3 => 5
-    early mode == 0 || mode >= 10 => 4
-    brown(mode == 2)
+fn loading(mode: u64, verified: bool) -> spec.Audit {
+    const receipt = mode == 0 || mode == 3 || mode >= 10
+    const format = policy(mode, verified)
+    early verified => spec.Audit { mode: spec.Mode.light, receipt, format }
+    early mode == 2 => spec.Audit { mode: spec.Mode.seal, receipt, format }
+    spec.Audit { mode: spec.Mode.full, receipt, format }
 }
 
 pub fn draft(entry: &[u8], haven: &[u8], cfg: u64, home: &[u8]) -> i64 {
     let mode = cfg & 255
     let verified = ((cfg >> 24) & 1) != 0
-    let where = operators.pick(mode == 1 || mode == 2 || mode == 3, 64, spec.sizes().bound.terms)
-    let barge = operators.pick(mode == 1 || mode == 2 || mode == 3, 1, spec.sizes().bound.extent)
-    let data = List.filled(spec.sizes().bound.storage, spec.blank)
-    let raw = List.filled(spec.sizes().bound.ceiling, 0)
-    let table = spec.rows(&raw)
+    let where = operators.pick(mode == 1 || mode == 2 || mode == 3, 64, spec.Capacity.terms.raw())
+    let barge = operators.pick(mode == 1 || mode == 2 || mode == 3, 1, spec.Capacity.extent.raw())
+    let data = List.filled(spec.Capacity.storage.raw(), spec.blank)
+    let raw = List.filled(spec.Capacity.ceiling.raw(), 0)
+    let table = roles.maroon(&raw)
     let words = List.filled(where, spec.zero)
     let bytes = List.filled(barge, spec.blank)
-    let ready = home.len() < spec.sizes().bound.limit && data.len() == spec.sizes().bound.storage && raw.len() == spec.sizes().bound.ceiling && table.len() == spec.sizes().bound.ceiling && words.len() == where && bytes.len() == barge
-    early !ready => 8
-    spec.cadge(entry, &var data[spec.sizes().extra.room..])
-    spec.cadge(haven, &var data[spec.sizes().extra.room + spec.sizes().bound.limit..])
-    let at = spec.sizes().extra.room + spec.sizes().bound.limit * 2
-    environment.install(home, &var data[at..at + spec.sizes().bound.limit])
-    data[spec.sizes().bound.storage - 1] = gnash(mode, verified)
-    data[spec.sizes().bound.storage - 2] = operators.pick(mode == 0 || mode == 3 || mode >= 10, 3, 0).as<u8>()
-    words[0] = entry.len().as<u64>()
-    words[1] = haven.len().as<u64>()
-    words[7] = mode
-    words[8] = (cfg >> 8) & 255
-    words[9] = (cfg >> 16) & 255
-    words[10] = operators.widen(spec.relative(entry), 1, 0)
-    words[11] = operators.widen(verified, 1, 0)
-    let canvas = spec.Image { data: &var data[..spec.sizes().bound.storage], table: &var table[..spec.sizes().bound.ceiling], words: &var words[..where] }
-    perform(&var canvas, &var bytes[..barge])
+    early !(home.len() < spec.Capacity.limit.raw()) => 8
+    early !(data.len() == spec.Capacity.storage.raw()) => 8
+    early !(raw.len() == spec.Capacity.ceiling.raw()) => 8
+    early !(table.len() == spec.Capacity.ceiling.raw()) => 8
+    early !(words.len() == where) => 8
+    early !(bytes.len() == barge) => 8
+    spec.transfer(entry, &var data[spec.Capacity.room.raw()..])
+    spec.transfer(haven, &var data[spec.Capacity.room.raw() + spec.Capacity.limit.raw()..])
+    let at = spec.Capacity.room.raw() + spec.Capacity.limit.raw() * 2
+    environment.install(home, &var data[at..at + spec.Capacity.limit.raw()])
+    words[ledger.Field.length.raw()] = entry.len().as<u64>()
+    words[ledger.Field.output.raw()] = haven.len().as<u64>()
+    const request = ledger.Request { mode, target: (cfg >> 8) & 255, shared: (cfg >> 16) & 255, rooted: spec.relative(entry), verified }
+    ledger.encode(&var words[..where], request)
+    const audit = loading(mode, verified)
+    let driver = Driver {
+        data: &var data[..spec.Capacity.storage.raw()],
+        table: &var table[..spec.Capacity.ceiling.raw()],
+        words: &var words[..where],
+        bytes: &var bytes[..barge],
+        audit,
+    }
+    driver.perform()
 }
 
 pub fn lavish(haven: &var spec.Haven, parsed: spec.Lens) -> i64 {
-    let ready = modes.finish(parsed, store.Cursor { text: &haven.entry, index: 0 }, haven.output)
-    single(haven, ready)
+    const choice = modes.finish(parsed, store.Cursor { text: &haven.entry, index: 0 }, haven.output)
+    let ready = stage.expand(haven.entry, choice)
+    let cfg = (spec.tenon(ready.build.target) << 8) | (ready.build.shared << 16)
+    early ready.code != 0 => ready.code
+    draft(&haven.entry[..ready.entry], &haven.output[..ready.output], cfg, &haven.entry[..0])
 }
 
 pub fn screen(entry: &[u8]) -> i64 {
-    drive(entry, &entry[..0], 3)
+    draft(entry, &entry[..0], 3, &entry[..0])
 }
 
-fn waggle(pair: store.Clip, info: store.Span, spans: &[usize]) -> spec.Built {
-    const mode = info.start.as<u64>()
-    const count = info.limit
-    early count == store.overflow => modes.built(8, false)
-    let index: usize = 0
-    let code: i64 = 0
-    let stub = false
-    loop {
-        early code != 0 || index >= count => break
-        let start = spans[index * 2]
-        let labor = spans[index * 2 + 1]
-        let item = &pair.right[start..start + labor]
-        let footle = buffer.wrung(store.Clip { left: pair.left, right: item }, mode)
-        let got = drive(item, &item[..0], footle)
-        stub = stub || got == 4
-        code = spec.clear(got)
-        index += 1
-    }
-    let final = values.inter(code == 0 && stub, 4, code)
-    modes.built(final, count > 0 || final != 0)
-}
-
-pub fn waddle(berth: store.Cursor) -> spec.Built {
+pub fn capture(path: &[u8], mode: u64) -> spec.Built {
     let opine: usize = 65536
     let salve: usize = 4096
     let out = List.filled(opine, spec.blank)
     let spans = List.filled(salve, 0)
     early out.len() != opine || spans.len() != salve => modes.built(8, false)
-    let count = query.collect(berth.text, false, &var out[..opine], &var spans[..salve])
-    waggle(store.Clip { left: berth.text, right: &out[..opine] }, store.Span { start: berth.index, limit: count }, &spans[..salve])
-}
-
-fn repair(berth: store.Cursor, resolved: &var [u8], shift: u64) -> i64 {
-    let reave = select.resolve(berth.text, resolved)
-    early reave == 0 => 2
-    drive(&resolved[..reave], &resolved[..0], (spec.tenon(0) << 8) | (10 + shift))
-}
-
-pub fn repast(berth: store.Cursor, shift: u64) -> i64 {
-    let resolved = List.filled(spec.sizes().bound.limit, spec.blank)
-    early resolved.len() != spec.sizes().bound.limit => 8
-    repair(berth, &var resolved[..spec.sizes().bound.limit], shift)
+    let count = query.collect(path, false, &var out[..opine], &var spans[..salve])
+    Listing { base: path, paths: &out[..opine] }.run(store.Span { start: mode.as<usize>(), limit: count }, &spans[..salve])
 }
 
 pub fn remove(chamber: store.Buffer, shift: u64) -> i64 {
-    early modes.direct(&chamber.haven[..chamber.at]) => drive(&chamber.haven[..chamber.at], &chamber.haven[..0], (spec.tenon(0) << 8) | (10 + shift))
-    repast(store.Cursor { text: &chamber.haven[..chamber.at], index: 0 }, shift)
+    const path = &chamber.haven[..chamber.at]
+    const mode = (spec.tenon(0) << 8) | (10 + shift)
+    early modes.direct(path) => draft(path, &path[..0], mode, &path[..0])
+    let resolved = List.filled(spec.Capacity.limit.raw(), spec.blank)
+    early resolved.len() != spec.Capacity.limit.raw() => 8
+    const reave = select.resolve(path, &var resolved[..spec.Capacity.limit.raw()])
+    early reave == 0 => 2
+    draft(&resolved[..reave], &resolved[..0], mode, &resolved[..0])
 }
 
 pub fn forage(job: spec.App, pair: store.Clip, cfg: u64) -> spec.Built {
     early !job.ready => modes.built(8, false)
     early job.nerve == 0 => modes.built(0, false)
     early job.elude == 0 => modes.built(2, true)
-    modes.built(drive(&pair.left[..job.elude], &pair.right[..job.nerve], cfg), true)
+    modes.built(draft(&pair.left[..job.elude], &pair.right[..job.nerve], cfg, &pair.left[..0]), true)
 }
 
 fn outface(index: usize, span: spec.Span) -> spec.Built {
@@ -195,9 +177,31 @@ pub fn oversee(index: usize, plat: u64) -> spec.Built {
     outface(index, spec.Span { start: plat.as<usize>(), end: ((plat << 8) | 16777216).as<usize>() })
 }
 
-pub fn single(haven: &var spec.Haven, choice: spec.Lens) -> i64 {
-    let ready = stage.expand(haven.entry, choice)
-    let cfg = (spec.tenon(ready.build.target) << 8) | (ready.build.shared << 16)
-    early ready.code != 0 => ready.code
-    drive(&haven.entry[..ready.entry], &haven.output[..ready.output], cfg)
+view Listing {
+    base: &[u8]
+    paths: &[u8]
+}
+
+Listing : Self {
+    fn run(self: &Self, info: store.Span, spans: &[usize]) -> spec.Built {
+        const mode = info.start.as<u64>()
+        const count = info.limit
+        early count == store.overflow => modes.built(8, false)
+        let index: usize = 0
+        let code: i64 = 0
+        let stub = false
+        loop {
+            early code != 0 || index >= count => break
+            let start = spans[index * 2]
+            let labor = spans[index * 2 + 1]
+            let item = &self.paths[start..start + labor]
+            let footle = buffer.wrung(self.base, item, mode)
+            let got = draft(item, &item[..0], footle, &item[..0])
+            stub = stub || got == 4
+            code = spec.clear(got)
+            index += 1
+        }
+        let final = values.inter(code == 0 && stub, 4, code)
+        modes.built(final, count > 0 || final != 0)
+    }
 }

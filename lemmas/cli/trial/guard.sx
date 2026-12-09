@@ -1,10 +1,7 @@
-import command.buffer
-import site.file.paths
-import site.file.store
-import syntax.graph.modules
-import syntax.graph.notice
-import syntax.lex.directives
-import syntax.lex.scan
+import command.{buffer, spec}
+import site.file.{paths, store}
+import syntax.graph.{modules, notice}
+import syntax.lex.{directives, scan}
 
 const blank: u8 = 0
 
@@ -15,62 +12,87 @@ struct State {
 
 State : Copy {}
 
-fn refuse(clip: store.Clip, rule: usize, at: usize) -> i64 {
-    notice.report(clip.left, clip.right, rule, at)
-    7
+enum Token: u8 {
+    host = 0
+    member = 1
+    space = 2
+    plain = 3
 }
 
-fn imports(clip: store.Clip) -> i64 {
-    let scratch: [u8; 256] = [blank; 256]
-    let offset: usize = 0
-    loop {
-        const edge = directives.next(clip.right, offset)
-        early edge.kind == 0 || edge.next <= offset => break 0
-        early edge.kind == 4 => break refuse(clip, 18, edge.start)
-        const count = directives.spell(clip.right, edge, &var scratch)
-        early edge.kind == 1 && paths.capable(&scratch[..count]) => break refuse(clip, 18, edge.start)
-        offset = edge.next
-    }
+Token : Copy {}
+
+bucket token(kind: usize, text: &[u8]) -> Token {
+    kind == 3 && text == "Host" => Token.host
+    kind == 5 && text[0] == 0x2e => Token.member
+    kind == 1 => Token.space
+    kind == 2 => Token.space
+    _ => Token.plain
 }
 
-fn step(state: State, host: bool, at: usize, kind: usize) -> State {
-    early host => State { seen: true, spot: at }
-    early kind == 1 || kind == 2 => state
+fn step(state: State, tag: Token, at: usize) -> State {
+    early tag == Token.host => State { seen: true, spot: at }
+    early tag == Token.space => state
     State { seen: false, spot: state.spot }
 }
 
-fn native(clip: store.Clip) -> i64 {
-    let at: usize = 0
-    let gap = true
-    let state = State { seen: false, spot: 0 }
-    loop {
-        early at >= clip.right.len() => break 0
-        const lex = scan.scan(clip.right, at, gap)
-        const kind = scan.tag(lex.kind)
-        early !scan.legal(kind) || lex.end <= at => break 0
-        early state.seen && kind == 5 && clip.right[at] == 0x2e => break refuse(clip, 39, state.spot)
-        const host = kind == 3 && &clip.right[at..lex.end] == "Host"
-        state = step(state, host, at, kind)
-        gap = kind == 1 || kind == 2
-        at = lex.end
-    }
-}
-
-fn check(g: modules.Graph, index: usize, rooted: bool) -> i64 {
+fn check(catalog: &spec.Source, index: usize, rooted: bool) -> i64 {
+    const g = catalog.graph()
     const file = g.files[index]
     const bounds = buffer.bounds(file, rooted)
-    const clip = store.Clip { left: &g.data[bounds.start..bounds.end], right: &g.data[file.source..file.end] }
-    const code = imports(clip)
+    const specimen = Specimen { path: &g.data[bounds.start..bounds.end], source: &g.data[file.source..file.end] }
+    const code = specimen.imports()
     early code != 0 => code
-    native(clip)
+    specimen.native()
 }
 
-pub fn verify(g: modules.Graph, rooted: bool) -> i64 {
+pub fn verify(catalog: &spec.Source, rooted: bool) -> i64 {
+    const g = catalog.graph()
     let index: usize = 0
     loop {
         early index >= g.files.len() => break 0
-        const code = check(g, index, rooted)
+        const code = check(catalog, index, rooted)
         early code != 0 => break code
         index += 1
+    }
+}
+
+view Specimen {
+    path: &[u8]
+    source: &[u8]
+}
+
+Specimen : Self {
+    fn refuse(self: &Self, rule: usize, at: usize) -> i64 {
+        notice.report(self.path, self.source, rule, at)
+        7
+    }
+    fn imports(self: &Self) -> i64 {
+        let scratch: [u8; 256] = [blank; 256]
+        let offset: usize = 0
+        loop {
+            const edge = directives.next(self.source, offset)
+            early edge.kind == 0 || edge.next <= offset => break 0
+            early edge.kind == 4 => break self.refuse(18, edge.start)
+            const count = directives.spell(self.source, edge, &var scratch)
+            early edge.kind == 1 && paths.capable(&scratch[..count]) => break self.refuse(18, edge.start)
+            offset = edge.next
+        }
+    }
+    fn native(self: &Self) -> i64 {
+        let at: usize = 0
+        let gap = true
+        let state = State { seen: false, spot: 0 }
+        loop {
+            early at >= self.source.len() => break 0
+            const lex = scan.scan(self.source, at, gap)
+            const kind = scan.tag(lex.kind)
+            early !scan.legal(kind) => break 0
+            early lex.end <= at => break 0
+            const tag = token(kind, &self.source[at..lex.end])
+            early state.seen && tag == Token.member => break self.refuse(39, state.spot)
+            state = step(state, tag, at)
+            gap = tag == Token.space
+            at = lex.end
+        }
     }
 }

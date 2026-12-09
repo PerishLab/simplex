@@ -1,6 +1,5 @@
 import cache.store
-import command.buffer
-import command.spec
+import command.{buffer, spec}
 import pack.record.store.disk
 import site.file.paths
 import syntax.graph.modules
@@ -21,18 +20,6 @@ pub view Cursor {
     pub at: usize
 }
 
-fn word(cursor: Cursor, value: u64) {
-    for i in 0..8 {
-        cursor.bytes[cursor.at + i] = ((value >> (i * 8).as<u64>()) & 255).as<u8>()
-    }
-}
-
-fn number(cursor: Cursor, value: usize) {
-    for i in 0..4 {
-        cursor.bytes[cursor.at + i] = ((value >> (i * 8)) & 255).as<u8>()
-    }
-}
-
 fn lemma(path: &[u8]) -> usize {
     early path.len() > 7 && &path[..7] == "lemmas/" => buffer.second(path)
     0
@@ -41,7 +28,7 @@ fn lemma(path: &[u8]) -> usize {
 fn manifest(folder: &[u8], name: Text, sum: &var [u8]) -> bool {
     let target: [u8; 1024] = [blank; 1024]
     early folder.len() + 24 >= target.len() => false
-    spec.cadge(folder, &var target)
+    spec.transfer(folder, &var target)
     const end = name.write(&var target, folder.len())
     let body = List.filled(65536, blank)
     early body.len() != 65536 => false
@@ -61,15 +48,8 @@ fn seen(list: &[u8], count: usize, folder: &[u8]) -> bool {
     }
 }
 
-fn record(cursor: Cursor, folder: &[u8]) -> usize {
-    early cursor.at >= 64 || folder.len() == 0 || folder.len() > 62 => cursor.at
-    const base = cursor.at * 64
-    cursor.bytes[base] = folder.len().as<u8>()
-    for i in 0..folder.len() { cursor.bytes[base + 1 + i] = folder[i] }
-    cursor.at + 1
-}
-
-fn collect(g: modules.Graph, rooted: bool, list: &var [u8]) -> usize {
+fn collect(source: &spec.Source, rooted: bool, list: &var [u8]) -> usize {
+    const g = source.graph()
     let count: usize = 0
     for i in 0..g.files.len() {
         const span = buffer.bounds(g.files[i], rooted)
@@ -79,17 +59,9 @@ fn collect(g: modules.Graph, rooted: bool, list: &var [u8]) -> usize {
         early cut == 0 => continue
         const folder = &path[..cut]
         early seen(list, count, folder) => continue
-        count = record(Cursor { bytes: list, at: count }, folder)
+        count = Cursor { bytes: list, at: count }.record(folder)
     }
     count
-}
-
-pub fn stamp(cursor: Cursor, folder: &[u8], name: Text) -> usize {
-    early cursor.at + 32 > cursor.bytes.len() => cursor.at
-    let sum: [u8; 32] = [blank; 32]
-    early !manifest(folder, name, &var sum) => cursor.at
-    for i in 0..32 { cursor.bytes[cursor.at + i] = sum[i] }
-    cursor.at + 32
 }
 
 pub fn workspace(sum: &var [u8]) {
@@ -103,60 +75,82 @@ pub fn workspace(sum: &var [u8]) {
     store.hash(&body[..got.as<usize>()], sum)
 }
 
-fn attach(cursor: Cursor, folder: &[u8], name: Text) -> usize {
-    stamp(cursor, folder, name)
-}
-
-fn fold(cursor: Cursor, list: &[u8], count: usize) -> usize {
-    let at = cursor.at
-    for i in 0..count {
-        const base = i * 64
-        const size = list[base].as<usize>()
-        const folder = &list[base + 1..base + 1 + size]
-        at = attach(Cursor { bytes: cursor.bytes, at }, folder, "simplex.toml")
-        at = attach(Cursor { bytes: cursor.bytes, at }, folder, "seal.toml")
-    }
-    at
-}
-
-fn root(cursor: Cursor) -> usize {
-    let name: [u8; 16] = [blank; 16]
-    const end = "simplex.toml".write(&var name, 0)
-    let body = List.filled(65536, blank)
-    early body.len() != 65536 => cursor.at
-    const got = disk.slurp(&name[..end], &var body)
-    early got < 0 => cursor.at
-    early !store.hash(&body[..got.as<usize>()], &var cursor.bytes[cursor.at..cursor.at + 32]) => cursor.at
-    cursor.at + 32
-}
-
-pub fn build(g: modules.Graph, rooted: bool, stamp: Stamp, haven: &var [u8]) -> bool {
+pub fn build(source: &spec.Source, rooted: bool, stamp: Stamp, haven: &var [u8]) -> bool {
+    const g = source.graph()
     early haven.len() != 32 => false
     let binary: [u8; 32] = [blank; 32]
     early !store.compiler(&var binary) => false
     let list: [u8; 4096] = [blank; 4096]
-    const folders = collect(g, rooted, &var list)
+    const folders = collect(source, rooted, &var list)
     const count = g.files.len()
     const total = 136 + count * 16 + folders * 64
     let chamber = List.filled(total, blank)
     early chamber.len() != total => false
     chamber[..32].copy(&binary)
     early !store.hash(g.data, &var chamber[32..64]) => false
-    word(Cursor { bytes: &var chamber, at: 64 }, stamp.target)
-    word(Cursor { bytes: &var chamber, at: 72 }, stamp.shared)
-    word(Cursor { bytes: &var chamber, at: 80 }, stamp.mode)
-    word(Cursor { bytes: &var chamber, at: 88 }, stamp.release)
-    word(Cursor { bytes: &var chamber, at: 96 }, count.as<u64>())
+    Cursor { bytes: &var chamber, at: 64 }.word(stamp.target)
+    Cursor { bytes: &var chamber, at: 72 }.word(stamp.shared)
+    Cursor { bytes: &var chamber, at: 80 }.word(stamp.mode)
+    Cursor { bytes: &var chamber, at: 88 }.word(stamp.release)
+    Cursor { bytes: &var chamber, at: 96 }.word(count.as<u64>())
     let at: usize = 104
     for i in 0..count {
         const file = g.files[i]
-        number(Cursor { bytes: &var chamber, at }, file.path)
-        number(Cursor { bytes: &var chamber, at: at + 4 }, file.start)
-        number(Cursor { bytes: &var chamber, at: at + 8 }, file.source)
-        number(Cursor { bytes: &var chamber, at: at + 12 }, file.end)
+        Cursor { bytes: &var chamber, at }.number(file.path)
+        Cursor { bytes: &var chamber, at: at + 4 }.number(file.start)
+        Cursor { bytes: &var chamber, at: at + 8 }.number(file.source)
+        Cursor { bytes: &var chamber, at: at + 12 }.number(file.end)
         at += 16
     }
-    const mid = root(Cursor { bytes: &var chamber, at })
-    const end = fold(Cursor { bytes: &var chamber, at: mid }, &list, folders)
+    const mid = Cursor { bytes: &var chamber, at }.root()
+    const end = Cursor { bytes: &var chamber, at: mid }.manifests(&list, folders)
     store.hash(&chamber[..end], haven)
+}
+
+Cursor : Self {
+    fn word(self: &var Self, value: u64) {
+        for i in 0..8 {
+            self.bytes[self.at + i] = ((value >> (i * 8).as<u64>()) & 255).as<u8>()
+        }
+    }
+    fn number(self: &var Self, value: usize) {
+        for i in 0..4 {
+            self.bytes[self.at + i] = ((value >> (i * 8)) & 255).as<u8>()
+        }
+    }
+    fn record(self: &var Self, folder: &[u8]) -> usize {
+        early self.at >= 64 || folder.len() == 0 || folder.len() > 62 => self.at
+        const base = self.at * 64
+        self.bytes[base] = folder.len().as<u8>()
+        for i in 0..folder.len() { self.bytes[base + 1 + i] = folder[i] }
+        self.at + 1
+    }
+    pub fn stamp(self: &var Self, folder: &[u8], name: Text) -> usize {
+        early self.at + 32 > self.bytes.len() => self.at
+        let sum: [u8; 32] = [blank; 32]
+        early !manifest(folder, name, &var sum) => self.at
+        for i in 0..32 { self.bytes[self.at + i] = sum[i] }
+        self.at + 32
+    }
+    fn manifests(self: &var Self, list: &[u8], count: usize) -> usize {
+        let at = self.at
+        for i in 0..count {
+            const base = i * 64
+            const size = list[base].as<usize>()
+            const folder = &list[base + 1..base + 1 + size]
+            at = Cursor { bytes: self.bytes, at }.stamp(folder, "simplex.toml")
+            at = Cursor { bytes: self.bytes, at }.stamp(folder, "seal.toml")
+        }
+        at
+    }
+    fn root(self: &var Self) -> usize {
+        let name: [u8; 16] = [blank; 16]
+        const end = "simplex.toml".write(&var name, 0)
+        let body = List.filled(65536, blank)
+        early body.len() != 65536 => self.at
+        const got = disk.slurp(&name[..end], &var body)
+        early got < 0 => self.at
+        early !store.hash(&body[..got.as<usize>()], &var self.bytes[self.at..self.at + 32]) => self.at
+        self.at + 32
+    }
 }
