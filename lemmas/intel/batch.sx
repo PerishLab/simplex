@@ -1,0 +1,63 @@
+import body
+import machine.plan.artifact
+import machine.plan.call.plan
+import machine.plan.drive.module
+import machine.plan.drive.shard
+import machine.plan.emit.panic
+import machine.plan.emit.patch
+import ssa.graph
+
+const blank: u8 = 0
+
+pub fn open(words: &[u64], meta: &[u64], table: &var [u64]) -> Option<module.Plan> {
+    module.open(words, meta, table, plan.Limits { passed: 6, returned: 4, indirect: true, leaf: true })
+}
+
+pub fn work(source: body.Source, table: &[u64], plan: module.Plan, span: graph.Range) -> body.Work {
+    body.Work { source, table, plan, span }
+}
+
+pub fn run(work: body.Work, budget: shard.Budget) -> shard.Shard {
+    const traps = budget.blocks * 2 + 1028
+    let bytes = List.filled(budget.bytes, blank)
+    let offsets = List.filled(budget.routines, 0)
+    let blocks = List.filled(budget.blocks, 0)
+    let patches = patch.records(budget.patches)
+    let sites = List.filled(traps, 0)
+    let imports = artifact.relocations(budget.imports)
+    const ready = bytes.len() == budget.bytes && offsets.len() == budget.routines && blocks.len() == budget.blocks &&
+        patches.len() == budget.patches && sites.len() == traps && imports.len() == budget.imports
+    early !ready => shard.empty()
+    let cursor: [usize; 1] = [0]
+    let count: [usize; 1] = [0]
+    const stream = patch.Stream { bytes: &var bytes, cursor: &var cursor, patches: &var patches, tally: &var count }
+    const labels = body.Labels { offsets: &var offsets, blocks: &var blocks, imports: &var imports }
+    const done = body.slice(work, stream, labels, &var sites)
+    const used = cursor[0]
+    const reached = sites[0]
+    const patched = count[0]
+    const trapped = sites[3]
+    shard.Shard {
+        bytes,
+        offsets,
+        blocks,
+        links: shard.Links { patches, traps: sites, imports },
+        counts: shard.Counts { used, blocks: reached, patches: patched, traps: trapped, ready: done },
+    }
+}
+
+pub fn seal(source: body.Source, merge: shard.Merge, at: shard.Cursor) -> Option<usize> {
+    early at.bytes > merge.target.bytes.len() || at.bytes > 0x7fffffff => Option.none
+    const labels = patch.Labels {
+        blocks: &merge.ledger.blocks[..at.blocks],
+        routines: merge.target.offsets,
+        runtime: source.runtime,
+        pool: at.bytes,
+    }
+    patch.apply(&var merge.target.bytes[..at.bytes], &merge.ledger.patches[..at.patches], labels)?
+    Option.some(at.bytes)
+}
+
+pub fn start(bytes: &var [u8], source: body.Source) -> usize {
+    source.head + panic.plant(bytes, source.head, panic.mode(source.meta))
+}

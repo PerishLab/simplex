@@ -1,0 +1,260 @@
+import intel.abi.module
+import intel.batch
+import intel.binary
+import intel.body
+import ir.flow.effect
+import ir.flow.validation
+import ir.site
+import machine.plan.artifact
+import machine.plan.drive.shard
+import machine.plan.emit.patch
+import parallel.mail
+import parallel.shards
+import parallel.vault
+import parallel.waves
+import parallel.workers
+import ssa.catalog
+import ssa.graph
+import thread
+
+const blank: u8 = 0
+const zero: u64 = 0
+
+view Job {
+    work: body.Work
+    budget: shard.Budget
+    out: &mail.Box
+}
+
+Job : thread.Task {
+    fn run(self: &Job) -> i64 {
+        const built = batch.run(self.work, self.budget)
+        mail.send(self.out, &built, self.work.span)
+    }
+}
+
+view Stage {
+    source: body.Source
+    table: &[u64]
+    plan: workers.Plan
+    budget: shard.Budget
+    store: vault.Store
+}
+
+Stage : Copy {}
+
+view Slots {
+    items: &[graph.Range; 4]
+    parts: usize
+    at: shard.Cursor
+}
+
+Slots : Copy {}
+
+view Choice {
+    cached: &shard.Shard
+    built: &shard.Shard
+}
+
+Choice : Copy {}
+
+fn scope(frame: Stage, span: graph.Range) -> shards.Scope {
+    shards.Scope { words: frame.source.words, meta: frame.source.meta, runtime: frame.source.runtime, table: frame.table, span, head: frame.source.head }
+}
+
+fn probe(frame: Stage, span: graph.Range, active: bool) -> shard.Shard {
+    early !active || !frame.store.active => shard.empty()
+    let key: [u8; 32] = [blank; 32]
+    early !shards.digest(frame.store, scope(frame, span), &var key) => shard.empty()
+    shards.fetch(frame.store, &key, span, frame.budget)
+}
+
+fn keep(frame: Stage, built: &shard.Shard, span: graph.Range) {
+    early !frame.store.active || !built.counts.ready
+    let key: [u8; 32] = [blank; 32]
+    const ready = shards.digest(frame.store, scope(frame, span), &var key)
+    early !ready
+    shards.keep(frame.store, &key, built, span)
+}
+
+fn join(frame: Stage, pair: Choice, step: shard.Step, merge: shard.Merge) -> Option<shard.Cursor> {
+    early !step.active => Option.some(step.at)
+    const cached = pair.cached
+    early cached.counts.ready => shard.join(cached, frame.source.meta, step, merge)
+    const built = pair.built
+    const next = shard.join(built, frame.source.meta, step, merge)?
+    keep(frame, built, step.span)
+    Option.some(next)
+}
+
+fn solo(frame: Stage, head: graph.Range, at: shard.Cursor, merge: shard.Merge) -> Option<shard.Cursor> {
+    const hit = probe(frame, head, true)
+    const built = build(frame, head, !hit.counts.ready)
+    join(frame, Choice { cached: &hit, built: &built }, shard.Step { span: head, at, wide: false, active: true }, merge)
+}
+
+fn build(frame: Stage, span: graph.Range, active: bool) -> shard.Shard {
+    early !active => shard.empty()
+    batch.run(batch.work(frame.source, frame.table, frame.plan, span), frame.budget)
+}
+
+fn wave(frame: Stage, slots: Slots, merge: shard.Merge) -> Option<shard.Cursor> {
+    early slots.parts == 0 => Option.some(slots.at)
+    const head = slots.items[0]
+    early slots.parts == 1 => solo(frame, head, slots.at, merge)
+    const one = slots.items[1]
+    const two = slots.items[2]
+    const three = slots.items[3]
+    const warm = probe(frame, head, true)
+    const mild = probe(frame, one, true)
+    const cool = probe(frame, two, slots.parts >= 3)
+    const cold = probe(frame, three, slots.parts >= 4)
+    const lead = !warm.counts.ready
+    const near = !mild.counts.ready
+    const mid = slots.parts >= 3 && !cool.counts.ready
+    const far = slots.parts >= 4 && !cold.counts.ready
+    let west = workers.slot()?
+    let east = workers.slot()?
+    let south = workers.slot()?
+    const left = Job { work: batch.work(frame.source, frame.table, frame.plan, one), budget: frame.budget, out: &west }
+    const center = Job { work: batch.work(frame.source, frame.table, frame.plan, two), budget: frame.budget, out: &east }
+    const right = Job { work: batch.work(frame.source, frame.table, frame.plan, three), budget: frame.budget, out: &south }
+    const alpha = workers.launch(&left, near)
+    const beta = workers.launch(&center, mid)
+    const gamma = workers.launch(&right, far)
+    const first = build(frame, head, lead)
+    const second = workers.pull(&west, one, near)
+    const third = workers.pull(&east, two, mid)
+    const fourth = workers.pull(&south, three, far)
+    const fine = workers.wait(alpha, near)
+    const good = workers.wait(beta, mid)
+    const clean = workers.wait(gamma, far)
+    early !fine || !good || !clean => Option.none
+    let at = join(frame, Choice { cached: &warm, built: &first }, shard.Step { span: head, at: slots.at, wide: false, active: true }, merge)?
+    at = join(frame, Choice { cached: &mild, built: &second }, shard.Step { span: one, at, wide: false, active: true }, merge)?
+    at = join(frame, Choice { cached: &cool, built: &third }, shard.Step { span: two, at, wide: false, active: slots.parts >= 3 }, merge)?
+    join(frame, Choice { cached: &cold, built: &fourth }, shard.Step { span: three, at, wide: false, active: slots.parts >= 4 }, merge)
+}
+
+view Plan {
+    source: body.Source
+    schedule: &[u64]
+    store: vault.Store
+    jobs: usize
+}
+
+Plan : Copy {}
+
+fn plain(frame: Stage, jobs: usize, at: shard.Cursor, merge: shard.Merge) -> Option<shard.Cursor> {
+    let items: [graph.Range; 4] = [graph.Range { start: 0, count: 0 }; 4]
+    for i in 0..jobs { items[i] = workers.span(frame.budget.routines, i, jobs) }
+    wave(frame, Slots { items: &items, parts: jobs, at }, merge)
+}
+
+fn driven(frame: Stage, plan: Plan, origin: usize, merge: shard.Merge) -> Option<shard.Cursor> {
+    let at = shard.Cursor { bytes: origin, blocks: 0, patches: 0 }
+    early plan.schedule.len() == 0 => plain(frame, plan.jobs, at, merge)
+    let items: [graph.Range; 4] = [graph.Range { start: 0, count: 0 }; 4]
+    let cursor: usize = 0
+    loop {
+        early cursor >= plan.schedule.len() => break Option.some(at)
+        let slot = waves.Slots { items: &var items }
+        const step = waves.next(plan.schedule, cursor, plan.jobs, &var slot)
+        at = wave(frame, Slots { items: &items, parts: step.count, at }, merge)?
+        cursor = step.start
+    }
+}
+
+fn lower(plan: Plan, target: shard.Target) -> Option<usize> {
+    const count = catalog.count(plan.source.words)
+    early count == 0 || count > target.offsets.len() => Option.none
+    let table = List.filled(count * catalog.stride, zero)
+    early table.len() != count * catalog.stride => Option.none
+    const opened = batch.open(plan.source.words, plan.source.meta, &var table)?
+    const budget = shard.Budget {
+        bytes: workers.share(target.bytes.len(), plan.jobs, 1048576),
+        routines: count,
+        blocks: workers.share(opened.measure.blocks, plan.jobs, 4096),
+        patches: workers.share(opened.measure.patches, plan.jobs, 4096),
+        imports: target.imports.len(),
+    }
+    let blocks = List.filled(opened.measure.blocks, 0)
+    let patches = patch.records(opened.measure.patches)
+    early blocks.len() != opened.measure.blocks || patches.len() != opened.measure.patches => Option.none
+    const origin = batch.start(target.bytes, plan.source)
+    let haven = shard.Target { bytes: target.bytes, offsets: target.offsets, imports: target.imports }
+    let ledger = shard.Ledger { blocks: &var blocks, patches: &var patches }
+    let merge = shard.Merge { target: haven, ledger }
+    const frame = Stage { source: plan.source, table: &table, plan: opened, budget, store: plan.store }
+    const at = driven(frame, plan, origin, merge)?
+    batch.seal(plan.source, merge, at)
+}
+
+pub view Request {
+    pub words: &[u64]
+    pub meta: &[u64]
+    pub schedule: &[u64]
+    pub store: vault.Store
+}
+
+Request : Copy {}
+
+fn assemble(order: Request, output: artifact.Output, head: usize) -> artifact.Artifact {
+    const count = catalog.count(order.words)
+    const jobs = workers.count(count)
+    let offsets = List.filled(count, 0)
+    early offsets.len() != count => artifact.empty()
+    let runtime: [u64; 19] = [0; 19]
+    module.table(order.meta, &var runtime)
+    const source = body.Source { words: order.words, meta: order.meta, runtime: &runtime, head }
+    let target = shard.Target { bytes: output.bytes, offsets: &var offsets[..count], imports: output.imports }
+    switch lower(Plan { source, schedule: order.schedule, store: order.store, jobs }, target) {
+        Option.none => artifact.empty()
+        Option.some(code) => module.complete(source, output, &offsets[..count], code)
+    }
+}
+
+pub fn modular(order: Request, output: artifact.Output) -> artifact.Artifact {
+    const count = catalog.count(order.words)
+    const jobs = workers.count(count)
+    early jobs <= 1 && (!order.store.active || order.schedule.len() == 0) => module.modular(order.words, order.meta, output)
+    const verdict = validation.check(order.words)
+    early !verdict.live || !effect.callable(order.words) || order.meta.len() < 16 || site.mark(order.words) == 0 => artifact.empty()
+    const exports = order.meta[2].as<usize>()
+    const imports = order.meta[3].as<usize>()
+    early exports + imports > (order.meta.len() - 16) / 8 || exports != output.exports.len() || imports != output.imports.len() => artifact.empty()
+    switch module.lead(order.words, order.meta, output) {
+        Option.none => artifact.empty()
+        Option.some(head) => assemble(order, output, head)
+    }
+}
+
+pub view Link {
+    pub words: binary.Words
+    pub hosts: binary.Words
+    pub schedule: &[u64]
+    pub store: vault.Store
+    pub fast: bool
+}
+
+Link : Copy {}
+
+pub fn linked(link: Link, bytes: &var [u8]) -> artifact.Artifact {
+    const count = catalog.count(link.words.data)
+    const jobs = workers.count(count)
+    const bypass = jobs <= 1 && (!link.store.active || link.schedule.len() == 0)
+    early bypass && link.fast => binary.trusted(link.words, bytes, link.hosts)
+    early bypass => binary.linked(link.words, bytes, link.hosts)
+    early !link.fast && !validation.check(link.words.data).live => artifact.empty()
+    early !effect.callable(link.words.data) || site.mark(link.words.data) == 0 => artifact.empty()
+    const head = binary.head(link.words, link.hosts, bytes.len())
+    let offsets = List.filled(count, 0)
+    early head == 0 || offsets.len() != count => artifact.empty()
+    let imports: [artifact.Relocation; 1] = [artifact.Relocation { offset: 0, ordinal: 0 }; 1]
+    const source = body.Source { words: link.words.data, meta: &link.words.data[..0], runtime: link.hosts.data, head }
+    let target = shard.Target { bytes, offsets: &var offsets[..count], imports: &var imports[..0] }
+    switch lower(Plan { source, schedule: link.schedule, store: link.store, jobs }, target) {
+        Option.none => artifact.empty()
+        Option.some(code) => binary.complete(link.words, bytes, link.hosts, binary.Layout { offsets: &offsets[..count], code, head })
+    }
+}

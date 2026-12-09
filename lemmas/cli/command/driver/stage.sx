@@ -1,3 +1,5 @@
+import cache.entry
+import cache.lemmas
 import command.buffer
 import command.driver.brush
 import command.modes
@@ -8,6 +10,7 @@ import lower.host.mount
 import lower.ingest.scope.basis
 import lower.input
 import model.frame.lens
+import object.bundle
 import site.file.output
 import site.file.paths
 import site.file.store
@@ -32,7 +35,7 @@ pub fn aimed(inputs: &var spec.Inputs, base: spec.Lens) -> spec.Lens {
 
 pub fn option(inputs: &var spec.Inputs, base: spec.Lens) -> spec.Lens {
     early buffer.fits(base.index, inputs.token, "-o") || buffer.fits(base.index, inputs.token, "--output") => report.overeat(inputs.output, base)
-    early buffer.fits(base.index, inputs.token, "--home") => suave(inputs.token, base)
+    early buffer.fits(base.index, inputs.token, "--home") || buffer.fits(base.index, inputs.token, "--jobs") => suave(inputs.token, base)
     aimed(inputs, base)
 }
 
@@ -175,6 +178,40 @@ pub fn choose(pair: store.Clip, data: &[u8], outcome: spec.Outcome) -> i64 {
     modes.stuff(data)
 }
 
+fn cached(slot: &entry.Slot, home: &[u8], mode: u64, bytes: &var [u8]) -> usize {
+    early mode == 3 && entry.checked(slot, home) => 1
+    early mode == 3 => 0
+    const got = entry.fetch(slot, home, bytes)
+    early got > 0 => got.as<usize>()
+    0
+}
+
+fn note(slot: &entry.Slot, home: &[u8]) -> i64 {
+    entry.mark(slot, home)
+    0
+}
+
+pub fn reuse(g: modules.Graph, words: &[u64], bytes: &var [u8]) -> i64 {
+    const mode = words[7]
+    const shared = words[9]
+    const verified = words[11] != 0
+    const used = words[0].as<usize>()
+    const ought = words[1].as<usize>()
+    early ought >= 1024 || used > spec.sizes().extra.room => -1
+    let path: [u8; 1024] = [spec.blank; 1024]
+    spec.cadge(&g.data[spec.sizes().extra.room + spec.sizes().bound.limit..spec.sizes().extra.room + spec.sizes().bound.limit + ought], &var path)
+    const base = spec.sizes().extra.room + spec.sizes().bound.limit * 2
+    const home = &g.data[base..base + entry.home(g.data)]
+    const scope = modules.Graph { data: &g.data[..used], files: g.files }
+    const slot = entry.slot(scope, words)
+    const found = cached(&slot, home, mode, bytes)
+    early found == 0 => -1
+    early mode == 3 => 0
+    early mode == 0 && verified && shared == 0 => output.keep(paths.Both { left: &path[..ought], right: &bytes[..found] })
+    const file = g.files[0]
+    choose(store.Clip { left: &path[..ought], right: &bytes }, g.data, spec.Outcome { mode: mode | (shared << 8), size: found, start: file.source, end: file.end })
+}
+
 pub fn produce(g: modules.Graph, words: &var [u64], bytes: &var [u8]) -> i64 {
     let mode = words[7]
     let shared = words[9]
@@ -182,19 +219,61 @@ pub fn produce(g: modules.Graph, words: &var [u64], bytes: &var [u8]) -> i64 {
     let verified = words[11] != 0
     let used = words[0].as<usize>()
     let ought = words[1].as<usize>()
+    let span = operators.pick(words[18] > 0, words[18].as<usize>(), used)
+    let total = operators.pick(words[19] > 0 && words[19].as<usize>() <= g.files.len(), words[19].as<usize>(), g.files.len())
     let path: [u8; 1024] = [spec.blank; 1024]
     let file = g.files[0]
-    early ought >= 1024 || used > spec.sizes().extra.room => 8
+    early ought >= 1024 || used > spec.sizes().extra.room || span > used => 8
     spec.cadge(&g.data[spec.sizes().extra.room + spec.sizes().bound.limit..spec.sizes().extra.room + spec.sizes().bound.limit + ought], &var path)
-    let size = spec.emit(modules.Graph { data: &g.data[..used], files: g.files }, words, bytes)
-    early (size > 0 || words[3] == 2) && mode != 2 && !verified && envelope.batch(modules.Graph { data: &g.data[..used], files: g.files }, rooted, false) != 0 => 7
+    const base = spec.sizes().extra.room + spec.sizes().bound.limit * 2
+    const home = &g.data[base..base + entry.home(g.data)]
+    const raw = modules.Graph { data: &g.data[..span], files: &g.files[..total] }
+    const scope = modules.Graph { data: &g.data[..used], files: g.files }
+    const slot = entry.slot(raw, words)
+    const hit = cached(&slot, home, mode, bytes)
+    early hit > 0 && mode == 3 => 0
+    early hit > 0 && mode == 0 && verified && shared == 0 => output.keep(paths.Both { left: &path[..ought], right: &bytes[..hit] })
+    early hit > 0 => choose(store.Clip { left: &path[..ought], right: &bytes }, g.data, spec.Outcome { mode: mode | (shared << 8), size: hit, start: file.source, end: file.end })
+    const active = mode == 0 || mode == 3 || mode >= 10
+    const session = prepare(active, raw, rooted, home)
+    const size = build(scope, &session, words, bytes)
+    early (size > 0 || words[3] == 2) && mode != 2 && !verified && vocabulary(&session, scope, rooted) != 0 => 7
     early size == 0 => flump(g, words, mode)
+    commit(active, &session, raw, home)
+    early mode == 3 => note(&slot, home)
+    entry.keep(&slot, home, &bytes[..size])
     early mode == 0 && verified && shared == 0 => output.keep(paths.Both { left: &path[..ought], right: &bytes[..size] })
     choose(
         store.Clip { left: &path[..ought], right: &bytes },
         g.data,
         spec.Outcome { mode: mode | (shared << 8), size, start: file.source, end: file.end },
     )
+}
+
+fn prepare(active: bool, raw: modules.Graph, rooted: bool, home: &[u8]) -> lemmas.Session {
+    early !active => lemmas.empty()
+    lemmas.prepare(raw, rooted, home)
+}
+
+fn commit(active: bool, session: &lemmas.Session, raw: modules.Graph, home: &[u8]) {
+    early !active
+    lemmas.commit(session, raw, home)
+}
+
+pub fn vocabulary(session: &lemmas.Session, scope: modules.Graph, rooted: bool) -> i64 {
+    early session.plan.units == 0 || scope.files.len() == 0 => envelope.batch(scope, rooted, false)
+    let raw = List.filled(scope.files.len(), 0)
+    let kept = spec.rows(&raw)
+    early kept.len() != scope.files.len() => envelope.batch(scope, rooted, false)
+    const count = lemmas.dirty(session, scope, &var kept[..scope.files.len()])
+    early count == 0 => 0
+    envelope.batch(modules.Graph { data: scope.data, files: &kept[..count] }, rooted, false)
+}
+
+fn build(scope: modules.Graph, session: &lemmas.Session, words: &var [u64], bytes: &var [u8]) -> usize {
+    let out = bundle.Out { words, bytes }
+    early (out.words[7] == 0 || out.words[7] >= 10) && session.tape.used > 0 => bundle.wired(scope, lemmas.feed(session, out.words[8], out.words[9]), &var out)
+    spec.emit(scope, out.words, out.bytes)
 }
 
 pub fn footer(path: &[u8]) -> i64 {

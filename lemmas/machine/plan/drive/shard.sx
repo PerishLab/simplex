@@ -1,0 +1,128 @@
+import plan.artifact
+import plan.emit.patch
+import ssa.graph
+
+const blank: u8 = 0
+const zero: u64 = 0
+
+pub struct Counts {
+    pub used: usize
+    pub blocks: usize
+    pub patches: usize
+    pub traps: usize
+    pub ready: bool
+}
+
+Counts : Copy {}
+
+pub struct Links {
+    pub patches: List<u64>
+    pub traps: List<usize>
+    pub imports: List<artifact.Relocation>
+}
+
+pub struct Shard {
+    pub bytes: List<u8>
+    pub offsets: List<usize>
+    pub blocks: List<usize>
+    pub links: Links
+    pub counts: Counts
+}
+
+pub struct Budget {
+    pub bytes: usize
+    pub routines: usize
+    pub blocks: usize
+    pub patches: usize
+    pub imports: usize
+}
+
+Budget : Copy {}
+
+pub struct Cursor {
+    pub bytes: usize
+    pub blocks: usize
+    pub patches: usize
+}
+
+Cursor : Copy {}
+
+pub struct Step {
+    pub span: graph.Range
+    pub at: Cursor
+    pub wide: bool
+    pub active: bool
+}
+
+Step : Copy {}
+
+pub view Target {
+    pub bytes: &var [u8]
+    pub offsets: &var [usize]
+    pub imports: &var [artifact.Relocation]
+}
+
+pub view Ledger {
+    pub blocks: &var [usize]
+    pub patches: &var [u64]
+}
+
+pub view Merge {
+    pub target: Target
+    pub ledger: Ledger
+}
+
+pub fn empty() -> Shard {
+    Shard {
+        bytes: List.filled(0, blank),
+        offsets: List.filled(0, 0),
+        blocks: List.filled(0, 0),
+        links: Links { patches: List.filled(0, zero), traps: List.filled(0, 0), imports: artifact.relocations(0) },
+        counts: Counts { used: 0, blocks: 0, patches: 0, traps: 0, ready: false },
+    }
+}
+
+fn imported(meta: &[u64], ordinal: usize) -> usize {
+    early meta.len() < 16 => 0
+    const exports = meta[2].as<usize>()
+    const imports = meta[3].as<usize>()
+    let index: usize = 0
+    loop {
+        early index >= imports => break imports
+        const at = 16 + (exports + index) * 8
+        early at < meta.len() && meta[at].as<usize>() == ordinal => break index
+        index += 1
+    }
+}
+
+fn rebind(shard: &Shard, meta: &[u64], target: Target, pair: graph.Range) {
+    const ordinal = pair.start
+    const base = pair.count
+    early meta.len() < 16 || target.imports.len() == 0
+    const index = imported(meta, ordinal)
+    early index >= target.imports.len() || index >= shard.links.imports.len()
+    const item = shard.links.imports[index]
+    target.imports[index] = artifact.Relocation { offset: base + item.offset, ordinal: item.ordinal }
+}
+
+pub fn join(shard: &Shard, meta: &[u64], step: Step, merge: Merge) -> Option<Cursor> {
+    const at = step.at
+    early !shard.counts.ready || at.bytes + shard.counts.used > merge.target.bytes.len() => Option.none
+    early at.blocks + shard.counts.blocks > merge.ledger.blocks.len() || at.patches + shard.counts.patches > merge.ledger.patches.len() => Option.none
+    const end = at.bytes + shard.counts.used
+    (&var merge.target.bytes[at.bytes..end]).copy(&shard.bytes[..shard.counts.used])
+    for i in 0..shard.counts.traps {
+        patch.shift(merge.target.bytes, patch.Offset { bytes: at.bytes, blocks: at.bytes + shard.links.traps[4 + i] }, step.wide)
+    }
+    for ordinal in step.span.start..step.span.start + step.span.count {
+        merge.target.offsets[ordinal] = at.bytes + shard.offsets[ordinal]
+        rebind(shard, meta, merge.target, graph.Range { start: ordinal, count: at.bytes })
+    }
+    for i in 0..shard.counts.blocks {
+        merge.ledger.blocks[at.blocks + i] = at.bytes + shard.blocks[i]
+    }
+    for i in 0..shard.counts.patches {
+        merge.ledger.patches[at.patches + i] = patch.rebase(shard.links.patches[i], patch.Offset { bytes: at.bytes, blocks: at.blocks })
+    }
+    Option.some(Cursor { bytes: end, blocks: at.blocks + shard.counts.blocks, patches: at.patches + shard.counts.patches })
+}

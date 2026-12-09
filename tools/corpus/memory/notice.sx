@@ -1,3 +1,4 @@
+import cli.command.buffer
 import cli.command.driver.stage
 import cli.command.driver.verify
 import cli.command.spec
@@ -5,11 +6,15 @@ import harness.basis.runner
 import harness.basis.scratch
 import intel.binary
 import ir.instruction
+import machine.plan.emit.panic
 import object.bundle
 import object.elf.header
+import object.image.linux.kernel
 import pack.record.store.syntax
 import site.file.output
 import site.file.platform
+import site.file.store
+import syntax.graph.modules
 import unwind
 
 fn plant(source: &[u8], dest: &[u8]) -> bool {
@@ -105,7 +110,8 @@ fn locate(file: &[u8]) -> bool {
 }
 
 fn mapped(bytes: &[u8]) -> bool {
-    runner.hatch(bytes, "/trouble.sx") && runner.hatch(bytes, "trouble.trigger")
+    runner.hatch(bytes, "/trouble.sx") && runner.hatch(bytes, "trouble.trigger") &&
+        !runner.hatch(bytes, "//tmp/") && !runner.hatch(bytes, "//simplex-")
 }
 
 fn armed(bytes: &[u8]) -> bool {
@@ -139,11 +145,131 @@ fn cross(root: &[u8]) -> bool {
         runner.hatch(image, "/usr/lib/libSystem.B.dylib") && armed(image) && mapped(image)
 }
 
-fn linked(root: &[u8]) -> bool {
+struct Table {
+    map: usize
+    count: usize
+    limit: usize
+}
+
+Table : Copy {}
+
+struct Scan {
+    prior: usize
+    inner: usize
+    chief: usize
+}
+
+fn mark(slot: usize, target: &var usize) -> bool {
+    *target = slot
+    true
+}
+
+fn inspect(image: &[u8], table: Table, slot: usize, scan: &var Scan) -> bool {
+    const at = table.map + 8 + slot * 8
+    const offset = runner.light(image, at).as<usize>()
+    const meta = runner.light(image, at + 4).as<usize>()
+    const start = 8 + table.count * 8
+    const stop = 8 + table.count * 28
+    early offset >= table.limit || (slot > 0 && scan.prior >= offset) => false
+    early meta < start || meta >= stop || (meta - start) % 20 != 0 => false
+    scan.prior = offset
+    const row = table.map + meta
+    early row + 20 > image.len() => false
+    const name = table.map + runner.light(image, row + 4).as<usize>()
+    const wide = runner.light(image, row + 8).as<usize>()
+    early name + wide > image.len() => false
+    const slice = &image[name..name + wide]
+    early slice == "ordered.inner" => scan.inner == table.count && mark(slot, &var scan.inner)
+    early slice == "ordered.main" => meta == start && scan.chief == table.count && mark(slot, &var scan.chief)
+    true
+}
+
+fn directory(image: &[u8]) -> bool {
+    const start = header.prefix() + kernel.Code.startup.raw() + kernel.Code.size.raw()
+    const base = start + 5
+    early base + 0x36 > image.len() => false
+    early image[base + 0x2f] != 0x4c || image[base + 0x30] != 0x8d => false
+    const map = base + 0x36 + runner.light(image, base + 0x32).as<usize>()
+    early map + 8 > image.len() => false
+    const count = runner.light(image, map).as<usize>()
+    const limit = runner.light(image, map + 4).as<usize>()
+    early count < 4 || limit == 0 || map + 8 + count * 28 > image.len() => false
+    const table = Table { map, count, limit }
+    let scan = Scan { prior: 0, inner: count, chief: count }
+    let fine = true
+    for slot in 0..count {
+        early !fine => break
+        fine = inspect(image, table, slot, &var scan)
+    }
+    fine && scan.inner < count && scan.chief < count
+}
+
+fn ordered(root: &[u8]) -> bool {
+    const source = "pub fn main() -> i64 {\n    let slots: [i64; 2] = [3, 4]\n    first(slots[0].as<usize>())\n}\nfn first(at: usize) -> i64 {\n    second(at) + 1\n}\nfn second(at: usize) -> i64 {\n    let slots: [i64; 2] = [4, 5]\n    inner(&slots, at) + 2\n}\nfn inner(items: &[i64], at: usize) -> i64 {\n    items[at]\n}\n"
+    early !scratch.write(root, "ordered.sx", source) || !unwind.compile(root, "ordered.sx", "ordered.elf", 0) => false
+    let bytes = List.filled(runner.instep, runner.blank)
+    early bytes.len() != runner.instep => false
+    const size = scratch.read(root, "ordered.elf", &var bytes)
+    size > 0 && directory(&bytes[..size.as<usize>()])
+}
+
+fn relative(text: Text) -> bool {
+    let raw: [u8; 64] = [0; 64]
+    const wide = text.write(&var raw, 0)
+    spec.relative(&raw[..wide])
+}
+
+fn layout(data: &var [u8], pair: [Text; 2], flag: bool) -> bool {
+    let raw: [u8; 64] = [0; 64]
+    const wide = pair[0].write(&var raw, 0)
+    const start = spec.sizes().extra.room
+    for index in 0..64 { data[start + index] = 0 }
+    spec.cadge(&raw[..wide], &var data[start..])
+    const local = spec.relative(&raw[..wide])
+    const end = buffer.lay(store.Buffer { haven: data, at: 0 }, &raw[..wide], local)
+    const span = buffer.bounds(modules.File { path: 0, start: end, source: end, end }, local)
+    local == flag && buffer.relative(data) == flag && &data[..end] == pair[1] && &data[span.start..span.end] == pair[0]
+}
+
+fn rooted() -> bool {
+    let empty: [u8; 1] = [0; 1]
+    early spec.relative(&empty[..0]) || relative("/tmp/simplex-probe/trouble.sx") => false
+    early !relative("a.sx") || !relative("tools/guard.sx") || !relative("C:/Users/probe/trouble.sx") => false
+    const total = spec.sizes().extra.room + 64
+    let data = List.filled(total, runner.blank)
+    early data.len() != total => false
+    layout(&var data, ["/tmp/simplex-probe/trouble.sx", "/tmp/simplex-probe/trouble.sx"], false) &&
+        layout(&var data, ["a.sx", "/a.sx"], true)
+}
+
+fn sorted() -> bool {
+    let bytes: [u8; 512] = [0; 512]
+    const words: [u64; 1] = [0]
+    const offsets: [usize; 4] = [120, 40, 80, 40]
+    const image = panic.Image { code: 160, pool: 0, head: 0, kind: 0, base: 0 }
+    const grown = switch panic.attach(&var bytes, image, &words[..0], &offsets) {
+        Option.some(size) => size
+        Option.none => 0
+    }
+    const want: [u64; 4] = [40, 40, 80, 120]
+    const rows: [u64; 4] = [60, 100, 80, 40]
+    early grown != 120 || runner.light(&bytes, 160) != 4 || runner.light(&bytes, 164) != 160 => false
+    let fine = true
+    for slot in 0..4 {
+        const at = 168 + slot * 8
+        fine = fine && runner.light(&bytes, at) == want[slot] && runner.light(&bytes, at + 4) == rows[slot]
+    }
+    fine
+}
+
+fn prelude(root: &[u8]) -> bool {
     const source = "pub dylib fn trigger(index: usize) -> i64 {\n    const slots: [i64; 2] = [4, 5]\n    slots[index]\n}\n"
+    rooted() && sorted() && scratch.write(root, "trouble.sx", source) && cross(root) && ordered(root)
+}
+
+fn linked(root: &[u8]) -> bool {
     const driver = "dylib trouble\n\npub fn main() -> i64 {\n    trouble.trigger(2)\n}\n"
-    early !scratch.write(root, "trouble.sx", source) || !scratch.write(root, "driver.sx", driver) => false
-    early !cross(root) => false
+    early !scratch.write(root, "driver.sx", driver) => false
     const target = platform.native()
     early target == 0 && !unwind.compile(root, "trouble.sx", "trouble.so", 65536) => false
     early !unwind.compile(root, "driver.sx", "driver", target << 8) => false
@@ -157,10 +283,11 @@ fn linked(root: &[u8]) -> bool {
 }
 
 pub fn audit() -> bool {
-    early platform.native() == 1 => true
     let root: [u8; 128] = [0; 128]
     const size = scratch.make(&var root)
     early size == 0 => false
+    const base = prelude(&root[..size])
+    early !base || platform.native() == 1 => scratch.clean(&var root) && base
     const slice = &root[..size]
     let file: [u8; 256] = [0; 256]
     const thin = scratch.text(slice, "locate", &var file)

@@ -1,0 +1,91 @@
+import lower.ingest.tiers
+import lower.prologue
+import model.frame.lens
+import site.text.operators
+import ssa.graph
+import syntax.graph.modules
+
+fn file(cells: &[u64], info: graph.Range) -> usize {
+    early info.start == 0 || info.start + 1 >= cells.len() => info.count
+    cells[info.start + 1].as<usize>()
+}
+
+pub fn schedule(g: modules.Graph, slab: lens.Slab, out: &var [u64]) -> usize {
+    const total = lens.routines(slab.left).as<usize>()
+    early total == 0 || g.files.len() == 0 || out.len() == 0 => 0
+    let owners = List.filled(total, 0)
+    early owners.len() != total => 0
+    for ordinal in 0..total {
+        const item = prologue.routine(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, ordinal)
+        owners[ordinal] = file(slab.cells, graph.Range { start: item, count: g.files.len() })
+    }
+    tiers.spans(g, &owners[..total], out)
+}
+
+pub view Slots {
+    pub items: &var [graph.Range; 4]
+}
+
+fn single(span: graph.Range, out: &var Slots) -> usize {
+    out.items[0] = span
+    1
+}
+
+fn split(span: graph.Range, jobs: usize, out: &var Slots) -> usize {
+    const parts = operators.pick(jobs > 4, 4, jobs)
+    early parts <= 1 || span.count < 32 => single(span, out)
+    for i in 0..parts {
+        const low = span.start + (span.count * i) / parts
+        const high = span.start + (span.count * (i + 1)) / parts
+        out.items[i] = graph.Range { start: low, count: high - low }
+    }
+    parts
+}
+
+fn group(waves: &[u64], band: graph.Range, jobs: usize, out: &var Slots) -> usize {
+    const parts = operators.pick(jobs > band.count, band.count, jobs)
+    const cap = operators.pick(parts > 4, 4, parts)
+    for p in 0..cap {
+        const item = waves[band.start + p]
+        const start = tiers.head(item)
+        const stop = tiers.tail(item)
+        out.items[p] = graph.Range { start, count: stop - start }
+    }
+    cap
+}
+
+pub fn next(waves: &[u64], at: usize, jobs: usize, out: &var Slots) -> graph.Range {
+    early at >= waves.len() => graph.Range { start: waves.len(), count: 0 }
+    const layer = tiers.layer(waves[at])
+    let stop = at + 1
+    loop {
+        early stop >= waves.len() || tiers.layer(waves[stop]) != layer => break
+        stop += 1
+    }
+    const count = stop - at
+    early count == 1 => graph.Range { start: stop, count: split(graph.Range { start: tiers.head(waves[at]), count: tiers.tail(waves[at]) - tiers.head(waves[at]) }, jobs, out) }
+    const taken = group(waves, graph.Range { start: at, count }, jobs, out)
+    graph.Range { start: at + taken, count: taken }
+}
+
+pub view Step {
+    pub waves: &[u64]
+    pub at: usize
+    pub jobs: usize
+}
+
+Step : Copy {}
+
+pub fn units(step: Step, out: &var Slots) -> graph.Range {
+    early step.at >= step.waves.len() => graph.Range { start: step.waves.len(), count: 0 }
+    const layer = tiers.layer(step.waves[step.at])
+    let stop = step.at + 1
+    loop {
+        early stop >= step.waves.len() || tiers.layer(step.waves[stop]) != layer => break
+        stop += 1
+    }
+    const count = stop - step.at
+    early count == 1 => graph.Range { start: stop, count: single(graph.Range { start: tiers.head(step.waves[step.at]), count: tiers.tail(step.waves[step.at]) - tiers.head(step.waves[step.at]) }, out) }
+    const taken = group(step.waves, graph.Range { start: step.at, count }, step.jobs, out)
+    graph.Range { start: step.at + taken, count: taken }
+}

@@ -1,0 +1,206 @@
+import command.buffer
+import command.report
+import command.spec
+import site.file.paths
+import site.file.query
+import site.file.store
+import site.host
+import site.text.operators
+import syntax.lex.scan
+
+const blank: u8 = 0
+const limit: usize = 131072
+
+pub struct Item {
+    pub start: usize
+    pub length: usize
+    pub mode: u8
+}
+
+Item : Copy {}
+
+pub struct Roster {
+    pub code: i64
+    pub home: usize
+    pub count: usize
+    pub used: usize
+}
+
+Roster : Copy {}
+
+pub view Arena {
+    pub paths: &var [u8]
+    pub items: &var [Item]
+    pub home: &var [u8]
+    pub scratch: &var [u8]
+}
+
+struct Probe {
+    state: u8
+    depth: usize
+}
+
+Probe : Copy {}
+
+struct Step {
+    code: i64
+    skip: i64
+}
+
+Step : Copy {}
+
+pub fn empty() -> Item {
+    Item { start: 0, length: 0, mode: 0 }
+}
+
+pub fn stem(path: &[u8]) -> spec.Span {
+    early !paths.hover(path) => spec.Span { start: 0, end: 0 }
+    const start = paths.directory(path)
+    const end = path.len() - 3
+    early start >= end => spec.Span { start: 0, end: 0 }
+    spec.Span { start, end }
+}
+
+fn brace(depth: usize, byte: u8) -> usize {
+    early byte == 0x7b => depth + 1
+    early byte == 0x7d && depth > 0 => depth - 1
+    depth
+}
+
+fn advance(state: u8, kind: usize, word: &[u8]) -> u8 {
+    early state == 0 && kind == 3 && word == "pub" => 1
+    early state == 1 && kind == 3 && word == "fn" => 2
+    early state == 1 && kind == 3 && word == "async" => 3
+    early state == 2 && kind == 3 && word == "main" => 4
+    early state == 3 && kind == 3 && word == "fn" => 5
+    early state == 4 && kind == 5 && word.len() == 1 && word[0] == 0x28 => 7
+    early state == 5 && kind == 3 && word == "main" => 6
+    early state == 6 && kind == 5 && word.len() == 1 && word[0] == 0x28 => 8
+    early kind == 3 && word == "pub" => 1
+    0
+}
+
+fn feed(probe: Probe, kind: usize, word: &[u8]) -> Probe {
+    early kind == 5 && word.len() == 1 && (word[0] == 0x7b || word[0] == 0x7d) => Probe { state: 0, depth: brace(probe.depth, word[0]) }
+    early probe.depth != 0 => probe
+    Probe { state: advance(probe.state, kind, word), depth: probe.depth }
+}
+
+fn classify(source: &[u8]) -> u8 {
+    let at: usize = 0
+    let gap = true
+    let probe = Probe { state: 0, depth: 0 }
+    loop {
+        early at >= source.len() => break 0
+        const lex = scan.scan(source, at, gap)
+        const kind = scan.tag(lex.kind)
+        early !scan.legal(kind) || lex.end <= at => break 0
+        gap = kind == 1 || kind == 2
+        const word = &source[at..lex.end]
+        at = lex.end
+        early gap => continue
+        probe = feed(probe, kind, word)
+        early probe.state == 7 => break 1
+        early probe.state == 8 => break 2
+    }
+}
+
+fn inspect(path: &[u8]) -> u8 {
+    const handle = host.open(path, 0)
+    early handle < 0 => 0
+    let bytes = List.filled(limit, blank)
+    const got = report.fill(handle, store.Buffer { haven: &var bytes, at: 0 })
+    host.close(handle)
+    early got <= 0 => 0
+    classify(&bytes[..got.as<usize>()])
+}
+
+fn record(arena: &var Arena, roster: &var Roster, path: &[u8], mode: u8) -> i64 {
+    early mode == 0 => 0
+    early roster.count >= arena.items.len() || roster.used + path.len() > arena.paths.len() => 8
+    const start = roster.used
+    spec.cadge(path, &var arena.paths[start..])
+    arena.items[roster.count] = Item { start, length: path.len(), mode }
+    roster.used += path.len()
+    roster.count += 1
+    0
+}
+
+fn folder(arena: &var Arena, roster: &var Roster, daily: &[u8]) -> i64 {
+    let out = List.filled(65536, blank)
+    let spans = List.filled(4096, 0)
+    early out.len() != 65536 || spans.len() != 4096 => 8
+    const total = query.collect(daily, false, &var out[..65536], &var spans[..4096])
+    early total == store.overflow => 8
+    let index: usize = 0
+    loop {
+        early index >= total => break 0
+        const start = spans[index * 2]
+        const length = spans[index * 2 + 1]
+        const path = &out[start..start + length]
+        const code = record(arena, roster, path, inspect(path))
+        early code != 0 => break code
+        index += 1
+    }
+}
+
+fn direct(arena: &var Arena, roster: &var Roster, path: &[u8]) -> i64 {
+    early !paths.hover(path) => 2
+    const found = inspect(path)
+    const mode: u8 = operators.pick(found > 0, found.as<usize>(), 1).as<u8>()
+    record(arena, roster, path, mode)
+}
+
+fn target(arena: &var Arena, roster: &var Roster, length: usize) -> i64 {
+    let copy: [u8; 1024] = [blank; 1024]
+    early length == 0 || length >= 1024 => 2
+    spec.cadge(&arena.scratch[..length], &var copy)
+    spec.normalize(&var copy[..length])
+    const path = &copy[..length]
+    early store.folder(path, 3) => folder(arena, roster, path)
+    direct(arena, roster, path)
+}
+
+fn home(arena: &var Arena, roster: &var Roster, index: i64) -> Step {
+    const got = spec.take(index + 1, arena.home)
+    early got <= 0 || spec.dashed(&arena.home[..got.as<usize>()]) => Step { code: 2, skip: 2 }
+    const size = got.as<usize>()
+    spec.normalize(&var arena.home[..size])
+    roster.home = size
+    Step { code: 0, skip: 2 }
+}
+
+fn jobs(arena: &var Arena, index: i64) -> Step {
+    const got = spec.take(index + 1, arena.scratch)
+    early got <= 0 || spec.dashed(&arena.scratch[..got.as<usize>()]) => Step { code: 2, skip: 2 }
+    Step { code: 0, skip: 2 }
+}
+
+fn parse(arena: &var Arena, roster: &var Roster, index: i64) -> Step {
+    early buffer.fits(index, arena.scratch, "--home") => home(arena, roster, index)
+    early buffer.fits(index, arena.scratch, "--jobs") => jobs(arena, index)
+    const got = spec.take(index, arena.scratch)
+    early got <= 0 || spec.dashed(&arena.scratch[..got.as<usize>()]) => Step { code: 2, skip: 1 }
+    Step { code: target(arena, roster, got.as<usize>()), skip: 1 }
+}
+
+fn failed(roster: Roster, code: i64) -> Roster {
+    Roster { code, ..roster }
+}
+
+fn finish(roster: Roster) -> Roster {
+    early roster.count == 0 => failed(roster, 2)
+    roster
+}
+
+pub fn collect(arena: &var Arena) -> Roster {
+    let roster = Roster { code: 0, home: 0, count: 0, used: 0 }
+    let index: i64 = 2
+    const total = host.count()
+    loop {
+        early index >= total => break finish(roster)
+        const step = parse(arena, &var roster, index)
+        early step.code != 0 => break failed(roster, step.code)
+        index += step.skip
+    }
+}

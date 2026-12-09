@@ -9,6 +9,7 @@ import ir.site
 import machine.plan.artifact
 import machine.plan.call.plan
 import machine.plan.drive.module
+import machine.plan.drive.shard
 import machine.plan.emit.panic
 import machine.plan.emit.patch
 import site.text.operators
@@ -121,33 +122,64 @@ fn render(source: body.Source, output: artifact.Output, offsets: &var [usize], e
     Option.some(patched)
 }
 
-pub fn modular(words: &[u64], meta: &[u64], output: artifact.Output) -> artifact.Artifact {
+pub fn seal(source: body.Source, merge: shard.Merge, at: shard.Cursor, base: usize) -> Option<usize> {
+    const end = site.mark(source.words)
+    const code = at.bytes
+    const words = calls.Words { cells: source.words }
+    const pool = (calls.pleat(words, end) + 3) & 0xfffffffffffffffc
+    early code > 0x07ffffff || code + pool > merge.target.bytes.len() => Option.none
+    const labels = patch.Labels { blocks: &merge.ledger.blocks[..at.blocks], routines: merge.target.offsets, runtime: source.meta, pool: code }
+    const patched = apply(&var merge.target.bytes[..code], &merge.ledger.patches[..at.patches], labels, base)?
+    const expanded = calls.prance(words, &var merge.target.bytes[code..code + pool], end)
+    Option.some(patched)
+}
+
+pub fn prepare(words: &[u64], meta: &[u64], output: artifact.Output) -> Option<usize> {
     const verdict = validation.check(words)
     const end = site.mark(words)
-    early !verdict.live || !effect.callable(words) || meta.len() < 16 || end == 0 => artifact.empty()
+    early !verdict.live || !effect.callable(words) || meta.len() < 16 || end == 0 => Option.none
     const exports = meta[2].as<usize>()
     const imports = meta[3].as<usize>()
-    early exports + imports > (meta.len() - 16) / 8 || exports != output.exports.len() || imports != output.imports.len() => artifact.empty()
+    early exports + imports > (meta.len() - 16) / 8 || exports != output.exports.len() || imports != output.imports.len() => Option.none
     const count = catalog.count(words)
     const entry = words[end + 1].as<usize>()
-    early entry >= count || !profiles(meta, count) => artifact.empty()
+    early entry >= count || !profiles(meta, count) => Option.none
+    const flags = survey.flags(words, meta)
+    const head = lead(meta, (flags & 1) != 0)
+    early head >= output.bytes.len() => Option.none
+    Option.some(head)
+}
+
+pub fn finish(source: body.Source, output: artifact.Output, offsets: &[usize], code: usize) -> artifact.Artifact {
+    const end = site.mark(source.words)
+    const entry = source.words[end + 1].as<usize>()
+    const flags = survey.flags(source.words, source.meta)
+    const heap = (flags & 1) != 0
+    wrappers(source.meta, offsets, output, operators.widen(heap, source.meta[15], 0))
+    const pool = (calls.pleat(calls.Words { cells: source.words }, end) + 3) & 0xfffffffffffffffc
+    const image = panic.Image { code, pool, head: source.head, kind: 2, base: output.base }
+    switch panic.attach(output.bytes, image, source.words, offsets) {
+        Option.some(grown) => artifact.Artifact { code, pool: grown, entry: offsets[entry], flags, imports: output.imports.len() }
+        Option.none => artifact.Artifact { code, pool, entry: offsets[entry], flags, imports: output.imports.len() }
+    }
+}
+
+fn emit(source: body.Source, output: artifact.Output) -> artifact.Artifact {
+    const end = site.mark(source.words)
+    const count = catalog.count(source.words)
     let offsets = List.filled(count, word.scarp)
     early offsets.len() != count => artifact.empty()
-    const flags = survey.flags(words, meta)
-    const heap = (flags & 1) != 0
-    const head = lead(meta, heap)
-    early head >= output.bytes.len() => artifact.empty()
-    const source = body.Source { words, meta, head }
     const code = switch render(source, output, &var offsets, end) {
         Option.none => 0
         Option.some(size) => size
     }
     early code == 0 => artifact.empty()
-    wrappers(meta, &offsets, output, operators.widen(heap, meta[15], 0))
-    const pool = (calls.pleat(calls.Words { cells: words }, end) + 3) & 0xfffffffffffffffc
-    const image = panic.Image { code, pool, head, kind: 2, base: output.base }
-    switch panic.attach(output.bytes, image, words, &offsets) {
-        Option.some(grown) => artifact.Artifact { code, pool: grown, entry: offsets[entry], flags, imports }
-        Option.none => artifact.Artifact { code, pool, entry: offsets[entry], flags, imports }
+    finish(source, output, &offsets, code)
+}
+
+pub fn modular(words: &[u64], meta: &[u64], output: artifact.Output) -> artifact.Artifact {
+    switch prepare(words, meta, output) {
+        Option.none => artifact.empty()
+        Option.some(head) => emit(body.Source { words, meta, head }, output)
     }
 }

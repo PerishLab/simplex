@@ -235,16 +235,74 @@ fn low(map: usize) -> u64 {
     0x91000000 | ((map & 0xfff).as<u64>() << 10) | 0x14a
 }
 
+struct Band {
+    split: usize
+    limit: usize
+    marks: [usize; 2]
+}
+
+view Deck {
+    offsets: &[usize]
+    order: &var [usize]
+    scratch: &var [usize]
+}
+
+fn reach(span: Blob, count: usize) -> usize {
+    early count - span.at < span.size => count
+    span.at + span.size
+}
+
+fn take(deck: Deck, band: &var Band, side: usize) -> usize {
+    const ordinal = deck.order[band.marks[side]]
+    band.marks[side] += 1
+    ordinal
+}
+
+fn step(deck: Deck, band: &var Band) -> usize {
+    early band.marks[0] >= band.split => take(deck, band, 1)
+    early band.marks[1] >= band.limit => take(deck, band, 0)
+    const first = deck.order[band.marks[0]]
+    const second = deck.order[band.marks[1]]
+    early deck.offsets[first] < deck.offsets[second] => take(deck, band, 0)
+    early deck.offsets[first] == deck.offsets[second] && first <= second => take(deck, band, 0)
+    take(deck, band, 1)
+}
+
+fn merge(deck: Deck, start: usize, span: Band) {
+    let band = span
+    for slot in start..band.limit { deck.scratch[slot] = step(deck, &var band) }
+    for index in start..band.limit { deck.order[index] = deck.scratch[index] }
+}
+
 fn records(pen: Pen, offsets: &[usize]) -> bool {
-    let index: usize = 0
-    let fine = true
+    const count = offsets.len()
+    early count == 0 => true
+    let order = List.filled(count, 0)
+    let scratch = List.filled(count, 0)
+    early order.len() != count || scratch.len() != count => false
+    for slot in 0..count { order[slot] = slot }
+    let width: usize = 1
     loop {
-        early index == offsets.len() || !fine => break fine
-        const at = pen.at + 8 + index * 8
-        early !poke(Pen { bytes: pen.bytes, at }, offsets[index].as<u64>()) => break false
-        fine = poke(Pen { bytes: pen.bytes, at: at + 4 }, (8 + offsets.len() * 8 + index * 20).as<u64>())
-        index += 1
+        early width >= count => break
+        let start: usize = 0
+        loop {
+            early start >= count || count - start <= width => break
+            const split = start + width
+            const limit = reach(Blob { at: split, size: width }, count)
+            merge(Deck { offsets, order: &var order, scratch: &var scratch }, start, Band { split, limit, marks: [start, split] })
+            start = limit
+        }
+        width += width
     }
+    let fine = true
+    for slot in 0..count {
+        early !fine => break
+        const ordinal = order[slot]
+        const at = pen.at + 8 + slot * 8
+        fine = poke(Pen { bytes: pen.bytes, at }, offsets[ordinal].as<u64>()) &&
+            poke(Pen { bytes: pen.bytes, at: at + 4 }, (8 + count * 8 + ordinal * 20).as<u64>())
+    }
+    fine
 }
 
 pub fn attach(bytes: &var [u8], image: Image, words: &[u64], offsets: &[usize]) -> Option<usize> {

@@ -1,0 +1,187 @@
+import command.report
+import command.spec
+import object.parallel.vault
+import pack.record.store.disk
+import pack.store.environment
+import release.path
+import site.file.output
+import site.file.paths
+import site.file.platform
+import site.file.store
+import site.host
+
+const blank: u8 = 0
+const limit: usize = 16777216
+
+pub fn hash(bytes: &[u8], sum: &var [u8]) -> bool {
+    vault.hash(bytes, sum)
+}
+
+fn own(sum: &var [u8]) -> bool {
+    let bytes = List.filled(limit, blank)
+    early bytes.len() != limit => false
+    const got = path.load(&var bytes)
+    early got <= 0 => false
+    hash(&bytes[..got.as<usize>()], sum)
+}
+
+pub fn compiler(sum: &var [u8]) -> bool {
+    early sum.len() != 32 => false
+    early platform.native() != 0 => own(sum)
+    let name: [u8; 14] = [blank; 14]
+    const end = "/proc/self/exe".write(&var name, 0)
+    early platform.digest(platform.File { handle: host.open(&name[..end], 0), program: false }, sum) => true
+    own(sum)
+}
+
+pub fn hex(sum: &[u8], haven: &var [u8]) -> usize {
+    vault.hex(sum, haven)
+}
+
+fn extend(haven: &var [u8], at: usize, suffix: Text) -> usize {
+    let end = at
+    loop {
+        early end == 0 || haven[end - 1] != 0x2f => break
+        end -= 1
+    }
+    early end == 0 || end + 32 >= haven.len() => 0
+    const next = suffix.write(haven, end)
+    spec.normalize(&var haven[..next])
+    next
+}
+
+fn variable(name: Text, suffix: Text, haven: &var [u8]) -> usize {
+    const got = environment.lookup(name, haven)
+    early got <= 0 => 0
+    const size = got.as<usize>()
+    spec.normalize(&var haven[..size])
+    extend(haven, size, suffix)
+}
+
+fn fallback(haven: &var [u8]) -> usize {
+    let end = variable("XDG_CACHE_HOME", "/simplex/cache", haven)
+    early end > 0 => end
+    end = variable("HOME", "/.cache/simplex/cache", haven)
+    early end > 0 => end
+    end = variable("LOCALAPPDATA", "/simplex/cache", haven)
+    early end > 0 => end
+    end = variable("USERPROFILE", "/.cache/simplex/cache", haven)
+    early end > 0 => end
+    end = variable("TEMP", "/simplex/cache", haven)
+    early end > 0 => end
+    "/tmp/simplex/cache".write(haven, 0)
+}
+
+pub view Room {
+    pub bytes: &var [u8]
+}
+
+pub view Address {
+    pub base: &[u8]
+    pub key: &[u8]
+}
+
+Address : Copy {}
+
+fn direct(explicit: &[u8], room: Room) -> usize {
+    spec.cadge(explicit, room.bytes)
+    spec.normalize(&var room.bytes[..explicit.len()])
+    extend(room.bytes, explicit.len(), "/cache")
+}
+
+fn finish(size: usize, room: Room) -> usize {
+    spec.normalize(&var room.bytes[..size])
+    extend(room.bytes, size, "/cache")
+}
+
+pub fn root(explicit: &[u8], room: Room) -> usize {
+    early room.bytes.len() < 64 => 0
+    early explicit.len() > 0 && explicit.len() + 16 < room.bytes.len() => direct(explicit, room)
+    const got = environment.supplied(room.bytes)
+    early got > 0 && got.as<usize>() + 16 < room.bytes.len() => finish(got.as<usize>(), room)
+    fallback(room.bytes)
+}
+
+pub fn locate(address: Address, shelf: Text, room: Room) -> usize {
+    early address.base.len() == 0 || address.key.len() != 32 || address.base.len() + 96 > room.bytes.len() => 0
+    spec.cadge(address.base, room.bytes)
+    room.bytes[address.base.len()] = 0x2f
+    const mid = shelf.write(room.bytes, address.base.len() + 1)
+    early mid + 66 > room.bytes.len() => 0
+    room.bytes[mid] = 0x2f
+    const tail = hex(address.key, &var room.bytes[mid + 1..])
+    early tail != 64 => 0
+    mid + 1 + tail
+}
+
+pub fn shelf(base: &[u8], name: Text) {
+    early base.len() == 0 || base.len() + 32 > 1024
+    let path = List.filled(1024, blank)
+    early path.len() != 1024
+    for i in 0..base.len() { path[i] = base[i] }
+    path[base.len()] = 0x2f
+    const end = name.write(&var path[..1024], base.len() + 1)
+    const ignored = disk.miter(&path[..end])
+}
+
+fn ensure(target: &[u8]) -> bool {
+    const folder = paths.directory(target)
+    early folder <= 1 => true
+    disk.miter(&target[..folder - 1]) == 0
+}
+
+pub fn save(target: &[u8], payload: &[u8]) -> bool {
+    early target.len() == 0 || !ensure(target) => false
+    const total = payload.len() + 32
+    let sealed = List.filled(total, blank)
+    early sealed.len() != total => false
+    sealed[..payload.len()].copy(payload)
+    early !hash(payload, &var sealed[payload.len()..total]) => false
+    output.store(target, &sealed, 5) == 0
+}
+
+pub fn load(target: &[u8], room: Room) -> i64 {
+    early target.len() == 0 || room.bytes.len() < 32 => -1
+    const handle = host.open(target, 0)
+    early handle < 0 => -1
+    const got = report.fill(handle, store.Buffer { haven: room.bytes, at: 0 })
+    host.close(handle)
+    early got < 32 => -1
+    const size = got.as<usize>() - 32
+    let check: [u8; 32] = [blank; 32]
+    early !hash(&room.bytes[..size], &var check) => -1
+    early !paths.same(&check, &room.bytes[size..size + 32]) => -1
+    size.as<i64>()
+}
+
+pub fn place(target: &[u8], payload: &[u8]) -> bool {
+    early target.len() == 0 || payload.len() == 0 || !ensure(target) => false
+    early output.store(target, payload, 3) == 0 => true
+    output.store(target, payload, 5) == 0
+}
+
+pub fn exists(target: &[u8]) -> bool {
+    early target.len() == 0 => false
+    const handle = host.open(target, 0)
+    early handle < 0 => false
+    host.close(handle)
+    true
+}
+
+pub fn file(target: &[u8], room: Room) -> bool {
+    early target.len() == 0 || room.bytes.len() != 32 => false
+    const handle = host.open(target, 0)
+    early handle < 0 => false
+    early platform.native() == 0 => platform.digest(platform.File { handle, program: false }, room.bytes)
+    let bytes = List.filled(limit, blank)
+    early bytes.len() != limit => close(handle)
+    const got = report.fill(handle, store.Buffer { haven: &var bytes, at: 0 })
+    host.close(handle)
+    early got <= 0 => false
+    hash(&bytes[..got.as<usize>()], room.bytes)
+}
+
+fn close(handle: i64) -> bool {
+    host.close(handle)
+    false
+}

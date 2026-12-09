@@ -65,94 +65,56 @@ const constants: [u64; 64] = [
     0xc67178f2,
 ]
 
-fn trim(value: u64) -> u64 {
-    value & 4294967295
-}
+const mask: u64 = 4294967295
 
-fn mix(left: u64, right: u64) -> u64 {
-    (left | right) - (left & right)
-}
-
-fn rotate(word: u64, shift: u64) -> u64 {
-    trim((word >> shift) | (word << (32 - shift)))
-}
-
-struct Padding {
-    mark: bool
-    last: bool
-    bits: usize
-}
-
-fn octet(block: &[u8], index: usize, padding: &Padding) -> u64 {
-    early index < block.len() => block[index].into<u64>()
-    early padding.mark && index == block.len() => 128
-    early padding.last && index >= 56 => (padding.bits.as<u64>() >> ((63 - index) * 8).as<u64>()) & 255
-    0
-}
-
-struct Round {
-    value: u64
-    constant: u64
-}
-
-view Cursor {
-    bytes: &[u8]
-    at: usize
-}
-
-fn word(berth: Cursor, padding: &Padding) -> u64 {
-    (octet(berth.bytes, berth.at, padding) << 24) |
-        (octet(berth.bytes, berth.at + 1, padding) << 16) |
-        (octet(berth.bytes, berth.at + 2, padding) << 8) |
-        octet(berth.bytes, berth.at + 3, padding)
-}
-
-fn round(work: &var [u64], step: Round) {
-    const a = work[0]
-    const b = work[1]
-    const c = work[2]
-    const e = work[4]
-    const f = work[5]
-    const g = work[6]
-    const first = trim(
-        work[7] + mix(mix(rotate(e, 6), rotate(e, 11)), rotate(e, 25)) +
-            mix(g, e & mix(f, g)) + step.constant + step.value,
-    )
-    const second = mix(mix(rotate(a, 2), rotate(a, 13)), rotate(a, 22)) +
-        mix(mix(a & b, a & c), b & c)
-    work[7] = g
-    work[6] = f
-    work[5] = e
-    work[4] = trim(work[3] + first)
-    work[3] = c
-    work[2] = b
-    work[1] = a
-    work[0] = trim(first + second)
-}
-
-fn compress(digest: &var [u64], block: &[u8], padding: &Padding) {
+fn compress(digest: &var [u64], block: &[u8]) {
     let words: [u64; 64] = [0; 64]
-    const seed: usize = 16
-    for index in 0..seed {
-        words[index] = word(Cursor { bytes: block, at: index * 4 }, padding)
+    for i in 0..16 {
+        const at = i * 4
+        words[i] = (block[at].as<u64>() << 24) |
+            (block[at + 1].as<u64>() << 16) |
+            (block[at + 2].as<u64>() << 8) |
+            block[at + 3].as<u64>()
     }
-    for index in seed..words.len() {
-        let older = words[index - 15]
-        let newer = words[index - 2]
-        let low = mix(mix(rotate(older, 7), rotate(older, 18)), older >> 3)
-        let high = mix(mix(rotate(newer, 17), rotate(newer, 19)), newer >> 10)
-        words[index] = trim(words[index - 16] + low + words[index - 7] + high)
+    for i in 16..64 {
+        const older = words[i - 15]
+        const newer = words[i - 2]
+        const low = (((older >> 7) | (older << 25)) & mask) ^ (((older >> 18) | (older << 14)) & mask) ^ (older >> 3)
+        const high = (((newer >> 17) | (newer << 15)) & mask) ^ (((newer >> 19) | (newer << 13)) & mask) ^ (newer >> 10)
+        words[i] = (words[i - 16] + low + words[i - 7] + high) & mask
     }
-    let work: [u64; 8] = [0; 8]
-    for index in 0..digest.len() {
-        work[index] = digest[index]
+    let a = digest[0]
+    let b = digest[1]
+    let c = digest[2]
+    let d = digest[3]
+    let e = digest[4]
+    let f = digest[5]
+    let g = digest[6]
+    let h = digest[7]
+    for i in 0..64 {
+        const twist = (((e >> 6) | (e << 26)) & mask) ^ (((e >> 11) | (e << 21)) & mask) ^ (((e >> 25) | (e << 7)) & mask)
+        const choice = (e & f) ^ ((e ^ mask) & g)
+        const first = (h + twist + choice + constants[i] + words[i]) & mask
+        const turn = (((a >> 2) | (a << 30)) & mask) ^ (((a >> 13) | (a << 19)) & mask) ^ (((a >> 22) | (a << 10)) & mask)
+        const major = (a & b) ^ (a & c) ^ (b & c)
+        const second = (turn + major) & mask
+        h = g
+        g = f
+        f = e
+        e = (d + first) & mask
+        d = c
+        c = b
+        b = a
+        a = (first + second) & mask
     }
-    for index in 0..words.len() {
-        round(&var work, Round { value: words[index], constant: constants[index] })
-    }
-    for index in 0..digest.len() {
-        digest[index] = trim(digest[index] + work[index])
-    }
+    digest[0] = (digest[0] + a) & mask
+    digest[1] = (digest[1] + b) & mask
+    digest[2] = (digest[2] + c) & mask
+    digest[3] = (digest[3] + d) & mask
+    digest[4] = (digest[4] + e) & mask
+    digest[5] = (digest[5] + f) & mask
+    digest[6] = (digest[6] + g) & mask
+    digest[7] = (digest[7] + h) & mask
 }
 
 fn store(output: &var [u8], index: usize, value: u64) {
@@ -162,19 +124,26 @@ fn store(output: &var [u8], index: usize, value: u64) {
     output[index + 3] = value.as<u8>()
 }
 
-fn swing(digest: &var [u64], tail: &[u8], bits: usize) -> bool {
-    let padding = Padding { mark: true, last: true, bits }
-    compress(digest, tail, &padding)
-    true
+fn finish(digest: &var [u64], pad: &var [u8], offset: usize, bits: u64) {
+    for i in 0..8 {
+        pad[offset + i] = ((bits >> ((7 - i) * 8).as<u64>()) & 255).as<u8>()
+    }
+    compress(digest, &pad[..64])
+    early offset < 64
+    compress(digest, &pad[64..128])
 }
 
-fn harbor(digest: &var [u64], berth: Cursor) {
-    let tail = &berth.bytes[berth.at..]
-    early tail.len() < 56 && swing(digest, tail, berth.bytes.len() * 8)
-    let padding = Padding { mark: true, last: false, bits: 0 }
-    compress(digest, tail, &padding)
-    let rest = Padding { mark: false, last: true, bits: berth.bytes.len() * 8 }
-    compress(digest, &berth.bytes[berth.at..berth.at], &rest)
+fn offset(short: bool) -> usize {
+    early short => 56
+    120
+}
+
+fn harbor(digest: &var [u64], tail: &[u8], bits: u64) {
+    let pad: [u8; 128] = [0; 128]
+    const length = tail.len()
+    for i in 0..length { pad[i] = tail[i] }
+    pad[length] = 128
+    finish(digest, &var pad, offset(length < 56), bits)
 }
 
 fn hash(input: &[u8], output: &var [u8]) {
@@ -182,11 +151,10 @@ fn hash(input: &[u8], output: &var [u8]) {
     let start: usize = 0
     loop {
         early input.len() - start < 64 => break
-        let padding = Padding { mark: false, last: false, bits: 0 }
-        compress(&var digest, &input[start..start + 64], &padding)
+        compress(&var digest, &input[start..start + 64])
         start += 64
     }
-    harbor(&var digest, Cursor { bytes: input, at: start })
+    harbor(&var digest, &input[start..], (input.len() * 8).as<u64>())
     for index in 0..digest.len() {
         store(output, index * 4, digest[index])
     }
