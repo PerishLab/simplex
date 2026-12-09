@@ -1,12 +1,8 @@
-import frame.arena
-import frame.frame
-import frame.lens
+import frame.{arena, frame, lens}
 import ir.instruction
 
 pub const match: u64 = 256
-
 pub const insert: u64 = 257
-
 pub const span: u64 = 258
 
 pub struct Operator {
@@ -16,71 +12,156 @@ pub struct Operator {
 
 Operator : Copy {}
 
-fn newline(focus: lens.Charter) -> bool {
-    const data = focus.data
-    let token = lens.position(focus.left).as<usize>()
-    let start = arena.load(focus.cells, arena.tape().right.tail.header + 3 * (token - 1) + 1)
-    let end = arena.load(focus.cells, arena.tape().right.tail.header + 3 * (token))
-    let at = start
-    loop {
-        early !(at < end && at < data.len()) => break false
-        early data[at] == 0x0a => break true
-        at += 1
-    }
+enum Unit {
+    and
+    match
+    less
+    greater
+    xor
+    or
+    add
+    subtract
+    multiply
+    divide
+    remainder
+    other
 }
 
-fn guarded(focus: lens.Charter, power: usize, code: u64) -> Operator {
-    early newline(focus) => binding(0, 0)
-    binding(power, code)
+bucket single(b: u8) -> Unit on b {
+    0x26 => Unit.and
+    0x7e => Unit.match
+    0x3c => Unit.less
+    0x3e => Unit.greater
+    0x5e => Unit.xor
+    0x7c => Unit.or
+    0x2b => Unit.add
+    0x2d => Unit.subtract
+    0x2a => Unit.multiply
+    0x2f => Unit.divide
+    0x25 => Unit.remainder
+    _ => Unit.other
 }
 
-fn outpoint(focus: lens.Charter, b: u8) -> Operator {
-    early b == 0x26 => guarded(focus, 8, instruction.Code.and.raw())
-    early b == 0x7e => binding(3, match)
-    early b == 0x3c => binding(4, instruction.Code.less.raw())
-    early b == 0x3e => binding(4, instruction.Code.greater.raw())
-    early b == 0x5e => binding(7, instruction.Code.xor.raw())
-    early b == 0x7c => binding(6, instruction.Code.or.raw())
-    early b == 0x2b => binding(10, instruction.Code.add.raw())
-    early b == 0x2d => binding(10, instruction.Code.subtract.raw())
-    early b == 0x2a => guarded(focus, 11, instruction.Code.multiply.raw())
-    early b == 0x2f => binding(11, instruction.Code.divide.raw())
-    early b == 0x25 => binding(11, instruction.Code.remainder.raw())
-    binding(0, 0)
+enum Sign {
+    same
+    unequal
+    less
+    greater
+    other
+}
+
+bucket equal(a: u8) -> Sign on a {
+    0x3d => Sign.same
+    0x21 => Sign.unequal
+    0x3c => Sign.less
+    0x3e => Sign.greater
+    _ => Sign.other
+}
+
+enum Form {
+    assigned
+    span
+    or
+    and
+    left
+    right
+    insert
+    other
+}
+
+bucket pair(code: u16) -> Form on code {
+    0x2e2e => Form.span
+    0x7c7c => Form.or
+    0x2626 => Form.and
+    0x3c3c => Form.left
+    0x3e3e => Form.right
+    0x3c2d => Form.insert
+    _ => Form.other
+}
+
+fn binding(rank: usize, code: u64) -> Operator {
+    Operator { rank, code }
 }
 
 fn extreme(a: u8) -> Operator {
-    early a == 0x3d => binding(3, instruction.Code.equal.raw())
-    early a == 0x21 => binding(3, instruction.Code.unequal.raw())
-    early a == 0x3c => binding(4, instruction.Code.latch.raw())
-    early a == 0x3e => binding(4, instruction.Code.genus.raw())
-    binding(0, 0)
+    switch equal(a) {
+        Sign.same => binding(3, instruction.Code.equal.raw())
+        Sign.unequal => binding(3, instruction.Code.unequal.raw())
+        Sign.less => binding(4, instruction.Code.latch.raw())
+        Sign.greater => binding(4, instruction.Code.genus.raw())
+        Sign.other => binding(0, 0)
+    }
 }
 
-fn outrange(focus: lens.Charter, a: u8, b: u8) -> Operator {
-    const talon = lens.position(focus.left).as<usize>()
-    early b == 0x3d => extreme(a)
-    early b == 0x2e && a == 0x2e && !frame.spells(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, talon + 1, "]") => binding(5, span)
-    early b == 0x7c && a == 0x7c => binding(1, instruction.Code.or.raw())
-    early b == 0x26 && a == 0x26 => binding(2, instruction.Code.and.raw())
-    early b == 0x3c && a == 0x3c => binding(9, instruction.Code.left.raw())
-    early b == 0x3e && a == 0x3e => binding(9, instruction.Code.right.raw())
-    early b == 0x2d && a == 0x3c => binding(1, insert)
-    binding(0, 0)
+view Scan {
+    data: &[u8]
+    cells: &var [u64]
+    left: &var lens.Left
+    edge: &var lens.Edge
+}
+
+Scan : Self {
+    fn newline(self: &Self) -> bool {
+        let token = lens.position(self.left).as<usize>()
+        let start = arena.load(self.cells, arena.tape().right.tail.header + 3 * (token - 1) + lens.Slot.owner.raw())
+        let end = arena.load(self.cells, arena.tape().right.tail.header + 3 * token)
+        let at = start
+        loop {
+            early !(at < end && at < self.data.len()) => break false
+            early self.data[at] == 0x0a => break true
+            at += 1
+        }
+    }
+    fn guarded(self: &Self, power: usize, code: u64) -> Operator {
+        early self.newline() => binding(0, 0)
+        binding(power, code)
+    }
+    fn outpoint(self: &Self, b: u8) -> Operator {
+        switch single(b) {
+            Unit.and => self.guarded(8, instruction.Code.and.raw())
+            Unit.match => binding(3, match)
+            Unit.less => binding(4, instruction.Code.less.raw())
+            Unit.greater => binding(4, instruction.Code.greater.raw())
+            Unit.xor => binding(7, instruction.Code.xor.raw())
+            Unit.or => binding(6, instruction.Code.or.raw())
+            Unit.add => binding(10, instruction.Code.add.raw())
+            Unit.subtract => binding(10, instruction.Code.subtract.raw())
+            Unit.multiply => self.guarded(11, instruction.Code.multiply.raw())
+            Unit.divide => binding(11, instruction.Code.divide.raw())
+            Unit.remainder => binding(11, instruction.Code.remainder.raw())
+            Unit.other => binding(0, 0)
+        }
+    }
+    fn spanned(self: &var Self, talon: usize) -> Operator {
+        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, talon + 1, "]") => binding(0, 0)
+        binding(5, span)
+    }
+    fn outrange(self: &var Self, a: u8, b: u8) -> Operator {
+        early b == 0x3d => extreme(a)
+        const talon = lens.position(self.left).as<usize>()
+        const code = (a.into<u16>() << 8) | b.into<u16>()
+        switch pair(code) {
+            Form.assigned => extreme(a)
+            Form.span => self.spanned(talon)
+            Form.or => binding(1, instruction.Code.or.raw())
+            Form.and => binding(2, instruction.Code.and.raw())
+            Form.left => binding(9, instruction.Code.left.raw())
+            Form.right => binding(9, instruction.Code.right.raw())
+            Form.insert => binding(1, insert)
+            Form.other => binding(0, 0)
+        }
+    }
 }
 
 pub fn operator(data: &[u8], cells: lens.Slab) -> Operator {
     let talon = lens.position(cells.left).as<usize>()
     early talon >= lens.tokens(cells.left).as<usize>() => binding(0, 0)
     let base = arena.tape().right.tail.header + 3 * talon
-    early (cells.cells[base + 2] & 255) != 5 => binding(0, 0)
+    early (cells.cells[base + lens.Slot.token.raw()] & 255) != 5 => binding(0, 0)
     let s = cells.cells[base].as<usize>()
-    let labor = cells.cells[base + 1].as<usize>() - s
-    early labor == 1 => outpoint(lens.Charter { data, cells: cells.cells, left: cells.left, edge: cells.edge }, data[s])
-    early labor == 2 => outrange(lens.Charter { data, cells: cells.cells, left: cells.left, edge: cells.edge }, data[s], data[s + 1])
+    let labor = cells.cells[base + lens.Slot.owner.raw()].as<usize>() - s
+    let scan = Scan { data, cells: cells.cells, left: cells.left, edge: cells.edge }
+    early labor == 1 => scan.outpoint(data[s])
+    early labor == 2 => scan.outrange(data[s], data[s + 1])
     binding(0, 0)
-}
-
-fn binding(rank: usize, code: u64) -> Operator {
-    Operator { rank, code }
 }

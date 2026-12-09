@@ -1,12 +1,15 @@
 import site.rules.cite
 import site.text.ascii
-import words.audit
-import words.cursor
-import words.table.fuse
-import words.table.lexicon
-import words.table.masks
+import words.{audit, cursor}
+import words.table.{fuse, lexicon, masks}
 
 const blank: u8 = 0
+
+enum Slot: usize {
+    reason = 0
+    want = 1
+    got = 2
+}
 
 pub view Report {
     pub path: &[u8]
@@ -48,16 +51,6 @@ fn compound(word: &[u8], lower: &[u8], w: cite.Writer) -> usize {
     ")".write(w.haven, tail)
 }
 
-fn matched(report: Report) -> u32 {
-    let tally = cursor.Tally { target: Option.some(report.at), ..cursor.tally() }
-    let used: u32 = 0
-    let bytes: [u8; 1] = [blank; 1]
-    let table: [u64; 1] = [0; 1]
-    let ledger = cursor.Ledger { store: &bytes[..0], bound: 0, table: &var table, tally: &var tally, used: &var used, bytes: &var bytes }
-    audit.file(&report.path[..0], report.source, &var ledger)
-    tally.collision
-}
-
 fn label(bits: u32) -> Text {
     early bits == 1023 => "banned"
     early (bits & masks.Code.flag.raw()) != 0 => "flag"
@@ -80,46 +73,45 @@ fn render(word: &[u8], name: Text, w: cite.Writer) -> usize {
     ")".write(w.haven, tail)
 }
 
-fn role(report: Report, word: &[u8], bits: u32, w: cite.Writer) -> usize {
-    early bits == 0 => w.at
-    early bits == 1023 => render(word, "banned", w)
-    let clash = matched(report)
-    early clash != 0 => render(word, label(clash), w)
-    early bits == (masks.Code.nominal.raw() | masks.Code.bucket.raw()) => render(word, "command", w)
-    render(word, label(bits), w)
-}
-
 fn heading(word: &[u8], bits: u32, w: cite.Writer) -> usize {
     early bits == 1023 => render(word, "banned", w)
     render(word, "path", w)
 }
 
-fn lexical(report: Report, w: cite.Writer) -> usize {
-    let lower: [u8; 32] = [blank; 32]
-    const module = stem(report.path)
-    const length = lexicon.normalize(module, &var lower)
-    const bits = masks.refused(&lower[..length])
-    early report.kind == 96 && report.at == 0 && (bits & masks.Code.path.raw()) != 0 => heading(module, bits, w)
-    const word = identifier(report.source, report.at)
-    const size = lexicon.normalize(word, &var lower)
-    early report.kind == 95 => compound(word, &lower[..size], w)
-    role(report, word, masks.refused(&lower[..size]), w)
+Report : Self {
+    fn matched(self: &Self) -> u32 {
+        let tally = cursor.Tally { target: Option.some(self.at), ..cursor.tally() }
+        let used: u32 = 0
+        let bytes: [u8; 1] = [blank; 1]
+        let table: [u64; 1] = [0; 1]
+        let ledger = cursor.Ledger { store: &bytes[..0], bound: 0, table: &var table, tally: &var tally, used: &var used, bytes: &var bytes }
+        audit.file(&self.path[..0], self.source, &var ledger)
+        tally.collision
+    }
+    fn role(self: &Self, word: &[u8], bits: u32, w: cite.Writer) -> usize {
+        early bits == 0 => w.at
+        early bits == 1023 => render(word, "banned", w)
+        let clash = self.matched()
+        early clash != 0 => render(word, label(clash), w)
+        early bits == (masks.Code.nominal.raw() | masks.Code.bucket.raw()) => render(word, "command", w)
+        render(word, label(bits), w)
+    }
+    fn lexical(self: &Self, w: cite.Writer) -> usize {
+        let lower: [u8; 32] = [blank; 32]
+        const module = stem(self.path)
+        const length = lexicon.normalize(module, &var lower)
+        const bits = masks.refused(&lower[..length])
+        early self.kind == 96 && self.at == 0 && (bits & masks.Code.path.raw()) != 0 => heading(module, bits, w)
+        const word = identifier(self.source, self.at)
+        const size = lexicon.normalize(word, &var lower)
+        early self.kind == 95 => compound(word, &lower[..size], w)
+        self.role(word, masks.refused(&lower[..size]), w)
+    }
 }
 
 fn primitive(base: usize) -> Text {
-    early base == 1 => "bool"
-    early base == 2 => "u8"
-    early base == 3 => "u16"
-    early base == 4 => "u32"
-    early base == 5 => "u64"
-    early base == 6 => "usize"
-    early base == 7 => "i8"
-    early base == 8 => "i16"
-    early base == 9 => "i32"
-    early base == 10 => "i64"
-    early base == 11 => "isize"
-    early base == 12 => "f32"
-    early base == 13 => "f64"
+    const scalars: [Text; 14] = ["?", "bool", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32", "f64"]
+    early base < scalars.len() => scalars[base]
     "?"
 }
 
@@ -148,7 +140,8 @@ fn sliced(base: usize, w: cite.Writer) -> usize {
 }
 
 pub fn write(report: Report, w: cite.Writer) -> usize {
-    early report.kind == 95 || report.kind == 96 => lexical(report, w)
+    const view = report
+    early view.kind == 95 || view.kind == 96 => view.lexical(w)
     w.at
 }
 
@@ -161,70 +154,107 @@ pub view Detail {
     pub words: &[u64]
 }
 
-fn named(report: Detail, w: cite.Writer, label: Text) -> usize {
-    const at = label.write(w.haven, w.at)
-    const end = cite.copy(cite.Writer { haven: w.haven, at }, identifier(report.source, report.at))
-    "`".write(w.haven, end)
+enum Reason {
+    shadow
+    duplicate
+    unknown
+    member
+    mismatch
+    mutable
+    arity
+    signature
+    clone
+    conflict
+    pool
+    moved
+    escape
+    storage
+    replica
+    other
 }
 
-fn related(report: Detail, w: cite.Writer, label: Text) -> usize {
-    early report.path.len() == 0 => w.at
-    const at = label.write(w.haven, w.at)
-    const stop = cite.copy(cite.Writer { haven: w.haven, at }, report.path)
-    const end = ":".write(w.haven, stop)
-    cite.position(cite.Writer { haven: w.haven, at: end }, report.partner)
+bucket cause(reason: u64) -> Reason on reason {
+    1 => Reason.shadow
+    2 => Reason.duplicate
+    3 => Reason.unknown
+    4 => Reason.member
+    5 => Reason.mismatch
+    6 => Reason.mutable
+    7 => Reason.arity
+    8 => Reason.signature
+    9 => Reason.clone
+    10 => Reason.conflict
+    11 => Reason.pool
+    12 => Reason.moved
+    13 => Reason.escape
+    14 => Reason.storage
+    15 => Reason.replica
+    _ => Reason.other
 }
 
-fn phrase(report: Detail, w: cite.Writer, base: Text, link: Text) -> usize {
-    const at = base.write(w.haven, w.at)
-    related(report, cite.Writer { haven: w.haven, at }, link)
-}
-
-fn either(report: Detail, w: cite.Writer, link: Text, plain: Text) -> usize {
-    early report.path.len() > 0 => related(report, w, link)
-    plain.write(w.haven, w.at)
-}
-
-fn pairing(report: Detail, w: cite.Writer) -> usize {
-    let at = "  repeated parameter pair (".write(w.haven, w.at)
-    at = spelling(report.words[1], cite.Writer { haven: w.haven, at })
-    at = ", ".write(w.haven, at)
-    at = spelling(report.words[2], cite.Writer { haven: w.haven, at })
-    at = ") also at ".write(w.haven, at)
-    at = cite.position(cite.Writer { haven: w.haven, at }, report.partner)
-    at = ", ".write(w.haven, at)
-    cite.position(cite.Writer { haven: w.haven, at }, report.extra)
-}
-
-fn moved(report: Detail, w: cite.Writer) -> usize {
-    const at = named(report, w, "  value `")
-    either(report, cite.Writer { haven: w.haven, at }, " was moved at ", " was already moved")
-}
-
-fn escape(report: Detail, w: cite.Writer, want: usize) -> usize {
-    early want == 1 => phrase(report, w, "  borrowed return has no input borrow source", "; declared at ")
-    early want == 2 => "  closure captures cannot escape local scope".write(w.haven, w.at)
-    either(report, w, "  borrow outlives local binding declared at ", "  borrow outlives its owning scope")
+Detail : Self {
+    fn named(self: &Self, w: cite.Writer, label: Text) -> usize {
+        const at = label.write(w.haven, w.at)
+        const end = cite.copy(cite.Writer { haven: w.haven, at }, identifier(self.source, self.at))
+        "`".write(w.haven, end)
+    }
+    fn related(self: &Self, w: cite.Writer, label: Text) -> usize {
+        early self.path.len() == 0 => w.at
+        const at = label.write(w.haven, w.at)
+        const stop = cite.copy(cite.Writer { haven: w.haven, at }, self.path)
+        const end = ":".write(w.haven, stop)
+        cite.position(cite.Writer { haven: w.haven, at: end }, self.partner)
+    }
+    fn phrase(self: &Self, w: cite.Writer, base: Text, link: Text) -> usize {
+        const at = base.write(w.haven, w.at)
+        self.related(cite.Writer { haven: w.haven, at }, link)
+    }
+    fn either(self: &Self, w: cite.Writer, link: Text, plain: Text) -> usize {
+        early self.path.len() > 0 => self.related(w, link)
+        plain.write(w.haven, w.at)
+    }
+    fn pairing(self: &Self, w: cite.Writer) -> usize {
+        let at = "  repeated parameter pair (".write(w.haven, w.at)
+        at = spelling(self.words[Slot.want.raw()], cite.Writer { haven: w.haven, at })
+        at = ", ".write(w.haven, at)
+        at = spelling(self.words[Slot.got.raw()], cite.Writer { haven: w.haven, at })
+        at = ") also at ".write(w.haven, at)
+        at = cite.position(cite.Writer { haven: w.haven, at }, self.partner)
+        at = ", ".write(w.haven, at)
+        cite.position(cite.Writer { haven: w.haven, at }, self.extra)
+    }
+    fn moved(self: &Self, w: cite.Writer) -> usize {
+        const at = self.named(w, "  value `")
+        self.either(cite.Writer { haven: w.haven, at }, " was moved at ", " was already moved")
+    }
+    fn escape(self: &Self, w: cite.Writer, want: usize) -> usize {
+        early want == 1 => self.phrase(w, "  borrowed return has no input borrow source", "; declared at ")
+        early want == 2 => "  closure captures cannot escape local scope".write(w.haven, w.at)
+        self.either(w, "  borrow outlives local binding declared at ", "  borrow outlives its owning scope")
+    }
 }
 
 pub fn evidence(report: Detail, w: cite.Writer) -> usize {
-    const reason = report.words[0]
-    const want = report.words[1].as<usize>()
-    const got = report.words[2].as<usize>()
-    early reason == 1 => related(report, cite.Writer { haven: w.haven, at: named(report, cite.Writer { haven: w.haven, at: w.at }, "  declaration `") }, " shadows import at ")
-    early reason == 2 => related(report, cite.Writer { haven: w.haven, at: named(report, cite.Writer { haven: w.haven, at: w.at }, "  duplicate declaration `") }, "; first declared at ")
-    early reason == 3 => named(report, w, "  unknown symbol `")
-    early reason == 4 => cite.receiver(w.haven, named(report, cite.Writer { haven: w.haven, at: w.at }, "  unknown member `"), want)
-    early reason == 5 => cite.mismatch(w, cite.Place { line: want, column: got })
-    early reason == 6 => phrase(report, w, "  expected a writable binding or mutable borrow (&var)", "; declared at ")
-    early reason == 7 => related(report, cite.Writer { haven: w.haven, at: cite.arguments(cite.Writer { haven: w.haven, at: w.at }, cite.Place { line: want, column: got }) }, "; callee declared at ")
-    early reason == 8 => pairing(report, w)
-    early reason == 9 => related(report, w, "  matches ")
-    early reason == 10 => either(report, w, "  conflicts with active borrow at ", "  conflicts with an active borrow")
-    early reason == 11 => either(report, w, "  pool mutated while slice borrow is active at ", "  pool mutated while a slice borrow is active")
-    early reason == 12 => moved(report, w)
-    early reason == 13 => escape(report, w, want)
-    early reason == 14 => either(report, w, "  borrowed type cannot be stored here; see ", "  borrowed type cannot be stored in an owning shape")
-    early reason == 15 => either(report, w, "  type is not Copy; see ", "  operation requires a Copy type")
-    w.at
+    const view = report
+    const reason = view.words[Slot.reason.raw()]
+    const want = view.words[Slot.want.raw()].as<usize>()
+    const got = view.words[Slot.got.raw()].as<usize>()
+    switch cause(reason) {
+        Reason.shadow => view.related(cite.Writer { haven: w.haven, at: view.named(cite.Writer { haven: w.haven, at: w.at }, "  declaration `") }, " shadows import at ")
+        Reason.duplicate => view.related(cite.Writer { haven: w.haven, at: view.named(cite.Writer { haven: w.haven, at: w.at }, "  duplicate declaration `") }, "; first declared at ")
+        Reason.unknown => view.named(w, "  unknown symbol `")
+        Reason.member => cite.receiver(w.haven, view.named(cite.Writer { haven: w.haven, at: w.at }, "  unknown member `"), want)
+        Reason.mismatch => cite.mismatch(w, cite.Place { line: want, column: got })
+        Reason.mutable => view.phrase(w, "  expected a writable binding or mutable borrow (&var)", "; declared at ")
+        Reason.arity => view.related(cite.Writer { haven: w.haven, at: cite.arguments(cite.Writer { haven: w.haven, at: w.at }, cite.Place { line: want, column: got }) }, "; callee declared at ")
+        Reason.signature => view.pairing(w)
+        Reason.clone => view.related(w, "  matches ")
+        Reason.conflict => view.either(w, "  conflicts with active borrow at ", "  conflicts with an active borrow")
+        Reason.pool => view.either(w, "  pool mutated while slice borrow is active at ", "  pool mutated while a slice borrow is active")
+        Reason.moved => view.moved(w)
+        Reason.escape => view.escape(w, want)
+        Reason.storage => view.either(w, "  borrowed type cannot be stored here; see ", "  borrowed type cannot be stored in an owning shape")
+        Reason.replica => view.either(w, "  type is not Copy; see ", "  operation requires a Copy type")
+        Reason.other => w.at
+    }
 }

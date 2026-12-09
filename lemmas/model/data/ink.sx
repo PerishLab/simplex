@@ -1,10 +1,6 @@
-import frame.arena
-import frame.frame
-import frame.index
-import frame.lens
-import ir.instruction
+import frame.{arena, frame, index, lens}
+import ir.{instruction, site}
 import ir.layout.segment
-import ir.site
 import site.text.operators
 import syntax.graph.modules
 
@@ -35,27 +31,91 @@ pub struct Label {
 
 Label : Copy {}
 
-fn open(slab: lens.Slab, sink: &var Sink) {
-    early sink.head != 0
-    const site = frame.emit(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, segment.Kind.raw.raw(), 0)
-    sink.head = lens.origin(slab.left).as<usize>() + site + 1
+view Writer {
+    cells: &var [u64]
+    left: &var lens.Left
+    edge: &var lens.Edge
+}
+
+Writer : Self {
+    fn open(self: &var Self, sink: &var Sink) {
+        early sink.head != 0
+        const site = frame.emit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, segment.Kind.raw.raw(), 0)
+        sink.head = lens.origin(self.left).as<usize>() + site + 1
+    }
+    fn reserve(self: &var Self, lane: usize) {
+        early lane != 0
+        frame.plant(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, 0)
+    }
+    fn replay(self: &var Self, sink: &var Sink, item: Repeat) -> usize {
+        for step in 0..item.count {
+            early !arena.good(self.left) => 0
+            deposit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, sink, item.width, item.bits)
+        }
+        item.width * item.count
+    }
+}
+
+view Bytes {
+    data: &[u8]
+}
+
+Bytes : Self {
+    fn trim(self: &Self, span: Piece) -> usize {
+        early span.end >= span.start + 4 && &self.data[span.end - 3..span.end] == ".sx" => span.end - 3
+        span.end
+    }
+    fn stem(self: &Self, file: modules.File) -> Piece {
+        const size = extent(self.data, file)
+        early size == 0 => Piece { start: 0, end: 0 }
+        let start = file.path
+        for at in file.path..file.start {
+            start = operators.pick(slash(self.data[at]), at + 1, start)
+        }
+        const end = self.trim(Piece { start, end: file.start })
+        early end > start => Piece { start, end }
+        Piece { start: 0, end: 0 }
+    }
+    fn fetch(self: &Self, item: Label, at: usize) -> u8 {
+        const head = item.stem.end - item.stem.start
+        early head == 0 => self.data[item.name.start + at]
+        early at < head => self.data[item.stem.start + at]
+        early at == head => 0x2e
+        self.data[item.name.start + (at - head - 1)]
+    }
+    fn weave(self: &Self, item: Label, base: usize, limit: usize) -> u64 {
+        let word: u64 = 0
+        for step in 0..limit {
+            const unit = self.fetch(item, base + step).as<u64>()
+            word = word | (unit << (step * 8).as<u64>())
+        }
+        word
+    }
+    fn locate(self: &Self, files: &[modules.File], cells: lens.Slab, pair: lens.Bounds) -> u64 {
+        const frames = pair.low
+        early frames == 0 || frames - 1 >= lens.routines(cells.left).as<usize>() => 0
+        const item = index.grasp(cells, frames - 1)
+        const found = owner(cells, item, files.len())
+        early found >= files.len() => 0
+        const file = files[found]
+        const span = piece(lens.Charter { data: self.data, cells: cells.cells, left: cells.left, edge: cells.edge }, pair.high)
+        early !(span.end > span.start && span.start >= file.source && span.end <= file.end) => 0
+        const row = lines(self.data, Piece { start: file.source, end: span.start })
+        operators.widen(row > 0x7fff, 0x7fff, row)
+    }
 }
 
 pub fn byte(slab: lens.Slab, sink: &var Sink, value: u8) {
-    open(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, sink)
-    early !arena.good(slab.left)
-    const count = slab.cells[sink.head].as<usize>()
+    let writer = Writer { cells: slab.cells, left: slab.left, edge: slab.edge }
+    writer.open(sink)
+    early !arena.good(writer.left)
+    const count = writer.cells[sink.head].as<usize>()
     const lane = count % 8
-    reserve(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, lane)
-    early !arena.good(slab.left)
+    writer.reserve(lane)
+    early !arena.good(writer.left)
     const at = sink.head + 1 + count / 8
-    slab.cells[at] = slab.cells[at] | (value.as<u64>() << (lane * 8).as<u64>())
-    slab.cells[sink.head] = (count + 1).as<u64>()
-}
-
-fn reserve(slab: lens.Slab, lane: usize) {
-    early lane != 0
-    frame.plant(slab, 0)
+    writer.cells[at] = writer.cells[at] | (value.as<u64>() << (lane * 8).as<u64>())
+    writer.cells[sink.head] = (count + 1).as<u64>()
 }
 
 pub fn deposit(slab: lens.Slab, sink: &var Sink, width: usize, bits: u64) {
@@ -64,20 +124,13 @@ pub fn deposit(slab: lens.Slab, sink: &var Sink, width: usize, bits: u64) {
     }
 }
 
-fn replay(slab: lens.Slab, sink: &var Sink, item: Repeat) -> usize {
-    for index in 0..item.count {
-        early !arena.good(slab.left) => 0
-        deposit(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, sink, item.width, item.bits)
-    }
-    item.width * item.count
-}
-
 pub fn repeat(slab: lens.Slab, sink: &var Sink, item: Repeat) -> usize {
     early item.count == 0 || !arena.good(slab.left) => 0
-    early sink.depth > 0 => replay(slab, sink, item)
+    let writer = Writer { cells: slab.cells, left: slab.left, edge: slab.edge }
+    early sink.depth > 0 => writer.replay(sink, item)
     sink.head = 0
-    frame.emit(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, segment.Kind.repeat.raw(), item.width.as<u64>())
-    frame.emit(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, item.count.as<u64>(), item.bits)
+    frame.emit(lens.Slab { cells: writer.cells, left: writer.left, edge: writer.edge }, segment.Kind.repeat.raw(), item.width.as<u64>())
+    frame.emit(lens.Slab { cells: writer.cells, left: writer.left, edge: writer.edge }, item.count.as<u64>(), item.bits)
     item.width * item.count
 }
 
@@ -101,19 +154,19 @@ pub fn piece(focus: lens.Charter, token: usize) -> Piece {
     early token >= lens.tokens(focus.left).as<usize>() => Piece { start: 0, end: 0 }
     let base = arena.tape().right.tail.header + 3 * token
     let start = focus.cells[base].as<usize>()
-    let stop = focus.cells[base + 1].as<usize>()
+    let stop = focus.cells[base + lens.Slot.owner.raw()].as<usize>()
     early stop < start || stop > focus.data.len() => Piece { start: 0, end: 0 }
     Piece { start, end: stop }
 }
 
 pub fn named(focus: lens.Charter, item: usize) -> Piece {
     early item == 0 => Piece { start: 0, end: 0 }
-    piece(focus, focus.cells[item + 2].as<usize>())
+    piece(focus, focus.cells[item + lens.Slot.token.raw()].as<usize>())
 }
 
 pub fn owner(cells: lens.Slab, item: usize, files: usize) -> usize {
     early item == 0 || item + 1 >= cells.cells.len() => files
-    let found = cells.cells[item + 1].as<usize>()
+    let found = cells.cells[item + lens.Slot.owner.raw()].as<usize>()
     early found < files => found
     files
 }
@@ -127,27 +180,11 @@ fn slash(byte: u8) -> bool {
     byte == 0x2f || byte == 0x5c || byte == 0
 }
 
-fn trim(data: &[u8], span: Piece) -> usize {
-    early span.end >= span.start + 4 && data[span.end - 3] == 0x2e && data[span.end - 2] == 0x73 && data[span.end - 1] == 0x78 => span.end - 3
-    span.end
-}
-
-fn stem(data: &[u8], file: modules.File) -> Piece {
-    const size = extent(data, file)
-    early size == 0 => Piece { start: 0, end: 0 }
-    let start = file.path
-    for at in file.path..file.start {
-        start = operators.pick(slash(data[at]), at + 1, start)
-    }
-    const end = trim(data, Piece { start, end: file.start })
-    early end > start => Piece { start, end }
-    Piece { start: 0, end: 0 }
-}
-
 pub fn label(focus: lens.Charter, files: &[modules.File], pair: lens.Bounds) -> Label {
     const name = named(focus, pair.low)
     early name.end <= name.start || pair.high >= files.len() => Label { stem: Piece { start: 0, end: 0 }, name }
-    Label { stem: stem(focus.data, files[pair.high]), name }
+    const bytes = Bytes { data: focus.data }
+    Label { stem: bytes.stem(files[pair.high]), name }
 }
 
 pub fn wide(item: Label) -> usize {
@@ -167,30 +204,14 @@ fn take(left: usize) -> usize {
     left
 }
 
-fn fetch(data: &[u8], item: Label, at: usize) -> u8 {
-    const head = item.stem.end - item.stem.start
-    early head == 0 => data[item.name.start + at]
-    early at < head => data[item.stem.start + at]
-    early at == head => 0x2e
-    data[item.name.start + (at - head - 1)]
-}
-
-fn weave(data: &[u8], item: Label, base: usize, limit: usize) -> u64 {
-    let word: u64 = 0
-    for step in 0..limit {
-        const unit = fetch(data, item, base + step).as<u64>()
-        word = word | (unit << (step * 8).as<u64>())
-    }
-    word
-}
-
 pub fn write(cells: lens.Slab, data: &[u8], item: Label) {
     const size = wide(item)
+    const bytes = Bytes { data }
     frame.plant(cells, size.as<u64>())
     let at: usize = 0
     loop {
         early at >= size => break
-        frame.plant(cells, weave(data, item, at, take(size - at)))
+        frame.plant(cells, bytes.weave(item, at, take(size - at)))
         at += 8
     }
 }
@@ -199,36 +220,24 @@ pub fn put(cells: lens.Slab, data: &[u8], span: Piece) {
     write(cells, data, Label { stem: Piece { start: 0, end: 0 }, name: span })
 }
 
-fn locate(data: &[u8], files: &[modules.File], cells: lens.Slab, pair: lens.Bounds) -> u64 {
-    const frames = pair.low
-    early frames == 0 || frames - 1 >= lens.routines(cells.left).as<usize>() => 0
-    const item = index.grasp(cells, frames - 1)
-    const found = owner(cells, item, files.len())
-    early found >= files.len() => 0
-    const file = files[found]
-    const span = piece(lens.Charter { data, cells: cells.cells, left: cells.left, edge: cells.edge }, pair.high)
-    early !(span.end > span.start && span.start >= file.source && span.end <= file.end) => 0
-    const row = lines(data, Piece { start: file.source, end: span.start })
-    operators.widen(row > 0x7fff, 0x7fff, row)
-}
-
 pub fn resolve(data: &[u8], files: &[modules.File], cells: lens.Slab) {
     const origin = lens.origin(cells.left).as<usize>()
     const used = lens.used(cells.left).as<usize>()
     early used < 2
     const end = site.mark(&cells.cells[origin..origin + used])
+    const bytes = Bytes { data }
     let frames: usize = 0
     let step: usize = 0
     loop {
         early step + 1 >= end => break
         const at = origin + step
         const oasis = cells.cells[at]
-        const abase = cells.cells[at + 1]
+        const abase = cells.cells[at + lens.Slot.owner.raw()]
         step += 2
         frames += operators.pick(oasis == instruction.Code.frame.raw(), 1, 0)
         early !index.trapping(oasis) || (abase >> 33) == 0 => continue
         const token = ((abase >> 33) - 1).as<usize>()
-        const line = locate(data, files, lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, lens.Bounds { low: frames, high: token })
-        cells.cells[at + 1] = (abase & 0xffffffff) | (line << 33)
+        const line = bytes.locate(files, lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, lens.Bounds { low: frames, high: token })
+        cells.cells[at + lens.Slot.owner.raw()] = (abase & 0xffffffff) | (line << 33)
     }
 }
