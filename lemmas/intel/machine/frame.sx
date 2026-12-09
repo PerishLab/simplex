@@ -21,6 +21,10 @@ pub struct Layout {
 
 Layout : Copy {}
 
+pub view Writer {
+    pub stream: &var patch.Stream
+}
+
 pub fn argument(slot: u64) -> u64 {
     resume.as<u64>() + 8 + slot * 8
 }
@@ -56,107 +60,102 @@ pub fn layout(header: graph.Header, score: unit.Score, extra: u64) -> Layout {
     Layout { depth, anchor, mask, saved, bytes: (total - saved) * 8, turn: (score.saved & 8) != 0 }
 }
 
-fn shrink(stream: patch.Stream, opcode: u8, value: u64) -> bool {
-    patch.put(stream, &[0x48, 0x83, opcode, value.as<u8>()])
-    true
-}
-
-fn stack(stream: patch.Stream, slot: usize, opcode: u8) {
-    const code = encoding.machine(slot)
-    encoding.extra(stream, code)
-    patch.byte(stream, opcode + (code & 7))
-}
-
-fn probe(stream: patch.Stream, bytes: u64) -> bool {
-    let left = bytes
-    loop {
-        early left < 4096 => break
-        patch.put(stream, &[0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00, 0x85, 0x04, 0x24])
-        left -= 4096
+Writer : Self {
+    fn shrink(self: &var Self, opcode: u8, value: u64) -> bool {
+        self.stream.put(&[0x48, 0x83, opcode, value.as<u8>()])
+        true
     }
-    early left == 0 => true
-    early encoding.short(left) => touch(stream, left)
-    patch.put(stream, &[0x48, 0x81, 0xec])
-    patch.little(stream, 4, left)
-    patch.put(stream, &[0x85, 0x04, 0x24])
-    true
-}
-
-fn touch(stream: patch.Stream, value: u64) -> bool {
-    patch.put(stream, &[0x48, 0x83, 0xec, value.as<u8>(), 0x85, 0x04, 0x24])
-    true
-}
-
-pub fn enter(stream: patch.Stream, layout: Layout) -> bool {
-    patch.put(stream, &[0x41, 0x56, 0x55, 0x48, 0x89, 0xe5])
-    for slot in 0..5 {
-        early !active(layout.mask, slot) => continue
-        stack(stream, slot, 0x50)
+    fn stack(self: &var Self, slot: usize, opcode: u8) {
+        const code = encoding.machine(slot)
+        let writer = encoding.Writer { stream: self.stream }
+        writer.extra(code)
+        self.stream.byte(opcode + (code & 7))
     }
-    const bytes = layout.bytes
-    early bytes == 0 => true
-    early bytes >= 4096 => probe(stream, bytes)
-    early encoding.short(bytes) => shrink(stream, 0xec, bytes)
-    patch.put(stream, &[0x48, 0x81, 0xec])
-    patch.little(stream, 4, bytes)
-    true
-}
-
-fn plain(stream: patch.Stream) -> bool {
-    patch.byte(stream, 0xc9)
-    true
-}
-
-fn rewind(stream: patch.Stream, layout: Layout) {
-    early layout.bytes == 0
-    patch.put(stream, &[0x48, 0x8d, 0x65, below(layout.saved).as<u8>()])
-}
-
-fn unwind(stream: patch.Stream, layout: Layout) {
-    early layout.mask == 0 && plain(stream)
-    rewind(stream, layout)
-    for index in 0..5 {
-        const slot = 4 - index
-        early !active(layout.mask, slot) => continue
-        stack(stream, slot, 0x58)
+    fn touch(self: &var Self, value: u64) -> bool {
+        self.stream.put(&[0x48, 0x83, 0xec, value.as<u8>(), 0x85, 0x04, 0x24])
+        true
     }
-    patch.byte(stream, 0x5d)
-}
-
-pub fn leave(stream: patch.Stream, layout: Layout, arity: u64) -> bool {
-    unwind(stream, layout)
-    patch.put(stream, &[0x41, 0x5e])
-    early arity == 0 => done(stream)
-    patch.byte(stream, 0xc2)
-    patch.little(stream, 2, arity * 8)
-    true
-}
-
-pub fn done(stream: patch.Stream) -> bool {
-    patch.byte(stream, 0xc3)
-    true
-}
-
-pub fn bump(stream: patch.Stream, delta: u64) -> bool {
-    early delta == 0 => true
-    early encoding.short(delta) => shrink(stream, 0xc4, delta)
-    patch.put(stream, &[0x48, 0x81, 0xc4])
-    patch.little(stream, 4, delta)
-    true
-}
-
-pub fn pad(stream: patch.Stream, bytes: u64) -> bool {
-    early bytes != 8 => bump(stream, 0 - bytes)
-    patch.byte(stream, 0x50)
-    true
-}
-
-pub fn reload(stream: patch.Stream, layout: Layout) {
-    let words: u64 = 0
-    for slot in 0..5 {
-        early !active(layout.mask, slot) => continue
-        words += 1
-        const site = encoding.Memory { base: 5, offset: below(words), width: 8 }
-        encoding.displaced(stream, site, encoding.Notch { goal: encoding.machine(slot), opcode: 0x8b })
+    fn probe(self: &var Self, bytes: u64) -> bool {
+        let left = bytes
+        loop {
+            early left < 4096 => break
+            self.stream.put(&[0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00, 0x85, 0x04, 0x24])
+            left -= 4096
+        }
+        early left == 0 => true
+        early encoding.short(left) => self.touch(left)
+        self.stream.put(&[0x48, 0x81, 0xec])
+        self.stream.little(4, left)
+        self.stream.put(&[0x85, 0x04, 0x24])
+        true
+    }
+    fn reserve(self: &var Self, bytes: u64) -> bool {
+        early encoding.short(bytes) => self.shrink(0xec, bytes)
+        self.stream.put(&[0x48, 0x81, 0xec])
+        self.stream.little(4, bytes)
+        true
+    }
+    pub fn enter(self: &var Self, layout: Layout) -> bool {
+        self.stream.put(&[0x41, 0x56, 0x55, 0x48, 0x89, 0xe5])
+        for slot in 0..5 {
+            early !active(layout.mask, slot) => continue
+            self.stack(slot, 0x50)
+        }
+        const bytes = layout.bytes
+        early bytes == 0 => true
+        early bytes >= 4096 => self.probe(bytes)
+        self.reserve(bytes)
+    }
+    fn plain(self: &var Self) -> bool {
+        self.stream.byte(0xc9)
+        true
+    }
+    fn rewind(self: &var Self, layout: Layout) {
+        early layout.bytes == 0
+        self.stream.put(&[0x48, 0x8d, 0x65, below(layout.saved).as<u8>()])
+    }
+    fn unwind(self: &var Self, layout: Layout) {
+        early layout.mask == 0 && self.plain()
+        self.rewind(layout)
+        for index in 0..5 {
+            const slot = 4 - index
+            early !active(layout.mask, slot) => continue
+            self.stack(slot, 0x58)
+        }
+        self.stream.byte(0x5d)
+    }
+    pub fn done(self: &var Self) -> bool {
+        self.stream.byte(0xc3)
+        true
+    }
+    pub fn leave(self: &var Self, layout: Layout, arity: u64) -> bool {
+        self.unwind(layout)
+        self.stream.put(&[0x41, 0x5e])
+        early arity == 0 => self.done()
+        self.stream.byte(0xc2)
+        self.stream.little(2, arity * 8)
+        true
+    }
+    pub fn bump(self: &var Self, delta: u64) -> bool {
+        early delta == 0 => true
+        early encoding.short(delta) => self.shrink(0xc4, delta)
+        self.stream.put(&[0x48, 0x81, 0xc4])
+        self.stream.little(4, delta)
+        true
+    }
+    pub fn pad(self: &var Self, bytes: u64) -> bool {
+        early bytes != 8 => self.bump(0 - bytes)
+        self.stream.byte(0x50)
+        true
+    }
+    pub fn reload(self: &var Self, layout: Layout) {
+        let words: u64 = 0
+        for slot in 0..5 {
+            early !active(layout.mask, slot) => continue
+            words += 1
+            const site = encoding.Memory { base: 5, offset: below(words), width: 8 }
+            let writer = encoding.Writer { stream: self.stream }
+            writer.displaced(site, encoding.Notch { goal: encoding.machine(slot), opcode: 0x8b })
+        }
     }
 }

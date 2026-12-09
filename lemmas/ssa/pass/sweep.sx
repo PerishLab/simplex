@@ -43,185 +43,201 @@ fn enqueue(scratch: &var [u64], queue: usize, tail: &var usize, value: u64) {
     *tail = *tail + 1
 }
 
-fn feed(routine: &var graph.Routine, queue: usize, tail: &var usize, range: graph.Range) {
-    for offset in 0..range.count { enqueue(routine.arena.scratch, queue, tail, routine.arena.inputs[range.start + offset]) }
-}
-
-fn shrink(routine: &var graph.Routine, layout: Sweep, pair: graph.Range) {
-    const block = pair.start
-    const kept = pair.count
-    const entry = graph.block(routine.arena.blocks, block)
-    const head = routine.arena.scratch[layout.heads + block].as<usize>()
-    const tail = routine.arena.scratch[layout.heads + block + 1].as<usize>()
-    for cursor in head..tail {
-        const packed = routine.arena.scratch[layout.edges + cursor]
-        const origin = (packed & 0xffffffff).as<usize>()
-        const item = graph.block(routine.arena.blocks, origin)
-        const fall = (packed >> 32) != 0
-        const range = branch.select(fall, item.fall, item.taken).inputs
-        let next: usize = 0
-        for slot in 0..entry.formal.count {
-            early routine.arena.scratch[entry.formal.start + slot] == 0 => continue
-            routine.arena.inputs[range.start + next] = routine.arena.inputs[range.start + slot]
-            next += 1
-        }
-        const trimmed = graph.Range { start: range.start, count: kept }
-        switch side(packed >> 32) {
-            Side.taken => graph.store(routine.arena.blocks, origin, graph.Block { taken: graph.branch(item.taken.target, trimmed), ..item })
-            Side.fall => graph.store(routine.arena.blocks, origin, graph.Block { fall: graph.branch(item.fall.target, trimmed), ..item })
-        }
-    }
-    graph.store(routine.arena.blocks, block, graph.Block { formal: graph.Range { start: entry.formal.start, count: kept }, ..entry })
-}
-
-fn map(routine: &var graph.Routine, table: usize, range: graph.Range) {
-    for offset in 0..range.count {
-        const at = range.start + offset
-        routine.arena.inputs[at] = routine.arena.scratch[table + routine.arena.inputs[at].as<usize>()]
-    }
-}
-
 fn condition(scratch: &[u64], table: usize, entry: graph.Block) -> u64 {
     early entry.term.raw() < 4 => scratch[table + entry.condition.as<usize>()]
     const pair = graph.unpack(entry.condition)
     graph.pack(graph.Range { start: scratch[table + pair.start].as<usize>(), count: scratch[table + pair.count].as<usize>() })
 }
 
-fn rewrite(routine: &var graph.Routine, table: usize) -> bool {
-    for block in 0..routine.tally.blocks {
-        const entry = graph.block(routine.arena.blocks, block)
-        for step in 0..entry.nodes.count {
-            const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
-            early item.opcode == 0 => continue
-            map(routine, table, item.inputs)
-        }
-        map(routine, table, entry.taken.inputs)
-        early entry.term.raw() < 2 => continue
-        map(routine, table, entry.fall.inputs)
-        const next = condition(routine.arena.scratch, table, entry)
-        graph.store(routine.arena.blocks, block, graph.Block { condition: next, ..entry })
-    }
-    true
-}
-
 fn bind(scratch: &var [u64], owner: usize, range: graph.Range, tag: u64) {
     for offset in 0..range.count { scratch[owner + range.start + offset] = tag }
 }
 
-fn expand(routine: &var graph.Routine, layout: Sweep, tail: &var usize, tag: u64) {
-    switch source(tag) {
-        Source.node => {
-            const index = (tag & 0xffffffff).as<usize>()
-            early routine.arena.scratch[layout.nodes + index] != 0
-            routine.arena.scratch[layout.nodes + index] = 1
-            feed(routine, layout.queue, tail, graph.node(routine.arena.nodes, index).inputs)
-        }
-        Source.formal => {
-            const block = (tag >> 32).as<usize>()
-            const slot = (tag & 0xffffffff).as<usize>()
-            const first = routine.arena.scratch[layout.heads + block].as<usize>()
-            const last = routine.arena.scratch[layout.heads + block + 1].as<usize>()
-            for cursor in first..last {
-                const packed = routine.arena.scratch[layout.edges + cursor]
-                const origin = (packed & 0xffffffff).as<usize>()
-                const item = graph.block(routine.arena.blocks, origin)
-                const span = branch.select((packed >> 32) != 0, item.fall, item.taken).inputs
-                enqueue(routine.arena.scratch, layout.queue, tail, routine.arena.inputs[span.start + slot])
-            }
-        }
-    }
+fn skip(opcode: u64, flags: u64) -> bool {
+    early opcode == 0 || catalog.removable(opcode) => true
+    opcode == 60 && (flags & graph.safe) != 0
 }
 
-pub fn run(routine: &var graph.Routine) -> bool {
-    const values = routine.tally.values
-    const nodes = routine.tally.nodes
-    const blocks = routine.tally.blocks
-    const layout = Sweep {
-        owner: values,
-        queue: values * 2,
-        nodes: values * 3,
-        order: values * 3 + nodes,
-        heads: values * 3 + nodes + blocks * 3,
-        edges: values * 3 + nodes + blocks * 4 + 1,
+Sweep : Self {
+    fn feed(self: &Self, routine: &var graph.Routine, tail: &var usize, range: graph.Range) {
+        for offset in 0..range.count { enqueue(routine.arena.scratch, self.queue, tail, routine.arena.inputs[range.start + offset]) }
     }
-    early layout.edges + blocks * 2 + 1 > routine.arena.scratch.len() => false
-    for value in 0..values {
-        routine.arena.scratch[value] = 0
-        routine.arena.scratch[layout.owner + value] = absent
-    }
-    for index in 0..nodes { routine.arena.scratch[layout.nodes + index] = 0 }
-    for block in 0..blocks {
+    fn shrink(self: &Self, routine: &var graph.Routine, pair: graph.Range) {
+        const block = pair.start
+        const kept = pair.count
         const entry = graph.block(routine.arena.blocks, block)
-        for slot in 0..entry.formal.count {
-            routine.arena.scratch[layout.owner + entry.formal.start + slot] = (block.as<u64>() << 32) | slot.as<u64>()
+        const head = routine.arena.scratch[self.heads + block].as<usize>()
+        const tail = routine.arena.scratch[self.heads + block + 1].as<usize>()
+        for cursor in head..tail {
+            const packed = routine.arena.scratch[self.edges + cursor]
+            const origin = (packed & 0xffffffff).as<usize>()
+            const item = graph.block(routine.arena.blocks, origin)
+            const fall = (packed >> 32) != 0
+            const range = branch.select(fall, item.fall, item.taken).inputs
+            let next: usize = 0
+            for slot in 0..entry.formal.count {
+                early routine.arena.scratch[entry.formal.start + slot] == 0 => continue
+                routine.arena.inputs[range.start + next] = routine.arena.inputs[range.start + slot]
+                next += 1
+            }
+            const trimmed = graph.Range { start: range.start, count: kept }
+            switch side(packed >> 32) {
+                Side.taken => graph.store(routine.arena.blocks, origin, graph.Block { taken: graph.branch(item.taken.target, trimmed), ..item })
+                Side.fall => graph.store(routine.arena.blocks, origin, graph.Block { fall: graph.branch(item.fall.target, trimmed), ..item })
+            }
         }
+        graph.store(routine.arena.blocks, block, graph.Block { formal: graph.Range { start: entry.formal.start, count: kept }, ..entry })
+    }
+    fn map(self: &Self, routine: &var graph.Routine, range: graph.Range) {
+        for offset in 0..range.count {
+            const at = range.start + offset
+            routine.arena.inputs[at] = routine.arena.scratch[self.queue + routine.arena.inputs[at].as<usize>()]
+        }
+    }
+    fn rewrite(self: &Self, routine: &var graph.Routine) -> bool {
+        for block in 0..routine.tally.blocks {
+            const entry = graph.block(routine.arena.blocks, block)
+            for step in 0..entry.nodes.count {
+                const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+                early item.opcode == 0 => continue
+                self.map(routine, item.inputs)
+            }
+            self.map(routine, entry.taken.inputs)
+            early entry.term.raw() < 2 => continue
+            self.map(routine, entry.fall.inputs)
+            const next = condition(routine.arena.scratch, self.queue, entry)
+            graph.store(routine.arena.blocks, block, graph.Block { condition: next, ..entry })
+        }
+        true
+    }
+    fn formal(self: &Self, routine: &var graph.Routine, tail: &var usize, tag: u64) {
+        const block = (tag >> 32).as<usize>()
+        const slot = (tag & 0xffffffff).as<usize>()
+        const first = routine.arena.scratch[self.heads + block].as<usize>()
+        const last = routine.arena.scratch[self.heads + block + 1].as<usize>()
+        for cursor in first..last {
+            const packed = routine.arena.scratch[self.edges + cursor]
+            const origin = (packed & 0xffffffff).as<usize>()
+            const item = graph.block(routine.arena.blocks, origin)
+            const span = branch.select((packed >> 32) != 0, item.fall, item.taken).inputs
+            enqueue(routine.arena.scratch, self.queue, tail, routine.arena.inputs[span.start + slot])
+        }
+    }
+    fn expand(self: &Self, routine: &var graph.Routine, tail: &var usize, tag: u64) {
+        switch source(tag) {
+            Source.node => {
+                const index = (tag & 0xffffffff).as<usize>()
+                early routine.arena.scratch[self.nodes + index] != 0
+                routine.arena.scratch[self.nodes + index] = 1
+                self.feed(routine, tail, graph.node(routine.arena.nodes, index).inputs)
+            }
+            Source.formal => self.formal(routine, tail, tag)
+        }
+    }
+    fn seed(self: &Self, routine: &var graph.Routine, tail: &var usize, entry: graph.Block) {
         for step in 0..entry.nodes.count {
             const index = entry.nodes.start + step
             const item = graph.node(routine.arena.nodes, index)
-            early item.opcode == 0 => continue
-            bind(routine.arena.scratch, layout.owner, item.outputs, (1 << 63) | index.as<u64>())
-        }
-    }
-    const reached = graph.traverse(routine, layout.order)
-    branch.sources(routine, graph.Range { start: layout.order, count: reached }, layout.heads, layout.edges)
-    let tail: usize = 0
-    for block in 0..blocks {
-        const entry = graph.block(routine.arena.blocks, block)
-        for step in 0..entry.nodes.count {
-            const index = entry.nodes.start + step
-            const item = graph.node(routine.arena.nodes, index)
-            early item.opcode == 0 || (catalog.removable(item.opcode) || (item.opcode == 60 && (item.flags & graph.safe) != 0)) => continue
-            routine.arena.scratch[layout.nodes + index] = 1
-            feed(routine, layout.queue, &var tail, item.inputs)
+            early skip(item.opcode, item.flags) => continue
+            routine.arena.scratch[self.nodes + index] = 1
+            self.feed(routine, tail, item.inputs)
         }
         switch entry.term {
-            graph.Term.leave => feed(routine, layout.queue, &var tail, entry.taken.inputs)
-            graph.Term.zero | graph.Term.nonzero => enqueue(routine.arena.scratch, layout.queue, &var tail, entry.condition)
+            graph.Term.leave => self.feed(routine, tail, entry.taken.inputs)
+            graph.Term.zero | graph.Term.nonzero => enqueue(routine.arena.scratch, self.queue, tail, entry.condition)
             graph.Term.jump => {}
             graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => {
                 const pair = graph.unpack(entry.condition)
-                enqueue(routine.arena.scratch, layout.queue, &var tail, pair.start.as<u64>())
-                enqueue(routine.arena.scratch, layout.queue, &var tail, pair.count.as<u64>())
+                enqueue(routine.arena.scratch, self.queue, tail, pair.start.as<u64>())
+                enqueue(routine.arena.scratch, self.queue, tail, pair.count.as<u64>())
             }
         }
     }
-    let head: usize = 0
-    loop {
-        early head >= tail => break
-        const value = routine.arena.scratch[layout.queue + head].as<usize>()
-        head += 1
-        const tag = routine.arena.scratch[layout.owner + value]
-        early tag == absent => continue
-        expand(routine, layout, &var tail, tag)
-    }
-    let changed = false
-    for block in 0..blocks {
-        const entry = graph.block(routine.arena.blocks, block)
-        for step in 0..entry.nodes.count {
-            const index = entry.nodes.start + step
-            const item = graph.node(routine.arena.nodes, index)
-            early item.opcode == 0 || routine.arena.scratch[layout.nodes + index] != 0 => continue
-            graph.write(routine.arena.nodes, index, graph.Node { opcode: 0, flags: 0, extra: 0, ..item })
+    fn sweep(self: &Self, routine: &var graph.Routine) -> bool {
+        const blocks = routine.tally.blocks
+        const values = routine.tally.values
+        let changed = false
+        for block in 0..blocks {
+            const entry = graph.block(routine.arena.blocks, block)
+            for step in 0..entry.nodes.count {
+                const index = entry.nodes.start + step
+                const item = graph.node(routine.arena.nodes, index)
+                early item.opcode == 0 || routine.arena.scratch[self.nodes + index] != 0 => continue
+                graph.write(routine.arena.nodes, index, graph.Node { opcode: 0, flags: 0, extra: 0, ..item })
+                changed = true
+            }
+        }
+        for value in 0..values { routine.arena.scratch[self.queue + value] = value.as<u64>() }
+        let trimmed = false
+        for block in 0..blocks {
+            const entry = graph.block(routine.arena.blocks, block)
+            early entry.formal.count == 0 => continue
+            let kept: usize = 0
+            for slot in 0..entry.formal.count {
+                const value = entry.formal.start + slot
+                early routine.arena.scratch[value] == 0 => continue
+                routine.arena.scratch[self.queue + value] = (entry.formal.start + kept).as<u64>()
+                kept += 1
+            }
+            early kept == entry.formal.count => continue
+            self.shrink(routine, graph.Range { start: block, count: kept })
+            trimmed = true
             changed = true
         }
+        early trimmed => self.rewrite(routine)
+        changed
     }
-    for value in 0..values { routine.arena.scratch[layout.queue + value] = value.as<u64>() }
-    let trimmed = false
-    for block in 0..blocks {
-        const entry = graph.block(routine.arena.blocks, block)
-        early entry.formal.count == 0 => continue
-        let kept: usize = 0
-        for slot in 0..entry.formal.count {
-            const value = entry.formal.start + slot
-            early routine.arena.scratch[value] == 0 => continue
-            routine.arena.scratch[layout.queue + value] = (entry.formal.start + kept).as<u64>()
-            kept += 1
+}
+
+pub enum Pass {
+    sweep
+}
+
+Pass : graph.Pass {
+    fn apply(self: &Pass, routine: &var graph.Routine) -> bool {
+        const values = routine.tally.values
+        const nodes = routine.tally.nodes
+        const blocks = routine.tally.blocks
+        const layout = Sweep {
+            owner: values,
+            queue: values * 2,
+            nodes: values * 3,
+            order: values * 3 + nodes,
+            heads: values * 3 + nodes + blocks * 3,
+            edges: values * 3 + nodes + blocks * 4 + 1,
         }
-        early kept == entry.formal.count => continue
-        shrink(routine, layout, graph.Range { start: block, count: kept })
-        trimmed = true
-        changed = true
+        early layout.edges + blocks * 2 + 1 > routine.arena.scratch.len() => false
+        for value in 0..values {
+            routine.arena.scratch[value] = 0
+            routine.arena.scratch[layout.owner + value] = absent
+        }
+        for index in 0..nodes { routine.arena.scratch[layout.nodes + index] = 0 }
+        for block in 0..blocks {
+            const entry = graph.block(routine.arena.blocks, block)
+            for slot in 0..entry.formal.count {
+                routine.arena.scratch[layout.owner + entry.formal.start + slot] = (block.as<u64>() << 32) | slot.as<u64>()
+            }
+            for step in 0..entry.nodes.count {
+                const index = entry.nodes.start + step
+                const item = graph.node(routine.arena.nodes, index)
+                early item.opcode == 0 => continue
+                bind(routine.arena.scratch, layout.owner, item.outputs, (1 << 63) | index.as<u64>())
+            }
+        }
+        const reached = routine.traverse(layout.order)
+        const index = branch.Sources { span: graph.Range { start: layout.order, count: reached }, heads: layout.heads, edges: layout.edges }
+        index.build(routine)
+        let tail: usize = 0
+        for block in 0..blocks { layout.seed(routine, &var tail, graph.block(routine.arena.blocks, block)) }
+        let head: usize = 0
+        loop {
+            early head >= tail => break
+            const value = routine.arena.scratch[layout.queue + head].as<usize>()
+            head += 1
+            const tag = routine.arena.scratch[layout.owner + value]
+            early tag == absent => continue
+            layout.expand(routine, &var tail, tag)
+        }
+        layout.sweep(routine)
     }
-    early trimmed => rewrite(routine, layout.queue)
-    changed
 }

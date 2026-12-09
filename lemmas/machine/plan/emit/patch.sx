@@ -25,28 +25,26 @@ pub view Labels {
 
 Labels : Copy {}
 
-fn kind(target: Target) -> u64 {
-    switch target {
-        Target.block(value) => 0
-        Target.routine(value) => 1
-        Target.pool(value) => 2
-        Target.runtime(value) => 3
-    }
+struct Parts {
+    tag: u64
+    value: usize
 }
 
-fn payload(target: Target) -> usize {
+Parts : Copy {}
+
+fn parts(target: Target) -> Parts {
     switch target {
-        Target.block(value) => value
-        Target.routine(value) => value
-        Target.pool(value) => value
-        Target.runtime(value) => value
+        Target.block(value) => Parts { tag: 0, value }
+        Target.routine(value) => Parts { tag: 1, value }
+        Target.pool(value) => Parts { tag: 2, value }
+        Target.runtime(value) => Parts { tag: 3, value }
     }
 }
 
 fn encode(at: usize, target: Target) -> Option<u64> {
-    const value = payload(target)
-    early at > 0x7fffffff || value > 0x7fffffff => Option.none
-    Option.some(at.as<u64>() | (kind(target) << 31) | (value.as<u64>() << 33))
+    const item = parts(target)
+    early at > 0x7fffffff || item.value > 0x7fffffff => Option.none
+    Option.some(at.as<u64>() | (item.tag << 31) | (item.value.as<u64>() << 33))
 }
 
 enum Kind {
@@ -70,21 +68,6 @@ fn decode(packed: u64) -> Target {
         Kind.routine => Target.routine(value)
         Kind.pool => Target.pool(value)
         Kind.runtime => Target.runtime(value)
-    }
-}
-
-pub fn reserve(stream: Stream, target: Target) {
-    const at = stream.cursor[0]
-    little(stream, 4, 0)
-    early stream.tally[0] >= stream.patches.len() && reject(stream)
-    switch encode(at, target) {
-        Option.some(packed) => {
-            stream.patches[stream.tally[0]] = packed
-            stream.tally[0] = stream.tally[0] + 1
-        }
-        Option.none => {
-            const overflow = reject(stream)
-        }
     }
 }
 
@@ -125,21 +108,25 @@ fn displacement(packed: u64, labels: Labels, bytes: &var [u8]) -> Option<u64> {
 
 pub fn apply(bytes: &var [u8], patches: &[u64], labels: Labels) -> Option<usize> {
     for index in 0..patches.len() {
-        const delta = displacement(patches[index], labels, bytes)?
+        displacement(patches[index], labels, bytes)?
     }
     Option.some(patches.len())
 }
 
-fn branch(opcode: u64) -> usize {
-    early opcode == 12 || opcode == 20 || opcode == 21 || opcode == 22 || opcode == 23 => 1
-    early opcode == 35 || opcode == 37 || opcode == 47 || opcode == 53 || opcode == 58 || opcode == 59 || opcode == 64 || opcode == 70 => 1
-    0
+enum Branch {
+    yes
+    no
+}
+
+bucket branch(opcode: u64) -> Branch on opcode {
+    12 | 20 | 21 | 22 | 23 | 35 | 37 | 47 | 53 | 58 | 59 | 64 | 70 => Branch.yes
+    _ => Branch.no
 }
 
 pub fn capacity(words: &[u64]) -> usize {
     let total: usize = 1
     for slot in 0..(words.len() / 2) {
-        total += branch(words[slot * 2])
+        total += operators.pick(branch(words[slot * 2]) == Branch.yes, 1, 0)
     }
     total
 }
@@ -149,33 +136,72 @@ pub fn records(count: usize) -> List<u64> {
     List.filled(count, zero)
 }
 
-pub fn reject(stream: Stream) -> bool {
-    stream.cursor[0] = stream.bytes.len() + 1
-    true
-}
-
-pub fn put(stream: Stream, bytes: &[u8]) {
-    const end = stream.cursor[0] + bytes.len()
-    early end > stream.bytes.len() && reject(stream)
-    (&var stream.bytes[stream.cursor[0]..end]).copy(bytes)
-    stream.cursor[0] = end
-}
-
-pub fn byte(stream: Stream, value: u8) {
-    put(stream, &[value])
-}
-
 pub fn write(bytes: &var [u8], at: usize, width: usize, value: u64) {
     for index in 0..width {
         bytes[at + index] = (value >> (index * 8).as<u64>()).as<u8>()
     }
 }
 
-pub fn little(stream: Stream, width: usize, value: u64) {
-    const end = stream.cursor[0] + width
-    early end > stream.bytes.len() && reject(stream)
-    write(stream.bytes, stream.cursor[0], width, value)
-    stream.cursor[0] = end
+Stream : Self {
+    pub fn position(self: &Self) -> usize {
+        self.cursor[0]
+    }
+    pub fn capacity(self: &Self) -> usize {
+        self.bytes.len()
+    }
+    pub fn overflow(self: &Self) -> bool {
+        self.cursor[0] > self.bytes.len()
+    }
+    pub fn stamp(self: &var Self, at: usize, value: u8) {
+        early at >= self.bytes.len()
+        self.bytes[at] = value
+    }
+    pub fn patch(self: &var Self, at: usize, width: usize, value: u64) {
+        write(self.bytes, at, width, value)
+    }
+    pub fn reject(self: &var Self) -> bool {
+        self.cursor[0] = self.bytes.len() + 1
+        true
+    }
+    pub fn put(self: &var Self, bytes: &[u8]) {
+        const end = self.cursor[0] + bytes.len()
+        early end > self.bytes.len() && self.reject()
+        (&var self.bytes[self.cursor[0]..end]).copy(bytes)
+        self.cursor[0] = end
+    }
+    pub fn byte(self: &var Self, value: u8) {
+        self.put(&[value])
+    }
+    pub fn little(self: &var Self, width: usize, value: u64) {
+        const end = self.cursor[0] + width
+        early end > self.bytes.len() && self.reject()
+        write(self.bytes, self.cursor[0], width, value)
+        self.cursor[0] = end
+    }
+    pub fn count(self: &Self) -> usize {
+        self.tally[0]
+    }
+    pub fn restore(self: &var Self, position: usize, count: usize) {
+        self.cursor[0] = position
+        self.tally[0] = count
+    }
+    pub fn open(self: &var Self) -> Stream {
+        Stream { bytes: self.bytes, cursor: self.cursor, patches: self.patches, tally: self.tally }
+    }
+    pub fn reserve(self: &var Self, target: Target) {
+        const at = self.cursor[0]
+        self.little(4, 0)
+        early self.tally[0] >= self.patches.len() && self.reject()
+        switch encode(at, target) {
+            Option.some(packed) => {
+                self.patches[self.tally[0]] = packed
+                self.tally[0] = self.tally[0] + 1
+            }
+            Option.none => {
+                self.reject()
+            }
+        }
+    }
 }
 
 pub struct Offset {
@@ -197,10 +223,10 @@ pub fn shift(bytes: &var [u8], offset: Offset, wide: bool) {
     const at = offset.blocks
     const delta = offset.bytes
     early at + 4 > bytes.len()
-    const old = bytes[at].as<u64>() |
-        (bytes[at + 1].as<u64>() << 8) |
-        (bytes[at + 2].as<u64>() << 16) |
-        (bytes[at + 3].as<u64>() << 24)
+    let old: u64 = 0
+    for index in 0..4 {
+        old = old | (bytes[at + index].as<u64>() << (index * 8).as<u64>())
+    }
     const next = operators.widen(
         wide,
         (old & 0xfc000000) | (((((old & 0x03ffffff) << 2) - delta.as<u64>()) >> 2) & 0x03ffffff),

@@ -1,12 +1,6 @@
 import machine.plan.call.plan
-import machine.plan.machine.code
-import machine.plan.machine.operand
-import select.calls
-import select.cursor
-import select.facts
-import select.memory
-import select.opcode
-import select.scalar
+import machine.plan.machine.{code, operand}
+import select.{calls, cursor, facts, memory, opcode, scalar}
 import ssa.graph
 
 pub view Source {
@@ -19,6 +13,11 @@ pub view Source {
 
 Source : Copy {}
 
+pub view Lower {
+    pub tape: &var cursor.Tape
+    pub table: &facts.Table
+}
+
 enum Kind {
     literal
     argument
@@ -28,7 +27,8 @@ enum Kind {
     increment
     compare
     binary
-    divide(bool)
+    divide
+    modulo
     choose
     invert
     mask
@@ -66,8 +66,8 @@ bucket classify(raw: u64) -> Kind on raw {
     13 => Kind.choose
     32 => Kind.invert
     49 => Kind.mask
-    56 => Kind.divide(false)
-    57 => Kind.divide(true)
+    56 => Kind.divide
+    57 => Kind.modulo
     69 => Kind.extend
     73 => Kind.floating
     74 => Kind.convert
@@ -88,161 +88,176 @@ bucket classify(raw: u64) -> Kind on raw {
     _ => Kind.invalid
 }
 
-fn prologue(tape: &var cursor.Tape, source: Source, entry: graph.Block, index: usize) {
-    early index != 0 || source.pact.mode == plan.Mode.stack
-    const routine = source.routine
-    for at in 0..entry.nodes.count {
-        const item = graph.node(routine.arena.nodes, entry.nodes.start + at)
-        early item.opcode != 3 => continue
-        const out = item.outputs.start
-        cursor.copy(tape, operand.virtual(out), operand.fixed(item.operand))
-        cursor.hint(tape, out, item.operand)
-    }
-    early source.pact.mode != plan.Mode.indirect
-    cursor.copy(tape, operand.virtual(source.slot), operand.fixed(8))
-}
-
-fn literal(tape: &var cursor.Tape, table: &facts.Table, item: graph.Node) {
-    early facts.dead(table, item.outputs.start)
-    cursor.push(tape, code.Code {
-        target: operand.virtual(item.outputs.start),
-        left: operand.literal(item.operand),
-        ..code.plain(opcode.Code.literal.raw())
-    })
-}
-
-fn argument(tape: &var cursor.Tape, source: Source, item: graph.Node) {
-    early source.pact.mode != plan.Mode.stack
-    cursor.push(tape, code.Code {
-        target: operand.virtual(item.outputs.start),
-        left: operand.literal(item.operand),
-        ..code.plain(opcode.Code.incoming.raw())
-    })
-}
-
-fn text(tape: &var cursor.Tape, item: graph.Node) {
-    cursor.push(tape, code.Code {
-        target: operand.virtual(item.outputs.start),
-        left: operand.literal(item.operand),
-        ..code.plain(opcode.Code.pool.raw())
-    })
-    cursor.push(tape, code.Code {
-        target: operand.virtual(item.outputs.start + 1),
-        left: operand.literal(item.extra),
-        ..code.plain(opcode.Code.literal.raw())
-    })
-}
-
-fn store(tape: &var cursor.Tape, inputs: &[u64], item: graph.Node, kind: opcode.Code) {
-    cursor.push(tape, code.Code {
-        left: operand.virtual(inputs[item.inputs.start].as<usize>()),
-        right: operand.literal(item.operand),
-        ..code.plain(kind.raw())
-    })
-}
-
-fn slot(tape: &var cursor.Tape, item: graph.Node, kind: opcode.Code) {
-    cursor.push(tape, code.Code {
-        target: operand.virtual(item.outputs.start),
-        left: operand.literal(item.operand),
-        ..code.plain(kind.raw())
-    })
-}
-
-fn step(tape: &var cursor.Tape, table: &facts.Table, source: Source, item: graph.Node) {
-    early item.opcode == 0
-    const routine = source.routine
-    const inputs = routine.arena.inputs
-    switch classify(item.opcode) {
-        Kind.literal => literal(tape, table, item)
-        Kind.argument => argument(tape, source, item)
-        Kind.local => slot(tape, item, opcode.Code.address)
-        Kind.load => slot(tape, item, opcode.Code.load)
-        Kind.store => store(tape, inputs, item, opcode.Code.store)
-        Kind.increment => store(tape, inputs, item, opcode.Code.increment)
-        Kind.compare => scalar.compare(tape, table, inputs, item)
-        Kind.binary => scalar.binary(tape, table, inputs, item)
-        Kind.divide(modulo) => scalar.divide(tape, inputs, item, modulo)
-        Kind.choose => scalar.choose(tape, inputs, item)
-        Kind.invert => scalar.unary(tape, inputs, item, opcode.Code.invert)
-        Kind.mask => scalar.unary(tape, inputs, item, opcode.Code.mask)
-        Kind.extend => scalar.unary(tape, inputs, item, opcode.Code.extend)
-        Kind.floating => scalar.floating(tape, inputs, item)
-        Kind.convert => scalar.unary(tape, inputs, item, opcode.Code.convert)
-        Kind.text => text(tape, item)
-        Kind.pointer => slot(tape, item, opcode.Code.routine)
-        Kind.call => calls.invoke(tape, source.entries, inputs, item)
-        Kind.host => calls.host(tape, source.meta, inputs, item)
-        Kind.record => memory.record(tape, inputs, item)
-        Kind.slice => memory.slice(tape, inputs, item)
-        Kind.row => memory.replace(tape, inputs, item)
-        Kind.read => memory.reach(tape, inputs, item)
-        Kind.write => memory.write(tape, inputs, item)
-        Kind.locate => memory.locate(tape, inputs, item)
-        Kind.allocate => calls.allocate(tape, item)
-        Kind.fill => calls.fill(tape, inputs, item)
-        Kind.release => calls.release(tape, inputs, item)
-        Kind.indirect => calls.dynamic(tape, inputs, item)
-        Kind.invalid => { tape.failed[0] = true }
-    }
-}
-
-fn pin(tape: &var cursor.Tape, inputs: &[u64], range: graph.Range) {
-    for index in 0..range.count {
-        cursor.keep(tape, inputs[range.start + index].as<usize>())
-    }
-}
-
-fn ending(tape: &var cursor.Tape, table: &facts.Table, source: Source, entry: graph.Block) {
-    const routine = source.routine
-    const inputs = routine.arena.inputs
-    pin(tape, inputs, entry.taken.inputs)
-    early entry.term == graph.Term.leave && finish(tape, source, entry.taken)
-    early entry.term == graph.Term.jump
-    pin(tape, inputs, entry.fall.inputs)
-    switch entry.term {
-        graph.Term.zero | graph.Term.nonzero => cursor.keep(tape, entry.condition.as<usize>())
-        graph.Term.leave | graph.Term.jump => {}
-        graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => {
-            const pair = graph.unpack(entry.condition)
-            early facts.small(table, pair.count) && retain(tape, pair.start)
-            early facts.small(table, pair.start) && retain(tape, pair.count)
-            cursor.keep(tape, pair.start)
-            cursor.keep(tape, pair.count)
-        }
-    }
-}
-
-fn finish(tape: &var cursor.Tape, source: Source, lane: graph.Branch) -> bool {
-    early source.pact.mode == plan.Mode.indirect => retain(tape, source.slot)
-    early source.pact.mode != plan.Mode.registers => true
-    const routine = source.routine
-    for index in 0..lane.inputs.count {
-        const value = routine.arena.inputs[lane.inputs.start + index].as<usize>()
-        cursor.hint(tape, value, index.as<u64>())
-    }
-    true
-}
-
-fn retain(tape: &var cursor.Tape, slot: usize) -> bool {
-    cursor.keep(tape, slot)
-    true
-}
-
-pub fn lower(tape: &var cursor.Tape, table: &facts.Table, source: Source, reached: usize) -> bool {
-    const routine = source.routine
-    for index in 0..reached {
-        const block = routine.arena.scratch[index].as<usize>()
-        const entry = graph.block(routine.arena.blocks, block)
-        const start = tape.count[0]
-        for formal in 0..entry.formal.count { cursor.define(tape, entry.formal.start + formal) }
-        prologue(tape, source, entry, index)
+Lower : Self {
+    fn prologue(self: &var Self, source: Source, entry: graph.Block, index: usize) {
+        early index != 0 || source.pact.mode == plan.Mode.stack
+        const routine = source.routine
         for at in 0..entry.nodes.count {
-            step(tape, table, source, graph.node(routine.arena.nodes, entry.nodes.start + at))
+            const item = graph.node(routine.arena.nodes, entry.nodes.start + at)
+            early item.opcode != 3 => continue
+            const out = item.outputs.start
+            self.tape.send(operand.virtual(out), operand.fixed(item.operand))
+            self.tape.hint(out, item.operand)
         }
-        ending(tape, table, source, entry)
-        cursor.mark(tape, block, start)
-        early tape.failed[0] => break
+        early source.pact.mode != plan.Mode.indirect
+        self.tape.send(operand.virtual(source.slot), operand.fixed(8))
     }
-    !tape.failed[0]
+    fn literal(self: &var Self, item: graph.Node) {
+        early self.table.dead(item.outputs.start)
+        self.tape.push(code.Code {
+            target: operand.virtual(item.outputs.start),
+            left: operand.literal(item.operand),
+            ..code.plain(opcode.Code.literal.raw())
+        })
+    }
+    fn argument(self: &var Self, source: Source, item: graph.Node) {
+        early source.pact.mode != plan.Mode.stack
+        self.tape.push(code.Code {
+            target: operand.virtual(item.outputs.start),
+            left: operand.literal(item.operand),
+            ..code.plain(opcode.Code.incoming.raw())
+        })
+    }
+    fn text(self: &var Self, item: graph.Node) {
+        self.tape.push(code.Code {
+            target: operand.virtual(item.outputs.start),
+            left: operand.literal(item.operand),
+            ..code.plain(opcode.Code.pool.raw())
+        })
+        self.tape.push(code.Code {
+            target: operand.virtual(item.outputs.start + 1),
+            left: operand.literal(item.extra),
+            ..code.plain(opcode.Code.literal.raw())
+        })
+    }
+    fn store(self: &var Self, inputs: &[u64], item: graph.Node, kind: opcode.Code) {
+        self.tape.push(code.Code {
+            left: operand.virtual(inputs[item.inputs.start].as<usize>()),
+            right: operand.literal(item.operand),
+            ..code.plain(kind.raw())
+        })
+    }
+    fn slot(self: &var Self, item: graph.Node, kind: opcode.Code) {
+        self.tape.push(code.Code {
+            target: operand.virtual(item.outputs.start),
+            left: operand.literal(item.operand),
+            ..code.plain(kind.raw())
+        })
+    }
+    fn compute(self: &var Self, inputs: &[u64], item: graph.Node, kind: Kind) {
+        let emit = scalar.Emitter { tape: self.tape, table: self.table, inputs }
+        switch kind {
+            Kind.compare => emit.compare(item)
+            Kind.binary => emit.binary(item)
+            Kind.divide => emit.divide(item, false)
+            Kind.modulo => emit.divide(item, true)
+            Kind.choose => emit.choose(item)
+            Kind.invert => emit.unary(item, opcode.Code.invert)
+            Kind.mask => emit.unary(item, opcode.Code.mask)
+            Kind.extend => emit.unary(item, opcode.Code.extend)
+            Kind.floating => emit.floating(item)
+            Kind.convert => emit.unary(item, opcode.Code.convert)
+            Kind.literal | Kind.argument | Kind.local | Kind.load | Kind.store | Kind.increment | Kind.text | Kind.pointer | Kind.call | Kind.host | Kind.record | Kind.slice | Kind.row | Kind.read | Kind.write | Kind.locate | Kind.allocate | Kind.fill | Kind.release | Kind.indirect | Kind.invalid => {}
+        }
+    }
+    fn access(self: &var Self, inputs: &[u64], item: graph.Node, kind: Kind) {
+        let emit = memory.Emitter { tape: self.tape, inputs }
+        switch kind {
+            Kind.record => emit.record(item)
+            Kind.slice => emit.slice(item)
+            Kind.row => emit.replace(item)
+            Kind.read => emit.reach(item)
+            Kind.write => emit.write(item)
+            Kind.locate => emit.locate(item)
+            Kind.literal | Kind.argument | Kind.local | Kind.load | Kind.store | Kind.increment | Kind.compare | Kind.binary | Kind.divide | Kind.modulo | Kind.choose | Kind.invert | Kind.mask | Kind.extend | Kind.floating | Kind.convert | Kind.text | Kind.pointer | Kind.call | Kind.host | Kind.allocate | Kind.fill | Kind.release | Kind.indirect | Kind.invalid => {}
+        }
+    }
+    fn invoke(self: &var Self, source: Source, item: graph.Node, kind: Kind) {
+        const routine = source.routine
+        let emit = calls.Emitter { tape: self.tape, inputs: routine.arena.inputs }
+        switch kind {
+            Kind.call => emit.invoke(source.entries, item)
+            Kind.host => emit.host(source.meta, item)
+            Kind.allocate => emit.allocate(item)
+            Kind.fill => emit.fill(item)
+            Kind.release => emit.release(item)
+            Kind.indirect => emit.dynamic(item)
+            Kind.literal | Kind.argument | Kind.local | Kind.load | Kind.store | Kind.increment | Kind.compare | Kind.binary | Kind.divide | Kind.modulo | Kind.choose | Kind.invert | Kind.mask | Kind.extend | Kind.floating | Kind.convert | Kind.text | Kind.pointer | Kind.record | Kind.slice | Kind.row | Kind.read | Kind.write | Kind.locate | Kind.invalid => {}
+        }
+    }
+    fn step(self: &var Self, source: Source, item: graph.Node) {
+        early item.opcode == 0
+        const routine = source.routine
+        const inputs = routine.arena.inputs
+        const kind = classify(item.opcode)
+        switch kind {
+            Kind.literal => self.literal(item)
+            Kind.argument => self.argument(source, item)
+            Kind.local => self.slot(item, opcode.Code.address)
+            Kind.load => self.slot(item, opcode.Code.load)
+            Kind.store => self.store(inputs, item, opcode.Code.store)
+            Kind.increment => self.store(inputs, item, opcode.Code.increment)
+            Kind.compare | Kind.binary | Kind.divide | Kind.modulo | Kind.choose | Kind.invert | Kind.mask | Kind.extend | Kind.floating | Kind.convert => self.compute(inputs, item, kind)
+            Kind.text => self.text(item)
+            Kind.pointer => self.slot(item, opcode.Code.routine)
+            Kind.call | Kind.host | Kind.allocate | Kind.fill | Kind.release | Kind.indirect => self.invoke(source, item, kind)
+            Kind.record | Kind.slice | Kind.row | Kind.read | Kind.write | Kind.locate => self.access(inputs, item, kind)
+            Kind.invalid => self.tape.abort()
+        }
+    }
+    fn pin(self: &var Self, inputs: &[u64], range: graph.Range) {
+        for index in 0..range.count {
+            self.tape.keep(inputs[range.start + index].as<usize>())
+        }
+    }
+    fn retain(self: &var Self, slot: usize) -> bool {
+        self.tape.keep(slot)
+        true
+    }
+    fn finish(self: &var Self, source: Source, lane: graph.Branch) -> bool {
+        early source.pact.mode == plan.Mode.indirect => self.retain(source.slot)
+        early source.pact.mode != plan.Mode.registers => true
+        const routine = source.routine
+        for index in 0..lane.inputs.count {
+            const value = routine.arena.inputs[lane.inputs.start + index].as<usize>()
+            self.tape.hint(value, index.as<u64>())
+        }
+        true
+    }
+    fn ending(self: &var Self, source: Source, entry: graph.Block) {
+        const routine = source.routine
+        const inputs = routine.arena.inputs
+        self.pin(inputs, entry.taken.inputs)
+        early entry.term == graph.Term.leave && self.finish(source, entry.taken)
+        early entry.term == graph.Term.jump
+        self.pin(inputs, entry.fall.inputs)
+        switch entry.term {
+            graph.Term.zero | graph.Term.nonzero => self.tape.keep(entry.condition.as<usize>())
+            graph.Term.leave | graph.Term.jump => {}
+            graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => {
+                const pair = graph.unpack(entry.condition)
+                early self.table.small(pair.count) && self.retain(pair.start)
+                early self.table.small(pair.start) && self.retain(pair.count)
+                self.tape.keep(pair.start)
+                self.tape.keep(pair.count)
+            }
+        }
+    }
+    pub fn run(self: &var Self, source: Source, reached: usize) -> bool {
+        const routine = source.routine
+        for index in 0..reached {
+            const block = routine.arena.scratch[index].as<usize>()
+            const entry = graph.block(routine.arena.blocks, block)
+            const start = self.tape.position()
+            for formal in 0..entry.formal.count { self.tape.define(entry.formal.start + formal) }
+            self.prologue(source, entry, index)
+            for at in 0..entry.nodes.count {
+                self.step(source, graph.node(routine.arena.nodes, entry.nodes.start + at))
+            }
+            self.ending(source, entry)
+            self.tape.mark(block, start)
+            early self.tape.broken() => break
+        }
+        !self.tape.broken()
+    }
 }

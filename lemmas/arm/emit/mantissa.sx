@@ -3,6 +3,10 @@ import machine.plan.machine.code
 import operand
 import site.text.operators
 
+pub view Emitter {
+    pub frame: &var operand.Frame
+}
+
 pub fn receive(wide: bool) -> usize {
     operators.pick(wide, 0x9e670000, 0x1e270000)
 }
@@ -16,12 +20,30 @@ fn condition(code: usize) -> usize {
     0x1a9f07e0 | (flags[code - 4] << 12)
 }
 
+enum Kind {
+    compare
+    plus
+    minus
+    times
+    divide
+}
+
+bucket classify(code: usize) -> Kind {
+    code < 10 => Kind.compare
+    code == 31 => Kind.plus
+    code == 30 => Kind.minus
+    code == 48 => Kind.times
+    _ => Kind.divide
+}
+
 fn operation(code: usize) -> usize {
-    early code < 10 => 0x1e212000
-    early code == 31 => 0x1e212800
-    early code == 30 => 0x1e213800
-    early code == 48 => 0x1e210800
-    0x1e211800
+    switch classify(code) {
+        Kind.compare => 0x1e212000
+        Kind.plus => 0x1e212800
+        Kind.minus => 0x1e213800
+        Kind.times => 0x1e210800
+        Kind.divide => 0x1e211800
+    }
 }
 
 fn result(code: usize, wide: bool) -> usize {
@@ -29,57 +51,57 @@ fn result(code: usize, wide: bool) -> usize {
     send(wide)
 }
 
-pub fn binary(frame: operand.Frame, item: code.Code) {
-    const left = operand.pull(frame, item.left, 16)
-    const right = operand.pull(frame, item.right, 17)
-    const word = item.extra.word
-    const kind = (word & 255).as<usize>()
-    const wide = (word >> 8) != 0
-    const mode = operators.pick(wide, 0x400000, 0)
-    const target = operand.goal(frame, item.target, 16)
-    encode.emit(frame.stream, receive(wide) | (left << 5))
-    encode.emit(frame.stream, receive(wide) | (right << 5) | 1)
-    encode.emit(frame.stream, operation(kind) | mode)
-    encode.emit(frame.stream, result(kind, wide) | target.code)
-    operand.keep(frame, item.target, target)
-}
-
-fn integral(frame: operand.Frame, item: code.Code, target: encode.Register, wide: bool) {
-    const source = operand.pull(frame, item.left, 16)
-    const mode = operators.pick(wide, 0x400000, 0)
-    const opcode = operators.pick((item.right.word & (1 << 16)) != 0, 0x9e220000, 0x9e230000)
-    encode.emit(frame.stream, opcode | mode | (source << 5))
-    encode.emit(frame.stream, send(wide) | target.code)
-}
-
-fn floating(frame: operand.Frame, item: code.Code, register: encode.Register, target: usize) {
-    const source = operand.pull(frame, item.left, 16)
-    const wide = (item.right.word & 255) == 21
-    const mode = operators.pick(wide, 0x400000, 0)
-    encode.emit(frame.stream, receive(wide) | (source << 5))
-    early target < 20 && truncate(frame, item, register, mode)
-    encode.emit(frame.stream, operators.pick(wide, 0x1e624000, 0x1e22c000))
-    encode.emit(frame.stream, send(target == 21) | register.code)
-}
-
-fn truncate(frame: operand.Frame, item: code.Code, register: encode.Register, mode: usize) -> bool {
-    const opcode = operators.pick((item.right.word & (1 << 17)) != 0, 0x9e380000, 0x9e390000)
-    encode.emit(frame.stream, opcode | mode | register.code)
-    true
-}
-
-pub fn convert(frame: operand.Frame, item: code.Code) {
-    const source = item.right.word & 255
-    const target = ((item.right.word >> 8) & 255).as<usize>()
-    const register = operand.goal(frame, item.target, 16)
-    const real = source >= 20 && realize(frame, item, register, target)
-    early real
-    integral(frame, item, register, target == 21)
-    operand.keep(frame, item.target, register)
-}
-
-fn realize(frame: operand.Frame, item: code.Code, register: encode.Register, target: usize) -> bool {
-    floating(frame, item, register, target)
-    operand.keep(frame, item.target, register)
-    true
+Emitter : Self {
+    fn emit(self: &var Self, opcode: usize) {
+        let writer = self.frame.writer()
+        writer.emit(opcode)
+    }
+    pub fn binary(self: &var Self, item: code.Code) {
+        const left = self.frame.pull(item.left, 16)
+        const right = self.frame.pull(item.right, 17)
+        const word = item.extra.word
+        const kind = (word & 255).as<usize>()
+        const wide = (word >> 8) != 0
+        const mode = operators.pick(wide, 0x400000, 0)
+        const target = self.frame.goal(item.target, 16)
+        self.emit(receive(wide) | (left << 5))
+        self.emit(receive(wide) | (right << 5) | 1)
+        self.emit(operation(kind) | mode)
+        self.emit(result(kind, wide) | target.code)
+        self.frame.keep(item.target, target)
+    }
+    fn integral(self: &var Self, item: code.Code, target: encode.Register, wide: bool) {
+        const source = self.frame.pull(item.left, 16)
+        const mode = operators.pick(wide, 0x400000, 0)
+        const opcode = operators.pick((item.right.word & (1 << 16)) != 0, 0x9e220000, 0x9e230000)
+        self.emit(opcode | mode | (source << 5))
+        self.emit(send(wide) | target.code)
+    }
+    fn truncate(self: &var Self, item: code.Code, register: encode.Register, mode: usize) -> bool {
+        const opcode = operators.pick((item.right.word & (1 << 17)) != 0, 0x9e380000, 0x9e390000)
+        self.emit(opcode | mode | register.code)
+        true
+    }
+    fn floating(self: &var Self, item: code.Code, register: encode.Register, target: usize) {
+        const source = self.frame.pull(item.left, 16)
+        const wide = (item.right.word & 255) == 21
+        const mode = operators.pick(wide, 0x400000, 0)
+        self.emit(receive(wide) | (source << 5))
+        early target < 20 && self.truncate(item, register, mode)
+        self.emit(operators.pick(wide, 0x1e624000, 0x1e22c000))
+        self.emit(send(target == 21) | register.code)
+    }
+    fn realize(self: &var Self, item: code.Code, register: encode.Register, target: usize) -> bool {
+        self.floating(item, register, target)
+        self.frame.keep(item.target, register)
+        true
+    }
+    pub fn convert(self: &var Self, item: code.Code) {
+        const source = item.right.word & 255
+        const target = ((item.right.word >> 8) & 255).as<usize>()
+        const register = self.frame.goal(item.target, 16)
+        early source >= 20 && self.realize(item, register, target)
+        self.integral(item, register, target == 21)
+        self.frame.keep(item.target, register)
+    }
 }

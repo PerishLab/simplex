@@ -1,41 +1,49 @@
 import abi.select
 import encode
 import encoding
-import machine.plan.emit.patch
 import machine.plan.emit.trap
 import machine.register.pool
 import site.text.ascii
-import slab
 import ssa.graph
 
+pub view Emitter {
+    pub frame: &var select.Frame
+}
+
+enum Kind {
+    plus
+    minus
+    both
+    either
+    other
+}
+
+bucket classify(opcode: u8) -> Kind on opcode {
+    0x01 => Kind.plus
+    0x29 => Kind.minus
+    0x21 => Kind.both
+    0x09 => Kind.either
+    _ => Kind.other
+}
+
 fn digit(opcode: u8) -> u8 {
-    early opcode == 0x29 => 5
-    early opcode == 0x21 => 4
-    early opcode == 0x09 => 1
-    early opcode == 0x31 => 6
-    0
+    switch classify(opcode) {
+        Kind.plus => 0
+        Kind.minus => 5
+        Kind.both => 4
+        Kind.either => 1
+        Kind.other => 6
+    }
 }
 
 fn mirror(opcode: u8) -> u8 {
-    early opcode == 0x01 => 0x03
-    early opcode == 0x29 => 0x2b
-    early opcode == 0x21 => 0x23
-    early opcode == 0x09 => 0x0b
-    0x33
-}
-
-fn place(frame: select.Frame, item: graph.Node, want: u8) -> bool {
-    select.flush(frame, encoding.Register { code: want }, item, 0)
-    true
-}
-
-fn adjust(frame: select.Frame, item: graph.Node, notch: encoding.Notch, value: u64) -> bool {
-    const base = select.peek(frame, item, 0)
-    const offset = displacement(notch.opcode, value)
-    early base < 16 && base != notch.goal && offset != 0 && encoding.fits(offset) => address(frame, item, encoding.Memory { base, offset, width: 8 }, notch.goal)
-    select.read(frame, notch.goal, item, 0)
-    encoding.adjust(frame.stream, encoding.Tune { code: digit(notch.opcode), goal: notch.goal, value })
-    place(frame, item, notch.goal)
+    switch classify(opcode) {
+        Kind.plus => 0x03
+        Kind.minus => 0x2b
+        Kind.both => 0x23
+        Kind.either => 0x0b
+        Kind.other => 0x33
+    }
 }
 
 fn displacement(opcode: u8, value: u64) -> u64 {
@@ -44,189 +52,223 @@ fn displacement(opcode: u8, value: u64) -> u64 {
     0
 }
 
-fn address(frame: select.Frame, item: graph.Node, site: encoding.Memory, goal: u8) -> bool {
-    encoding.displaced(frame.stream, site, encoding.Notch { goal, opcode: 0x8d })
-    place(frame, item, goal)
+fn near(base: u8, goal: u8, offset: u64) -> bool {
+    early base >= 16 || base == goal => false
+    offset != 0 && encoding.fits(offset)
 }
 
-fn add(frame: select.Frame, item: graph.Node, site: encoding.Index, goal: u8) -> bool {
-    encoding.indexed(frame.stream, site, encoding.Notch { goal, opcode: 0x8d })
-    place(frame, item, goal)
+fn apart(want: u8, site: encoding.Index) -> bool {
+    want != site.base && want != site.lane
 }
 
-fn clash(frame: select.Frame, item: graph.Node, want: u8, opcode: u8) -> bool {
-    encoding.extra(frame.stream, want)
-    patch.byte(frame.stream, 0x50 + (want & 7))
-    select.read(frame, want, item, 0)
-    patch.put(frame.stream, &[encoding.marker(want, 0), mirror(opcode), 0x04 + ((want & 7) << 3), 0x24, 0x48, 0x83, 0xc4, 0x08])
-    place(frame, item, want)
+fn direct(opcode: u8, site: encoding.Index, want: u8) -> bool {
+    early opcode != 0x01 || site.base >= 16 || site.lane >= 16 => false
+    apart(want, site)
 }
 
-fn stored(frame: select.Frame, item: graph.Node, notch: encoding.Notch) -> bool {
-    let owned = frame.homes[frame.inputs[item.inputs.start + 1].as<usize>()]
-    early !pool.spilled(owned) => false
-    const offset = encode.home(encoding.Word { owned, depth: frame.mode.depth })
-    encode.access(frame.stream, encode.Access { opcode: mirror(notch.opcode), code: notch.goal }, offset)
-    place(frame, item, notch.goal)
-}
-
-fn across(frame: select.Frame, item: graph.Node, notch: encoding.Notch, source: u8) -> bool {
-    encode.across(frame.stream, encode.Move { goal: notch.goal, source }, notch.opcode)
-    place(frame, item, notch.goal)
-}
-
-fn exchange(frame: select.Frame, item: graph.Node, notch: encoding.Notch, source: u8) -> bool {
-    early source < 16 => across(frame, item, notch, source)
-    const home = frame.homes[frame.inputs[item.inputs.start].as<usize>()]
-    encode.access(frame.stream, encode.Access { opcode: mirror(notch.opcode), code: notch.goal }, encode.home(encoding.Word { owned: home, depth: frame.mode.depth }))
-    place(frame, item, notch.goal)
-}
-
-pub fn combine(frame: select.Frame, item: graph.Node, opcode: u8, value: u64) -> bool {
-    const want = select.goal(frame, encoding.Register { code: 11 }, item, 0)
-    const notch = encoding.Notch { goal: want, opcode }
-    early value != pool.absent => adjust(frame, item, notch, value)
-    const left = select.peek(frame, item, 0)
-    const right = select.peek(frame, item, 1)
-    early opcode == 0x01 && left < 16 && right < 16 && want != left && want != right => add(frame, item, encoding.Index { base: left, lane: right, scale: 0 }, want)
-    early opcode != 0x29 && want == right => exchange(frame, item, notch, left)
-    early want == right && left != want => clash(frame, item, want, opcode)
-    select.read(frame, want, item, 0)
-    early right >= 16 && stored(frame, item, notch) => true
-    across(frame, item, notch, right)
-}
-
-fn zero(stream: patch.Stream, goal: u8, safe: bool) {
-    early !safe
-    encoding.cleared(stream, goal)
-}
-
-fn flag(stream: patch.Stream, notch: encoding.Notch, safe: bool) {
-    early safe && encoding.flag(stream, notch)
-    encoding.seal(stream, notch)
-}
-
-pub fn literal(frame: select.Frame, item: graph.Node) -> u64 {
-    const word = frame.literals[frame.inputs[item.inputs.start + 1].as<usize>()]
-    early word == pool.bridge => pool.absent
-    word
-}
-
-fn test(stream: patch.Stream, pair: [encoding.Word; 2], value: u64) {
-    early value != pool.absent && slab.compare(stream, pair[0], value)
-    encode.compare(stream, pair)
-}
-
-pub fn relate(frame: select.Frame, item: graph.Node, code: u8) {
-    const left = select.word(frame, item, 0)
-    const right = select.word(frame, item, 1)
-    const value = literal(frame, item)
-    const goal = select.goal(frame, encoding.Register { code: 11 }, item, 0)
-    const clear = goal != encode.placed(left.owned) && (value != pool.absent || goal != encode.placed(right.owned))
-    zero(frame.stream, goal, clear)
-    test(frame.stream, [left, right], value)
-    flag(frame.stream, encoding.Notch { goal, opcode: encode.predicate(code) }, clear)
-    select.flush(frame, encoding.Register { code: goal }, item, 0)
-}
-
-pub fn invert(frame: select.Frame, item: graph.Node) {
-    const source = select.word(frame, item, 0)
-    const goal = select.goal(frame, encoding.Register { code: 11 }, item, 0)
-    const clear = goal != encode.placed(source.owned)
-    zero(frame.stream, goal, clear)
-    encode.condition(frame.stream, graph.Term.zero, [source, source])
-    flag(frame.stream, encoding.Notch { goal, opcode: 0x94 }, clear)
-    select.flush(frame, encoding.Register { code: goal }, item, 0)
-}
-
-fn slide(frame: select.Frame, item: graph.Node, tune: encoding.Tune) -> bool {
-    let want = select.goal(frame, encoding.Register { code: 11 }, item, 0)
-    select.read(frame, want, item, 0)
-    encoding.slide(frame.stream, encoding.Tune { goal: want, ..tune })
-    select.flush(frame, encoding.Register { code: want }, item, 0)
-    true
-}
-
-fn detour(frame: select.Frame, item: graph.Node, opcode: u8) -> bool {
-    patch.put(frame.stream, &[0x53])
-    select.arrange(frame, item, &[3, 1])
-    encode.combine(frame.stream, encoding.Register { code: 3 }, opcode)
-    encode.copy(frame.stream, encode.Move { goal: 1, source: 3 })
-    patch.put(frame.stream, &[0x5b])
-    select.flush(frame, encoding.Register { code: 1 }, item, 0)
-    true
-}
-
-pub fn shift(frame: select.Frame, item: graph.Node, opcode: u8) -> bool {
-    let value = literal(frame, item)
-    early value < 64 => slide(frame, item, encoding.Tune { code: opcode, goal: 0, value })
-    let want = select.goal(frame, encoding.Register { code: 11 }, item, 0)
-    early want == 1 => detour(frame, item, opcode)
-    select.arrange(frame, item, &[want, 1])
-    encode.combine(frame.stream, encoding.Register { code: want }, opcode)
-    select.flush(frame, encoding.Register { code: want }, item, 0)
-    true
-}
-
-fn kept(frame: select.Frame, item: graph.Node) -> bool {
-    select.keep(frame, 2, item, 0)
-    true
-}
-
-fn divisor(frame: select.Frame, flags: u64, pad: trap.Trap) {
-    patch.put(frame.stream, &[0x48, 0x85, 0xc9])
-    early trap.jump(pad, frame.stream, 0x84, trap.cause(4, flags))
-    let skip = encode.open(frame.stream, 0x74)
-    encode.fault(frame.stream)
-    encode.tie(frame.stream, skip, frame.stream.cursor[0])
-}
-
-pub fn divide(frame: select.Frame, item: graph.Node, remainder: bool, pad: trap.Trap) -> bool {
-    select.both(frame, item)
-    divisor(frame, item.flags, pad)
-    encode.divide(frame.stream)
-    early remainder => kept(frame, item)
-    select.keep(frame, 0, item, 0)
-    true
-}
-
-pub fn choose(frame: select.Frame, item: graph.Node) {
-    select.arrange(frame, item, &[2, 1, 0])
-    encode.across(frame.stream, encode.Move { goal: 2, source: 2 }, 0x85)
-    patch.put(frame.stream, &[0x48, 0x0f, 0x45, 0xc1])
-    select.keep(frame, 0, item, 0)
-}
-
-pub fn product(frame: select.Frame, item: graph.Node) {
-    select.both(frame, item)
-    encode.reverse(frame.stream, encode.Move { goal: 0, source: 1 }, 0xaf)
-    select.keep(frame, 0, item, 0)
-}
-
-fn masked(frame: select.Frame, item: graph.Node, target: encoding.Register) -> bool {
-    encoding.adjust(frame.stream, encoding.Tune { code: 4, goal: target.code, value: item.operand })
-    select.flush(frame, target, item, 0)
-    true
-}
-
-pub fn mask(frame: select.Frame, item: graph.Node) {
-    let target = encoding.Register { code: select.goal(frame, encoding.Register { code: 11 }, item, 0) }
-    select.read(frame, target.code, item, 0)
-    early encoding.fits(item.operand) && masked(frame, item, target)
-    const source = ascii.select(target.code == 1, [2, 1])
-    patch.byte(frame.stream, 0x50 + source)
-    encode.immediate(frame.stream, encoding.Register { code: source }, item.operand)
-    encode.across(frame.stream, encode.Move { goal: target.code, source }, 0x21)
-    patch.byte(frame.stream, 0x58 + source)
-    select.flush(frame, target, item, 0)
-}
-
-pub fn extend(frame: select.Frame, item: graph.Node) {
-    let target = select.goal(frame, encoding.Register { code: 11 }, item, 0)
-    select.read(frame, target, item, 0)
-    let bits = (64 - item.operand).as<u8>()
-    let prefix = ascii.select(target >= 8, [0x49, 0x48])
-    let low = target & 7
-    patch.put(frame.stream, &[prefix, 0xc1, 0xe0 + low, bits, prefix, 0xc1, 0xf8 + low, bits])
-    select.flush(frame, encoding.Register { code: target }, item, 0)
+Emitter : Self {
+    fn place(self: &var Self, item: graph.Node, want: u8) -> bool {
+        self.frame.flush(encoding.Register { code: want }, item, 0)
+        true
+    }
+    fn address(self: &var Self, item: graph.Node, site: encoding.Memory, goal: u8) -> bool {
+        let emit = self.frame.encoding()
+        emit.displaced(site, encoding.Notch { goal, opcode: 0x8d })
+        self.place(item, goal)
+    }
+    fn adjust(self: &var Self, item: graph.Node, notch: encoding.Notch, value: u64) -> bool {
+        const base = self.frame.peek(item, 0)
+        const offset = displacement(notch.opcode, value)
+        early near(base, notch.goal, offset) => self.address(item, encoding.Memory { base, offset, width: 8 }, notch.goal)
+        self.frame.read(notch.goal, item, 0)
+        let emit = self.frame.encoding()
+        emit.adjust(encoding.Tune { code: digit(notch.opcode), goal: notch.goal, value })
+        self.place(item, notch.goal)
+    }
+    fn add(self: &var Self, item: graph.Node, site: encoding.Index, goal: u8) -> bool {
+        let emit = self.frame.encoding()
+        emit.indexed(site, encoding.Notch { goal, opcode: 0x8d })
+        self.place(item, goal)
+    }
+    fn clash(self: &var Self, item: graph.Node, want: u8, opcode: u8) -> bool {
+        let emit = self.frame.encoding()
+        emit.extra(want)
+        self.frame.byte(0x50 + (want & 7))
+        self.frame.read(want, item, 0)
+        self.frame.put(&[encoding.marker(want, 0), mirror(opcode), 0x04 + ((want & 7) << 3), 0x24, 0x48, 0x83, 0xc4, 0x08])
+        self.place(item, want)
+    }
+    fn stored(self: &var Self, item: graph.Node, notch: encoding.Notch) -> bool {
+        let owned = self.frame.home(self.frame.input(item.inputs.start + 1).as<usize>())
+        early !pool.spilled(owned) => false
+        const offset = encode.home(encoding.Word { owned, depth: self.frame.shape().depth })
+        let emit = self.frame.encode()
+        emit.access(encode.Access { opcode: mirror(notch.opcode), code: notch.goal }, offset)
+        self.place(item, notch.goal)
+    }
+    fn across(self: &var Self, item: graph.Node, notch: encoding.Notch, source: u8) -> bool {
+        let emit = self.frame.encode()
+        emit.across(encode.Move { goal: notch.goal, source }, notch.opcode)
+        self.place(item, notch.goal)
+    }
+    fn exchange(self: &var Self, item: graph.Node, notch: encoding.Notch, source: u8) -> bool {
+        early source < 16 => self.across(item, notch, source)
+        const home = self.frame.home(self.frame.input(item.inputs.start).as<usize>())
+        const offset = encode.home(encoding.Word { owned: home, depth: self.frame.shape().depth })
+        let emit = self.frame.encode()
+        emit.access(encode.Access { opcode: mirror(notch.opcode), code: notch.goal }, offset)
+        self.place(item, notch.goal)
+    }
+    fn overlap(self: &var Self, item: graph.Node, notch: encoding.Notch, left: u8) -> bool {
+        early notch.opcode != 0x29 => self.exchange(item, notch, left)
+        early left != notch.goal => self.clash(item, notch.goal, notch.opcode)
+        false
+    }
+    pub fn combine(self: &var Self, item: graph.Node, opcode: u8, value: u64) -> bool {
+        const want = self.frame.goal(encoding.Register { code: 11 }, item, 0)
+        const notch = encoding.Notch { goal: want, opcode }
+        early value != pool.absent => self.adjust(item, notch, value)
+        const left = self.frame.peek(item, 0)
+        const right = self.frame.peek(item, 1)
+        const site = encoding.Index { base: left, lane: right, scale: 0 }
+        early direct(opcode, site, want) => self.add(item, site, want)
+        early want == right && self.overlap(item, notch, left) => true
+        self.frame.read(want, item, 0)
+        early right >= 16 && self.stored(item, notch) => true
+        self.across(item, notch, right)
+    }
+    fn zero(self: &var Self, goal: u8, safe: bool) {
+        early !safe
+        let emit = self.frame.encoding()
+        emit.cleared(goal)
+    }
+    fn flag(self: &var Self, notch: encoding.Notch, safe: bool) {
+        let emit = self.frame.encoding()
+        early safe && emit.flag(notch)
+        emit.seal(notch)
+    }
+    pub fn literal(self: &Self, item: graph.Node) -> u64 {
+        const word = self.frame.literal(self.frame.input(item.inputs.start + 1).as<usize>())
+        early word == pool.bridge => pool.absent
+        word
+    }
+    fn test(self: &var Self, pair: [encoding.Word; 2], value: u64) {
+        let check = self.frame.slab()
+        early value != pool.absent && check.compare(pair[0], value)
+        let emit = self.frame.encode()
+        emit.compare(pair)
+    }
+    pub fn relate(self: &var Self, item: graph.Node, code: u8) {
+        const left = self.frame.word(item, 0)
+        const right = self.frame.word(item, 1)
+        const value = self.literal(item)
+        const goal = self.frame.goal(encoding.Register { code: 11 }, item, 0)
+        const clear = goal != encode.placed(left.owned) && (value != pool.absent || goal != encode.placed(right.owned))
+        self.zero(goal, clear)
+        self.test([left, right], value)
+        self.flag(encoding.Notch { goal, opcode: encode.predicate(code) }, clear)
+        self.frame.flush(encoding.Register { code: goal }, item, 0)
+    }
+    pub fn invert(self: &var Self, item: graph.Node) {
+        const source = self.frame.word(item, 0)
+        const goal = self.frame.goal(encoding.Register { code: 11 }, item, 0)
+        const clear = goal != encode.placed(source.owned)
+        self.zero(goal, clear)
+        let emit = self.frame.encode()
+        emit.condition(graph.Term.zero, [source, source])
+        self.flag(encoding.Notch { goal, opcode: 0x94 }, clear)
+        self.frame.flush(encoding.Register { code: goal }, item, 0)
+    }
+    fn slide(self: &var Self, item: graph.Node, tune: encoding.Tune) -> bool {
+        let want = self.frame.goal(encoding.Register { code: 11 }, item, 0)
+        self.frame.read(want, item, 0)
+        let emit = self.frame.encoding()
+        emit.slide(encoding.Tune { goal: want, ..tune })
+        self.frame.flush(encoding.Register { code: want }, item, 0)
+        true
+    }
+    fn detour(self: &var Self, item: graph.Node, opcode: u8) -> bool {
+        self.frame.put(&[0x53])
+        self.frame.arrange(item, &[3, 1])
+        let emit = self.frame.encode()
+        emit.combine(encoding.Register { code: 3 }, opcode)
+        emit.copy(encode.Move { goal: 1, source: 3 })
+        self.frame.put(&[0x5b])
+        self.frame.flush(encoding.Register { code: 1 }, item, 0)
+        true
+    }
+    pub fn shift(self: &var Self, item: graph.Node, opcode: u8) -> bool {
+        let value = self.literal(item)
+        early value < 64 => self.slide(item, encoding.Tune { code: opcode, goal: 0, value })
+        let want = self.frame.goal(encoding.Register { code: 11 }, item, 0)
+        early want == 1 => self.detour(item, opcode)
+        self.frame.arrange(item, &[want, 1])
+        let emit = self.frame.encode()
+        emit.combine(encoding.Register { code: want }, opcode)
+        self.frame.flush(encoding.Register { code: want }, item, 0)
+        true
+    }
+    fn kept(self: &var Self, item: graph.Node) -> bool {
+        self.frame.keep(2, item, 0)
+        true
+    }
+    fn divisor(self: &var Self, flags: u64, pad: &var trap.Trap) {
+        self.frame.put(&[0x48, 0x85, 0xc9])
+        early self.frame.jump(pad, 0x84, trap.cause(4, flags))
+        let emit = self.frame.encode()
+        let skip = emit.open(0x74)
+        emit.fault()
+        const target = self.frame.position()
+        let done = self.frame.encode()
+        done.tie(skip, target)
+    }
+    pub fn divide(self: &var Self, item: graph.Node, remainder: bool, pad: &var trap.Trap) -> bool {
+        self.frame.both(item)
+        self.divisor(item.flags, pad)
+        let emit = self.frame.encode()
+        emit.divide()
+        early remainder => self.kept(item)
+        self.frame.keep(0, item, 0)
+        true
+    }
+    pub fn choose(self: &var Self, item: graph.Node) {
+        self.frame.arrange(item, &[2, 1, 0])
+        let emit = self.frame.encode()
+        emit.across(encode.Move { goal: 2, source: 2 }, 0x85)
+        self.frame.put(&[0x48, 0x0f, 0x45, 0xc1])
+        self.frame.keep(0, item, 0)
+    }
+    pub fn product(self: &var Self, item: graph.Node) {
+        self.frame.both(item)
+        let emit = self.frame.encode()
+        emit.reverse(encode.Move { goal: 0, source: 1 }, 0xaf)
+        self.frame.keep(0, item, 0)
+    }
+    fn masked(self: &var Self, item: graph.Node, target: encoding.Register) -> bool {
+        let emit = self.frame.encoding()
+        emit.adjust(encoding.Tune { code: 4, goal: target.code, value: item.operand })
+        self.frame.flush(target, item, 0)
+        true
+    }
+    pub fn mask(self: &var Self, item: graph.Node) {
+        let target = encoding.Register { code: self.frame.goal(encoding.Register { code: 11 }, item, 0) }
+        self.frame.read(target.code, item, 0)
+        early encoding.fits(item.operand) && self.masked(item, target)
+        const source = ascii.select(target.code == 1, [2, 1])
+        self.frame.byte(0x50 + source)
+        let emit = self.frame.encode()
+        emit.immediate(encoding.Register { code: source }, item.operand)
+        emit.across(encode.Move { goal: target.code, source }, 0x21)
+        self.frame.byte(0x58 + source)
+        self.frame.flush(target, item, 0)
+    }
+    pub fn extend(self: &var Self, item: graph.Node) {
+        let target = self.frame.goal(encoding.Register { code: 11 }, item, 0)
+        self.frame.read(target, item, 0)
+        let bits = (64 - item.operand).as<u8>()
+        let prefix = ascii.select(target >= 8, [0x49, 0x48])
+        let low = target & 7
+        self.frame.put(&[prefix, 0xc1, 0xe0 + low, bits, prefix, 0xc1, 0xf8 + low, bits])
+        self.frame.flush(encoding.Register { code: target }, item, 0)
+    }
 }

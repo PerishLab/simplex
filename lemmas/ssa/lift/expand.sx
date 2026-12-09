@@ -1,7 +1,6 @@
 import graph
 import ir.instruction
-import lift.frame
-import lift.locals
+import lift.{frame, locals}
 import site.text.operators
 import ssa.catalog
 
@@ -75,161 +74,192 @@ bucket action(opcode: u64) -> Action on opcode {
     _ => Action.other
 }
 
-pub fn emit(arena: &var graph.Arena, stack: usize, cursor: &var Cursor, item: graph.Node) -> bool {
-    early cursor.height < item.inputs.count || cursor.nodes * graph.width + graph.width > arena.nodes.len() => false
-    early cursor.edges + item.inputs.count > arena.inputs.len() => false
-    const start = cursor.edges
-    const base = cursor.height - item.inputs.count
-    for index in 0..item.inputs.count { arena.inputs[start + index] = arena.scratch[stack + base + index] }
-    cursor.edges += item.inputs.count
-    cursor.height = base
-    const outputs = graph.Range { start: cursor.values, count: item.outputs.count }
-    cursor.values += item.outputs.count
-    graph.write(arena.nodes, cursor.nodes, graph.Node {
-        inputs: graph.Range { start, count: item.inputs.count },
-        outputs,
-        ..item
-    })
-    cursor.nodes += 1
-    early stack + cursor.height + item.outputs.count > arena.scratch.len() => false
-    for index in 0..item.outputs.count {
-        arena.scratch[stack + cursor.height] = (outputs.start + index).as<u64>()
-        cursor.height += 1
-    }
-    true
+enum Tagged {
+    yes
+    no
 }
 
-fn bump(arena: &var graph.Arena, shape: Shape, cursor: &var Cursor, cell: &var u64) -> bool {
-    const old = *cell
-    early cursor.height <= shape.base || old == frame.missing => false
-    early cursor.nodes * graph.width + graph.width > arena.nodes.len() || cursor.edges + 2 > arena.inputs.len() => false
-    cursor.height -= 1
-    const start = cursor.edges
-    arena.inputs[start] = old
-    arena.inputs[start + 1] = arena.scratch[shape.stack + cursor.height]
-    cursor.edges += 2
-    const fresh = cursor.values
-    cursor.values += 1
-    graph.write(arena.nodes, cursor.nodes, graph.Node {
-        opcode: instruction.Code.add.raw(),
-        flags: 0,
-        extra: 0,
-        operand: 0,
-        inputs: graph.Range { start, count: 2 },
-        outputs: graph.Range { start: fresh, count: 1 },
-    })
-    cursor.nodes += 1
-    *cell = fresh.as<u64>()
-    true
+bucket tagged(opcode: u64) -> Tagged on opcode {
+    50 | 51 | 52 | 60 | 65 => Tagged.yes
+    _ => Tagged.no
 }
 
-fn push(arena: &var graph.Arena, stack: usize, cursor: &var Cursor, value: u64) -> bool {
-    early stack + cursor.height >= arena.scratch.len() => false
-    arena.scratch[stack + cursor.height] = value
-    cursor.height += 1
-    true
-}
-
-fn origin(item: graph.Node, ordinal: usize) -> graph.Node {
-    const code = item.opcode
-    early code != 50 && code != 51 && code != 52 && code != 60 && code != 65 => item
-    early (item.operand >> 32) != 0 => item
+fn origin(ordinal: usize, item: graph.Node) -> graph.Node {
+    early tagged(item.opcode) == Tagged.no || (item.operand >> 32) != 0 => item
     graph.Node { operand: (item.operand & 0xffffffff) | ((ordinal + 1).as<u64>() << 32), ..item }
 }
 
-fn single(arena: &var graph.Arena, state: State, cursor: &var Cursor, current: Step) -> bool {
-    const shape = state.shape
-    switch action(current.opcode) {
-        Action.argument => {
-            const index = current.operand.as<usize>()
-            early index >= shape.arity => false
-            push(arena, shape.stack, cursor, state.given[index])
-        }
-        Action.drop => {
-            early cursor.height <= shape.base => false
-            cursor.height -= 1
-            true
-        }
-        Action.pick => {
-            const depth = current.operand.as<usize>()
-            early depth >= cursor.height - shape.base => false
-            push(arena, shape.stack, cursor, arena.scratch[shape.stack + cursor.height - 1 - depth])
-        }
-        Action.store => {
-            const slot = current.operand.as<usize>()
-            early slot >= shape.slots || cursor.height <= shape.base => false
-            cursor.height -= 1
-            state.cells[slot] = arena.scratch[shape.stack + cursor.height]
-            true
-        }
-        Action.load => {
-            const slot = current.operand.as<usize>()
-            early slot >= shape.slots || state.cells[slot] == frame.missing => false
-            push(arena, shape.stack, cursor, state.cells[slot])
-        }
-        Action.increment => {
-            const slot = current.operand.as<usize>()
-            early slot >= shape.slots => false
-            bump(arena, shape, cursor, &var state.cells[slot])
-        }
-        Action.other => {
-            const form = catalog.shape(current.opcode, current.operand, state.table)
-            early !form.live || cursor.height - shape.base < form.pops => false
-            emit(arena, shape.stack, cursor, origin(catalog.decode(current.opcode, current.operand, form), shape.ordinal))
-        }
+enum Expect {
+    one
+    two
+    none
+    other
+}
+
+bucket expect(opcode: u64) -> Expect on opcode {
+    12 => Expect.one
+    35 => Expect.two
+    47 => Expect.none
+    _ => Expect.other
+}
+
+fn matches(opcode: u64, radio: usize) -> bool {
+    switch expect(opcode) {
+        Expect.one => radio == 1
+        Expect.two => radio == 2
+        Expect.none => radio == 0
+        Expect.other => true
     }
 }
 
-fn execute(source: frame.Source, arena: &var graph.Arena, cursor: &var Cursor, goal: Goal) -> bool {
-    const target = goal.entry
-    const arity = target.header.arity.as<usize>()
-    const slots = target.header.slots.as<usize>()
-    const steps = (target.end - target.begin) / 2
-    const stack = cursor.base
-    const base = cursor.height - arity
-    const shape = Shape { base, stack, arity, slots, ordinal: goal.ordinal }
-    let given: [u64; 16] = [0; 16]
-    for index in 0..arity { given[index] = arena.scratch[stack + base + index] }
-    cursor.height = base
-    let cells: [u64; 16] = [frame.missing; 16]
-    let step: usize = 0
-    const fine = loop {
-        early step >= steps => break true
-        const at = target.begin + step * 2
-        const current = Step { opcode: source.words[at], operand: source.words[at + 1] }
-        step += 1
-        const state = State { given: &given, cells: &var cells, shape, table: source.table }
-        early !single(arena, state, cursor, current) => break false
+Cursor : Self {
+    pub fn emit(self: &var Self, arena: &var graph.Arena, stack: usize, item: graph.Node) -> bool {
+        early self.height < item.inputs.count || self.nodes * graph.width + graph.width > arena.nodes.len() => false
+        early self.edges + item.inputs.count > arena.inputs.len() => false
+        const start = self.edges
+        const base = self.height - item.inputs.count
+        for index in 0..item.inputs.count { arena.inputs[start + index] = arena.scratch[stack + base + index] }
+        self.edges += item.inputs.count
+        self.height = base
+        const outputs = graph.Range { start: self.values, count: item.outputs.count }
+        self.values += item.outputs.count
+        graph.write(arena.nodes, self.nodes, graph.Node {
+            inputs: graph.Range { start, count: item.inputs.count },
+            outputs,
+            ..item
+        })
+        self.nodes += 1
+        early stack + self.height + item.outputs.count > arena.scratch.len() => false
+        for index in 0..item.outputs.count {
+            arena.scratch[stack + self.height] = (outputs.start + index).as<u64>()
+            self.height += 1
+        }
+        true
     }
-    early fine && cursor.height == base + target.header.radio.as<usize>() => true
-    for index in 0..arity { arena.scratch[stack + base + index] = given[index] }
-    false
-}
-
-pub fn expand(source: frame.Source, arena: &var graph.Arena, cursor: &var Cursor, call: Call) -> bool {
-    const ordinal = call.operand.as<usize>()
-    const flags = ordinal * catalog.stride + 4
-    early flags >= source.table.len() || (source.table[flags] & 32) == 0 => false
-    const target = catalog.entry(source.table, ordinal)
-    early target.start == source.entry.start => false
-    const arity = target.header.arity.as<usize>()
-    const radio = target.header.radio.as<usize>()
-    const slots = target.header.slots.as<usize>()
-    early arity > 16 || slots > 16 || cursor.height < arity => false
-    early (call.opcode == 12 && radio != 1) || (call.opcode == 35 && radio != 2) || (call.opcode == 47 && radio != 0) => false
-    const steps = (target.end - target.begin) / 2
-    early steps == 0 || steps > 16 => false
-    const stack = call.spec.offset + call.spec.locals
-    const remain = call.spec.layout.count
-    early (cursor.nodes + steps + remain + 32) * graph.width > arena.nodes.len() => false
-    early cursor.edges + steps * 4 + remain * 4 + 128 > arena.inputs.len() => false
-    early stack + cursor.height + steps + 32 > arena.scratch.len() => false
-    early (cursor.values + steps * 2 + remain * 2 + 64) * 2 + call.spec.layout.blocks * 4 > arena.scratch.len() => false
-    const prior = *cursor
-    let stage = Cursor { base: stack, ..prior }
-    early !execute(source, arena, &var stage, Goal { entry: target, ordinal }) => false
-    *cursor = Cursor { base: prior.base, ..stage }
-    true
+    fn bump(self: &var Self, arena: &var graph.Arena, shape: Shape, cell: &var u64) -> bool {
+        const old = *cell
+        early self.height <= shape.base || old == frame.missing => false
+        early self.nodes * graph.width + graph.width > arena.nodes.len() || self.edges + 2 > arena.inputs.len() => false
+        self.height -= 1
+        const start = self.edges
+        arena.inputs[start] = old
+        arena.inputs[start + 1] = arena.scratch[shape.stack + self.height]
+        self.edges += 2
+        const fresh = self.values
+        self.values += 1
+        graph.write(arena.nodes, self.nodes, graph.Node {
+            opcode: instruction.Code.add.raw(),
+            flags: 0,
+            extra: 0,
+            operand: 0,
+            inputs: graph.Range { start, count: 2 },
+            outputs: graph.Range { start: fresh, count: 1 },
+        })
+        self.nodes += 1
+        *cell = fresh.as<u64>()
+        true
+    }
+    fn push(self: &var Self, arena: &var graph.Arena, stack: usize, value: u64) -> bool {
+        early stack + self.height >= arena.scratch.len() => false
+        arena.scratch[stack + self.height] = value
+        self.height += 1
+        true
+    }
+    fn single(self: &var Self, arena: &var graph.Arena, state: State, current: Step) -> bool {
+        const shape = state.shape
+        switch action(current.opcode) {
+            Action.argument => {
+                const index = current.operand.as<usize>()
+                early index >= shape.arity => false
+                self.push(arena, shape.stack, state.given[index])
+            }
+            Action.drop => {
+                early self.height <= shape.base => false
+                self.height -= 1
+                true
+            }
+            Action.pick => {
+                const depth = current.operand.as<usize>()
+                early depth >= self.height - shape.base => false
+                self.push(arena, shape.stack, arena.scratch[shape.stack + self.height - 1 - depth])
+            }
+            Action.store => {
+                const slot = current.operand.as<usize>()
+                early slot >= shape.slots || self.height <= shape.base => false
+                self.height -= 1
+                state.cells[slot] = arena.scratch[shape.stack + self.height]
+                true
+            }
+            Action.load => {
+                const slot = current.operand.as<usize>()
+                early slot >= shape.slots || state.cells[slot] == frame.missing => false
+                self.push(arena, shape.stack, state.cells[slot])
+            }
+            Action.increment => {
+                const slot = current.operand.as<usize>()
+                early slot >= shape.slots => false
+                self.bump(arena, shape, &var state.cells[slot])
+            }
+            Action.other => {
+                const form = catalog.shape(current.opcode, current.operand, state.table)
+                early !form.live || self.height - shape.base < form.pops => false
+                self.emit(arena, shape.stack, origin(shape.ordinal, catalog.decode(current.opcode, current.operand, form)))
+            }
+        }
+    }
+    fn execute(self: &var Self, source: frame.Source, arena: &var graph.Arena, goal: Goal) -> bool {
+        const target = goal.entry
+        const arity = target.header.arity.as<usize>()
+        const slots = target.header.slots.as<usize>()
+        const steps = (target.end - target.begin) / 2
+        const stack = self.base
+        const base = self.height - arity
+        const shape = Shape { base, stack, arity, slots, ordinal: goal.ordinal }
+        let given: [u64; 16] = [0; 16]
+        for index in 0..arity { given[index] = arena.scratch[stack + base + index] }
+        self.height = base
+        let cells: [u64; 16] = [frame.missing; 16]
+        let step: usize = 0
+        const fine = loop {
+            early step >= steps => break true
+            const at = target.begin + step * 2
+            const current = Step { opcode: source.words[at], operand: source.words[at + 1] }
+            step += 1
+            const state = State { given: &given, cells: &var cells, shape, table: source.table }
+            early !self.single(arena, state, current) => break false
+        }
+        early fine && self.height == base + target.header.radio.as<usize>() => true
+        for index in 0..arity { arena.scratch[stack + base + index] = given[index] }
+        false
+    }
+    fn fits(self: &Self, arena: &graph.Arena, call: Call, steps: usize) -> bool {
+        const stack = call.spec.offset + call.spec.locals
+        const remain = call.spec.layout.count
+        early (self.nodes + steps + remain + 32) * graph.width > arena.nodes.len() => false
+        early self.edges + steps * 4 + remain * 4 + 128 > arena.inputs.len() => false
+        stack + self.height + steps + 32 <= arena.scratch.len() && (self.values + steps * 2 + remain * 2 + 64) * 2 + call.spec.layout.blocks * 4 <= arena.scratch.len()
+    }
+    pub fn expand(self: &var Self, source: frame.Source, arena: &var graph.Arena, call: Call) -> bool {
+        const ordinal = call.operand.as<usize>()
+        const flags = ordinal * catalog.stride + 4
+        early flags >= source.table.len() || (source.table[flags] & 32) == 0 => false
+        const target = catalog.entry(source.table, ordinal)
+        early target.start == source.entry.start => false
+        const arity = target.header.arity.as<usize>()
+        const radio = target.header.radio.as<usize>()
+        const slots = target.header.slots.as<usize>()
+        early arity > 16 || slots > 16 || self.height < arity => false
+        early !matches(call.opcode, radio) => false
+        const steps = (target.end - target.begin) / 2
+        early steps == 0 || steps > 16 => false
+        early !self.fits(arena, call, steps) => false
+        const stack = call.spec.offset + call.spec.locals
+        const prior = *self
+        let stage = Cursor { base: stack, ..prior }
+        early !stage.execute(source, arena, Goal { entry: target, ordinal }) => false
+        *self = Cursor { base: prior.base, ..stage }
+        true
+    }
 }
 
 fn loops(blocks: &[u64], count: usize) -> bool {
@@ -239,8 +269,8 @@ fn loops(blocks: &[u64], count: usize) -> bool {
         const entry = graph.block(blocks, index)
         index += 1
         early entry.term.raw() == 0 => continue
-        early entry.taken.target == 0 => break true
-        early entry.term.raw() >= 2 && entry.fall.target == 0 => break true
+        const hit = entry.taken.target == 0 || (entry.term.raw() >= 2 && entry.fall.target == 0)
+        early hit => break true
     }
 }
 
@@ -260,13 +290,14 @@ pub fn shift(blocks: &var [u64], count: usize, arity: usize) -> Option<usize> {
         const fall = graph.branch(operators.widen(entry.term.raw() >= 2, (entry.fall.target + 1).as<u64>(), entry.fall.target.as<u64>()).as<usize>(), entry.fall.inputs)
         graph.store(blocks, cursor + 1, graph.Block { nodes, taken, fall, ..entry })
     }
+    const zero = graph.Range { start: 0, count: 0 }
     graph.store(blocks, 0, graph.Block {
-        formal: graph.empty(),
+        formal: zero,
         nodes: graph.Range { start: 0, count: arity },
         term: graph.Term.jump,
         condition: 0,
-        taken: graph.branch(1, graph.empty()),
-        fall: graph.branch(0, graph.empty()),
+        taken: graph.branch(1, zero),
+        fall: graph.branch(0, zero),
     })
     Option.some(count + 1)
 }

@@ -1,17 +1,13 @@
 import body
-import emit.call.calls
-import emit.call.outbound
+import emit.call.{calls, outbound}
 import emit.survey
 import frame.word
-import ir.flow.effect
-import ir.flow.validation
+import ir.flow.{effect, validation}
 import ir.site
 import machine.plan.artifact
 import machine.plan.call.plan
-import machine.plan.drive.module
-import machine.plan.drive.shard
-import machine.plan.emit.panic
-import machine.plan.emit.patch
+import machine.plan.drive.{module, shard}
+import machine.plan.emit.{panic, patch}
 import site.text.operators
 import ssa.catalog
 
@@ -23,33 +19,34 @@ struct Position {
 
 Position : Copy {}
 
-fn page(bytes: &var [u8], position: Position, opcode: u64) -> bool {
-    early position.at + 8 > bytes.len() => false
-    const here = (position.base + position.at.as<u64>()) >> 12
-    const target = position.base + position.target
-    const delta = (target >> 12) - here
-    early delta > 0xfffff && delta < 0xfffffffffff00000 => false
-    const low = (delta & 3) << 29
-    const high = ((delta >> 2) & 0x7ffff) << 5
-    patch.write(bytes, position.at, 4, opcode | low | high)
-    const register = opcode & 31
-    patch.write(bytes, position.at + 4, 4, 0x91000000 | ((target & 4095) << 10) | (register << 5) | register)
-    true
-}
-
-fn branch(bytes: &var [u8], position: Position, opcode: u64) -> bool {
-    const delta = position.target - position.at.as<u64>()
-    early (delta & 3) != 0 || (delta > 0x7fffffc && delta < 0xfffffffff8000000) => false
-    patch.write(bytes, position.at, 4, opcode | ((delta >> 2) & 0x03ffffff))
-    true
-}
-
-fn settle(bytes: &var [u8], position: Position) -> bool {
-    early position.at + 4 > bytes.len() => false
-    const high = bytes[position.at + 3].as<u64>() << 24
-    early (high & 0x9f000000) == 0x90000000 => page(bytes, position, high | bytes[position.at].as<u64>())
-    early high != 0x14000000 && high != 0x94000000 => false
-    branch(bytes, position, high)
+Position : Self {
+    fn page(self: &Self, bytes: &var [u8], opcode: u64) -> bool {
+        early self.at + 8 > bytes.len() => false
+        const here = (self.base + self.at.as<u64>()) >> 12
+        const target = self.base + self.target
+        const delta = (target >> 12) - here
+        early delta > 0xfffff && delta < 0xfffffffffff00000 => false
+        const low = (delta & 3) << 29
+        const high = ((delta >> 2) & 0x7ffff) << 5
+        patch.write(bytes, self.at, 4, opcode | low | high)
+        const register = opcode & 31
+        patch.write(bytes, self.at + 4, 4, 0x91000000 | ((target & 4095) << 10) | (register << 5) | register)
+        true
+    }
+    fn branch(self: &Self, bytes: &var [u8], opcode: u64) -> bool {
+        const delta = self.target - self.at.as<u64>()
+        early (delta & 3) != 0 => false
+        early delta > 0x7fffffc && delta < 0xfffffffff8000000 => false
+        patch.write(bytes, self.at, 4, opcode | ((delta >> 2) & 0x03ffffff))
+        true
+    }
+    fn settle(self: &Self, bytes: &var [u8]) -> bool {
+        early self.at + 4 > bytes.len() => false
+        const high = bytes[self.at + 3].as<u64>() << 24
+        early (high & 0x9f000000) == 0x90000000 => self.page(bytes, high | bytes[self.at].as<u64>())
+        early high != 0x14000000 && high != 0x94000000 => false
+        self.branch(bytes, high)
+    }
 }
 
 fn apply(bytes: &var [u8], records: &[u64], labels: patch.Labels, base: usize) -> Option<usize> {
@@ -59,19 +56,25 @@ fn apply(bytes: &var [u8], records: &[u64], labels: patch.Labels, base: usize) -
         const packed = records[index]
         const target = patch.address(packed, labels)?
         const position = Position { at: patch.site(packed), target, base: base.as<u64>() }
-        early !settle(bytes, position) => break Option.none
+        early !position.settle(bytes) => break Option.none
         index += 1
     }
 }
 
+enum Meta: usize {
+    exports = 2
+    imports = 3
+    clean = 15
+}
+
 fn wrappers(meta: &[u64], offsets: &[usize], output: artifact.Output, clean: u64) {
-    const count = meta[2].as<usize>()
+    const count = meta[Meta.exports.raw()].as<usize>()
     let at: usize = 0
     for index in 0..count {
         const profile = calls.reads(meta, index)
         const target = offsets[profile.ordinal]
         const packed = target.as<u64>() | (clean << 32)
-        const stop = outbound.outbound(word.Buffer { code: output.bytes, at }, profile, packed)
+        const stop = outbound.outbound(output.bytes, at, profile, packed)
         const next = (stop + 15) & 0xfffffffffffffff0
         let pad = stop
         loop {
@@ -86,62 +89,87 @@ fn wrappers(meta: &[u64], offsets: &[usize], output: artifact.Output, clean: u64
 
 fn lead(meta: &[u64], heap: bool) -> usize {
     let size: usize = 0
-    for index in 0..meta[2].as<usize>() { size += survey.ashlar(meta, index, heap) }
+    for index in 0..meta[Meta.exports.raw()].as<usize>() { size += survey.ashlar(meta, index, heap) }
     size
 }
 
 fn profiles(meta: &[u64], count: usize) -> bool {
     let fine = true
-    for index in 0..(meta[2] + meta[3]).as<usize>() {
+    for index in 0..(meta[Meta.exports.raw()] + meta[Meta.imports.raw()]).as<usize>() {
         fine = fine && calls.reads(meta, index).ordinal < count
     }
     fine
 }
 
-fn render(source: body.Source, output: artifact.Output, offsets: &var [usize], end: usize) -> Option<usize> {
-    const count = offsets.len()
-    let table = List.filled(count * catalog.stride, word.wager)
-    early table.len() != count * catalog.stride => Option.none
-    const plan = module.open(source.words, source.meta, &var table, plan.Limits { passed: 6, returned: 4, indirect: true, leaf: true })?
-    const measure = plan.measure
-    let records = patch.records(measure.patches)
-    let blocks = List.filled(measure.blocks, word.scarp)
-    early records.len() != measure.patches || blocks.len() != measure.blocks => Option.none
-    let cursor: [usize; 1] = [source.head]
-    let tally: [usize; 1] = [0]
-    let stream = patch.Stream { bytes: output.bytes, cursor: &var cursor, patches: &var records, tally: &var tally }
-    const input = body.Module { source, table: &table, plan }
-    const reached = body.lower(input, stream, body.Labels { routines: offsets, blocks: &var blocks, imports: output.imports })?
-    const code = cursor[0]
-    const words = calls.Words { cells: source.words }
-    const pool = (calls.pleat(words, end) + 3) & 0xfffffffffffffffc
-    early code > 0x07ffffff || code + pool > output.bytes.len() => Option.none
-    const labels = patch.Labels { blocks: &blocks[..reached], routines: offsets, runtime: source.meta, pool: code }
-    const patched = apply(&var output.bytes[..code], &records[..tally[0]], labels, output.base)?
-    const expanded = calls.prance(words, &var output.bytes[code..code + pool], end)
-    Option.some(patched)
+view Build {
+    source: body.Source
 }
 
-pub fn seal(source: body.Source, merge: shard.Merge, at: shard.Cursor, base: usize) -> Option<usize> {
+Build : Self {
+    fn render(self: &Self, output: artifact.Output, offsets: &var [usize], end: usize) -> Option<usize> {
+        const count = offsets.len()
+        let table = List.filled(count * catalog.stride, word.wager)
+        early table.len() != count * catalog.stride => Option.none
+        const plan = module.open(self.source.words, self.source.meta, &var table, plan.Limits { passed: 6, returned: 4, indirect: true, leaf: true })?
+        const measure = plan.measure
+        let records = patch.records(measure.patches)
+        let blocks = List.filled(measure.blocks, word.scarp)
+        early records.len() != measure.patches || blocks.len() != measure.blocks => Option.none
+        let cursor: [usize; 1] = [self.source.head]
+        let tally: [usize; 1] = [0]
+        let stream = patch.Stream { bytes: output.bytes, cursor: &var cursor, patches: &var records, tally: &var tally }
+        const input = body.Module { source: self.source, table: &table, plan }
+        const reached = body.lower(input, &var stream, body.Labels { routines: offsets, blocks: &var blocks, imports: output.imports })?
+        const code = cursor[0]
+        const words = calls.Words { cells: self.source.words }
+        const pool = (words.pool(end) + 3) & 0xfffffffffffffffc
+        early code > 0x07ffffff || code + pool > output.bytes.len() => Option.none
+        const labels = patch.Labels { blocks: &blocks[..reached], routines: offsets, runtime: self.source.meta, pool: code }
+        const patched = apply(&var output.bytes[..code], &records[..tally[0]], labels, output.base)?
+        words.prance(&var output.bytes[code..code + pool], end)
+        Option.some(patched)
+    }
+    fn emit(self: &Self, output: artifact.Output) -> artifact.Artifact {
+        const end = site.mark(self.source.words)
+        const count = catalog.count(self.source.words)
+        let offsets = List.filled(count, word.scarp)
+        early offsets.len() != count => artifact.empty()
+        const code = switch self.render(artifact.Output { bytes: output.bytes, exports: output.exports, imports: output.imports, base: output.base }, &var offsets, end) {
+            Option.none => 0
+            Option.some(size) => size
+        }
+        early code == 0 => artifact.empty()
+        finish(self.source, output, &offsets, code)
+    }
+}
+
+pub fn seal(merge: shard.Merge, source: body.Source, at: shard.Cursor, base: usize) -> Option<usize> {
     const end = site.mark(source.words)
     const code = at.bytes
     const words = calls.Words { cells: source.words }
-    const pool = (calls.pleat(words, end) + 3) & 0xfffffffffffffffc
+    const pool = (words.pool(end) + 3) & 0xfffffffffffffffc
     early code > 0x07ffffff || code + pool > merge.target.bytes.len() => Option.none
     const labels = patch.Labels { blocks: &merge.ledger.blocks[..at.blocks], routines: merge.target.offsets, runtime: source.meta, pool: code }
     const patched = apply(&var merge.target.bytes[..code], &merge.ledger.patches[..at.patches], labels, base)?
-    const expanded = calls.prance(words, &var merge.target.bytes[code..code + pool], end)
+    words.prance(&var merge.target.bytes[code..code + pool], end)
     Option.some(patched)
 }
 
-pub fn prepare(words: &[u64], meta: &[u64], output: artifact.Output) -> Option<usize> {
+fn valid(words: &[u64]) -> usize {
     const verdict = validation.check(words)
-    const end = site.mark(words)
-    early !verdict.live || !effect.callable(words) || meta.len() < 16 || end == 0 => Option.none
-    const exports = meta[2].as<usize>()
-    const imports = meta[3].as<usize>()
-    early exports + imports > (meta.len() - 16) / 8 || exports != output.exports.len() || imports != output.imports.len() => Option.none
+    early !verdict.live || !effect.callable(words) => 0
+    site.mark(words)
+}
+
+pub fn prepare(words: &[u64], meta: &[u64], output: artifact.Output) -> Option<usize> {
+    const end = valid(words)
+    early meta.len() < 16 || end == 0 => Option.none
+    const exports = meta[Meta.exports.raw()].as<usize>()
+    const imports = meta[Meta.imports.raw()].as<usize>()
+    early exports + imports > (meta.len() - 16) / 8 => Option.none
+    early exports != output.exports.len() => Option.none
     const count = catalog.count(words)
+    early imports != output.imports.len() => Option.none
     const entry = words[end + 1].as<usize>()
     early entry >= count || !profiles(meta, count) => Option.none
     const flags = survey.flags(words, meta)
@@ -155,8 +183,9 @@ pub fn finish(source: body.Source, output: artifact.Output, offsets: &[usize], c
     const entry = source.words[end + 1].as<usize>()
     const flags = survey.flags(source.words, source.meta)
     const heap = (flags & 1) != 0
-    wrappers(source.meta, offsets, output, operators.widen(heap, source.meta[15], 0))
-    const pool = (calls.pleat(calls.Words { cells: source.words }, end) + 3) & 0xfffffffffffffffc
+    wrappers(source.meta, offsets, output, operators.widen(heap, source.meta[Meta.clean.raw()], 0))
+    const words = calls.Words { cells: source.words }
+    const pool = (words.pool(end) + 3) & 0xfffffffffffffffc
     const image = panic.Image { code, pool, head: source.head, kind: 2, base: output.base }
     switch panic.attach(output.bytes, image, source.words, offsets) {
         Option.some(grown) => artifact.Artifact { code, pool: grown, entry: offsets[entry], flags, imports: output.imports.len() }
@@ -164,22 +193,12 @@ pub fn finish(source: body.Source, output: artifact.Output, offsets: &[usize], c
     }
 }
 
-fn emit(source: body.Source, output: artifact.Output) -> artifact.Artifact {
-    const end = site.mark(source.words)
-    const count = catalog.count(source.words)
-    let offsets = List.filled(count, word.scarp)
-    early offsets.len() != count => artifact.empty()
-    const code = switch render(source, output, &var offsets, end) {
-        Option.none => 0
-        Option.some(size) => size
-    }
-    early code == 0 => artifact.empty()
-    finish(source, output, &offsets, code)
-}
-
 pub fn modular(words: &[u64], meta: &[u64], output: artifact.Output) -> artifact.Artifact {
     switch prepare(words, meta, output) {
         Option.none => artifact.empty()
-        Option.some(head) => emit(body.Source { words, meta, head }, output)
+        Option.some(head) => {
+            const build = Build { source: body.Source { words, meta, head } }
+            build.emit(output)
+        }
     }
 }

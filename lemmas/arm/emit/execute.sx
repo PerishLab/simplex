@@ -1,59 +1,12 @@
-import emit.access
+import emit.{access, encode, mantissa, scalar}
 import emit.call.calls
-import emit.encode
-import emit.mantissa
-import emit.scalar
-import machine.plan.emit.patch
-import machine.plan.emit.trap
+import machine.plan.emit.{patch, trap}
 import machine.plan.machine.code
 import operand
 import select.opcode
 
-fn copy(frame: operand.Frame, item: code.Code) {
-    encode.glide(frame.stream, operand.resolve(frame, item.target), operand.resolve(frame, item.left))
-}
-
-fn literal(frame: operand.Frame, item: code.Code) {
-    const target = operand.goal(frame, item.target, 16)
-    encode.immediate(frame.stream, target, item.left.word)
-    operand.keep(frame, item.target, target)
-}
-
-fn incoming(frame: operand.Frame, item: code.Code) {
-    const target = operand.goal(frame, item.target, 16)
-    encode.load(frame.stream, target, operand.incoming(frame, item.left.word))
-    operand.keep(frame, item.target, target)
-}
-
-fn address(frame: operand.Frame, item: code.Code) {
-    const target = operand.goal(frame, item.target, 16)
-    encode.address(frame.stream, target, operand.local(frame, item.left.word))
-    operand.keep(frame, item.target, target)
-}
-
-fn load(frame: operand.Frame, item: code.Code) {
-    const target = operand.goal(frame, item.target, 16)
-    encode.load(frame.stream, target, operand.local(frame, item.left.word))
-    operand.keep(frame, item.target, target)
-}
-
-fn store(frame: operand.Frame, item: code.Code) {
-    const value = operand.pull(frame, item.left, 16)
-    encode.store(frame.stream, encode.Register { code: value }, operand.local(frame, item.right.word))
-}
-
-fn increment(frame: operand.Frame, item: code.Code) {
-    const value = operand.pull(frame, item.left, 16)
-    const slot = operand.local(frame, item.right.word)
-    encode.load(frame.stream, encode.Register { code: 8 }, slot)
-    encode.emit(frame.stream, 0x8b000108 | (value << 16))
-    encode.store(frame.stream, encode.Register { code: 8 }, slot)
-}
-
-fn page(frame: operand.Frame, item: code.Code, target: patch.Target) {
-    const register = operand.goal(frame, item.target, 16)
-    encode.page(frame.stream, target, register)
-    operand.keep(frame, item.target, register)
+pub view Emitter {
+    pub frame: &var operand.Frame
 }
 
 bucket decode(raw: u32) -> opcode.Code on raw {
@@ -103,49 +56,132 @@ bucket decode(raw: u32) -> opcode.Code on raw {
     _ => opcode.Code.idle
 }
 
-pub fn lower(frame: operand.Frame, item: code.Code, meta: &[u64], pad: trap.Trap) {
-    early item.opcode == opcode.Code.idle.raw()
-    switch decode(item.opcode) {
-        opcode.Code.idle => {}
-        opcode.Code.copy => copy(frame, item)
-        opcode.Code.literal => literal(frame, item)
-        opcode.Code.incoming => incoming(frame, item)
-        opcode.Code.address => address(frame, item)
-        opcode.Code.load => load(frame, item)
-        opcode.Code.store => store(frame, item)
-        opcode.Code.increment => increment(frame, item)
-        opcode.Code.binary => scalar.binary(frame, item)
-        opcode.Code.addition => scalar.immediate(frame, item, false)
-        opcode.Code.subtract => scalar.immediate(frame, item, true)
-        opcode.Code.shift => scalar.shift(frame, item)
-        opcode.Code.compare => scalar.compare(frame, item)
-        opcode.Code.equal => scalar.equal(frame, item)
-        opcode.Code.divide => scalar.divide(frame, item, pad)
-        opcode.Code.choose => scalar.choose(frame, item)
-        opcode.Code.invert => scalar.invert(frame, item)
-        opcode.Code.mask => scalar.mask(frame, item)
-        opcode.Code.extend => scalar.extend(frame, item)
-        opcode.Code.floating => mantissa.binary(frame, item)
-        opcode.Code.convert => mantissa.convert(frame, item)
-        opcode.Code.pool => page(frame, item, patch.Target.pool(item.left.word.as<usize>()))
-        opcode.Code.routine => page(frame, item, patch.Target.routine(item.left.word.as<usize>()))
-        opcode.Code.direct | opcode.Code.stacked => calls.direct(frame, item)
-        opcode.Code.indirect => calls.indirect(frame, item)
-        opcode.Code.dynamic => calls.dynamic(frame, item)
-        opcode.Code.runtime => calls.runtime(frame, item, meta)
-        opcode.Code.take => calls.take(frame, item)
-        opcode.Code.drop => calls.drop(frame, item)
-        opcode.Code.push => calls.push(frame, item)
-        opcode.Code.reserve => calls.reserve(frame, item)
-        opcode.Code.bounds => access.bounds(frame, item, pad)
-        opcode.Code.reach => access.reach(frame, item)
-        opcode.Code.write | opcode.Code.byte => access.write(frame, item, 1)
-        opcode.Code.quad => access.write(frame, item, 4)
-        opcode.Code.wide => access.write(frame, item, 8)
-        opcode.Code.slice => access.slice(frame, item, pad)
-        opcode.Code.record => access.record(frame, item)
-        opcode.Code.field => access.field(frame, item)
-        opcode.Code.replace => access.replace(frame, item)
-        opcode.Code.locate => access.locate(frame, item, pad)
+Emitter : Self {
+    fn glide(self: &var Self, item: code.Code) {
+        const target = self.frame.resolve(item.target)
+        const source = self.frame.resolve(item.left)
+        let writer = self.frame.writer()
+        writer.glide(target, source)
+    }
+    fn literal(self: &var Self, item: code.Code) {
+        const target = self.frame.goal(item.target, 16)
+        let writer = self.frame.writer()
+        writer.immediate(target, item.left.word)
+        self.frame.keep(item.target, target)
+    }
+    fn incoming(self: &var Self, item: code.Code) {
+        const target = self.frame.goal(item.target, 16)
+        const slot = self.frame.incoming(item.left.word)
+        let writer = self.frame.writer()
+        writer.load(target, slot)
+        self.frame.keep(item.target, target)
+    }
+    fn address(self: &var Self, item: code.Code) {
+        const target = self.frame.goal(item.target, 16)
+        const slot = self.frame.local(item.left.word)
+        let writer = self.frame.writer()
+        writer.address(target, slot)
+        self.frame.keep(item.target, target)
+    }
+    fn load(self: &var Self, item: code.Code) {
+        const target = self.frame.goal(item.target, 16)
+        const slot = self.frame.local(item.left.word)
+        let writer = self.frame.writer()
+        writer.load(target, slot)
+        self.frame.keep(item.target, target)
+    }
+    fn store(self: &var Self, item: code.Code) {
+        const value = self.frame.pull(item.left, 16)
+        const slot = self.frame.local(item.right.word)
+        let writer = self.frame.writer()
+        writer.store(encode.Register { code: value }, slot)
+    }
+    fn increment(self: &var Self, item: code.Code) {
+        const value = self.frame.pull(item.left, 16)
+        const slot = self.frame.local(item.right.word)
+        let writer = self.frame.writer()
+        writer.load(encode.Register { code: 8 }, slot)
+        writer.emit(0x8b000108 | (value << 16))
+        writer.store(encode.Register { code: 8 }, slot)
+    }
+    fn page(self: &var Self, item: code.Code, target: patch.Target) {
+        const register = self.frame.goal(item.target, 16)
+        let writer = self.frame.writer()
+        writer.page(target, register)
+        self.frame.keep(item.target, register)
+    }
+    fn compute(self: &var Self, item: code.Code, pad: &var trap.Trap, kind: opcode.Code) {
+        let emit = scalar.Emitter { frame: self.frame }
+        switch kind {
+            opcode.Code.binary => emit.binary(item)
+            opcode.Code.addition => emit.immediate(item, false)
+            opcode.Code.subtract => emit.immediate(item, true)
+            opcode.Code.shift => emit.shift(item)
+            opcode.Code.compare => emit.compare(item)
+            opcode.Code.equal => emit.match(item)
+            opcode.Code.divide => emit.divide(item, pad)
+            opcode.Code.choose => emit.choose(item)
+            opcode.Code.invert => emit.invert(item)
+            opcode.Code.mask => emit.mask(item)
+            opcode.Code.extend => emit.extend(item)
+            opcode.Code.idle | opcode.Code.copy | opcode.Code.literal | opcode.Code.incoming | opcode.Code.address | opcode.Code.load | opcode.Code.store | opcode.Code.increment | opcode.Code.floating | opcode.Code.convert | opcode.Code.pool | opcode.Code.routine | opcode.Code.direct | opcode.Code.indirect | opcode.Code.stacked | opcode.Code.dynamic | opcode.Code.runtime | opcode.Code.take | opcode.Code.drop | opcode.Code.push | opcode.Code.reach | opcode.Code.write | opcode.Code.slice | opcode.Code.record | opcode.Code.replace | opcode.Code.locate | opcode.Code.reserve | opcode.Code.field | opcode.Code.bounds | opcode.Code.byte | opcode.Code.quad | opcode.Code.wide => {}
+        }
+    }
+    fn invoke(self: &var Self, item: code.Code, meta: &[u64], kind: opcode.Code) {
+        let emit = calls.Emitter { frame: self.frame }
+        switch kind {
+            opcode.Code.direct | opcode.Code.stacked => emit.direct(item)
+            opcode.Code.indirect => emit.indirect(item)
+            opcode.Code.dynamic => emit.dynamic(item)
+            opcode.Code.runtime => emit.runtime(item, meta)
+            opcode.Code.take => emit.take(item)
+            opcode.Code.drop => emit.drop(item)
+            opcode.Code.push => emit.push(item)
+            opcode.Code.reserve => emit.reserve(item)
+            opcode.Code.idle | opcode.Code.copy | opcode.Code.literal | opcode.Code.incoming | opcode.Code.address | opcode.Code.load | opcode.Code.store | opcode.Code.increment | opcode.Code.binary | opcode.Code.addition | opcode.Code.subtract | opcode.Code.shift | opcode.Code.compare | opcode.Code.equal | opcode.Code.divide | opcode.Code.choose | opcode.Code.invert | opcode.Code.mask | opcode.Code.extend | opcode.Code.floating | opcode.Code.convert | opcode.Code.pool | opcode.Code.routine | opcode.Code.reach | opcode.Code.write | opcode.Code.slice | opcode.Code.record | opcode.Code.replace | opcode.Code.locate | opcode.Code.field | opcode.Code.bounds | opcode.Code.byte | opcode.Code.quad | opcode.Code.wide => {}
+        }
+    }
+    fn access(self: &var Self, item: code.Code, pad: &var trap.Trap, kind: opcode.Code) {
+        let emit = access.Emitter { frame: self.frame }
+        switch kind {
+            opcode.Code.bounds => emit.bounds(item, pad)
+            opcode.Code.reach => emit.reach(item)
+            opcode.Code.write | opcode.Code.byte => emit.write(item, 1)
+            opcode.Code.quad => emit.write(item, 4)
+            opcode.Code.wide => emit.write(item, 8)
+            opcode.Code.slice => emit.slice(item, pad)
+            opcode.Code.record => emit.record(item)
+            opcode.Code.field => emit.field(item)
+            opcode.Code.replace => emit.replace(item)
+            opcode.Code.locate => emit.locate(item, pad)
+            opcode.Code.idle | opcode.Code.copy | opcode.Code.literal | opcode.Code.incoming | opcode.Code.address | opcode.Code.load | opcode.Code.store | opcode.Code.increment | opcode.Code.binary | opcode.Code.addition | opcode.Code.subtract | opcode.Code.shift | opcode.Code.compare | opcode.Code.equal | opcode.Code.divide | opcode.Code.choose | opcode.Code.invert | opcode.Code.mask | opcode.Code.extend | opcode.Code.floating | opcode.Code.convert | opcode.Code.pool | opcode.Code.routine | opcode.Code.direct | opcode.Code.indirect | opcode.Code.stacked | opcode.Code.dynamic | opcode.Code.runtime | opcode.Code.take | opcode.Code.drop | opcode.Code.push | opcode.Code.reserve => {}
+        }
+    }
+    pub fn lower(self: &var Self, item: code.Code, meta: &[u64], pad: &var trap.Trap) {
+        early item.opcode == opcode.Code.idle.raw()
+        const kind = decode(item.opcode)
+        switch kind {
+            opcode.Code.idle => {}
+            opcode.Code.copy => self.glide(item)
+            opcode.Code.literal => self.literal(item)
+            opcode.Code.incoming => self.incoming(item)
+            opcode.Code.address => self.address(item)
+            opcode.Code.load => self.load(item)
+            opcode.Code.store => self.store(item)
+            opcode.Code.increment => self.increment(item)
+            opcode.Code.binary | opcode.Code.addition | opcode.Code.subtract | opcode.Code.shift | opcode.Code.compare | opcode.Code.equal | opcode.Code.divide | opcode.Code.choose | opcode.Code.invert | opcode.Code.mask | opcode.Code.extend => self.compute(item, pad, kind)
+            opcode.Code.floating => {
+                let emit = mantissa.Emitter { frame: self.frame }
+                emit.binary(item)
+            }
+            opcode.Code.convert => {
+                let emit = mantissa.Emitter { frame: self.frame }
+                emit.convert(item)
+            }
+            opcode.Code.pool => self.page(item, patch.Target.pool(item.left.word.as<usize>()))
+            opcode.Code.routine => self.page(item, patch.Target.routine(item.left.word.as<usize>()))
+            opcode.Code.direct | opcode.Code.stacked | opcode.Code.indirect | opcode.Code.dynamic | opcode.Code.runtime | opcode.Code.take | opcode.Code.drop | opcode.Code.push | opcode.Code.reserve => self.invoke(item, meta, kind)
+            opcode.Code.bounds | opcode.Code.reach | opcode.Code.write | opcode.Code.byte | opcode.Code.quad | opcode.Code.wide | opcode.Code.slice | opcode.Code.record | opcode.Code.field | opcode.Code.replace | opcode.Code.locate => self.access(item, pad, kind)
+        }
     }
 }

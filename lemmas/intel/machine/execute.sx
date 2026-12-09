@@ -1,16 +1,10 @@
 import abi.select
 import encoding
-import machine.address
-import machine.cache
-import machine.plan.call.plan
-import machine.plan.call.table
-import machine.plan.drive.space
-import machine.plan.drive.unit
-import machine.plan.machine.code
-import machine.plan.machine.operand
-import machine.plan.machine.tape
-import machine.register.assign
-import machine.register.pool
+import machine.{address, cache}
+import machine.plan.call.{plan, table}
+import machine.plan.drive.{space, unit}
+import machine.plan.machine.{code, operand, tape}
+import machine.register.{assign, pool}
 import site.text.operators
 import ssa.graph
 
@@ -24,6 +18,8 @@ view Matter {
     pub inputs: &[u64]
     pub fast: bool
 }
+
+Matter : Copy {}
 
 view Batch {
     pub words: &var [u64]
@@ -51,77 +47,24 @@ fn side(inputs: &[u64], item: graph.Node, index: usize) -> operand.Operand {
 }
 
 fn right(nodes: &[u64], item: graph.Node, inputs: &[u64]) -> operand.Operand {
-    early address.skip(address.Scan { literals: nodes, inputs }, item) => operand.none()
+    const scan = address.Scan { literals: nodes, inputs }
+    early scan.skip(item) => operand.none()
     let folded = cache.immediate(nodes, item, inputs)
     early folded != pool.bridge => operand.literal(folded)
     side(inputs, item, 1)
 }
 
-fn index(item: graph.Node, matter: Matter) -> operand.Operand {
+fn index(matter: Matter, item: graph.Node) -> operand.Operand {
     early item.opcode != 50 && item.opcode != 51 && item.opcode != 60 => side(matter.inputs, item, 2)
-    const offset = address.offset(address.Scan { literals: matter.literals, inputs: matter.inputs }, item)
+    const scan = address.Scan { literals: matter.literals, inputs: matter.inputs }
+    const offset = scan.offset(item)
     early offset == pool.absent => side(matter.inputs, item, 2)
     operand.literal(offset)
 }
 
-fn target(item: graph.Node) -> operand.Operand {
-    early item.outputs.count == 0 => operand.none()
-    operand.virtual(item.outputs.start)
-}
-
-fn operate(step: usize, item: graph.Node, batch: Batch, matter: Matter) -> usize {
-    let cursor = step
-    let extra = operators.pick(address.direct(address.Scan { literals: matter.literals, inputs: matter.inputs }, item), 4, 3)
-    loop {
-        early extra >= item.inputs.count => break
-        cursor = emit(batch.words, cursor, code.keep(side(matter.inputs, item, extra)))
-        extra += 1
-    }
-    let calm = cache.immediate(matter.literals, item, matter.inputs) != pool.bridge
-    let effect = code.Effect { reads: 0, writes: 0, hazard: cache.clobber(item.opcode, calm), reuse: cache.fused(item.opcode) }
-    let built = code.Code { opcode: item.opcode.as<u32>(), target: target(item), left: side(matter.inputs, item, 0), right: right(matter.literals, item, matter.inputs), extra: index(item, matter), effect }
-    cursor = emit(batch.words, cursor, built)
-    let more = 1
-    loop {
-        early more >= item.outputs.count => break
-        cursor = emit(batch.words, cursor, code.Code { target: operand.virtual(item.outputs.start + more), ..code.plain(1) })
-        more += 1
-    }
-    cursor
-}
-
-fn value(batch: Batch, slot: usize) -> operand.Operand {
-    const word = batch.literals[slot]
-    early word != pool.bridge => operand.literal(word)
-    operand.virtual(slot)
-}
-
-fn copies(step: usize, edge: graph.Branch, formal: graph.Range, batch: Batch) -> usize {
-    let count = edge.inputs.count
-    early count > formal.count => copies(step, graph.Branch { inputs: graph.Range { start: edge.inputs.start, count: formal.count }, ..edge }, formal, batch)
-    let cursor = step
-    for index in 0..count {
-        let effect = code.Effect { reads: 0, writes: 0, hazard: 0, reuse: true }
-        let source = batch.inputs[edge.inputs.start + index].as<usize>()
-        let item = code.Code { opcode: 1, target: operand.virtual(formal.start + index), left: value(batch, source), right: operand.none(), extra: operand.none(), effect }
-        cursor = emit(batch.words, cursor, item)
-    }
-    cursor
-}
-
-fn relate(step: usize, entry: graph.Block, batch: Batch) -> usize {
-    early entry.term.raw() < 2 => step
-    let pair = graph.unpack(entry.condition)
-    let effect = code.Effect { reads: 0, writes: 0, hazard: 0, reuse: false }
-    let item = code.Code {
-        opcode: 21,
-        target: operand.none(),
-        left: operand.virtual(pair.start),
-        right: cache.relation(entry, batch.literals),
-        extra: operand.none(),
-        effect,
-    }
-    emit(batch.words, step, item)
+fn target(outputs: graph.Range) -> operand.Operand {
+    early outputs.count == 0 => operand.none()
+    operand.virtual(outputs.start)
 }
 
 fn supply(wide: bool) -> pool.Pool {
@@ -130,58 +73,113 @@ fn supply(wide: bool) -> pool.Pool {
     pool.Pool { caller: base.caller & (512 ^ 0xffffffffffffffff), ..base }
 }
 
-fn hint(item: graph.Node, wide: bool) -> u64 {
-    let shift = item.operand.as<usize>()
+fn hint(operand: u64, wide: bool) -> u64 {
+    let shift = operand.as<usize>()
     early !wide => encoding.index(select.lane(shift))
     encoding.index(select.lane(shift + 1))
 }
 
 fn incoming(words: &var [u64], hints: &var [u64], item: graph.Node, wide: bool) {
     const value = item.outputs.start
-    hints[value] = hint(item, wide)
+    hints[value] = hint(item.operand, wide)
     const effect = code.Effect { reads: 0, writes: 0, hazard: 0, reuse: false }
     const built = code.Code { opcode: 3, target: operand.virtual(value), left: operand.fixed(hints[value]), right: operand.none(), extra: operand.none(), effect }
     code.write(words, 0, built)
 }
 
-fn ground(step: usize, item: graph.Node, batch: Batch) -> usize {
-    early item.outputs.count == 0 => step
-    let built = code.Code { target: operand.virtual(item.outputs.start), left: operand.literal(item.operand), ..code.plain(2) }
-    emit(batch.words, step, built)
-}
-
-fn forward(step: usize, item: graph.Node, batch: Batch, matter: Matter) -> usize {
-    early item.opcode == 2 => ground(step, item, batch)
-    early item.opcode == 0 || (item.opcode == 3 && matter.fast) => step
-    operate(step, item, batch, matter)
-}
-
-fn deliver(step: usize, entry: graph.Block, exit: Exit) -> usize {
-    early entry.term != graph.Term.leave => step
-    let edge = entry.taken
-    let cursor = step
-    for index in 0..edge.inputs.count {
-        let value = exit.inputs[edge.inputs.start + index].as<usize>()
-        early exit.returns && exit.literals[value] != pool.bridge => continue
-        exit.hints[value] = cache.chosen(exit.returns, index, exit.hints[value])
-        cursor = emit(exit.words, cursor, code.keep(operand.virtual(value)))
+Batch : Self {
+    fn value(self: &Self, slot: usize) -> operand.Operand {
+        const word = self.literals[slot]
+        early word != pool.bridge => operand.literal(word)
+        operand.virtual(slot)
     }
-    cursor
+    fn operate(self: &var Self, step: usize, item: graph.Node, matter: Matter) -> usize {
+        let cursor = step
+        const scan = address.Scan { literals: matter.literals, inputs: matter.inputs }
+        let extra = operators.pick(scan.direct(item), 4, 3)
+        loop {
+            early extra >= item.inputs.count => break
+            cursor = emit(self.words, cursor, code.keep(side(matter.inputs, item, extra)))
+            extra += 1
+        }
+        let calm = cache.immediate(matter.literals, item, matter.inputs) != pool.bridge
+        let effect = code.Effect { reads: 0, writes: 0, hazard: cache.hazard(item.opcode, calm), reuse: cache.fused(item.opcode) }
+        let built = code.Code { opcode: item.opcode.as<u32>(), target: target(item.outputs), left: side(matter.inputs, item, 0), right: right(matter.literals, item, matter.inputs), extra: index(matter, item), effect }
+        cursor = emit(self.words, cursor, built)
+        let more = 1
+        loop {
+            early more >= item.outputs.count => break
+            cursor = emit(self.words, cursor, code.Code { target: operand.virtual(item.outputs.start + more), ..code.plain(1) })
+            more += 1
+        }
+        cursor
+    }
+    fn ground(self: &var Self, step: usize, item: graph.Node) -> usize {
+        early item.outputs.count == 0 => step
+        let built = code.Code { target: operand.virtual(item.outputs.start), left: operand.literal(item.operand), ..code.plain(2) }
+        emit(self.words, step, built)
+    }
+    fn forward(self: &var Self, step: usize, item: graph.Node, matter: Matter) -> usize {
+        early item.opcode == 2 => self.ground(step, item)
+        early item.opcode == 0 || (item.opcode == 3 && matter.fast) => step
+        self.operate(step, item, matter)
+    }
+    fn copies(self: &var Self, step: usize, edge: graph.Branch, formal: graph.Range) -> usize {
+        let count = edge.inputs.count
+        early count > formal.count => self.copies(step, graph.Branch { inputs: graph.Range { start: edge.inputs.start, count: formal.count }, ..edge }, formal)
+        let cursor = step
+        for slot in 0..count {
+            let effect = code.Effect { reads: 0, writes: 0, hazard: 0, reuse: true }
+            let source = self.inputs[edge.inputs.start + slot].as<usize>()
+            let item = code.Code { opcode: 1, target: operand.virtual(formal.start + slot), left: self.value(source), right: operand.none(), extra: operand.none(), effect }
+            cursor = emit(self.words, cursor, item)
+        }
+        cursor
+    }
+    fn relate(self: &var Self, step: usize, entry: graph.Block) -> usize {
+        early entry.term.raw() < 2 => step
+        let pair = graph.unpack(entry.condition)
+        let effect = code.Effect { reads: 0, writes: 0, hazard: 0, reuse: false }
+        let item = code.Code {
+            opcode: 21,
+            target: operand.none(),
+            left: operand.virtual(pair.start),
+            right: cache.relation(self.literals, entry),
+            extra: operand.none(),
+            effect,
+        }
+        emit(self.words, step, item)
+    }
+    fn branches(self: &var Self, step: usize, entry: graph.Block, routine: &graph.Routine) -> usize {
+        early entry.term == graph.Term.leave => step
+        let next = self.relate(step, entry)
+        const taken = graph.block(routine.arena.blocks, entry.taken.target)
+        next = self.copies(next, entry.taken, taken.formal)
+        early entry.term == graph.Term.jump => next
+        const fall = graph.block(routine.arena.blocks, entry.fall.target)
+        self.copies(next, entry.fall, fall.formal)
+    }
 }
 
-fn branches(step: usize, entry: graph.Block, batch: Batch, routine: &graph.Routine) -> usize {
-    early entry.term == graph.Term.leave => step
-    let next = relate(step, entry, batch)
-    const taken = graph.block(routine.arena.blocks, entry.taken.target)
-    next = copies(next, entry.taken, taken.formal, batch)
-    early entry.term == graph.Term.jump => next
-    const fall = graph.block(routine.arena.blocks, entry.fall.target)
-    copies(next, entry.fall, fall.formal, batch)
+Exit : Self {
+    fn deliver(self: &var Self, step: usize, entry: graph.Block) -> usize {
+        early entry.term != graph.Term.leave => step
+        let edge = entry.taken
+        let cursor = step
+        for slot in 0..edge.inputs.count {
+            let value = self.inputs[edge.inputs.start + slot].as<usize>()
+            early self.returns && self.literals[value] != pool.bridge => continue
+            self.hints[value] = cache.chosen(self.returns, slot, self.hints[value])
+            cursor = emit(self.words, cursor, code.keep(operand.virtual(value)))
+        }
+        cursor
+    }
 }
 
 pub fn allocate(state: unit.State, routine: &var graph.Routine, scratch: Scratch, cursor: graph.Range) -> Option<unit.Score> {
-    early !unit.prepare(state, routine) => Option.none
-    let reached = graph.traverse(routine, 0)
+    const carrier = state
+    early !carrier.prepare(routine) => Option.none
+    let reached = routine.traverse(0)
     early reached == 0 => Option.none
     let values = routine.tally.values
     early values > scratch.homes.len() => Option.none
@@ -195,17 +193,17 @@ pub fn allocate(state: unit.State, routine: &var graph.Routine, scratch: Scratch
     let nodes = &routine.arena.nodes[..routine.tally.nodes * graph.width]
     let words = List.filled(values, pool.bridge)
     early words.len() != values => Option.none
-    cache.literals(routine, &var words)
+    cache.literals(&var words, routine)
     let inputs = routine.arena.inputs
     let limit = machine.words.len() / code.width
     let step: usize = 0
     let matter = Matter { literals: &words, inputs, fast }
     let program = tape.Tape { words: machine.words, bounds: machine.bounds }
-    for index in 0..reached {
-        const block = routine.arena.scratch[index].as<usize>()
+    for slot in 0..reached {
+        const block = routine.arena.scratch[slot].as<usize>()
         const entry = graph.block(routine.arena.blocks, block)
-        for cursor in 0..entry.nodes.count {
-            const item = graph.node(nodes, entry.nodes.start + cursor)
+        for at in 0..entry.nodes.count {
+            const item = graph.node(nodes, entry.nodes.start + at)
             cache.prefer(&var hints, item)
             early item.opcode != 3 || !fast || item.outputs.count == 0 => continue
             early step >= limit => Option.none
@@ -214,23 +212,26 @@ pub fn allocate(state: unit.State, routine: &var graph.Routine, scratch: Scratch
         }
     }
     const returns = pact.mode == plan.Mode.registers || (pact.mode == plan.Mode.stack && routine.header.radio <= 2)
-    for index in 0..reached {
-        const block = routine.arena.scratch[index].as<usize>()
+    for slot in 0..reached {
+        const block = routine.arena.scratch[slot].as<usize>()
         const entry = graph.block(routine.arena.blocks, block)
-        const start = operators.pick(index == 0, 0, step)
-        for cursor in 0..entry.nodes.count {
-            step = forward(step, graph.node(nodes, entry.nodes.start + cursor), Batch { words: program.words, inputs, literals: &words }, matter)
+        const start = operators.pick(slot == 0, 0, step)
+        let batch = Batch { words: program.words, inputs, literals: &words }
+        for at in 0..entry.nodes.count {
+            step = batch.forward(step, graph.node(nodes, entry.nodes.start + at), matter)
         }
-        step = deliver(step, entry, Exit { words: program.words, hints: &var hints, inputs, literals: &words, returns })
-        step = branches(step, entry, Batch { words: program.words, inputs, literals: &words }, routine)
+        let leave = Exit { words: program.words, hints: &var hints, inputs, literals: &words, returns }
+        step = leave.deliver(step, entry)
+        let tail = Batch { words: program.words, inputs, literals: &words }
+        step = tail.branches(step, entry, routine)
         early step > limit => Option.none
         tape.mark(&var program, block, tape.Segment { start, stop: step })
     }
     let selected = tape.Tape { words: &var program.words[..step * code.width], bounds: program.bounds }
     cache.prune(selected.words, &var words)
     let band = assign.Band { homes: &var scratch.homes[..values], scratch: machine.scratch }
-    let outcome = assign.flow(assign.Input { program: &selected, routine, hints: &hints }, supply(wide), &var band)
+    let outcome = band.flow(assign.Input { program: &selected, routine, hints: &hints }, supply(wide))
     early !outcome.live => Option.none
-    cache.arguments(routine, band.homes, fast)
-    unit.score(state, routine, outcome, cursor)
+    cache.arguments(band.homes, routine, fast)
+    carrier.score(routine, outcome, cursor)
 }

@@ -1,7 +1,6 @@
 import plan.call.plan
 import site.text.operators
-import ssa.catalog
-import ssa.graph
+import ssa.{catalog, graph}
 import table
 
 pub view Input {
@@ -24,37 +23,19 @@ bucket allowed(opcode: u64) -> Body on opcode {
     _ => Body.denied
 }
 
+enum Local {
+    yes
+    no
+}
+
+bucket local(opcode: u64) -> Local on opcode {
+    16 | 17 | 18 => Local.yes
+    _ => Local.no
+}
+
 fn deny(words: &var [u64], ordinal: usize, count: usize) {
     early ordinal >= count
     table.close(words, ordinal)
-}
-
-fn exports(input: Input, summary: catalog.Summary, table: &var [u64]) {
-    const meta = input.meta
-    early meta.len() < 16
-    const total = (meta[2] + meta[3]).as<usize>()
-    for index in 0..total {
-        const at = 16 + index * 8
-        early at >= meta.len() => continue
-        deny(table, meta[at].as<usize>(), summary.routines)
-    }
-}
-
-fn boundary(input: Input, summary: catalog.Summary, table: &var [u64]) {
-    const words = input.words
-    const count = summary.routines
-    const entry = operators.widen(summary.end + 1 < words.len(), words[summary.end + 1], count.as<u64>()).as<usize>()
-    deny(table, entry, count)
-    exports(input, summary, table)
-    for ordinal in 0..count {
-        const item = catalog.entry(table, ordinal)
-        const steps = (item.end - item.begin) / 2 + 1
-        for step in 0..steps {
-            const at = item.begin + step * 2
-            early words[at] != 70 => continue
-            deny(table, words[at + 1].as<usize>(), count)
-        }
-    }
 }
 
 fn direct(words: &[u64], item: catalog.Entry) -> bool {
@@ -74,37 +55,28 @@ fn terminal(radio: u64, opcode: u64) -> bool {
     radio == 0 && (opcode == 14 || opcode == 46)
 }
 
-fn simple(words: &[u64], item: catalog.Entry) -> bool {
-    const header = item.header
-    early !header.shaped || header.arity > 16 || header.radio > 2 || header.slots > 16 => false
-    const steps = (item.end - item.begin) / 2
-    early steps < 1 || steps > 16 || !terminal(header.radio, words[item.end]) => false
-    let step: usize = 0
-    loop {
-        early step >= steps => break true
-        const at = item.begin + step * 2
-        const opcode = words[at]
-        const operand = words[at + 1]
-        const valid = switch allowed(opcode) {
-            Body.allowed => true
-            Body.denied => false
-        }
-        early !valid => break false
-        early opcode == 3 && operand >= header.arity => break false
-        early (opcode == 16 || opcode == 17 || opcode == 18) && operand >= header.slots => break false
-        step += 1
-    }
+fn header(item: graph.Header) -> bool {
+    early !item.shaped || item.arity > 16 => false
+    item.radio <= 2 && item.slots <= 16
 }
 
-pub fn bind(input: Input, summary: catalog.Summary, limits: plan.Limits, words: &var [u64]) {
-    boundary(input, summary, words)
-    for ordinal in 0..summary.routines {
-        const item = catalog.entry(words, ordinal)
-        const arity = item.header.arity.as<usize>()
-        const radio = item.header.radio.as<usize>()
-        const fallback = plan.stack(radio)
-        early table.closed(words, ordinal) && store(words, ordinal, fallback) => continue
-        table.write(words, ordinal, contract(input, item, limits, fallback))
+fn step(opcode: u64, operand: u64, head: graph.Header) -> bool {
+    early allowed(opcode) == Body.denied => false
+    early opcode == 3 && operand >= head.arity => false
+    !(local(opcode) == Local.yes && operand >= head.slots)
+}
+
+fn simple(words: &[u64], item: catalog.Entry) -> bool {
+    const head = item.header
+    early !header(head) => false
+    const steps = (item.end - item.begin) / 2
+    early steps < 1 || steps > 16 || !terminal(head.radio, words[item.end]) => false
+    let cursor: usize = 0
+    loop {
+        early cursor >= steps => break true
+        const at = item.begin + cursor * 2
+        early !step(words[at], words[at + 1], head) => break false
+        cursor += 1
     }
 }
 
@@ -113,18 +85,61 @@ fn store(words: &var [u64], ordinal: usize, pact: plan.Plan) -> bool {
     true
 }
 
-fn contract(input: Input, item: catalog.Entry, limits: plan.Limits, fallback: plan.Plan) -> plan.Plan {
-    const expand = simple(input.words, item)
-    early !direct(input.words, item) => plan.Plan { expand, ..fallback }
-    const pact = plan.route(limits, item.header.arity.as<usize>(), item.header.radio.as<usize>())
-    plan.Plan { expand, ..pact }
+enum Meta: usize {
+    exports = 2
+    imports = 3
+}
+
+Input : Self {
+    fn exports(self: &Self, summary: catalog.Summary, words: &var [u64]) {
+        const meta = self.meta
+        early meta.len() < 16
+        const total = (meta[Meta.exports.raw()] + meta[Meta.imports.raw()]).as<usize>()
+        for index in 0..total {
+            const at = 16 + index * 8
+            early at >= meta.len() => continue
+            deny(words, meta[at].as<usize>(), summary.routines)
+        }
+    }
+    fn boundary(self: &Self, summary: catalog.Summary, words: &var [u64]) {
+        const stream = self.words
+        const count = summary.routines
+        const entry = operators.widen(summary.end + 1 < stream.len(), stream[summary.end + 1], count.as<u64>()).as<usize>()
+        deny(words, entry, count)
+        self.exports(summary, words)
+        for ordinal in 0..count {
+            const item = catalog.entry(words, ordinal)
+            const steps = (item.end - item.begin) / 2 + 1
+            for cursor in 0..steps {
+                const at = item.begin + cursor * 2
+                early stream[at] != 70 => continue
+                deny(words, stream[at + 1].as<usize>(), count)
+            }
+        }
+    }
+    fn contract(self: &Self, item: catalog.Entry, limits: plan.Limits, fallback: plan.Plan) -> plan.Plan {
+        const expand = simple(self.words, item)
+        early !direct(self.words, item) => plan.Plan { expand, ..fallback }
+        const pact = plan.route(limits, item.header.arity.as<usize>(), item.header.radio.as<usize>())
+        plan.Plan { expand, ..pact }
+    }
+    pub fn bind(self: &Self, summary: catalog.Summary, limits: plan.Limits, words: &var [u64]) {
+        self.boundary(summary, words)
+        for ordinal in 0..summary.routines {
+            const item = catalog.entry(words, ordinal)
+            const radio = item.header.radio.as<usize>()
+            const fallback = plan.stack(radio)
+            early table.closed(words, ordinal) && store(words, ordinal, fallback) => continue
+            table.write(words, ordinal, self.contract(item, limits, fallback))
+        }
+    }
 }
 
 pub fn frame(routine: &graph.Routine, spills: usize, saved: u64) -> plan.Frame {
     let calls = false
     for index in 0..routine.tally.nodes {
         const item = graph.node(routine.arena.nodes, index)
-        calls = calls || plan.clobber(item.opcode)
+        calls = calls || plan.breaks(item.opcode)
     }
     plan.Frame { calls, slots: routine.header.slots.as<usize>(), spills, saved }
 }

@@ -1,6 +1,5 @@
 import graph
-import pass.control.dominate
-import pass.control.loops
+import pass.control.{dominate, loops}
 import site.text.operators
 
 struct Layout {
@@ -22,64 +21,16 @@ struct Site {
 
 Site : Copy {}
 
-fn cycles(routine: &graph.Routine) -> bool {
+fn cycles(blocks: &[u64], count: usize) -> bool {
     let block: usize = 0
     loop {
-        early block >= routine.tally.blocks => break false
-        const entry = graph.block(routine.arena.blocks, block)
+        early block >= count => break false
+        const entry = graph.block(blocks, block)
         const current = block
         block += 1
         early entry.term.raw() == 0 => continue
         early entry.taken.target <= current || (entry.term.raw() >= 2 && entry.fall.target <= current) => break true
     }
-}
-
-fn owners(routine: &var graph.Routine, layout: Layout, reached: usize) {
-    for step in 0..reached {
-        const block = routine.arena.scratch[step].as<usize>()
-        const entry = graph.block(routine.arena.blocks, block)
-        for lane in 0..entry.formal.count {
-            routine.arena.scratch[layout.values + entry.formal.start + lane] = block.as<u64>()
-        }
-        for offset in 0..entry.nodes.count {
-            const index = entry.nodes.start + offset
-            const item = graph.node(routine.arena.nodes, index)
-            early item.opcode == 0 => continue
-            define(routine, layout, item.outputs, graph.Range { start: block, count: index + 1 })
-        }
-    }
-}
-
-fn define(routine: &var graph.Routine, layout: Layout, values: graph.Range, owner: graph.Range) {
-    for lane in 0..values.count {
-        routine.arena.scratch[layout.values + values.start + lane] = graph.pack(owner)
-    }
-}
-
-fn available(routine: &graph.Routine, layout: Layout, gate: usize, inputs: graph.Range) -> bool {
-    let step: usize = 0
-    loop {
-        early step == inputs.count => break true
-        const value = routine.arena.inputs[inputs.start + step].as<usize>()
-        const origin = graph.unpack(routine.arena.scratch[layout.values + value]).start
-        early !dominate.covers(routine.arena.scratch, layout.forest.tree, graph.Range { start: origin, count: gate }) => break false
-        step += 1
-    }
-}
-
-fn literal(routine: &graph.Routine, layout: Layout, input: usize) -> Option<u64> {
-    const value = routine.arena.inputs[input].as<usize>()
-    const origin = graph.unpack(routine.arena.scratch[layout.values + value]).count
-    early origin == 0 => Option.none
-    const item = graph.node(routine.arena.nodes, origin - 1)
-    early item.opcode != 2 => Option.none
-    Option.some(item.operand)
-}
-
-fn known(routine: &graph.Routine, layout: Layout, inputs: graph.Range) -> Option<bool> {
-    const index = literal(routine, layout, inputs.start + 2)?
-    const length = literal(routine, layout, inputs.start + 1)?
-    Option.some(index < length)
 }
 
 enum Effect {
@@ -96,113 +47,165 @@ bucket effect(opcode: u64) -> Effect on opcode {
     _ => Effect.other
 }
 
-fn assure(routine: &var graph.Routine, layout: Layout, index: usize) -> graph.Node {
-    let item = graph.node(routine.arena.nodes, index)
-    early effect(item.opcode) != Effect.checked || (item.flags & graph.safe) != 0 => item
-    const valid = switch known(routine, layout, item.inputs) {
-        Option.some(truth) => truth
-        Option.none => false
+fn safe(opcode: u64, flags: u64, kind: Effect) -> bool {
+    early kind == Effect.pure => true
+    opcode == 60 && (flags & graph.safe) != 0
+}
+
+fn movable(opcode: u64, flags: u64, kind: Effect, first: bool) -> bool {
+    early safe(opcode, flags, kind) => true
+    opcode == 60 && first
+}
+
+Layout : Self {
+    fn define(self: &Self, routine: &var graph.Routine, values: graph.Range, owner: graph.Range) {
+        for lane in 0..values.count {
+            routine.arena.scratch[self.values + values.start + lane] = graph.pack(owner)
+        }
     }
-    early !valid => item
-    item.flags = item.flags | graph.safe
-    graph.write(routine.arena.nodes, index, item)
-    item
-}
-
-fn enqueue(routine: &var graph.Routine, layout: Layout, index: usize, gate: usize) {
-    const tail = routine.arena.scratch[layout.tails + gate].as<usize>()
-    const next = index.as<u64>() + 1
-    const cell = operators.widen(tail == 0, (layout.tails + routine.tally.blocks + gate).as<u64>(), (layout.links + tail - 1).as<u64>()).as<usize>()
-    routine.arena.scratch[cell] = next
-    routine.arena.scratch[layout.tails + gate] = next
-    routine.arena.scratch[layout.moves + index] = 1
-}
-
-fn movable(item: graph.Node, kind: Effect, first: bool) -> bool {
-    kind == Effect.pure || (item.opcode == 60 && ((item.flags & graph.safe) != 0 || first))
-}
-
-fn scan(routine: &var graph.Routine, layout: Layout, site: Site) -> bool {
-    const entry = graph.block(routine.arena.blocks, site.block)
-    let first = site.block == site.header
-    let moved = false
-    for step in 0..entry.nodes.count {
-        const index = entry.nodes.start + step
-        const item = assure(routine, layout, index)
-        early item.opcode == 0 => continue
-        const kind = effect(item.opcode)
-        const allowed = movable(item, kind, first)
-        first = first && (kind == Effect.pure || (item.opcode == 60 && (item.flags & graph.safe) != 0))
-        early !allowed || !available(routine, layout, site.gate, item.inputs) => continue
-        enqueue(routine, layout, index, site.gate)
-        define(routine, layout, item.outputs, graph.Range { start: site.gate, count: index + 1 })
-        moved = true
+    fn owners(self: &Self, routine: &var graph.Routine, reached: usize) {
+        for step in 0..reached {
+            const block = routine.arena.scratch[step].as<usize>()
+            const entry = graph.block(routine.arena.blocks, block)
+            for lane in 0..entry.formal.count {
+                routine.arena.scratch[self.values + entry.formal.start + lane] = block.as<u64>()
+            }
+            for offset in 0..entry.nodes.count {
+                const index = entry.nodes.start + offset
+                const item = graph.node(routine.arena.nodes, index)
+                early item.opcode == 0 => continue
+                self.define(routine, item.outputs, graph.Range { start: block, count: index + 1 })
+            }
+        }
     }
-    moved
-}
-
-fn copy(routine: &var graph.Routine, layout: Layout, index: usize, next: &var usize) {
-    const item = graph.node(routine.arena.nodes, index)
-    graph.write(&var routine.arena.scratch[layout.buffer..], *next, item)
-    *next = *next + 1
-}
-
-fn assemble(routine: &var graph.Routine, layout: Layout) {
-    const blocks = routine.tally.blocks
-    let count: usize = 0
-    for block in 0..blocks {
-        const entry = graph.block(routine.arena.blocks, block)
-        const start = count
+    fn available(self: &Self, routine: &graph.Routine, gate: usize, inputs: graph.Range) -> bool {
+        let step: usize = 0
+        loop {
+            early step == inputs.count => break true
+            const value = routine.arena.inputs[inputs.start + step].as<usize>()
+            const origin = graph.unpack(routine.arena.scratch[self.values + value]).start
+            early !dominate.covers(routine.arena.scratch, self.forest.tree, graph.Range { start: origin, count: gate }) => break false
+            step += 1
+        }
+    }
+    fn literal(self: &Self, routine: &graph.Routine, input: usize) -> Option<u64> {
+        const value = routine.arena.inputs[input].as<usize>()
+        const origin = graph.unpack(routine.arena.scratch[self.values + value]).count
+        early origin == 0 => Option.none
+        const item = graph.node(routine.arena.nodes, origin - 1)
+        early item.opcode != 2 => Option.none
+        Option.some(item.operand)
+    }
+    fn known(self: &Self, routine: &graph.Routine, inputs: graph.Range) -> Option<bool> {
+        const index = self.literal(routine, inputs.start + 2)?
+        const length = self.literal(routine, inputs.start + 1)?
+        Option.some(index < length)
+    }
+    fn assure(self: &Self, routine: &var graph.Routine, index: usize) -> graph.Node {
+        let item = graph.node(routine.arena.nodes, index)
+        early effect(item.opcode) != Effect.checked || (item.flags & graph.safe) != 0 => item
+        const valid = switch self.known(routine, item.inputs) {
+            Option.some(truth) => truth
+            Option.none => false
+        }
+        early !valid => item
+        item.flags = item.flags | graph.safe
+        graph.write(routine.arena.nodes, index, item)
+        item
+    }
+    fn enqueue(self: &Self, routine: &var graph.Routine, index: usize, gate: usize) {
+        const tail = routine.arena.scratch[self.tails + gate].as<usize>()
+        const next = index.as<u64>() + 1
+        const cell = operators.widen(tail == 0, (self.tails + routine.tally.blocks + gate).as<u64>(), (self.links + tail - 1).as<u64>()).as<usize>()
+        routine.arena.scratch[cell] = next
+        routine.arena.scratch[self.tails + gate] = next
+        routine.arena.scratch[self.moves + index] = 1
+    }
+    fn scan(self: &Self, routine: &var graph.Routine, site: Site) -> bool {
+        const entry = graph.block(routine.arena.blocks, site.block)
+        let first = site.block == site.header
+        let moved = false
         for step in 0..entry.nodes.count {
             const index = entry.nodes.start + step
-            early routine.arena.scratch[layout.moves + index] != 0 => continue
-            copy(routine, layout, index, &var count)
+            const item = self.assure(routine, index)
+            early item.opcode == 0 => continue
+            const kind = effect(item.opcode)
+            const allowed = movable(item.opcode, item.flags, kind, first)
+            first = first && safe(item.opcode, item.flags, kind)
+            early !allowed || !self.available(routine, site.gate, item.inputs) => continue
+            self.enqueue(routine, index, site.gate)
+            self.define(routine, item.outputs, graph.Range { start: site.gate, count: index + 1 })
+            moved = true
         }
-        let next = routine.arena.scratch[layout.tails + blocks + block]
-        loop {
-            early next == 0 => break
-            const index = next.as<usize>() - 1
-            copy(routine, layout, index, &var count)
-            next = routine.arena.scratch[layout.links + index]
-        }
-        graph.store(routine.arena.blocks, block, graph.Block { nodes: graph.Range { start, count: count - start }, ..entry })
+        moved
     }
-    routine.arena.nodes[..count * graph.width].copy(routine.arena.scratch[layout.buffer..layout.buffer + count * graph.width])
-    routine.tally.nodes = count
+    fn copy(self: &Self, routine: &var graph.Routine, index: usize, next: &var usize) {
+        const item = graph.node(routine.arena.nodes, index)
+        graph.write(&var routine.arena.scratch[self.buffer..], *next, item)
+        *next = *next + 1
+    }
+    fn assemble(self: &Self, routine: &var graph.Routine) {
+        const blocks = routine.tally.blocks
+        let count: usize = 0
+        for block in 0..blocks {
+            const entry = graph.block(routine.arena.blocks, block)
+            const start = count
+            for step in 0..entry.nodes.count {
+                const index = entry.nodes.start + step
+                early routine.arena.scratch[self.moves + index] != 0 => continue
+                self.copy(routine, index, &var count)
+            }
+            let next = routine.arena.scratch[self.tails + blocks + block]
+            loop {
+                early next == 0 => break
+                const index = next.as<usize>() - 1
+                self.copy(routine, index, &var count)
+                next = routine.arena.scratch[self.links + index]
+            }
+            graph.store(routine.arena.blocks, block, graph.Block { nodes: graph.Range { start, count: count - start }, ..entry })
+        }
+        routine.arena.nodes[..count * graph.width].copy(routine.arena.scratch[self.buffer..self.buffer + count * graph.width])
+        routine.tally.nodes = count
+    }
+    fn perform(self: &Self, routine: &var graph.Routine, reached: usize) -> bool {
+        self.owners(routine, reached)
+        for index in self.moves..self.buffer { routine.arena.scratch[index] = 0 }
+        let moved = false
+        for step in 0..reached {
+            const block = routine.arena.scratch[step].as<usize>()
+            const owner = routine.arena.scratch[self.forest.owners + block]
+            early owner == 0 => continue
+            const header = owner.as<usize>() - 1
+            const code = routine.arena.scratch[self.forest.gates + header]
+            early code == 0 => continue
+            const gate = code.as<usize>() - 1
+            early !dominate.covers(routine.arena.scratch, self.forest.tree, graph.Range { start: gate, count: block }) => continue
+            moved = self.scan(routine, Site { block, gate, header }) || moved
+        }
+        early !moved => false
+        self.assemble(routine)
+        true
+    }
 }
 
-fn perform(routine: &var graph.Routine, layout: Layout, reached: usize) -> bool {
-    owners(routine, layout, reached)
-    for index in layout.moves..layout.buffer { routine.arena.scratch[index] = 0 }
-    let moved = false
-    for step in 0..reached {
-        const block = routine.arena.scratch[step].as<usize>()
-        const owner = routine.arena.scratch[layout.forest.owners + block]
-        early owner == 0 => continue
-        const header = owner.as<usize>() - 1
-        const code = routine.arena.scratch[layout.forest.gates + header]
-        early code == 0 => continue
-        const gate = code.as<usize>() - 1
-        early !dominate.covers(routine.arena.scratch, layout.forest.tree, graph.Range { start: gate, count: block }) => continue
-        moved = scan(routine, layout, Site { block, gate, header }) || moved
-    }
-    early !moved => false
-    assemble(routine, layout)
-    true
+pub enum Pass {
+    hoist
 }
 
-pub fn run(routine: &var graph.Routine) -> bool {
-    const blocks = routine.tally.blocks
-    const nodes = routine.tally.nodes
-    const values = routine.tally.values
-    const buffer = blocks * 17 + 1 + values + nodes * 2
-    early blocks == 0 || buffer + nodes * graph.width > routine.arena.scratch.len() || !cycles(routine) => false
-    const reached = dominate.parents(routine, graph.Range { start: 0, count: blocks * 3 })
-    early reached != blocks => false
-    const tree = dominate.number(routine, reached)
-    const forest = loops.Layout { tree, owners: blocks * 8, gates: blocks * 9, roots: blocks * 10, queue: blocks * 11, heads: blocks * 12 }
-    early !loops.find(routine, forest, reached) => false
-    const base = blocks * 15 + 1
-    const layout = Layout { forest, values: base, moves: base + values, links: base + values + nodes, tails: base + values + nodes * 2, buffer }
-    perform(routine, layout, reached)
+Pass : graph.Pass {
+    fn apply(self: &Pass, routine: &var graph.Routine) -> bool {
+        const blocks = routine.tally.blocks
+        const nodes = routine.tally.nodes
+        const values = routine.tally.values
+        const buffer = blocks * 17 + 1 + values + nodes * 2
+        early blocks == 0 || buffer + nodes * graph.width > routine.arena.scratch.len() || !cycles(routine.arena.blocks, blocks) => false
+        const reached = routine.parents(0, blocks * 3)
+        early reached != blocks => false
+        const tree = dominate.number(reached, routine)
+        const forest = loops.Layout { tree, owners: blocks * 8, gates: blocks * 9, roots: blocks * 10, queue: blocks * 11, heads: blocks * 12 }
+        early !forest.find(routine, reached) => false
+        const base = blocks * 15 + 1
+        const layout = Layout { forest, values: base, moves: base + values, links: base + values + nodes, tails: base + values + nodes * 2, buffer }
+        layout.perform(routine, reached)
+    }
 }

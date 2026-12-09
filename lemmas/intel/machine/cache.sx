@@ -1,19 +1,54 @@
 import encoding
 import machine.plan.call.plan
-import machine.plan.machine.code
-import machine.plan.machine.operand
+import machine.plan.machine.{code, operand}
 import machine.register.pool
 import ssa.graph
 
-pub fn literals(routine: &graph.Routine, words: &var [u64]) {
+enum Kind {
+    shift
+    divide
+    narrow
+    call
+    middle
+    wide
+    none
+}
+
+bucket classify(opcode: u64) -> Kind on opcode {
+    54 | 55 | 68 => Kind.shift
+    56 | 57 => Kind.divide
+    19 | 33 | 48 | 73 | 74 => Kind.narrow
+    13 | 50 | 60 => Kind.middle
+    51 | 52 | 62 | 65 | 66 => Kind.wide
+    _ => Kind.none
+}
+
+enum Fuse {
+    yes
+    no
+}
+
+bucket valid(opcode: u64) -> Fuse on opcode {
+    10 | 11 | 30 | 31 | 54 | 55 | 67 | 68 => Fuse.yes
+    _ => Fuse.no
+}
+
+pub fn literals(words: &var [u64], routine: &graph.Routine) {
     for block in 0..routine.tally.blocks {
         const entry = graph.block(routine.arena.blocks, block)
         for step in 0..entry.nodes.count {
             const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
-            early item.opcode != 2 || item.outputs.count == 0 || !encoding.fits(item.operand) => continue
+            early item.opcode != 2 || item.outputs.count == 0 => continue
+            early !encoding.fits(item.operand) => continue
             words[item.outputs.start] = item.operand
         }
     }
+}
+
+fn touch(uses: &var [u64], value: usize) -> bool {
+    early value >= uses.len() => true
+    uses[value] += 1
+    true
 }
 
 fn revise(uses: &var [u64], entry: graph.Block) {
@@ -24,13 +59,7 @@ fn revise(uses: &var [u64], entry: graph.Block) {
     touch(uses, pair.count)
 }
 
-fn touch(uses: &var [u64], value: usize) -> bool {
-    early value >= uses.len() => true
-    uses[value] += 1
-    true
-}
-
-pub fn arguments(routine: &graph.Routine, homes: &var [u64], fast: bool) {
+pub fn arguments(homes: &var [u64], routine: &graph.Routine, fast: bool) {
     early fast || routine.header.arity == 0
     const zero: u64 = 0
     let uses = List.filled(homes.len(), zero)
@@ -73,25 +102,36 @@ pub fn prefer(hints: &var [u64], item: graph.Node) {
     }
 }
 
-pub fn clobber(opcode: u64, calm: bool) -> u64 {
-    early (opcode == 54 || opcode == 55 || opcode == 68) && !calm => 64
-    early opcode == 56 || opcode == 57 => encoding.division()
-    early opcode == 19 || opcode == 33 || opcode == 48 || opcode == 73 || opcode == 74 => 96
-    early plan.clobber(opcode) => encoding.callers()
-    early opcode == 13 || opcode == 50 || opcode == 60 => 224
-    early opcode == 51 || opcode == 52 || opcode == 62 || opcode == 65 || opcode == 66 => 8416
-    0
+pub fn hazard(opcode: u64, calm: bool) -> u64 {
+    switch classify(opcode) {
+        Kind.shift => {
+            early !calm => 64
+            0
+        }
+        Kind.divide => encoding.division
+        Kind.narrow => 96
+        Kind.middle => 224
+        Kind.wide => 8416
+        Kind.call | Kind.none => {
+            early plan.breaks(opcode) => encoding.callers
+            0
+        }
+    }
 }
 
 pub fn fused(opcode: u64) -> bool {
-    early opcode == 10 || opcode == 11 || opcode == 30 || opcode == 31 => true
-    opcode == 54 || opcode == 55 || opcode == 67 || opcode == 68
+    valid(opcode) == Fuse.yes
+}
+
+fn folded(opcode: u64) -> bool {
+    early fused(opcode) => true
+    opcode >= 4 && opcode <= 9
 }
 
 pub fn immediate(words: &[u64], item: graph.Node, inputs: &[u64]) -> u64 {
-    early (!fused(item.opcode) && (item.opcode < 4 || item.opcode > 9)) || item.inputs.count < 2 => pool.bridge
+    early !folded(item.opcode) || item.inputs.count < 2 => pool.bridge
     let word = words[inputs[item.inputs.start + 1].as<usize>()]
-    early (item.opcode == 54 || item.opcode == 55 || item.opcode == 68) && word >= 64 => pool.bridge
+    early classify(item.opcode) == Kind.shift && word >= 64 => pool.bridge
     word
 }
 
@@ -116,7 +156,7 @@ pub fn prune(words: &var [u64], uses: &var [u64]) {
     }
 }
 
-pub fn relation(entry: graph.Block, words: &[u64]) -> operand.Operand {
+pub fn relation(words: &[u64], entry: graph.Block) -> operand.Operand {
     early entry.term.raw() < 4 => operand.none()
     const pair = graph.unpack(entry.condition)
     const value = words[pair.count]

@@ -1,10 +1,7 @@
 import graph
-import ir.flow.control
-import ir.flow.flow
-import ir.instruction
+import ir.flow.{control, flow}
+import ir.{instruction, limits, site}
 import ir.layout.memory
-import ir.limits
-import ir.site
 import site.text.operators
 
 pub const stride: usize = 5
@@ -90,28 +87,53 @@ bucket classify(opcode: u64) -> Flavor on opcode {
     _ => Flavor.invalid
 }
 
+enum Effect {
+    pure
+    side
+}
+
+bucket effect(opcode: u64) -> Effect on opcode {
+    2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 13 | 30 | 31 | 32 | 37 | 48 | 49 | 54 | 55 | 63 | 67 | 68 | 69 | 70 | 73 | 74 => Effect.pure
+    _ => Effect.side
+}
+
 pub fn pure(opcode: u64) -> bool {
-    early opcode >= 2 && opcode <= 11 => true
-    early opcode == 13 || opcode == 30 || opcode == 31 || opcode == 32 || opcode == 37 => true
-    early opcode == 48 || opcode == 49 || opcode == 54 || opcode == 55 => true
-    opcode == 63 || (opcode >= 67 && opcode <= 70) || opcode == 73 || opcode == 74
+    effect(opcode) == Effect.pure
 }
 
 pub fn removable(opcode: u64) -> bool {
     pure(opcode) || opcode == instruction.Code.load.raw()
 }
 
+enum Order {
+    swap
+    fixed
+}
+
+bucket order(opcode: u64) -> Order on opcode {
+    4 | 5 | 10 | 11 | 31 | 48 | 67 => Order.swap
+    _ => Order.fixed
+}
+
 pub fn swap(opcode: u64) -> bool {
-    opcode == 4 || opcode == 5 || opcode == 10 || opcode == 11 || opcode == 31 || opcode == 48 || opcode == 67
+    order(opcode) == Order.swap
+}
+
+enum Slot: usize {
+    span = 0
+    pair = 1
+    frame = 2
+    mask = 3
+    flags = 4
 }
 
 pub fn entry(table: &[u64], ordinal: usize) -> Entry {
     const base = ordinal * stride
-    const span = graph.unpack(table[base])
-    const pair = graph.unpack(table[base + 1])
-    const frame = graph.unpack(table[base + 2])
-    const mask = table[base + 3]
-    const flags = table[base + 4]
+    const span = graph.unpack(table[base + Slot.span.raw()])
+    const pair = graph.unpack(table[base + Slot.pair.raw()])
+    const frame = graph.unpack(table[base + Slot.frame.raw()])
+    const mask = table[base + Slot.mask.raw()]
+    const flags = table[base + Slot.flags.raw()]
     Entry {
         start: span.start,
         begin: span.count,
@@ -130,15 +152,22 @@ pub fn entry(table: &[u64], ordinal: usize) -> Entry {
 fn record(table: &var [u64], ordinal: usize, item: Entry) {
     const base = ordinal * stride
     const flags = operators.widen(item.header.shaped, 1, 0) | operators.widen(item.header.mapped, 2, 0)
-    table[base] = graph.pack(graph.Range { start: item.start, count: item.begin })
-    table[base + 1] = graph.pack(graph.Range { start: item.end, count: item.header.arity.as<usize>() })
-    table[base + 2] = graph.pack(graph.Range { start: item.header.radio.as<usize>(), count: item.header.slots.as<usize>() })
-    table[base + 3] = item.header.mask
-    table[base + 4] = flags
+    table[base + Slot.span.raw()] = graph.pack(graph.Range { start: item.start, count: item.begin })
+    table[base + Slot.pair.raw()] = graph.pack(graph.Range { start: item.end, count: item.header.arity.as<usize>() })
+    table[base + Slot.frame.raw()] = graph.pack(graph.Range { start: item.header.radio.as<usize>(), count: item.header.slots.as<usize>() })
+    table[base + Slot.mask.raw()] = item.header.mask
+    table[base + Slot.flags.raw()] = flags
+}
+
+enum Field: usize {
+    arity = 1
+    radio = 3
+    slots = 5
+    mask = 7
 }
 
 fn lanes(mapped: bool, stream: flow.Stream, index: usize) -> u64 {
-    early mapped => stream.words[index + 7]
+    early mapped => stream.words[index + Field.mask.raw()]
     0
 }
 
@@ -155,10 +184,10 @@ fn plain(stream: flow.Stream, bounds: flow.Span, arity: u64) -> Entry {
 fn header(stream: flow.Stream, bounds: flow.Span) -> Entry {
     const index = bounds.start
     const end = bounds.end
-    const arity = stream.words[index + 1]
+    const arity = stream.words[index + Field.arity.raw()]
     early !control.opening(stream, bounds) => plain(stream, bounds, arity)
-    const radio = stream.words[index + 3]
-    const slots = stream.words[index + 5]
+    const radio = stream.words[index + Field.radio.raw()]
+    const slots = stream.words[index + Field.slots.raw()]
     const mapped = control.mapped(stream.words, index, end)
     const begin = index + 6 + operators.widen(mapped, 2, 0).as<usize>()
     const mask = lanes(mapped, stream, index)
@@ -256,18 +285,24 @@ pub fn shape(opcode: u64, operand: u64, table: &[u64]) -> Arity {
     form(item, table)
 }
 
+fn valid(item: graph.Node) -> bool {
+    const zero = (item.operand & 0xffffffff) == 0
+    const small = item.flags <= 0xffff
+    const clean = small && (item.flags & graph.safe) == 0
+    switch layout(item.opcode) {
+        Layout.checked => { zero && small }
+        Layout.read => { item.extra == 0 && small }
+        Layout.width => { zero && clean && item.extra <= 0xffffffff }
+        Layout.trapped => { item.extra == 0 && clean }
+        Layout.offset => { item.flags == 0 && item.operand <= 0xffffffff }
+        Layout.plain => { item.flags == 0 && item.extra == 0 }
+    }
+}
+
 pub fn form(item: graph.Node, table: &[u64]) -> Arity {
     const operand = item.operand
     const size = item.extra
-    const valid = switch layout(item.opcode) {
-        Layout.checked => (operand & 0xffffffff) == 0 && item.flags <= 0xffff
-        Layout.read => size == 0 && item.flags <= 0xffff
-        Layout.width => (operand & 0xffffffff) == 0 && item.flags <= 0xffff && (item.flags & graph.safe) == 0 && size <= 0xffffffff
-        Layout.trapped => size == 0 && item.flags <= 0xffff && (item.flags & graph.safe) == 0
-        Layout.offset => item.flags == 0 && operand <= 0xffffffff
-        Layout.plain => item.flags == 0 && size == 0
-    }
-    early !valid => Arity { pops: 0, pushes: 0, live: false }
+    early !valid(item) => Arity { pops: 0, pushes: 0, live: false }
     switch classify(item.opcode) {
         Flavor.zero => Arity { pops: 0, pushes: 1, live: true }
         Flavor.text => Arity { pops: 0, pushes: 2, live: true }
