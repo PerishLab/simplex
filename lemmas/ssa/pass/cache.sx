@@ -13,7 +13,7 @@ pub struct Hash {
 
 Hash : Copy {}
 
-fn digest(item: graph.Node, inputs: &[u64]) -> usize {
+fn digest(inputs: &[u64], item: graph.Node) -> usize {
     const stamp = item.opcode | (item.flags << 16) | (item.extra << 32)
     let mix = stamp * 0x9e3779b97f4a7c15 ^ (item.operand * 0xbf58476d1ce4e5b9)
     for offset in 0..item.inputs.count {
@@ -22,15 +22,24 @@ fn digest(item: graph.Node, inputs: &[u64]) -> usize {
     ((mix ^ (mix >> 32)) & (table - 1).as<u64>()).as<usize>()
 }
 
-fn matches(nodes: &[u64], inputs: &[u64], left: graph.Node, right: usize) -> bool {
-    const other = graph.node(nodes, right)
-    early other.opcode == 0 || other.opcode != left.opcode || other.flags != left.flags || other.extra != left.extra || other.operand != left.operand || other.inputs.count != left.inputs.count => false
-    let offset: usize = 0
-    loop {
-        early offset >= left.inputs.count => break true
-        early inputs[left.inputs.start + offset] != inputs[other.inputs.start + offset] => break false
-        offset += 1
+struct Match {
+    left: graph.Node
+    other: graph.Node
+}
+
+Match : Copy {}
+
+Match : Self {
+    fn head(self: &Self) -> bool {
+        self.other.opcode != 0 && self.other.opcode == self.left.opcode && self.other.flags == self.left.flags
     }
+    fn body(self: &Self) -> bool {
+        self.other.extra == self.left.extra && self.other.operand == self.left.operand && self.other.inputs.count == self.left.inputs.count
+    }
+}
+
+fn valid(opcode: u64, outputs: usize) -> bool {
+    opcode != 0 && catalog.pure(opcode) && outputs == 1
 }
 
 fn order(inputs: &var [u64], start: usize) {
@@ -41,37 +50,48 @@ fn order(inputs: &var [u64], start: usize) {
     inputs[start + 1] = one
 }
 
-fn insert(routine: &var graph.Routine, hash: Hash, slot: usize, index: usize) -> bool {
-    routine.arena.scratch[hash.marks + slot] = hash.stamp
-    routine.arena.scratch[hash.nodes + slot] = index.as<u64>()
-    false
-}
-
-fn probe(routine: &var graph.Routine, hash: Hash, index: usize) -> bool {
-    const item = graph.node(routine.arena.nodes, index)
-    const start = digest(item, routine.arena.inputs)
-    let step: usize = 0
-    loop {
-        early step >= 8 => break false
-        const slot = (start + step) & (table - 1)
-        step += 1
-        early routine.arena.scratch[hash.marks + slot] != hash.stamp => break insert(routine, hash, slot, index)
-        const prior = routine.arena.scratch[hash.nodes + slot].as<usize>()
-        early !matches(routine.arena.nodes, routine.arena.inputs, item, prior) => continue
-        const kept = graph.node(routine.arena.nodes, prior).outputs.start.as<u64>()
-        const out = item.outputs.start
-        routine.arena.scratch[hash.alias + out] = kept
-        routine.arena.scratch[out] = routine.arena.scratch[kept.as<usize>()]
-        routine.arena.scratch[hash.literal + out] = routine.arena.scratch[hash.literal + kept.as<usize>()]
-        graph.write(routine.arena.nodes, index, graph.Node { opcode: 0, flags: 0, extra: 0, ..item })
-        break true
+Hash : Self {
+    fn matches(self: &Self, nodes: &[u64], inputs: &[u64], left: graph.Node) -> bool {
+        const pair = Match { left, other: graph.node(nodes, self.nodes) }
+        early !pair.head() || !pair.body() => false
+        let offset: usize = 0
+        loop {
+            early offset >= left.inputs.count => break true
+            early inputs[left.inputs.start + offset] != inputs[pair.other.inputs.start + offset] => break false
+            offset += 1
+        }
     }
-}
-
-pub fn share(routine: &var graph.Routine, hash: Hash, index: usize) -> bool {
-    const item = graph.node(routine.arena.nodes, index)
-    early item.opcode == 0 || !catalog.pure(item.opcode) || item.outputs.count != 1 => false
-    early !(catalog.swap(item.opcode) && item.inputs.count == 2) => probe(routine, hash, index)
-    order(routine.arena.inputs, item.inputs.start)
-    probe(routine, hash, index)
+    fn insert(self: &Self, routine: &var graph.Routine, slot: usize, index: usize) -> bool {
+        routine.arena.scratch[self.marks + slot] = self.stamp
+        routine.arena.scratch[self.nodes + slot] = index.as<u64>()
+        false
+    }
+    fn probe(self: &Self, routine: &var graph.Routine, index: usize) -> bool {
+        const item = graph.node(routine.arena.nodes, index)
+        const start = digest(routine.arena.inputs, item)
+        let step: usize = 0
+        loop {
+            early step >= 8 => break false
+            const slot = (start + step) & (table - 1)
+            step += 1
+            early routine.arena.scratch[self.marks + slot] != self.stamp => break self.insert(routine, slot, index)
+            const prior = routine.arena.scratch[self.nodes + slot].as<usize>()
+            const check = Hash { nodes: prior, ..*self }
+            early !check.matches(routine.arena.nodes, routine.arena.inputs, item) => continue
+            const kept = graph.node(routine.arena.nodes, prior).outputs.start.as<u64>()
+            const out = item.outputs.start
+            routine.arena.scratch[self.alias + out] = kept
+            routine.arena.scratch[out] = routine.arena.scratch[kept.as<usize>()]
+            routine.arena.scratch[self.literal + out] = routine.arena.scratch[self.literal + kept.as<usize>()]
+            graph.write(routine.arena.nodes, index, graph.Node { opcode: 0, flags: 0, extra: 0, ..item })
+            break true
+        }
+    }
+    pub fn share(self: &Self, routine: &var graph.Routine, index: usize) -> bool {
+        const item = graph.node(routine.arena.nodes, index)
+        early !valid(item.opcode, item.outputs.count) => false
+        early !(catalog.swap(item.opcode) && item.inputs.count == 2) => self.probe(routine, index)
+        order(routine.arena.inputs, item.inputs.start)
+        self.probe(routine, index)
+    }
 }

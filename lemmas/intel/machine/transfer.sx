@@ -2,10 +2,13 @@ import abi.select
 import encode
 import encoding
 import machine.operation
-import machine.plan.emit.patch
-import machine.plan.emit.trap
+import machine.plan.emit.{patch, trap}
 import site.text.operators
 import ssa.graph
+
+pub view Emitter {
+    pub frame: &var select.Frame
+}
 
 struct Move {
     next: usize
@@ -36,17 +39,32 @@ struct Run {
 
 Run : Copy {}
 
+enum Byte: usize {
+    opcode = 1
+    mode = 2
+    offset = 3
+}
+
+view Writer {
+    stream: &var patch.Stream
+}
+
+fn header(lead: u8, opcode: u8) -> bool {
+    early lead != 0x48 && lead != 0x4c => false
+    opcode == 0x8b || opcode == 0x89
+}
+
 fn read(bytes: &[u8], start: usize) -> Option<Move> {
     early bytes.len() - start < 4 => Option.none
     const lead = bytes[start]
-    const opcode = bytes[start + 1]
-    const mode = bytes[start + 2]
-    early (lead != 0x48 && lead != 0x4c) || (opcode != 0x8b && opcode != 0x89) || (mode & 7) != 5 => Option.none
+    const opcode = bytes[start + Byte.opcode.raw()]
+    const mode = bytes[start + Byte.mode.raw()]
+    early !header(lead, opcode) || (mode & 7) != 5 => Option.none
     const code = ((mode >> 3) & 7) + (lead - 0x48) * 2
-    early mode >> 6 == 1 => Option.some(Move { next: start + 4, code, opcode, offset: bytes[start + 3].as<i8>().as<i64>().as<u64>() })
+    early mode >> 6 == 1 => Option.some(Move { next: start + 4, code, opcode, offset: bytes[start + Byte.offset.raw()].as<i8>().as<i64>().as<u64>() })
     early mode >> 6 != 2 || bytes.len() - start < 7 => Option.none
     let word: u64 = 0
-    for index in 0..4 { word = word | (bytes[start + 3 + index].as<u64>() << (index * 8).as<u64>()) }
+    for index in 0..4 { word = word | (bytes[start + Byte.offset.raw() + index].as<u64>() << (index * 8).as<u64>()) }
     Option.some(Move { next: start + 7, code, opcode, offset: word.as<i32>().as<i64>().as<u64>() })
 }
 
@@ -60,6 +78,11 @@ fn transfer(bytes: &[u8], start: usize) -> Option<Transfer> {
 
 fn advance(delta: u64) -> bool {
     delta == 8 || delta == 0 - 8
+}
+
+fn linked(next: Transfer, run: Run) -> bool {
+    early next.code != run.head.code => false
+    next.source == run.end.source + run.source && next.target == run.end.target + run.target
 }
 
 fn extend(bytes: &[u8], first: Transfer) -> Run {
@@ -77,7 +100,7 @@ fn extend(bytes: &[u8], first: Transfer) -> Run {
             Option.none => run.end
             Option.some(found) => found
         }
-        early next.code != first.code || next.source != run.end.source + source || next.target != run.end.target + target => break run
+        early !linked(next, run) => break run
         run = Run { end: next, count: run.count + 1, ..run }
     }
 }
@@ -88,46 +111,12 @@ fn forward(run: Run) -> bool {
     run.head.source.as<i64>() < run.end.target.as<i64>() || run.head.target.as<i64>() < run.end.source.as<i64>()
 }
 
-fn repeat(stream: patch.Stream, run: Run) {
-    early run.fill && fill(stream, run)
-    const fast = forward(run)
-    const source = operators.widen(fast && run.source != 8, run.end.source, run.head.source)
-    const target = operators.widen(fast && run.target != 8, run.end.target, run.head.target)
-    const lead: [u8; 4] = [0x51, 0x56, 0x57, 0xfd]
-    patch.put(stream, &lead[..operators.pick(!fast && run.source != 8, 4, 3)])
-    encode.access(stream, encode.Access { opcode: 0x8d, code: 6 }, source)
-    encode.access(stream, encode.Access { opcode: 0x8d, code: 7 }, target)
-    encoding.immediate(stream, encoding.Register { code: 1 }, run.count.as<u64>())
-    early run.source != run.target && reverse(stream, run)
-    patch.put(stream, &[0xf3, 0x48, 0xa5])
-    finish(stream, run)
-}
-
-fn reverse(stream: patch.Stream, run: Run) -> bool {
-    const step = operators.pick(run.target == 8, 16, 240).as<u8>()
-    patch.put(stream, &[0x48, 0xa5, 0x48, 0x8d, 0x7f, step, 0xe2, 0xf8])
-    finish(stream, run)
-    true
-}
-
-fn finish(stream: patch.Stream, run: Run) {
-    const mode: [u8; 4] = [0xfc, 0x5f, 0x5e, 0x59]
-    patch.put(stream, &mode[operators.pick(!forward(run) && run.source != 8, 0, 1)..])
-    encode.load(stream, encoding.Register { code: run.end.code }, run.end.target)
-}
-
-fn fill(stream: patch.Stream, run: Run) -> bool {
-    const target = operators.widen(run.target == 8, run.head.target, run.end.target)
-    patch.put(stream, &[0x50, 0x51, 0x57])
-    encode.copy(stream, encode.Move { goal: 0, source: run.head.code })
-    encode.access(stream, encode.Access { opcode: 0x8d, code: 7 }, target)
-    encoding.immediate(stream, encoding.Register { code: 1 }, run.count.as<u64>())
-    patch.put(stream, &[0xf3, 0x48, 0xab, 0x5f, 0x59, 0x58])
-    true
-}
-
 fn spill(item: Move) -> Transfer {
     Transfer { next: item.next, source: 0, target: item.offset, code: item.code }
+}
+
+fn matching(found: Move, first: Move, step: u64) -> bool {
+    found.opcode == 0x89 && found.code == first.code && advance(step)
 }
 
 fn stores(bytes: &[u8], first: Move) -> Run {
@@ -142,7 +131,7 @@ fn stores(bytes: &[u8], first: Move) -> Run {
             Option.none => break
         }
         const step = found.offset - end.target
-        early found.opcode != 0x89 || found.code != first.code || !advance(step) || (count > 1 && step != delta) => break
+        early !matching(found, first, step) || (count > 1 && step != delta) => break
         end = spill(found)
         count += 1
         delta = step
@@ -152,17 +141,6 @@ fn stores(bytes: &[u8], first: Move) -> Run {
 
 fn member(opcode: u64) -> bool {
     opcode == 0 || opcode == 16 || opcode == 17
-}
-
-fn relay(stream: patch.Stream, start: usize, end: usize) {
-    early end > stream.bytes.len() || end - start < 8
-    let read = start
-    stream.cursor[0] = start
-    loop {
-        early read == end => break
-        const step = graph.Range { start: read, count: end }
-        read = compact(stream, step)
-    }
 }
 
 fn scan(bytes: &[u8], step: graph.Range) -> Run {
@@ -179,27 +157,61 @@ fn scan(bytes: &[u8], step: graph.Range) -> Run {
     }
 }
 
-fn emit(stream: patch.Stream, run: Run) -> bool {
-    repeat(stream, run)
-    true
-}
-
-fn bounce(stream: patch.Stream, run: Run) -> usize {
-    for index in 0..run.count {
-        encode.access(stream, encode.Access { opcode: 0xff, code: 6 }, run.head.source + index.as<u64>() * run.source)
-        encode.access(stream, encode.Access { opcode: 0x8f, code: 0 }, run.head.target + index.as<u64>() * run.target)
+Writer : Self {
+    fn finish(self: &var Self, run: Run) {
+        const mode: [u8; 4] = [0xfc, 0x5f, 0x5e, 0x59]
+        self.stream.put(&mode[operators.pick(!forward(run) && run.source != 8, 0, 1)..])
+        let emit = encode.Writer { stream: self.stream }
+        emit.load(encoding.Register { code: run.end.code }, run.end.target)
     }
-    run.end.next
+    fn reverse(self: &var Self, run: Run) -> bool {
+        const step = operators.pick(run.target == 8, 16, 240).as<u8>()
+        self.stream.put(&[0x48, 0xa5, 0x48, 0x8d, 0x7f, step, 0xe2, 0xf8])
+        self.finish(run)
+        true
+    }
+    fn fill(self: &var Self, run: Run) -> bool {
+        const target = operators.widen(run.target == 8, run.head.target, run.end.target)
+        self.stream.put(&[0x50, 0x51, 0x57])
+        let emit = encode.Writer { stream: self.stream }
+        emit.copy(encode.Move { goal: 0, source: run.head.code })
+        emit.access(encode.Access { opcode: 0x8d, code: 7 }, target)
+        let count = encoding.Writer { stream: self.stream }
+        count.immediate(encoding.Register { code: 1 }, run.count.as<u64>())
+        self.stream.put(&[0xf3, 0x48, 0xab, 0x5f, 0x59, 0x58])
+        true
+    }
+    fn repeat(self: &var Self, run: Run) {
+        early run.fill && self.fill(run)
+        const fast = forward(run)
+        const source = operators.widen(fast && run.source != 8, run.end.source, run.head.source)
+        const target = operators.widen(fast && run.target != 8, run.end.target, run.head.target)
+        const lead: [u8; 4] = [0x51, 0x56, 0x57, 0xfd]
+        self.stream.put(&lead[..operators.pick(!fast && run.source != 8, 4, 3)])
+        let emit = encode.Writer { stream: self.stream }
+        emit.access(encode.Access { opcode: 0x8d, code: 6 }, source)
+        emit.access(encode.Access { opcode: 0x8d, code: 7 }, target)
+        let count = encoding.Writer { stream: self.stream }
+        count.immediate(encoding.Register { code: 1 }, run.count.as<u64>())
+        early run.source != run.target && self.reverse(run)
+        self.stream.put(&[0xf3, 0x48, 0xa5])
+        self.finish(run)
+    }
+    fn emit(self: &var Self, run: Run) -> bool {
+        self.repeat(run)
+        true
+    }
+    fn bounce(self: &var Self, run: Run) -> usize {
+        let emit = encode.Writer { stream: self.stream }
+        for index in 0..run.count {
+            emit.access(encode.Access { opcode: 0xff, code: 6 }, run.head.source + index.as<u64>() * run.source)
+            emit.access(encode.Access { opcode: 0x8f, code: 0 }, run.head.target + index.as<u64>() * run.target)
+        }
+        run.end.next
+    }
 }
 
-fn compact(stream: patch.Stream, step: graph.Range) -> usize {
-    const run = scan(&stream.bytes[..step.count], step)
-    early run.count >= 8 && emit(stream, run) => run.end.next
-    early run.count > 0 && !run.fill && run.head.code == 11 => bounce(stream, run)
-    move(stream, graph.Range { start: step.start, count: run.end.next })
-}
-
-fn move(stream: patch.Stream, step: graph.Range) -> usize {
+fn move(step: graph.Range, stream: &var patch.Stream) -> usize {
     const target = stream.cursor[0]
     stream.cursor[0] += step.count - step.start
     early target == step.start => step.count
@@ -207,19 +219,48 @@ fn move(stream: patch.Stream, step: graph.Range) -> usize {
     step.count
 }
 
-pub fn lower(frame: select.Frame, nodes: &[u64], range: graph.Range, pad: trap.Trap) {
-    let start = frame.stream.cursor[0]
-    for cursor in 0..range.count {
-        const item = graph.node(nodes, range.start + cursor)
-        early member(item.opcode) && save(frame, item, pad) => continue
-        relay(frame.stream, start, frame.stream.cursor[0])
-        operation.lower(frame, item, pad)
-        start = frame.stream.cursor[0]
-    }
-    relay(frame.stream, start, frame.stream.cursor[0])
+fn staged(run: Run) -> bool {
+    run.count > 0 && !run.fill && run.head.code == 11
 }
 
-fn save(frame: select.Frame, item: graph.Node, pad: trap.Trap) -> bool {
-    operation.lower(frame, item, pad)
-    true
+fn compact(step: graph.Range, stream: &var patch.Stream) -> usize {
+    const run = scan(&stream.bytes[..step.count], step)
+    let writer = Writer { stream }
+    early run.count >= 8 && writer.emit(run) => run.end.next
+    early staged(run) => writer.bounce(run)
+    move(graph.Range { start: step.start, count: run.end.next }, stream)
+}
+
+fn relay(start: usize, end: usize, stream: &var patch.Stream) {
+    early end > stream.bytes.len() || end - start < 8
+    let cursor = start
+    stream.cursor[0] = start
+    loop {
+        early cursor == end => break
+        cursor = compact(graph.Range { start: cursor, count: end }, stream)
+    }
+}
+
+Emitter : Self {
+    fn save(self: &var Self, item: graph.Node, pad: &var trap.Trap) -> bool {
+        let emit = operation.Emitter { frame: self.frame }
+        emit.lower(item, pad)
+        true
+    }
+    fn compact(self: &var Self, start: usize, end: usize) {
+        let stream = self.frame.channel()
+        relay(start, end, &var stream)
+    }
+    pub fn lower(self: &var Self, nodes: &[u64], range: graph.Range, pad: &var trap.Trap) {
+        let start = self.frame.position()
+        for cursor in 0..range.count {
+            const item = graph.node(nodes, range.start + cursor)
+            early member(item.opcode) && self.save(item, pad) => continue
+            self.compact(start, self.frame.position())
+            let emit = operation.Emitter { frame: self.frame }
+            emit.lower(item, pad)
+            start = self.frame.position()
+        }
+        self.compact(start, self.frame.position())
+    }
 }

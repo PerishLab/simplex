@@ -1,95 +1,62 @@
-import abi.runtime
-import abi.select
+import abi.{runtime, select}
 import encode
 import encoding
-import machine.address
-import machine.arithmetic
-import machine.frame
-import machine.mantissa
-import machine.plan.emit.patch
-import machine.plan.emit.trap
+import machine.{address, arithmetic, frame, mantissa}
+import machine.plan.emit.{patch, trap}
 import machine.register.pool
 import slab
 import ssa.graph
 
-fn call(frame: select.Frame, item: graph.Node) {
-    let ordinal = item.operand.as<usize>()
-    early select.route(frame, item, ordinal)
-    select.invoke(frame, item, ordinal)
+pub view Emitter {
+    pub frame: &var select.Frame
 }
 
 fn wrap(code: u8) -> encoding.Register {
     encoding.Register { code }
 }
 
-pub fn constant(stream: patch.Stream, word: encoding.Word, value: u64) {
+view Immediate {
+    stream: &var patch.Stream
+}
+
+Immediate : Self {
+    fn direct(self: &var Self, offset: u64, value: u64) -> bool {
+        let emit = encode.Writer { stream: self.stream }
+        emit.access(encode.Access { opcode: 0xc7, code: 0 }, offset)
+        self.stream.little(4, value)
+        true
+    }
+    fn spilled(self: &var Self, word: encoding.Word, value: u64) {
+        early !pool.spilled(word.owned)
+        const offset = encode.home(word)
+        early encoding.fits(value) && self.direct(offset, value)
+        self.stream.put(&[0x53])
+        let emit = encode.Writer { stream: self.stream }
+        emit.immediate(wrap(3), value)
+        emit.store(wrap(3), offset)
+        self.stream.put(&[0x5b])
+    }
+}
+
+pub fn constant(stream: &var patch.Stream, word: encoding.Word, value: u64) {
     early word.owned == pool.absent
     const target = encode.placed(word.owned)
-    early target < 16 && encode.immediate(stream, wrap(target), value)
-    early !pool.spilled(word.owned)
-    const offset = encode.home(word)
-    early encoding.fits(value) && direct(stream, offset, value)
-    patch.put(stream, &[0x53])
-    encode.immediate(stream, wrap(3), value)
-    encode.store(stream, wrap(3), offset)
-    patch.put(stream, &[0x5b])
+    let emit = encode.Writer { stream }
+    early target < 16 && emit.immediate(wrap(target), value)
+    let slot = Immediate { stream }
+    slot.spilled(word, value)
 }
 
-fn literal(frame: select.Frame, item: graph.Node) {
-    early item.outputs.count == 0
-    constant(frame.stream, encoding.Word { owned: frame.homes[item.outputs.start], depth: frame.mode.depth }, item.operand)
+fn logic(opcode: u64) -> u8 {
+    early opcode == 10 => 0x21
+    early opcode == 11 => 0x09
+    0x31
 }
 
-fn direct(stream: patch.Stream, offset: u64, value: u64) -> bool {
-    encode.access(stream, encode.Access { opcode: 0xc7, code: 0 }, offset)
-    patch.little(stream, 4, value)
-    true
-}
-
-fn argument(state: select.Frame, item: graph.Node) {
-    early state.mode.fast
-    const owned = state.homes[item.outputs.start]
-    early encoding.incoming(owned)
-    const word = encoding.Word { owned, depth: state.mode.depth }
-    slab.intake(state.stream, word, slab.Address { base: 5, offset: frame.argument(state.mode.arity - item.operand - 1) })
-}
-
-fn local(state: select.Frame, slot: u64) -> u64 {
-    frame.local(state.mode.depth, slot)
-}
-
-fn reference(frame: select.Frame, item: graph.Node) {
-    let target = select.goal(frame, wrap(11), item, 0)
-    encode.access(frame.stream, encode.Access { opcode: 0x8d, code: target }, local(frame, item.operand))
-    select.flush(frame, wrap(target), item, 0)
-}
-
-fn load(frame: select.Frame, item: graph.Node) {
-    let target = wrap(select.goal(frame, wrap(11), item, 0))
-    encode.load(frame.stream, target, local(frame, item.operand))
-    select.flush(frame, target, item, 0)
-}
-
-fn store(frame: select.Frame, item: graph.Node) {
-    let source = select.pull(frame, wrap(11), item, 0)
-    encode.store(frame.stream, wrap(source), local(frame, item.operand))
-}
-
-fn increment(frame: select.Frame, item: graph.Node) {
-    let source = select.pull(frame, wrap(11), item, 0)
-    encode.access(frame.stream, encode.Access { opcode: 0x01, code: source }, local(frame, item.operand))
-}
-
-fn floating(frame: select.Frame, item: graph.Node) {
-    select.both(frame, item)
-    mantissa.binary(frame.stream, item.operand)
-    select.keep(frame, 0, item, 0)
-}
-
-fn convert(frame: select.Frame, item: graph.Node) {
-    select.read(frame, 0, item, 0)
-    mantissa.convert(frame.stream, item.operand)
-    select.keep(frame, 0, item, 0)
+fn shift(opcode: u64) -> u8 {
+    early opcode == 54 => 0xe8
+    early opcode == 55 => 0xe0
+    0xf8
 }
 
 enum Kind {
@@ -99,11 +66,11 @@ enum Kind {
     load
     store
     increment
-    compare(u8)
-    logic(u8)
+    compare
+    logic
     add
     subtract
-    shift(u8)
+    shift
     divide
     remainder
     select
@@ -141,20 +108,11 @@ bucket kind(opcode: u64) -> Kind on opcode {
     17 => Kind.load
     16 => Kind.store
     18 => Kind.increment
-    4 => Kind.compare(4)
-    5 => Kind.compare(5)
-    6 => Kind.compare(6)
-    7 => Kind.compare(7)
-    8 => Kind.compare(8)
-    9 => Kind.compare(9)
-    10 => Kind.logic(0x21)
-    11 => Kind.logic(0x09)
-    67 => Kind.logic(0x31)
+    4 | 5 | 6 | 7 | 8 | 9 => Kind.compare
+    10 | 11 | 67 => Kind.logic
     31 => Kind.add
     30 => Kind.subtract
-    54 => Kind.shift(0xe8)
-    55 => Kind.shift(0xe0)
-    68 => Kind.shift(0xf8)
+    54 | 55 | 68 => Kind.shift
     56 => Kind.divide
     57 => Kind.remainder
     13 => Kind.select
@@ -185,47 +143,143 @@ bucket kind(opcode: u64) -> Kind on opcode {
     _ => Kind.other
 }
 
-pub fn lower(frame: select.Frame, item: graph.Node, pad: trap.Trap) {
-    early item.opcode == 0
-    switch kind(item.opcode) {
-        Kind.literal => literal(frame, item)
-        Kind.argument => argument(frame, item)
-        Kind.local => reference(frame, item)
-        Kind.load => load(frame, item)
-        Kind.store => store(frame, item)
-        Kind.increment => increment(frame, item)
-        Kind.compare(code) => arithmetic.relate(frame, item, code)
-        Kind.logic(opcode) => arithmetic.combine(frame, item, opcode, arithmetic.literal(frame, item))
-        Kind.add => arithmetic.combine(frame, item, 0x01, arithmetic.literal(frame, item))
-        Kind.subtract => arithmetic.combine(frame, item, 0x29, arithmetic.literal(frame, item))
-        Kind.shift(opcode) => arithmetic.shift(frame, item, opcode)
-        Kind.divide => arithmetic.divide(frame, item, false, pad)
-        Kind.remainder => arithmetic.divide(frame, item, true, pad)
-        Kind.select => arithmetic.choose(frame, item)
-        Kind.invert => arithmetic.invert(frame, item)
-        Kind.product => arithmetic.product(frame, item)
-        Kind.mask => arithmetic.mask(frame, item)
-        Kind.extend => arithmetic.extend(frame, item)
-        Kind.floating => floating(frame, item)
-        Kind.convert => convert(frame, item)
-        Kind.text => select.text(frame, item)
-        Kind.pointer => select.pointer(frame, item.operand.as<usize>(), item)
-        Kind.call => call(frame, item)
-        Kind.host => select.host(frame, item)
-        Kind.record => address.record(frame, item, pad)
-        Kind.slice => address.bytes(frame, item, item.extra, pad)
-        Kind.span => address.bytes(frame, item, 0, pad)
-        Kind.row => address.row(frame, item, pad)
-        Kind.read => address.reach(frame, item, false, pad)
-        Kind.address => address.reach(frame, item, true, pad)
-        Kind.write => address.write(frame, item, pad)
-        Kind.index => address.locate(frame, item, false, pad)
-        Kind.element => address.locate(frame, item, true, pad)
-        Kind.allocate => runtime.allocate(frame, item)
-        Kind.fill => runtime.fill(frame, item)
-        Kind.free => runtime.free(frame, item)
-        Kind.indirect => select.indirect(frame, item, 1)
-        Kind.apply => select.indirect(frame, item, 0)
-        Kind.other => {}
+Emitter : Self {
+    fn call(self: &var Self, item: graph.Node) {
+        let ordinal = item.operand.as<usize>()
+        early self.frame.route(item, ordinal)
+        self.frame.invoke(item, ordinal)
+    }
+    fn literal(self: &var Self, item: graph.Node) {
+        early item.outputs.count == 0
+        const word = encoding.Word { owned: self.frame.home(item.outputs.start), depth: self.frame.shape().depth }
+        let stream = self.frame.channel()
+        constant(&var stream, word, item.operand)
+    }
+    fn argument(self: &var Self, item: graph.Node) {
+        early self.frame.shape().fast
+        const owned = self.frame.home(item.outputs.start)
+        early encoding.incoming(owned)
+        const word = encoding.Word { owned, depth: self.frame.shape().depth }
+        const offset = frame.argument(self.frame.shape().arity - item.operand - 1)
+        let emit = self.frame.slab()
+        emit.intake(word, slab.Address { base: 5, offset })
+    }
+    fn local(self: &Self, slot: u64) -> u64 {
+        frame.local(self.frame.shape().depth, slot)
+    }
+    fn reference(self: &var Self, item: graph.Node) {
+        let target = self.frame.goal(wrap(11), item, 0)
+        const offset = self.local(item.operand)
+        let emit = self.frame.encode()
+        emit.access(encode.Access { opcode: 0x8d, code: target }, offset)
+        self.frame.flush(wrap(target), item, 0)
+    }
+    fn load(self: &var Self, item: graph.Node) {
+        let target = wrap(self.frame.goal(wrap(11), item, 0))
+        const offset = self.local(item.operand)
+        let emit = self.frame.encode()
+        emit.load(target, offset)
+        self.frame.flush(target, item, 0)
+    }
+    fn store(self: &var Self, item: graph.Node) {
+        let source = self.frame.pull(wrap(11), item, 0)
+        const offset = self.local(item.operand)
+        let emit = self.frame.encode()
+        emit.store(wrap(source), offset)
+    }
+    fn increment(self: &var Self, item: graph.Node) {
+        let source = self.frame.pull(wrap(11), item, 0)
+        const offset = self.local(item.operand)
+        let emit = self.frame.encode()
+        emit.access(encode.Access { opcode: 0x01, code: source }, offset)
+    }
+    fn floating(self: &var Self, item: graph.Node) {
+        self.frame.both(item)
+        let stream = self.frame.channel()
+        let emit = mantissa.Emitter { stream: &var stream }
+        emit.binary(item.operand)
+        self.frame.keep(0, item, 0)
+    }
+    fn convert(self: &var Self, item: graph.Node) {
+        self.frame.read(0, item, 0)
+        let stream = self.frame.channel()
+        let emit = mantissa.Emitter { stream: &var stream }
+        emit.convert(item.operand)
+        self.frame.keep(0, item, 0)
+    }
+    fn compute(self: &var Self, item: graph.Node, pad: &var trap.Trap, form: Kind) {
+        let emit = arithmetic.Emitter { frame: self.frame }
+        switch form {
+            Kind.compare => emit.relate(item, item.opcode.as<u8>())
+            Kind.logic => {
+                const value = emit.literal(item)
+                emit.combine(item, logic(item.opcode), value)
+            }
+            Kind.add => {
+                const value = emit.literal(item)
+                emit.combine(item, 0x01, value)
+            }
+            Kind.subtract => {
+                const value = emit.literal(item)
+                emit.combine(item, 0x29, value)
+            }
+            Kind.shift => { emit.shift(item, shift(item.opcode)) }
+            Kind.divide => { emit.divide(item, false, pad) }
+            Kind.remainder => { emit.divide(item, true, pad) }
+            Kind.select => emit.choose(item)
+            Kind.invert => emit.invert(item)
+            Kind.product => emit.product(item)
+            Kind.mask => emit.mask(item)
+            Kind.extend => emit.extend(item)
+            Kind.literal | Kind.argument | Kind.local | Kind.load | Kind.store | Kind.increment | Kind.floating | Kind.convert | Kind.text | Kind.pointer | Kind.call | Kind.host | Kind.record | Kind.slice | Kind.span | Kind.row | Kind.read | Kind.address | Kind.write | Kind.index | Kind.element | Kind.allocate | Kind.fill | Kind.free | Kind.indirect | Kind.apply | Kind.other => {}
+        }
+    }
+    fn access(self: &var Self, item: graph.Node, pad: &var trap.Trap, form: Kind) {
+        let emit = address.Emitter { frame: self.frame }
+        switch form {
+            Kind.record => emit.record(item, pad)
+            Kind.slice => { emit.bytes(item, item.extra, pad) }
+            Kind.span => { emit.bytes(item, 0, pad) }
+            Kind.row => emit.row(item, pad)
+            Kind.read => { emit.reach(item, false, pad) }
+            Kind.address => { emit.reach(item, true, pad) }
+            Kind.write => emit.write(item, pad)
+            Kind.index => { emit.locate(item, false, pad) }
+            Kind.element => { emit.locate(item, true, pad) }
+            Kind.literal | Kind.argument | Kind.local | Kind.load | Kind.store | Kind.increment | Kind.compare | Kind.logic | Kind.add | Kind.subtract | Kind.shift | Kind.divide | Kind.remainder | Kind.select | Kind.invert | Kind.product | Kind.mask | Kind.extend | Kind.floating | Kind.convert | Kind.text | Kind.pointer | Kind.call | Kind.host | Kind.allocate | Kind.fill | Kind.free | Kind.indirect | Kind.apply | Kind.other => {}
+        }
+    }
+    fn heap(self: &var Self, item: graph.Node, form: Kind) {
+        let emit = runtime.Heap { frame: self.frame }
+        switch form {
+            Kind.allocate => { emit.allocate(item) }
+            Kind.fill => { emit.fill(item) }
+            Kind.free => { emit.free(item) }
+            Kind.literal | Kind.argument | Kind.local | Kind.load | Kind.store | Kind.increment | Kind.compare | Kind.logic | Kind.add | Kind.subtract | Kind.shift | Kind.divide | Kind.remainder | Kind.select | Kind.invert | Kind.product | Kind.mask | Kind.extend | Kind.floating | Kind.convert | Kind.text | Kind.pointer | Kind.call | Kind.host | Kind.record | Kind.slice | Kind.span | Kind.row | Kind.read | Kind.address | Kind.write | Kind.index | Kind.element | Kind.indirect | Kind.apply | Kind.other => {}
+        }
+    }
+    pub fn lower(self: &var Self, item: graph.Node, pad: &var trap.Trap) {
+        early item.opcode == 0
+        const form = kind(item.opcode)
+        switch form {
+            Kind.literal => self.literal(item)
+            Kind.argument => self.argument(item)
+            Kind.local => self.reference(item)
+            Kind.load => self.load(item)
+            Kind.store => self.store(item)
+            Kind.increment => self.increment(item)
+            Kind.compare | Kind.logic | Kind.add | Kind.subtract | Kind.shift | Kind.divide | Kind.remainder | Kind.select | Kind.invert | Kind.product | Kind.mask | Kind.extend => self.compute(item, pad, form)
+            Kind.floating => self.floating(item)
+            Kind.convert => self.convert(item)
+            Kind.text => self.frame.text(item)
+            Kind.pointer => self.frame.pointer(item.operand.as<usize>(), item)
+            Kind.call => self.call(item)
+            Kind.host => self.frame.host(item)
+            Kind.record | Kind.slice | Kind.span | Kind.row | Kind.read | Kind.address | Kind.write | Kind.index | Kind.element => self.access(item, pad, form)
+            Kind.allocate | Kind.fill | Kind.free => self.heap(item, form)
+            Kind.indirect => self.frame.indirect(item, 1)
+            Kind.apply => self.frame.indirect(item, 0)
+            Kind.other => {}
+        }
     }
 }

@@ -1,8 +1,7 @@
-import ir.instruction
+import ir.{instruction, site}
 import ir.layout.segment
-import ir.site
-import plan.emit.patch
-import plan.emit.table
+import plan.emit.{patch, table}
+import site.text.operators
 
 pub struct Image {
     pub code: usize
@@ -29,72 +28,117 @@ view Pen {
     at: usize
 }
 
-fn poke(pen: Pen, value: u64) -> bool {
-    early pen.at + 4 > pen.bytes.len() => false
-    patch.write(pen.bytes, pen.at, 4, value)
-    true
+enum Target {
+    linux
+    windows
+    darwin
 }
 
-fn tail(kind: usize) -> usize {
-    early kind == 1 => 947
-    early kind == 2 => 1030
-    904
+bucket target(kind: usize) -> Target on kind {
+    1 => Target.windows
+    2 => Target.darwin
+    _ => Target.linux
 }
 
-fn rest(kind: usize) -> usize {
-    early kind == 0 => 43
-    early kind == 1 => 83
-    early kind == 2 => 1004
-    0
+const tails: [usize; 3] = [904, 947, 1030]
+const rests: [usize; 3] = [43, 83, 1004]
+const leads: [usize; 3] = [904, 904, 0]
+
+enum Mark: usize {
+    first = 0x34
+    second = 0x37
+    third = 0x2f
+    fourth = 0x30
 }
 
-fn lead(kind: usize) -> usize {
-    early kind == 2 => 0
-    904
-}
-
-fn feed(pen: Pen, blob: Blob) {
-    for index in 0..blob.size {
-        const place = blob.at + index
-        const word = table.packed[place / 8]
-        pen.bytes[pen.at + index] = ((word >> ((place % 8) * 8).as<u64>()) & 255).as<u8>()
+Pen : Self {
+    fn write(self: &var Self, at: usize, value: u64) -> bool {
+        early at + 4 > self.bytes.len() => false
+        patch.write(self.bytes, at, 4, value)
+        true
     }
-}
-
-fn paste(pen: Pen, kind: usize) -> usize {
-    const head = lead(kind)
-    const after = rest(kind)
-    const size = head + after
-    early size == 0 || pen.at + size + 48 > pen.bytes.len() => 0
-    feed(Pen { bytes: pen.bytes, at: pen.at }, Blob { at: 0, size: head })
-    feed(Pen { bytes: pen.bytes, at: pen.at + head }, Blob { at: tail(kind), size: after })
-    size
-}
-
-fn calls(pen: Pen) -> bool {
-    const sites: [usize; 3] = [0x3b3, 0x3d5, 0x396]
-    const goals: [usize; 3] = [0, 5, 10]
-    let fine = true
-    for index in 0..3 {
-        early !fine => continue
-        const site = pen.at + sites[index]
-        fine = poke(Pen { bytes: pen.bytes, at: site }, goals[index].as<u64>() - (site + 4).as<u64>())
+    fn feed(self: &var Self, at: usize, blob: Blob) {
+        for index in 0..blob.size {
+            const place = blob.at + index
+            const word = table.packed[place / 8]
+            self.bytes[at + index] = ((word >> ((place % 8) * 8).as<u64>()) & 255).as<u8>()
+        }
     }
-    fine
-}
-
-fn adjust(pen: Pen, kind: usize) -> bool {
-    early kind == 2 && !poke(Pen { bytes: pen.bytes, at: pen.at + 0x28 }, 0xd2800000 | (((pen.at + 0x24) & 0xffff).as<u64>() << 5) | 11) => false
-    early kind == 2 && !poke(Pen { bytes: pen.bytes, at: pen.at + 0x2c }, 0xf2a00000 | ((((pen.at + 0x24) >> 16) & 0xffff).as<u64>() << 5) | 11) => false
-    early kind != 2 && !poke(Pen { bytes: pen.bytes, at: pen.at + 0x2b }, (pen.at + 0x25).as<u64>()) => false
-    early kind == 1 => calls(pen)
-    true
+    fn paste(self: &var Self, kind: usize) -> usize {
+        early kind > 2 => 0
+        const head = leads[kind]
+        const after = rests[kind]
+        const size = head + after
+        early size == 0 || self.at + size + 48 > self.bytes.len() => 0
+        self.feed(self.at, Blob { at: 0, size: head })
+        self.feed(self.at + head, Blob { at: tails[kind], size: after })
+        size
+    }
+    fn calls(self: &var Self) -> bool {
+        const sites: [usize; 3] = [0x3b3, 0x3d5, 0x396]
+        const goals: [usize; 3] = [0, 5, 10]
+        let fine = true
+        for index in 0..3 {
+            early !fine => continue
+            const site = self.at + sites[index]
+            fine = self.write(site, goals[index].as<u64>() - (site + 4).as<u64>())
+        }
+        fine
+    }
+    fn adjust(self: &var Self, kind: usize) -> bool {
+        switch target(kind) {
+            Target.darwin => {
+                const one = self.write(self.at + 0x28, 0xd2800000 | (((self.at + 0x24) & 0xffff).as<u64>() << 5) | 11)
+                one && self.write(self.at + 0x2c, 0xf2a00000 | ((((self.at + 0x24) >> 16) & 0xffff).as<u64>() << 5) | 11)
+            }
+            Target.windows => self.write(self.at + 0x2b, (self.at + 0x25).as<u64>()) && self.calls()
+            Target.linux => self.write(self.at + 0x2b, (self.at + 0x25).as<u64>())
+        }
+    }
+    fn point(self: &var Self, image: Image) -> bool {
+        const map = self.at
+        early image.head + 0x3c > self.bytes.len() => true
+        switch target(image.kind) {
+            Target.darwin => {
+                early self.bytes[image.head + Mark.first.raw()] != 0x0a || self.bytes[image.head + Mark.second.raw()] != 0x90 => true
+                const origin = image.base + image.head + 0x34
+                const goal = image.base + map
+                const delta = (goal >> 12).as<u64>() - (origin >> 12).as<u64>()
+                const mask = delta & 0x1fffff
+                const word = 0x90000000 | ((mask & 3) << 29) | (((mask >> 2) & 0x7ffff) << 5) | 10
+                const low = 0x91000000 | ((goal & 0xfff).as<u64>() << 10) | 0x14a
+                self.write(image.head + 0x34, word) && self.write(image.head + 0x38, low)
+            }
+            Target.linux | Target.windows => {
+                early self.bytes[image.head + Mark.third.raw()] != 0x4c || self.bytes[image.head + Mark.fourth.raw()] != 0x8d => true
+                self.write(image.head + 0x32, map.as<u64>() - (image.head + 0x36).as<u64>())
+            }
+        }
+    }
+    fn records(self: &var Self, offsets: &[usize]) -> bool {
+        const count = offsets.len()
+        early count == 0 => true
+        let order = List.filled(count, 0)
+        let scratch = List.filled(count, 0)
+        early order.len() != count || scratch.len() != count => false
+        for slot in 0..count { order[slot] = slot }
+        let deck = Deck { offsets, order: &var order, scratch: &var scratch }
+        deck.sort(count)
+        let fine = true
+        for slot in 0..count {
+            early !fine => break
+            const ordinal = order[slot]
+            const at = self.at + 8 + slot * 8
+            fine = self.write(at, offsets[ordinal].as<u64>()) && self.write(at + 4, (8 + count * 8 + ordinal * 20).as<u64>())
+        }
+        fine
+    }
 }
 
 pub fn plant(bytes: &var [u8], at: usize, kind: usize) -> usize {
     let pen = Pen { bytes, at }
-    const size = paste(pen, kind)
-    early size == 0 || !adjust(pen, kind) => 0
+    const size = pen.paste(kind)
+    early size == 0 || !pen.adjust(kind) => 0
     size
 }
 
@@ -102,20 +146,12 @@ pub fn gate(bytes: &var [u8], meta: &[u64]) -> usize {
     const size = skirt(meta)
     early size == 0 || bytes.len() < size => 0
     for index in 0..size { bytes[index] = 0 }
-    bytes[0] = 0xe9
-    bytes[5] = 0xe9
-    bytes[10] = 0xe9
-    bytes[15] = 0x90
+    const header: [u8; 16] = [0xe9, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0, 0x90]
+    (&var bytes[..16]).copy(&header)
     let name = "GetStdHandle".write(&var bytes[16..28], 0)
     let file = "WriteFile".write(&var bytes[28..37], 0)
     early name == 12 && file == 9 => size
     0
-}
-
-fn blank(pen: Pen, size: usize) -> bool {
-    early pen.at + size > pen.bytes.len() => false
-    for index in 0..size { pen.bytes[pen.at + index] = 0 }
-    true
 }
 
 fn cue(words: &[u64]) -> usize {
@@ -147,92 +183,74 @@ view Ink {
     words: &[u64]
 }
 
-fn copy(ink: Ink, place: usize, blob: Blob) -> bool {
-    early place + blob.size > ink.bytes.len() => false
-    for index in 0..blob.size {
-        const word = ink.words[blob.at + index / 8]
-        ink.bytes[place + index] = ((word >> ((index % 8) * 8).as<u64>()) & 255).as<u8>()
+Ink : Self {
+    fn copy(self: &var Self, place: usize, blob: Blob) -> bool {
+        early place + blob.size > self.bytes.len() => false
+        for index in 0..blob.size {
+            const word = self.words[blob.at + index / 8]
+            self.bytes[place + index] = ((word >> ((index % 8) * 8).as<u64>()) & 255).as<u8>()
+        }
+        true
     }
-    true
-}
-
-fn cells(wide: u64) -> usize {
-    ((wide + 7) / 8).as<usize>()
-}
-
-fn story(ink: Ink, map: usize, count: usize) -> Option<usize> {
-    const end = map + 8 + count * 28
-    const mark = cue(ink.words)
-    early mark + 1 >= ink.words.len() || ink.words[mark] != instruction.Code.trace.raw() => Option.some(end)
-    const paths = ink.words[mark + 1]
-    early paths > 4096 => Option.some(end)
-    const zero: u64 = 0
-    let slots = List.filled(paths.as<usize>() * 2 + 2, zero)
-    early slots.len() < paths.as<usize>() * 2 + 2 => Option.none
-    let cursor = mark + 2
-    let place = end
-    let index: usize = 0
-    loop {
-        early index == paths.as<usize>() => break
-        early cursor >= ink.words.len() => break
-        const size = ink.words[cursor]
-        early cursor + 1 + cells(size) > ink.words.len() || size > 0x100000 => break
-        early !copy(ink, place, Blob { at: cursor + 1, size: size.as<usize>() }) => Option.none
-        slots[index * 2] = (place - map).as<u64>()
-        slots[index * 2 + 1] = size
-        place += size.as<usize>()
-        cursor += 1 + cells(size)
-        index += 1
+    fn entry(self: &var Self, meta: usize, values: &[u64; 5], has: bool) -> bool {
+        const count = operators.pick(has, 5, 3)
+        early meta + count * 4 > self.bytes.len() => false
+        for index in 0..count { patch.write(self.bytes, meta + index * 4, 4, values[index]) }
+        true
     }
-    early index != paths.as<usize>() || cursor >= ink.words.len() => Option.none
-    const routines = ink.words[cursor]
-    cursor += 1
-    let row: usize = 0
-    loop {
-        early row == count || row == routines.as<usize>() => break Option.some(place)
-        early cursor >= ink.words.len() => Option.none
-        const line = ink.words[cursor]
+    fn story(self: &var Self, map: usize, count: usize) -> Option<usize> {
+        const end = map + 8 + count * 28
+        const mark = cue(self.words)
+        early mark + 1 >= self.words.len() || self.words[mark] != instruction.Code.trace.raw() => Option.some(end)
+        const next = mark + 1
+        const paths = self.words[next]
+        early paths > 4096 => Option.some(end)
+        const zero: u64 = 0
+        let slots = List.filled(paths.as<usize>() * 2 + 2, zero)
+        early slots.len() < paths.as<usize>() * 2 + 2 => Option.none
+        let cursor = mark + 2
+        let place = end
+        let index: usize = 0
+        loop {
+            early index == paths.as<usize>() || cursor >= self.words.len() => break
+            const size = self.words[cursor]
+            const words = ((size + 7) / 8).as<usize>()
+            early cursor + 1 + words > self.words.len() || size > 0x100000 => break
+            early !self.copy(place, Blob { at: cursor + 1, size: size.as<usize>() }) => Option.none
+            slots[index * 2] = (place - map).as<u64>()
+            slots[index * 2 + 1] = size
+            place += size.as<usize>()
+            cursor += 1 + words
+            index += 1
+        }
+        early index != paths.as<usize>() || cursor >= self.words.len() => Option.none
+        const routines = self.words[cursor]
         cursor += 1
-        early cursor >= ink.words.len() => Option.none
-        const wide = ink.words[cursor]
-        early cursor + 1 + cells(wide) > ink.words.len() || wide > 0x100000 => Option.none
-        const name = place
-        early !copy(ink, place, Blob { at: cursor + 1, size: wide.as<usize>() }) => Option.none
-        place += wide.as<usize>()
-        cursor += 1 + cells(wide)
-        early cursor >= ink.words.len() => Option.none
-        const path = ink.words[cursor].as<usize>()
-        cursor += 1
-        const meta = map + 8 + count * 8 + row * 20
-        early !poke(Pen { bytes: ink.bytes, at: meta }, line) => Option.none
-        early !poke(Pen { bytes: ink.bytes, at: meta + 4 }, (name - map).as<u64>()) => Option.none
-        early !poke(Pen { bytes: ink.bytes, at: meta + 8 }, wide) => Option.none
-        early path < paths.as<usize>() && !poke(Pen { bytes: ink.bytes, at: meta + 12 }, slots[path * 2]) => Option.none
-        early path < paths.as<usize>() && !poke(Pen { bytes: ink.bytes, at: meta + 16 }, slots[path * 2 + 1]) => Option.none
-        row += 1
+        let row: usize = 0
+        loop {
+            early row == count || row == routines.as<usize>() => break Option.some(place)
+            early cursor >= self.words.len() => Option.none
+            const line = self.words[cursor]
+            cursor += 1
+            early cursor >= self.words.len() => Option.none
+            const wide = self.words[cursor]
+            const words = ((wide + 7) / 8).as<usize>()
+            early cursor + 1 + words > self.words.len() || wide > 0x100000 => Option.none
+            const name = place
+            early !self.copy(place, Blob { at: cursor + 1, size: wide.as<usize>() }) => Option.none
+            place += wide.as<usize>()
+            cursor += 1 + words
+            early cursor >= self.words.len() => Option.none
+            const path = self.words[cursor].as<usize>()
+            cursor += 1
+            const meta = map + 8 + count * 8 + row * 20
+            const has = path < paths.as<usize>()
+            const slot = operators.pick(has, path * 2, 0)
+            const values: [u64; 5] = [line, (name - map).as<u64>(), wide, slots[slot], slots[slot + 1]]
+            early !self.entry(meta, &values, has) => Option.none
+            row += 1
+        }
     }
-}
-
-fn point(pen: Pen, image: Image) -> bool {
-    const map = pen.at
-    early image.head + 0x3c > pen.bytes.len() => true
-    early image.kind == 2 && pen.bytes[image.head + 0x34] != 0x0a => true
-    early image.kind == 2 && pen.bytes[image.head + 0x37] != 0x90 => true
-    early image.kind != 2 && pen.bytes[image.head + 0x2f] != 0x4c => true
-    early image.kind != 2 && pen.bytes[image.head + 0x30] != 0x8d => true
-    const origin = image.base + image.head + 0x34
-    const goal = image.base + map
-    const delta = (goal >> 12).as<u64>() - (origin >> 12).as<u64>()
-    const mask = delta & 0x1fffff
-    const word = 0x90000000 | ((mask & 3) << 29) | (((mask >> 2) & 0x7ffff) << 5) | 10
-    early image.kind == 2 && !poke(Pen { bytes: pen.bytes, at: image.head + 0x34 }, word) => false
-    early image.kind == 2 && !poke(Pen { bytes: pen.bytes, at: image.head + 0x38 }, low(goal)) => false
-    early image.kind == 2 => true
-    poke(Pen { bytes: pen.bytes, at: image.head + 0x32 }, map.as<u64>() - (image.head + 0x36).as<u64>())
-}
-
-fn low(map: usize) -> u64 {
-    0x91000000 | ((map & 0xfff).as<u64>() << 10) | 0x14a
 }
 
 struct Band {
@@ -247,62 +265,41 @@ view Deck {
     scratch: &var [usize]
 }
 
-fn reach(span: Blob, count: usize) -> usize {
-    early count - span.at < span.size => count
-    span.at + span.size
-}
-
-fn take(deck: Deck, band: &var Band, side: usize) -> usize {
-    const ordinal = deck.order[band.marks[side]]
-    band.marks[side] += 1
-    ordinal
-}
-
-fn step(deck: Deck, band: &var Band) -> usize {
-    early band.marks[0] >= band.split => take(deck, band, 1)
-    early band.marks[1] >= band.limit => take(deck, band, 0)
-    const first = deck.order[band.marks[0]]
-    const second = deck.order[band.marks[1]]
-    early deck.offsets[first] < deck.offsets[second] => take(deck, band, 0)
-    early deck.offsets[first] == deck.offsets[second] && first <= second => take(deck, band, 0)
-    take(deck, band, 1)
-}
-
-fn merge(deck: Deck, start: usize, span: Band) {
-    let band = span
-    for slot in start..band.limit { deck.scratch[slot] = step(deck, &var band) }
-    for index in start..band.limit { deck.order[index] = deck.scratch[index] }
-}
-
-fn records(pen: Pen, offsets: &[usize]) -> bool {
-    const count = offsets.len()
-    early count == 0 => true
-    let order = List.filled(count, 0)
-    let scratch = List.filled(count, 0)
-    early order.len() != count || scratch.len() != count => false
-    for slot in 0..count { order[slot] = slot }
-    let width: usize = 1
-    loop {
-        early width >= count => break
-        let start: usize = 0
+Deck : Self {
+    fn take(self: &Self, band: &var Band, side: usize) -> usize {
+        const ordinal = self.order[band.marks[side]]
+        band.marks[side] += 1
+        ordinal
+    }
+    fn step(self: &Self, band: &var Band) -> usize {
+        early band.marks[0] >= band.split => self.take(band, 1)
+        early band.marks[1] >= band.limit => self.take(band, 0)
+        const first = self.order[band.marks[0]]
+        const second = self.order[band.marks[1]]
+        early self.offsets[first] < self.offsets[second] => self.take(band, 0)
+        early self.offsets[first] == self.offsets[second] && first <= second => self.take(band, 0)
+        self.take(band, 1)
+    }
+    fn merge(self: &var Self, start: usize, span: Band) {
+        let band = span
+        for slot in start..band.limit { self.scratch[slot] = self.step(&var band) }
+        for index in start..band.limit { self.order[index] = self.scratch[index] }
+    }
+    fn sort(self: &var Self, count: usize) {
+        let width: usize = 1
         loop {
-            early start >= count || count - start <= width => break
-            const split = start + width
-            const limit = reach(Blob { at: split, size: width }, count)
-            merge(Deck { offsets, order: &var order, scratch: &var scratch }, start, Band { split, limit, marks: [start, split] })
-            start = limit
+            early width >= count => break
+            let start: usize = 0
+            loop {
+                early start >= count || count - start <= width => break
+                const split = start + width
+                const limit = operators.pick(count - split < width, count, split + width)
+                self.merge(start, Band { split, limit, marks: [start, split] })
+                start = limit
+            }
+            width += width
         }
-        width += width
     }
-    let fine = true
-    for slot in 0..count {
-        early !fine => break
-        const ordinal = order[slot]
-        const at = pen.at + 8 + slot * 8
-        fine = poke(Pen { bytes: pen.bytes, at }, offsets[ordinal].as<u64>()) &&
-            poke(Pen { bytes: pen.bytes, at: at + 4 }, (8 + count * 8 + ordinal * 20).as<u64>())
-    }
-    fine
 }
 
 pub fn attach(bytes: &var [u8], image: Image, words: &[u64], offsets: &[usize]) -> Option<usize> {
@@ -312,14 +309,14 @@ pub fn attach(bytes: &var [u8], image: Image, words: &[u64], offsets: &[usize]) 
     const body = 8 + count * 28
     early map > bytes.len() || body > bytes.len() - map => Option.none
     let pen = Pen { bytes, at: map }
-    early !blank(pen, body) => Option.none
-    early !poke(pen, count.as<u64>()) => Option.none
-    early !poke(Pen { bytes: pen.bytes, at: map + 4 }, image.code.as<u64>()) => Option.none
-    early !records(pen, offsets) => Option.none
-    const grown = switch story(Ink { bytes: pen.bytes, words }, map, count) {
+    for index in 0..body { pen.bytes[map + index] = 0 }
+    const header = pen.write(map, count.as<u64>()) && pen.write(map + 4, image.code.as<u64>())
+    early !header || !pen.records(offsets) => Option.none
+    let ink = Ink { bytes: pen.bytes, words }
+    const grown = switch ink.story(map, count) {
         Option.some(end) => end
         Option.none => 0
     }
-    early grown < map || !point(pen, image) => Option.none
+    early grown < map || !pen.point(image) => Option.none
     Option.some(image.pool + (grown - map))
 }

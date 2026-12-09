@@ -51,159 +51,37 @@ pub fn points(values: usize) -> usize {
     values * 4
 }
 
-pub fn sites(shape: Shape) -> usize {
-    points(shape.values) + shape.blocks * 2
-}
-
-pub fn marks(shape: Shape) -> usize {
-    sites(shape) + shape.nodes
-}
-
-fn slots(shape: Shape) -> usize {
-    shape.nodes + shape.blocks * 2
-}
-
-pub fn prefix(shape: Shape) -> usize {
-    marks(shape) + slots(shape)
-}
-
-pub fn snap(shape: Shape) -> usize {
-    prefix(shape) + slots(shape) + 1
-}
-
 fn words(values: usize) -> usize {
     (values + 63) / 64
 }
 
-fn area(shape: Shape) -> usize {
-    snap(shape) + shape.blocks
-}
-
-fn band(shape: Shape, kind: usize) -> usize {
-    area(shape) + kind * shape.blocks * words(shape.values)
-}
-
-fn seen(shape: Shape) -> usize {
-    band(shape, 5)
-}
-
-pub fn demand(shape: Shape) -> usize {
-    seen(shape) + words(shape.values) + 32
-}
-
-fn raise(work: Work, bit: Bit) {
-    early bit.value >= work.shape.values
-    let width = words(work.shape.values)
-    let index = band(work.shape, bit.kind) + bit.block * width + bit.value / 64
-    work.scratch[index] = work.scratch[index] | (1 << (bit.value % 64).as<u64>())
-}
-
-fn lit(work: Work, bit: Bit) -> bool {
-    early bit.value >= work.shape.values => false
-    let width = words(work.shape.values)
-    let index = band(work.shape, bit.kind) + bit.block * width + bit.value / 64
-    (work.scratch[index] & (1 << (bit.value % 64).as<u64>())) != 0
-}
-
-fn observe(work: Work, block: usize, value: usize) {
-    early value >= work.shape.values || lit(work, Bit { kind: 5, block: 0, value })
-    raise(work, Bit { kind: 1, block, value })
-}
-
-fn show(work: Work, item: Use, inputs: &[u64]) {
-    for offset in 0..item.range.count {
-        let value = inputs[item.range.start + offset].as<usize>()
-        observe(work, item.block, value)
+Shape : Self {
+    pub fn sites(self: &Self) -> usize {
+        points(self.values) + self.blocks * 2
     }
-}
-
-fn bind(work: Work, spec: Spec) {
-    for offset in 0..spec.range.count {
-        let value = spec.range.start + offset
-        early value >= work.shape.values => continue
-        raise(work, Bit { kind: 0, block: spec.block, value })
-        raise(work, Bit { kind: 5, block: 0, value })
-        early !spec.flag => continue
-        raise(work, Bit { kind: 4, block: spec.block, value })
+    pub fn marks(self: &Self) -> usize {
+        self.sites() + self.nodes
     }
-}
-
-fn reset(work: Work) {
-    let width = words(work.shape.values)
-    for index in 0..width { work.scratch[seen(work.shape) + index] = 0 }
-}
-
-fn measure(routine: &graph.Routine, work: Work) {
-    let image = snap(work.shape)
-    for index in 0..work.shape.reached {
-        let block = work.scratch[image + index].as<usize>()
-        let entry = graph.block(routine.arena.blocks, block)
-        reset(work)
-        bind(work, Spec { block, range: entry.formal, flag: true })
-        for step in 0..entry.nodes.count {
-            let item = graph.node(routine.arena.nodes, entry.nodes.start + step)
-            early item.opcode == 0 => continue
-            show(work, Use { block, range: item.inputs }, routine.arena.inputs)
-            bind(work, Spec { block, range: item.outputs, flag: false })
-        }
-        show(work, Use { block, range: entry.taken.inputs }, routine.arena.inputs)
-        early entry.term.raw() < 2 => continue
-        show(work, Use { block, range: entry.fall.inputs }, routine.arena.inputs)
-        switch entry.term {
-            graph.Term.zero | graph.Term.nonzero => observe(work, block, entry.condition.as<usize>())
-            graph.Term.leave | graph.Term.jump => {}
-            graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => {
-                const pair = graph.unpack(entry.condition)
-                observe(work, block, pair.start)
-                observe(work, block, pair.count)
-            }
-        }
+    fn slots(self: &Self) -> usize {
+        self.nodes + self.blocks * 2
     }
-}
-
-fn solve(routine: &graph.Routine, work: Work) {
-    let image = snap(work.shape)
-    let changed = true
-    loop {
-        early !changed => break
-        changed = false
-        for step in 0..work.shape.reached {
-            let index = work.shape.reached - 1 - step
-            let block = work.scratch[image + index].as<usize>()
-            let entry = graph.block(routine.arena.blocks, block)
-            let width = words(work.shape.values)
-            let into = band(work.shape, 3) + block * width
-            for word in 0..width { work.scratch[into + word] = 0 }
-            let taken = operators.widen(entry.term != graph.Term.leave, entry.taken.target.as<u64>(), work.shape.blocks.as<u64>()).as<usize>()
-            let fall = operators.widen(entry.term.raw() >= 2, entry.fall.target.as<u64>(), work.shape.blocks.as<u64>()).as<usize>()
-            let next: [usize; 2] = [taken, fall]
-            for lane in 0..2 {
-                pour(work, Fold { into, block: next[lane], width })
-            }
-            let grew = false
-            for word in 0..width {
-                let need = work.scratch[band(work.shape, 1) + block * width + word]
-                let out = work.scratch[into + word]
-                let known = work.scratch[band(work.shape, 0) + block * width + word]
-                let fresh = need | (out & (known ^ 0xffffffffffffffff))
-                let slot = band(work.shape, 2) + block * width + word
-                early work.scratch[slot] == fresh => continue
-                work.scratch[slot] = fresh
-                grew = true
-            }
-            early !grew => continue
-            changed = true
-        }
+    pub fn prefix(self: &Self) -> usize {
+        self.marks() + self.slots()
     }
-}
-
-fn pour(work: Work, fold: Fold) {
-    early fold.block >= work.shape.blocks
-    let from = band(work.shape, 2) + fold.block * fold.width
-    let form = band(work.shape, 4) + fold.block * fold.width
-    for word in 0..fold.width {
-        let mask = work.scratch[from + word] & (work.scratch[form + word] ^ 0xffffffffffffffff)
-        work.scratch[fold.into + word] = work.scratch[fold.into + word] | mask
+    pub fn snap(self: &Self) -> usize {
+        self.prefix() + self.slots() + 1
+    }
+    fn area(self: &Self) -> usize {
+        self.snap() + self.blocks
+    }
+    fn band(self: &Self, kind: usize) -> usize {
+        self.area() + kind * self.blocks * words(self.values)
+    }
+    fn seen(self: &Self) -> usize {
+        self.band(5)
+    }
+    pub fn demand(self: &Self) -> usize {
+        self.seen() + words(self.values) + 32
     }
 }
 
@@ -212,51 +90,166 @@ fn lane(opening: bool) -> usize {
     3
 }
 
-fn move(work: Work, value: usize, at: u64, opening: bool) {
-    early value >= work.shape.values
-    let stop = work.shape.values + value
-    let start = work.scratch[value]
-    let fresh = start == pool.absent
-    let lead = opening && (fresh || start > at)
-    let tail = (fresh && opening) || (!fresh && work.scratch[stop] < at)
-    work.scratch[value] = operators.widen(lead, at, start)
-    work.scratch[stop] = operators.widen(tail, at, work.scratch[stop])
+fn grow(fresh: bool, opening: bool, stop: u64, at: u64) -> bool {
+    early fresh => opening
+    stop < at
 }
 
-fn widen(work: Work, block: usize, at: u64, opening: bool) {
-    let kind = lane(opening)
-    let width = words(work.shape.values)
-    let start = band(work.shape, kind) + block * width
-    for word in 0..width {
-        let bits = work.scratch[start + word]
-        early bits == 0 => continue
-        for bit in 0..64 {
-            early (bits & (1 << bit.as<u64>())) == 0 => continue
-            move(work, word * 64 + bit, at, opening)
+Work : Self {
+    fn raise(self: &var Self, bit: Bit) {
+        early bit.value >= self.shape.values
+        let width = words(self.shape.values)
+        let index = self.shape.band(bit.kind) + bit.block * width + bit.value / 64
+        self.scratch[index] = self.scratch[index] | (1 << (bit.value % 64).as<u64>())
+    }
+    fn lit(self: &Self, bit: Bit) -> bool {
+        early bit.value >= self.shape.values => false
+        let width = words(self.shape.values)
+        let index = self.shape.band(bit.kind) + bit.block * width + bit.value / 64
+        (self.scratch[index] & (1 << (bit.value % 64).as<u64>())) != 0
+    }
+    fn observe(self: &var Self, block: usize, value: usize) {
+        early value >= self.shape.values || self.lit(Bit { kind: 5, block: 0, value })
+        self.raise(Bit { kind: 1, block, value })
+    }
+    fn show(self: &var Self, item: Use, inputs: &[u64]) {
+        for offset in 0..item.range.count {
+            let value = inputs[item.range.start + offset].as<usize>()
+            self.observe(item.block, value)
         }
     }
-}
-
-fn extend(work: Work) {
-    let image = snap(work.shape)
-    let point = points(work.shape.values)
-    for index in 0..work.shape.reached {
-        let block = work.scratch[image + index].as<usize>()
-        widen(work, block, work.scratch[point + block], true)
-        widen(work, block, work.scratch[point + work.shape.blocks + block], false)
+    fn bind(self: &var Self, spec: Spec) {
+        for offset in 0..spec.range.count {
+            let value = spec.range.start + offset
+            early value >= self.shape.values => continue
+            self.raise(Bit { kind: 0, block: spec.block, value })
+            self.raise(Bit { kind: 5, block: 0, value })
+            early !spec.flag => continue
+            self.raise(Bit { kind: 4, block: spec.block, value })
+        }
     }
-}
-
-fn blank(work: Work) {
-    let span = seen(work.shape) + words(work.shape.values) - area(work.shape)
-    for index in 0..span { work.scratch[area(work.shape) + index] = 0 }
+    fn reset(self: &var Self) {
+        let width = words(self.shape.values)
+        for index in 0..width { self.scratch[self.shape.seen() + index] = 0 }
+    }
+    fn branch(self: &var Self, block: usize, entry: graph.Block) {
+        switch entry.term {
+            graph.Term.zero | graph.Term.nonzero => self.observe(block, entry.condition.as<usize>())
+            graph.Term.leave | graph.Term.jump => {}
+            graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => {
+                const pair = graph.unpack(entry.condition)
+                self.observe(block, pair.start)
+                self.observe(block, pair.count)
+            }
+        }
+    }
+    fn measure(self: &var Self, routine: &graph.Routine) {
+        let image = self.shape.snap()
+        for index in 0..self.shape.reached {
+            let block = self.scratch[image + index].as<usize>()
+            let entry = graph.block(routine.arena.blocks, block)
+            self.reset()
+            self.bind(Spec { block, range: entry.formal, flag: true })
+            for step in 0..entry.nodes.count {
+                let item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+                early item.opcode == 0 => continue
+                self.show(Use { block, range: item.inputs }, routine.arena.inputs)
+                self.bind(Spec { block, range: item.outputs, flag: false })
+            }
+            self.show(Use { block, range: entry.taken.inputs }, routine.arena.inputs)
+            early entry.term.raw() < 2 => continue
+            self.show(Use { block, range: entry.fall.inputs }, routine.arena.inputs)
+            self.branch(block, entry)
+        }
+    }
+    fn pour(self: &var Self, fold: Fold) {
+        early fold.block >= self.shape.blocks
+        let from = self.shape.band(2) + fold.block * fold.width
+        let form = self.shape.band(4) + fold.block * fold.width
+        for word in 0..fold.width {
+            let mask = self.scratch[from + word] & (self.scratch[form + word] ^ 0xffffffffffffffff)
+            self.scratch[fold.into + word] = self.scratch[fold.into + word] | mask
+        }
+    }
+    fn update(self: &var Self, routine: &graph.Routine, block: usize) -> bool {
+        let entry = graph.block(routine.arena.blocks, block)
+        let width = words(self.shape.values)
+        let into = self.shape.band(3) + block * width
+        for word in 0..width { self.scratch[into + word] = 0 }
+        let taken = operators.widen(entry.term != graph.Term.leave, entry.taken.target.as<u64>(), self.shape.blocks.as<u64>()).as<usize>()
+        let fall = operators.widen(entry.term.raw() >= 2, entry.fall.target.as<u64>(), self.shape.blocks.as<u64>()).as<usize>()
+        let next: [usize; 2] = [taken, fall]
+        for index in 0..2 { self.pour(Fold { into, block: next[index], width }) }
+        let grew = false
+        for word in 0..width {
+            let need = self.scratch[self.shape.band(1) + block * width + word]
+            let out = self.scratch[into + word]
+            let known = self.scratch[self.shape.band(0) + block * width + word]
+            let fresh = need | (out & (known ^ 0xffffffffffffffff))
+            let slot = self.shape.band(2) + block * width + word
+            early self.scratch[slot] == fresh => continue
+            self.scratch[slot] = fresh
+            grew = true
+        }
+        grew
+    }
+    fn solve(self: &var Self, routine: &graph.Routine) {
+        let image = self.shape.snap()
+        let changed = true
+        loop {
+            early !changed => break
+            changed = false
+            for step in 0..self.shape.reached {
+                let index = self.shape.reached - 1 - step
+                let block = self.scratch[image + index].as<usize>()
+                early !self.update(routine, block) => continue
+                changed = true
+            }
+        }
+    }
+    fn move(self: &var Self, value: usize, at: u64, opening: bool) {
+        early value >= self.shape.values
+        let stop = self.shape.values + value
+        let start = self.scratch[value]
+        let fresh = start == pool.absent
+        let lead = opening && (fresh || start > at)
+        let tail = grow(fresh, opening, self.scratch[stop], at)
+        self.scratch[value] = operators.widen(lead, at, start)
+        self.scratch[stop] = operators.widen(tail, at, self.scratch[stop])
+    }
+    fn widen(self: &var Self, block: usize, at: u64, opening: bool) {
+        let kind = lane(opening)
+        let width = words(self.shape.values)
+        let start = self.shape.band(kind) + block * width
+        for word in 0..width {
+            let bits = self.scratch[start + word]
+            early bits == 0 => continue
+            for bit in 0..64 {
+                early (bits & (1 << bit.as<u64>())) == 0 => continue
+                self.move(word * 64 + bit, at, opening)
+            }
+        }
+    }
+    fn extend(self: &var Self) {
+        let image = self.shape.snap()
+        let point = points(self.shape.values)
+        for index in 0..self.shape.reached {
+            let block = self.scratch[image + index].as<usize>()
+            self.widen(block, self.scratch[point + block], true)
+            self.widen(block, self.scratch[point + self.shape.blocks + block], false)
+        }
+    }
+    fn blank(self: &var Self) {
+        let span = self.shape.seen() + words(self.shape.values) - self.shape.area()
+        for index in 0..span { self.scratch[self.shape.area() + index] = 0 }
+    }
 }
 
 pub fn fix(routine: &graph.Routine, scratch: &var [u64], shape: Shape) {
     early shape.reached == 0 || shape.blocks == 0
     let work = Work { scratch, shape }
-    blank(work)
-    measure(routine, work)
-    solve(routine, work)
-    extend(work)
+    work.blank()
+    work.measure(routine)
+    work.solve(routine)
+    work.extend()
 }

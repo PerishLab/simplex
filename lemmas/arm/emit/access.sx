@@ -1,9 +1,12 @@
 import emit.encode
-import machine.plan.emit.patch
 import machine.plan.emit.trap
 import machine.plan.machine.code
 import operand
 import site.text.operators
+
+pub view Emitter {
+    pub frame: &var operand.Frame
+}
 
 fn stride(size: u64) -> usize {
     early size == 4 => 0x8b000800
@@ -15,95 +18,105 @@ fn indexed(size: u64) -> usize {
     operators.pick(size == 8, 0xf8607800, 0x38606800)
 }
 
-pub fn bounds(frame: operand.Frame, item: code.Code, pad: trap.Trap) {
-    const index = operand.pull(frame, item.left, 16)
-    const size = operand.pull(frame, item.right, 17)
-    encode.emit(frame.stream, 0xeb00001f | (size << 16) | (index << 5))
-    encode.guard(frame.stream, pad, encode.Cause { opcode: 0x54000002, reason: trap.cause(1, item.extra.word) })
-}
-
-pub fn reach(frame: operand.Frame, item: code.Code) {
-    const base = operand.pull(frame, item.left, 16)
-    const index = operand.pull(frame, item.right, 17)
-    const width = item.extra.word & 0xffff
-    const address = (item.extra.word >> 16) != 0
-    const target = operand.goal(frame, item.target, 16)
-    const opcode = operators.pick(address, stride(width), indexed(width))
-    encode.emit(frame.stream, opcode | (index << 16) | (base << 5) | target.code)
-    operand.keep(frame, item.target, target)
-}
-
-pub fn write(frame: operand.Frame, item: code.Code, width: u64) {
-    const base = operand.pull(frame, item.left, 8)
-    const index = operand.pull(frame, item.right, 16)
-    const value = operand.pull(frame, item.extra, 17)
-    const opcode = operators.pick(width == 4, 0xb8207800, operators.pick(width == 8, 0xf8207800, 0x38206800))
-    encode.emit(frame.stream, opcode | (index << 16) | (base << 5) | value)
-}
-
-pub fn slice(frame: operand.Frame, item: code.Code, pad: trap.Trap) {
-    const reason = trap.cause(2, item.extra.word)
-    encode.emit(frame.stream, 0xeb02007f)
-    encode.guard(frame.stream, pad, encode.Cause { opcode: 0x54000008, reason })
-    encode.emit(frame.stream, 0xeb03003f)
-    encode.guard(frame.stream, pad, encode.Cause { opcode: 0x54000008, reason })
-    encode.emit(frame.stream, 0xcb010063)
-    const opcode = scale(frame, item.left.word, item.right.word != 0)
-    encode.emit(frame.stream, opcode)
-}
-
-fn scale(frame: operand.Frame, width: u64, span: bool) -> usize {
-    early !span => stride(width) | (1 << 16)
-    encode.immediate(frame.stream, encode.Register { code: 4 }, width)
-    encode.emit(frame.stream, 0x9b047c21)
-    0x8b010c00
-}
-
-pub fn record(frame: operand.Frame, item: code.Code) {
-    const base = operand.pull(frame, item.left, 16)
-    const index = operand.pull(frame, item.right, 17)
-    encode.immediate(frame.stream, encode.Register { code: 8 }, item.extra.word)
-    encode.emit(frame.stream, 0x9b087c08 | (index << 5))
-    encode.emit(frame.stream, 0x8b080c08 | (base << 5))
-}
-
-pub fn field(frame: operand.Frame, item: code.Code) {
-    const target = operand.goal(frame, item.target, 16)
-    encode.load(frame.stream, target, encode.Slot { base: 8, offset: item.right.word })
-    operand.keep(frame, item.target, target)
-}
-
-pub fn replace(frame: operand.Frame, item: code.Code) {
-    const value = operand.pull(frame, item.right, 16)
-    encode.store(frame.stream, encode.Register { code: value }, encode.Slot { base: 8, offset: item.extra.word })
-}
-
-fn byte(frame: operand.Frame, item: code.Code, index: usize, target: encode.Register) {
-    encode.load(frame.stream, encode.Register { code: 8 }, operand.incoming(frame, item.right.word))
-    encode.emit(frame.stream, 0x38606900 | (index << 16) | target.code)
-}
-
-pub fn locate(frame: operand.Frame, item: code.Code, pad: trap.Trap) {
-    const index = operand.pull(frame, item.left, 16)
-    const target = operand.goal(frame, item.target, 16)
-    encode.load(frame.stream, encode.Register { code: 8 }, operand.incoming(frame, item.right.word + 1))
-    encode.emit(frame.stream, 0xeb08001f | (index << 5))
-    early (item.extra.word & 1) != 0 && bounded(frame, item, index, target)
-    encode.guard(frame.stream, pad, encode.Cause { opcode: 0x54000002, reason: trap.cause(3, item.extra.word) })
-    byte(frame, item, index, target)
-    operand.keep(frame, item.target, target)
-}
-
-fn bounded(frame: operand.Frame, item: code.Code, index: usize, target: encode.Register) -> bool {
-    const skip = frame.stream.cursor[0]
-    encode.emit(frame.stream, 0x54000002)
-    byte(frame, item, index, target)
-    encode.emit(frame.stream, 0x14000002)
-    const zero = frame.stream.cursor[0]
-    encode.emit(frame.stream, 0xd2800000 | target.code)
-    early frame.stream.cursor[0] > frame.stream.bytes.len() => true
-    const delta = ((zero - skip) / 4) << 5
-    patch.write(frame.stream.bytes, skip, 4, (0x54000002 | delta).as<u64>())
-    operand.keep(frame, item.target, target)
-    true
+Emitter : Self {
+    fn emit(self: &var Self, opcode: usize) {
+        let writer = self.frame.writer()
+        writer.emit(opcode)
+    }
+    pub fn bounds(self: &var Self, item: code.Code, pad: &var trap.Trap) {
+        const index = self.frame.pull(item.left, 16)
+        const size = self.frame.pull(item.right, 17)
+        let writer = self.frame.writer()
+        writer.emit(0xeb00001f | (size << 16) | (index << 5))
+        writer.guard(pad, encode.Cause { opcode: 0x54000002, reason: trap.cause(1, item.extra.word) })
+    }
+    pub fn reach(self: &var Self, item: code.Code) {
+        const base = self.frame.pull(item.left, 16)
+        const index = self.frame.pull(item.right, 17)
+        const width = item.extra.word & 0xffff
+        const address = (item.extra.word >> 16) != 0
+        const target = self.frame.goal(item.target, 16)
+        const opcode = operators.pick(address, stride(width), indexed(width))
+        self.emit(opcode | (index << 16) | (base << 5) | target.code)
+        self.frame.keep(item.target, target)
+    }
+    pub fn write(self: &var Self, item: code.Code, width: u64) {
+        const base = self.frame.pull(item.left, 8)
+        const index = self.frame.pull(item.right, 16)
+        const value = self.frame.pull(item.extra, 17)
+        const opcode = operators.pick(width == 4, 0xb8207800, operators.pick(width == 8, 0xf8207800, 0x38206800))
+        self.emit(opcode | (index << 16) | (base << 5) | value)
+    }
+    fn scale(self: &var Self, width: u64, span: bool) -> usize {
+        early !span => stride(width) | (1 << 16)
+        let writer = self.frame.writer()
+        writer.immediate(encode.Register { code: 4 }, width)
+        writer.emit(0x9b047c21)
+        0x8b010c00
+    }
+    pub fn slice(self: &var Self, item: code.Code, pad: &var trap.Trap) {
+        const reason = trap.cause(2, item.extra.word)
+        let writer = self.frame.writer()
+        writer.emit(0xeb02007f)
+        writer.guard(pad, encode.Cause { opcode: 0x54000008, reason })
+        writer.emit(0xeb03003f)
+        writer.guard(pad, encode.Cause { opcode: 0x54000008, reason })
+        writer.emit(0xcb010063)
+        const opcode = self.scale(item.left.word, item.right.word != 0)
+        self.emit(opcode)
+    }
+    pub fn record(self: &var Self, item: code.Code) {
+        const base = self.frame.pull(item.left, 16)
+        const index = self.frame.pull(item.right, 17)
+        let writer = self.frame.writer()
+        writer.immediate(encode.Register { code: 8 }, item.extra.word)
+        writer.emit(0x9b087c08 | (index << 5))
+        writer.emit(0x8b080c08 | (base << 5))
+    }
+    pub fn field(self: &var Self, item: code.Code) {
+        const target = self.frame.goal(item.target, 16)
+        let writer = self.frame.writer()
+        writer.load(target, encode.Slot { base: 8, offset: item.right.word })
+        self.frame.keep(item.target, target)
+    }
+    pub fn replace(self: &var Self, item: code.Code) {
+        const value = self.frame.pull(item.right, 16)
+        let writer = self.frame.writer()
+        writer.store(encode.Register { code: value }, encode.Slot { base: 8, offset: item.extra.word })
+    }
+    fn byte(self: &var Self, item: code.Code, index: usize, target: encode.Register) {
+        const slot = self.frame.incoming(item.right.word)
+        let writer = self.frame.writer()
+        writer.load(encode.Register { code: 8 }, slot)
+        writer.emit(0x38606900 | (index << 16) | target.code)
+    }
+    fn bounded(self: &var Self, item: code.Code, index: usize, target: encode.Register) -> bool {
+        const skip = self.frame.position()
+        self.emit(0x54000002)
+        self.byte(item, index, target)
+        self.emit(0x14000002)
+        const zero = self.frame.position()
+        self.emit(0xd2800000 | target.code)
+        early self.frame.overflow() => true
+        const delta = ((zero - skip) / 4) << 5
+        self.frame.patch(skip, 4, (0x54000002 | delta).as<u64>())
+        self.frame.keep(item.target, target)
+        true
+    }
+    fn check(self: &var Self, slot: encode.Slot, index: usize) {
+        let writer = self.frame.writer()
+        writer.load(encode.Register { code: 8 }, slot)
+        writer.emit(0xeb08001f | (index << 5))
+    }
+    pub fn locate(self: &var Self, item: code.Code, pad: &var trap.Trap) {
+        const index = self.frame.pull(item.left, 16)
+        const target = self.frame.goal(item.target, 16)
+        const slot = self.frame.incoming(item.right.word + 1)
+        self.check(slot, index)
+        early (item.extra.word & 1) != 0 && self.bounded(item, index, target)
+        let guard = self.frame.writer()
+        guard.guard(pad, encode.Cause { opcode: 0x54000002, reason: trap.cause(3, item.extra.word) })
+        self.byte(item, index, target)
+        self.frame.keep(item.target, target)
+    }
 }
