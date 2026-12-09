@@ -2,6 +2,28 @@ import record.store.values
 import site.file.store
 import source.spelling
 
+enum Class {
+    yes
+    no
+}
+
+bucket before(byte: u8) -> Class on byte {
+    0x20 | 0x0a | 0x7b | 0x2c | 0x09 | 0x2f => Class.yes
+    _ => Class.no
+}
+
+bucket after(byte: u8) -> Class on byte {
+    0x20 | 0x0a | 0x3d | 0x3a | 0x7b | 0x7d | 0x09 | 0x2f | 0x22 => Class.yes
+    _ => Class.no
+}
+
+pub view Scan {
+    pub text: &[u8]
+    pub at: usize
+}
+
+Scan : Copy {}
+
 pub fn copy(d: &var [u8], s: &[u8]) -> usize {
     let n = values.pick(s.len() < d.len(), s.len(), d.len())
     for i in 0..n { d[i] = s[i] }
@@ -32,16 +54,39 @@ pub fn emend(t: &[u8], at: usize) -> usize {
     at + t.prefixat(at, `[^\n]+`)
 }
 
-pub fn skip(berth: values.Cursor) -> usize {
-    berth.at + berth.text.prefixat(berth.at, `[ \t]+`)
-}
-
-pub fn edge(berth: values.Cursor) -> bool {
-    berth.at == 0 || berth.text[berth.at - 1] == 0x20 || berth.text[berth.at - 1] == 0x0a || berth.text[berth.at - 1] == 0x7b || berth.text[berth.at - 1] == 0x2c || berth.text[berth.at - 1] == 0x09 || berth.text[berth.at - 1] == 0x2f
-}
-
-pub fn halt(berth: values.Cursor) -> bool {
-    berth.at >= berth.text.len() || berth.text[berth.at] == 0x20 || berth.text[berth.at] == 0x0a || berth.text[berth.at] == 0x3d || berth.text[berth.at] == 0x3a || berth.text[berth.at] == 0x7b || berth.text[berth.at] == 0x7d || berth.text[berth.at] == 0x09 || berth.text[berth.at] == 0x2f || berth.text[berth.at] == 0x22
+Scan : Self {
+    pub fn skip(self: &Self) -> usize {
+        self.at + self.text.prefixat(self.at, `[ \t]+`)
+    }
+    pub fn edge(self: &Self) -> bool {
+        early self.at == 0 => true
+        before(self.text[self.at - 1]) == Class.yes
+    }
+    pub fn halt(self: &Self) -> bool {
+        early self.at >= self.text.len() => true
+        after(self.text[self.at]) == Class.yes
+    }
+    fn match(self: &Self, end: usize, key: Text) -> bool {
+        early !self.edge() => false
+        let stop = Scan { text: self.text, at: end }
+        &self.text[self.at..end] == key && stop.halt()
+    }
+    fn quasi(self: &Self, d: &var [u8]) -> usize {
+        const size = self.text.prefixat(self.at, `[^"\n]+`)
+        const end = self.at + size
+        early size == 0 || end >= self.text.len() => 0
+        early self.text[end] != 0x22 || size > d.len() => 0
+        copy(d, &self.text[self.at..end])
+    }
+    fn quoted(self: &Self, d: &var [u8]) -> usize {
+        let c = self.skip()
+        early c >= self.text.len() || self.text[c] != 0x3d => 0
+        let after = Scan { text: self.text, at: c + 1 }
+        let q = after.skip()
+        early q >= self.text.len() || self.text[q] != 0x22 => 0
+        let body = Scan { text: self.text, at: q + 1 }
+        body.quasi(d)
+    }
 }
 
 pub fn key(t: &[u8], k: Text) -> usize {
@@ -50,28 +95,15 @@ pub fn key(t: &[u8], k: Text) -> usize {
     loop {
         early i >= t.len() || size > t.len() - i => break 0
         const end = i + size
-        early end > 0 && edge(values.Cursor { text: t, at: i }) && &t[i..end] == k && halt(values.Cursor { text: t, at: end }) => break end
+        let scan = Scan { text: t, at: i }
+        early end > 0 && scan.match(end, k) => break end
         i += 1
     }
-}
-
-fn quasi(berth: values.Cursor, d: &var [u8]) -> usize {
-    const size = berth.text.prefixat(berth.at, `[^"\n]+`)
-    const end = berth.at + size
-    early size == 0 || end >= berth.text.len() || berth.text[end] != 0x22 || size > d.len() => 0
-    copy(d, &berth.text[berth.at..end])
 }
 
 pub fn quail(t: &[u8], k: Text, d: &var [u8]) -> usize {
     let at = key(t, k)
     early at == 0 => 0
-    quoted(values.Cursor { text: t, at }, d)
-}
-
-fn quoted(berth: values.Cursor, d: &var [u8]) -> usize {
-    let c = skip(berth)
-    early c >= berth.text.len() || berth.text[c] != 0x3d => 0
-    let q = skip(values.Cursor { text: berth.text, at: c + 1 })
-    early q >= berth.text.len() || berth.text[q] != 0x22 => 0
-    quasi(values.Cursor { text: berth.text, at: q + 1 }, d)
+    let scan = Scan { text: t, at }
+    scan.quoted(d)
 }

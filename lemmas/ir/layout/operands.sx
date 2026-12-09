@@ -1,10 +1,16 @@
-import flow.effect
-import flow.flow
+import flow.{effect, flow}
 import limits
 
-pub fn scalar(s: flow.Stream, index: usize, posture: flow.Word) -> usize {
+pub struct Operand {
+    pub level: usize
+    pub abase: u64
+}
+
+Operand : Copy {}
+
+pub fn scalar(words: &[u64], index: usize, posture: flow.Word) -> usize {
     let depth = flow.depth(posture.level)
-    let value = effect.height(s, index, flow.Word { level: depth - 1, abase: posture.abase })
+    let value = effect.height(flow.Stream { words }, index, flow.Word { level: depth - 1, abase: posture.abase })
     early value == 0 || value + 1 >= limits.depth => 0
     posture.level - depth + value + 1
 }
@@ -14,43 +20,8 @@ fn bit(slot: u64, base: u64) -> usize {
     0
 }
 
-fn kept(posture: flow.Word, base: u64) -> bool {
-    let flag = bit(posture.abase, base)
-    flag == 0 || (flow.flags(posture.level) & flag) != 0
-}
-
-pub fn store(posture: flow.Word, block: flow.Block) -> usize {
-    let depth = flow.depth(posture.level)
-    early posture.abase < block.shape.slots && depth >= 2 => flow.pack(flow.flags(posture.level) | bit(posture.abase, block.base), depth - 1)
-    0
-}
-
-pub fn load(posture: flow.Word, block: flow.Block) -> usize {
-    early posture.abase < block.shape.slots && kept(posture, block.base) && flow.depth(posture.level) + 1 < limits.depth => posture.level + 1
-    0
-}
-
-pub fn local(posture: flow.Word, block: flow.Block) -> usize {
-    let slot = posture.abase & 4294967295
-    let width = posture.abase >> 32
-    let end = slot + width
-    let valid = width > 0 && width <= limits.locals && end <= block.shape.slots
-    early valid => stack(posture.level, flow.Delta { pop: 0, push: 1 })
-    0
-}
-
-pub fn imbrue(posture: flow.Word, block: flow.Block) -> usize {
-    early posture.abase < block.shape.slots && kept(posture, block.base) && flow.depth(posture.level) >= 2 => posture.level - 1
-    0
-}
-
 pub fn lined(abase: u64) -> bool {
     (abase >> 48) == 0 && ((abase >> 32) & 1) == 0
-}
-
-pub fn inkles(posture: flow.Word, arity: u64) -> usize {
-    early lined(posture.abase) && (posture.abase & 0xffffffff) == 0 && arity >= 2 && flow.depth(posture.level) >= 2 => posture.level
-    0
 }
 
 pub fn drop(level: usize, need: usize) -> usize {
@@ -67,24 +38,95 @@ pub fn unary(level: usize) -> usize {
     0
 }
 
-pub fn picked(posture: flow.Word) -> usize {
-    let depth = flow.depth(posture.level)
-    early depth >= 2 && posture.abase < (depth - 1).into<u64>() && depth + 1 < limits.depth => posture.level + 1
-    0
-}
-
 pub fn stack(level: usize, delta: flow.Delta) -> usize {
     let depth = flow.depth(level)
     early depth > delta.pop && depth - delta.pop + delta.push < limits.depth => level - delta.pop + delta.push
     0
 }
 
-pub fn arithmetic(posture: flow.Word) -> usize {
-    early posture.abase == 0 => binary(posture.level)
-    0
+fn aligned(abase: u64) -> bool {
+    lined(abase) && (abase & 0xffffffff) == 0
 }
 
-pub fn quotient(posture: flow.Word) -> usize {
-    early lined(posture.abase) && (posture.abase & 0xffffffff) == 0 => binary(posture.level)
-    0
+Operand : Self {
+    fn kept(self: &Self, base: u64) -> bool {
+        let flag = bit(self.abase, base)
+        flag == 0 || (flow.flags(self.level) & flag) != 0
+    }
+    pub fn store(self: &Self, block: flow.Block) -> usize {
+        let depth = flow.depth(self.level)
+        early self.abase < block.shape.slots && depth >= 2 => flow.pack(flow.flags(self.level) | bit(self.abase, block.base), depth - 1)
+        0
+    }
+    pub fn access(self: &Self, block: flow.Block, read: bool) -> usize {
+        early self.abase >= block.shape.slots => 0
+        early !self.kept(block.base) => 0
+        early read && flow.depth(self.level) + 1 < limits.depth => self.level + 1
+        early !read && flow.depth(self.level) >= 2 => self.level - 1
+        0
+    }
+    pub fn local(self: &Self, slots: u64) -> usize {
+        let slot = self.abase & 4294967295
+        let width = self.abase >> 32
+        let end = slot + width
+        let valid = width > 0 && width <= limits.locals && end <= slots
+        early valid => stack(self.level, flow.Delta { pop: 0, push: 1 })
+        0
+    }
+    pub fn index(self: &Self, arity: u64) -> usize {
+        early aligned(self.abase) && arity >= 2 && flow.depth(self.level) >= 2 => self.level
+        0
+    }
+    pub fn picked(self: &Self) -> usize {
+        let depth = flow.depth(self.level)
+        early depth >= 2 && self.abase < (depth - 1).into<u64>() && depth + 1 < limits.depth => self.level + 1
+        0
+    }
+    pub fn arithmetic(self: &Self) -> usize {
+        early self.abase == 0 => binary(self.level)
+        0
+    }
+    pub fn quotient(self: &Self) -> usize {
+        early aligned(self.abase) => binary(self.level)
+        0
+    }
+    pub fn element(self: &Self, arity: u64) -> usize {
+        early self.abase < arity && arity - self.abase > 1 && flow.depth(self.level) >= 2 => self.level
+        0
+    }
+    pub fn indirect(self: &Self, push: usize) -> usize {
+        early self.abase <= limits.parameters => stack(self.level, flow.Delta { pop: self.abase.as<usize>() + 1, push })
+        0
+    }
+    pub fn record(self: &Self) -> usize {
+        const count = self.abase & 0xffffffff
+        early lined(self.abase) && count > 0 && count <= limits.parameters => stack(self.level, flow.Delta { pop: 3, push: count.as<usize>() })
+        0
+    }
+    pub fn carve(self: &Self) -> usize {
+        const count = self.abase & 0xffffffff
+        early lined(self.abase) && count > 0 && count <= limits.parameters => stack(self.level, flow.Delta { pop: 4, push: 2 })
+        0
+    }
+    pub fn parade(self: &Self) -> usize {
+        const count = self.abase & 0xffffffff
+        early lined(self.abase) && count > 0 && count <= limits.parameters => stack(self.level, flow.Delta { pop: 3 + count.as<usize>(), push: 0 })
+        0
+    }
+    pub fn extension(self: &Self) -> usize {
+        early self.abase == 8 || self.abase == 16 || self.abase == 32 => unary(self.level)
+        0
+    }
+    pub fn affix(self: &Self) -> usize {
+        early self.abase <= limits.words.into<u64>() => stack(self.level, flow.Delta { pop: 0, push: 2 })
+        0
+    }
+    pub fn fill(self: &Self) -> usize {
+        early self.abase == 1 || self.abase == 8 => stack(self.level, flow.Delta { pop: 2, push: 2 })
+        0
+    }
+    pub fn free(self: &Self) -> usize {
+        early self.abase == 0 => stack(self.level, flow.Delta { pop: 2, push: 0 })
+        0
+    }
 }

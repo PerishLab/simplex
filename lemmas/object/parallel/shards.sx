@@ -2,14 +2,11 @@ import ir.instruction
 import lower.prologue
 import machine.plan.artifact
 import machine.plan.drive.shard
-import model.frame.arena
-import model.frame.lens
-import parallel.front
-import parallel.vault
+import model.frame.{arena, lens}
+import parallel.{front, vault}
 import site.file.paths
 import site.text.operators
-import ssa.catalog
-import ssa.graph
+import ssa.{catalog, graph}
 import syntax.graph.modules
 
 const blank: u8 = 0
@@ -42,15 +39,23 @@ pub view Cache {
 
 Cache : Copy {}
 
+fn reference(code: u64) -> bool {
+    early code == instruction.Code.call.raw() || code == instruction.Code.dual.raw() => true
+    code == instruction.Code.invoke.raw() || code == instruction.Code.pointer.raw()
+}
+
+fn invalid(raw: u64, bound: Bound, symbols: u64) -> bool {
+    early symbols >= bound.ceiling => true
+    (raw & 0x7fffffffffffffff) >= bound.ceiling - symbols
+}
+
 pub fn clean(chunk: &front.Chunk, bound: Bound, symbols: u64) -> bool {
     for pair in 0..(chunk.used / 2) {
         const code = chunk.words[pair * 2]
         const raw = chunk.words[pair * 2 + 1]
-        const call = code == instruction.Code.call.raw() || code == instruction.Code.dual.raw() ||
-            code == instruction.Code.invoke.raw() || code == instruction.Code.pointer.raw()
-        early call && raw >= bound.routines.as<u64>() => false
-        const text = code == instruction.Code.text.raw() && (raw >> 63) == 1
-        early text && (symbols >= bound.ceiling || (raw & 0x7fffffffffffffff) >= bound.ceiling - symbols) => false
+        early reference(code) && raw >= bound.routines.as<u64>() => false
+        early code != instruction.Code.text.raw() => continue
+        early (raw >> 63) == 1 && invalid(raw, bound, symbols) => false
     }
     true
 }
@@ -65,80 +70,8 @@ fn measure(scope: Scope) -> usize {
     words
 }
 
-pub fn digest(store: vault.Store, scope: Scope, sum: &var [u8]) -> bool {
-    early !store.active || store.compiler.len() != 32 || sum.len() != 32 || scope.span.count == 0 => false
-    const limit = (scope.span.start + scope.span.count) * catalog.stride
-    early limit > scope.table.len() => false
-    const body = measure(scope)
-    const need = 136 + limit * 8 + body * 8
-    let raw = List.filled(need, blank)
-    early raw.len() != need => false
-    raw[..32].copy(store.compiler)
-    vault.write(&var raw, 32, store.target)
-    vault.write(&var raw, 40, store.mode)
-    vault.write(&var raw, 48, scope.head.as<u64>())
-    vault.write(&var raw, 56, scope.span.start.as<u64>())
-    vault.write(&var raw, 64, scope.span.count.as<u64>())
-    early !vault.words(scope.meta, &var raw[72..104]) => false
-    early !vault.words(scope.runtime, &var raw[104..136]) => false
-    let at: usize = 136
-    for i in 0..limit {
-        vault.write(&var raw, at, scope.table[i])
-        at += 8
-    }
-    for ordinal in scope.span.start..scope.span.start + scope.span.count {
-        const entry = catalog.entry(scope.table, ordinal)
-        for w in entry.start..entry.end {
-            vault.write(&var raw, at, scope.words[w])
-            at += 8
-        }
-    }
-    vault.hash(&raw[..at], sum)
-}
-
 fn total(built: &shard.Shard, span: graph.Range) -> usize {
     header + built.counts.used + span.count * 4 + built.counts.blocks * 4 + built.counts.patches * 8 + built.counts.traps * 4 + built.links.imports.len() * 8
-}
-
-pub fn keep(store: vault.Store, key: &[u8], built: &shard.Shard, span: graph.Range) {
-    early !store.active || !built.counts.ready || key.len() != 32
-    const imports = built.links.imports.len()
-    const size = total(built, span)
-    let raw = List.filled(size, blank)
-    early raw.len() != size
-    raw[..32].copy(key)
-    vault.encode(&var raw, 32, built.counts.used)
-    vault.encode(&var raw, 36, built.counts.blocks)
-    vault.encode(&var raw, 40, built.counts.patches)
-    vault.encode(&var raw, 44, built.counts.traps)
-    vault.encode(&var raw, 48, span.start)
-    vault.encode(&var raw, 52, span.count)
-    vault.encode(&var raw, 56, imports)
-    let at = header
-    (&var raw[at..at + built.counts.used]).copy(&built.bytes[..built.counts.used])
-    at += built.counts.used
-    for i in 0..span.count {
-        vault.encode(&var raw, at, built.offsets[span.start + i])
-        at += 4
-    }
-    for i in 0..built.counts.blocks {
-        vault.encode(&var raw, at, built.blocks[i])
-        at += 4
-    }
-    for i in 0..built.counts.patches {
-        vault.write(&var raw, at, built.links.patches[i])
-        at += 8
-    }
-    for i in 0..built.counts.traps {
-        vault.encode(&var raw, at, built.links.traps[4 + i])
-        at += 4
-    }
-    for i in 0..imports {
-        vault.encode(&var raw, at, built.links.imports[i].offset)
-        vault.encode(&var raw, at + 4, built.links.imports[i].ordinal)
-        at += 8
-    }
-    const ignored = vault.save(vault.Entry { store, shelf: "shards", key }, &raw[..at])
 }
 
 fn decode(raw: &[u8], key: &[u8], span: graph.Range, budget: shard.Budget) -> shard.Shard {
@@ -151,37 +84,32 @@ fn decode(raw: &[u8], key: &[u8], span: graph.Range, budget: shard.Budget) -> sh
     const count = vault.number(raw, 52)
     const imports = vault.number(raw, 56)
     const want = header + used + count * 4 + blocks * 4 + patches * 8 + traps * 4 + imports * 8
-    early start != span.start || count != span.count || want != raw.len() || imports != budget.imports => shard.empty()
+    early start != span.start || count != span.count => shard.empty()
+    early want != raw.len() || imports != budget.imports => shard.empty()
     let bytes = List.filled(used, blank)
+    early bytes.len() != used => shard.empty()
     let offsets = List.filled(budget.routines, 0)
+    early offsets.len() != budget.routines => shard.empty()
     let block = List.filled(blocks, 0)
+    early block.len() != blocks => shard.empty()
     let fixes = List.filled(patches, zero)
+    early fixes.len() != patches => shard.empty()
     let sites = List.filled(traps + 4, 0)
+    early sites.len() != traps + 4 => shard.empty()
     let links = artifact.relocations(imports)
-    early bytes.len() != used || offsets.len() != budget.routines || block.len() != blocks || fixes.len() != patches || sites.len() != traps + 4 || links.len() != imports => shard.empty()
+    early links.len() != imports => shard.empty()
     let at = header
     (&var bytes[..used]).copy(&raw[at..at + used])
     at += used
-    for i in 0..count {
-        offsets[start + i] = vault.number(raw, at)
-        at += 4
-    }
-    for i in 0..blocks {
-        block[i] = vault.number(raw, at)
-        at += 4
-    }
-    for i in 0..patches {
-        fixes[i] = vault.read(raw, at)
-        at += 8
-    }
-    for i in 0..traps {
-        sites[4 + i] = vault.number(raw, at)
-        at += 4
-    }
-    for i in 0..imports {
-        links[i] = artifact.Relocation { offset: vault.number(raw, at), ordinal: vault.number(raw, at + 4) }
-        at += 8
-    }
+    for i in 0..count { offsets[start + i] = vault.number(raw, at + i * 4) }
+    at += count * 4
+    for i in 0..blocks { block[i] = vault.number(raw, at + i * 4) }
+    at += blocks * 4
+    for i in 0..patches { fixes[i] = vault.read(raw, at + i * 8) }
+    at += patches * 8
+    for i in 0..traps { sites[4 + i] = vault.number(raw, at + i * 4) }
+    at += traps * 4
+    for i in 0..imports { links[i] = artifact.Relocation { offset: vault.number(raw, at + i * 8), ordinal: vault.number(raw, at + i * 8 + 4) } }
     shard.Shard {
         bytes,
         offsets,
@@ -189,16 +117,6 @@ fn decode(raw: &[u8], key: &[u8], span: graph.Range, budget: shard.Budget) -> sh
         links: shard.Links { patches: fixes, traps: sites, imports: links },
         counts: shard.Counts { used, blocks, patches, traps, ready: true },
     }
-}
-
-pub fn fetch(store: vault.Store, key: &[u8], span: graph.Range, budget: shard.Budget) -> shard.Shard {
-    early !store.active || key.len() != 32 => shard.empty()
-    const cap = budget.bytes + budget.routines * 4 + budget.blocks * 8 + budget.patches * 8 + budget.imports * 8 + 4096
-    let raw = List.filled(cap, blank)
-    early raw.len() != cap => shard.empty()
-    const got = vault.load(vault.Entry { store, shelf: "shards", key }, &var raw[..cap])
-    early got < header.as<i64>() => shard.empty()
-    decode(&raw[..got.as<usize>()], key, span, budget)
 }
 
 fn reach(slab: lens.Slab, span: graph.Range, ceil: usize) -> usize {
@@ -213,13 +131,26 @@ fn reach(slab: lens.Slab, span: graph.Range, ceil: usize) -> usize {
     }
 }
 
-fn normalize(value: u64, symbols: u64, ceil: u64) -> u64 {
-    early value >= symbols && value < ceil => value - symbols
-    early value >= symbols + 32 && value < ceil + 32 => tag | (value - symbols - 32)
+struct Window {
+    start: u64
+    end: u64
+}
+
+Window : Copy {}
+
+fn fits(v: u64, window: Window) -> bool {
+    v >= window.start && v < window.end
+}
+
+fn normalize(value: u64, window: Window) -> u64 {
+    early fits(value, window) => value - window.start
+    const shifted = Window { start: window.start + 32, end: window.end + 32 }
+    early fits(value, shifted) => tag | (value - shifted.start)
     const low = value & 4294967295
     const up = value >> 32
-    early up != 0 && low >= symbols && low < ceil => (up << 32) | (low - symbols)
-    early up != 0 && low >= symbols + 32 && low < ceil + 32 => (up << 32) | (low - symbols - 32)
+    early up == 0 => value
+    early fits(low, window) => (up << 32) | (low - window.start)
+    early fits(low, shifted) => (up << 32) | (low - shifted.start)
     value
 }
 
@@ -258,15 +189,17 @@ pub fn token(cache: Cache, g: modules.Graph, slab: lens.Slab, span: graph.Range)
     vault.write(&var raw, 48, lens.exported(slab.left))
     vault.write(&var raw, 56, span.start.as<u64>())
     vault.write(&var raw, 64, span.count.as<u64>())
-    vault.write(&var raw, 72, slab.cells[first + 5])
+    const slot = first + 5
+    vault.write(&var raw, 72, slab.cells[slot])
     vault.write(&var raw, 80, 26995)
     let at: usize = 88
+    const window = Window { start: symbols.as<u64>(), end: ceil.as<u64>() }
     for i in 0..rows {
         const slot = i % step
-        const v = operators.widen(slot == 11 || slot == 14, 0, normalize(slab.cells[symbols + i], symbols.as<u64>(), ceil.as<u64>()))
-        vault.write(&var raw, at, v)
-        at += 8
+        const v = operators.widen(slot == 11 || slot == 14, 0, normalize(slab.cells[symbols + i], window))
+        vault.write(&var raw, at + i * 8, v)
     }
+    at += rows * 8
     for f in 0..g.files.len() {
         early seen[f] == 0 => continue
         const file = g.files[f]
@@ -278,49 +211,119 @@ pub fn token(cache: Cache, g: modules.Graph, slab: lens.Slab, span: graph.Range)
     Option.some(sum)
 }
 
-pub fn load(store: vault.Store, key: &[u8], count: usize) -> front.Chunk {
-    early !store.active || key.len() != 32 => front.empty()
-    const cap: usize = 4194304
-    let raw = List.filled(cap, blank)
-    early raw.len() != cap => front.empty()
-    const got = vault.load(vault.Entry { store, shelf: "ir", key }, &var raw[..cap])
-    early got < 40 => front.empty()
-    const size = got.as<usize>()
-    early !paths.same(&raw[..32], key) => front.empty()
-    const routines = vault.number(&raw[..size], 32)
-    const used = vault.number(&raw[..size], 36)
-    early routines != count || 40 + count * 4 + used * 8 != size => front.empty()
-    let counts = List.filled(count, 0)
-    let words = List.filled(used, zero)
-    early counts.len() != count || words.len() != used => front.empty()
-    let at: usize = 40
-    for i in 0..count {
-        counts[i] = vault.number(&raw[..size], at)
-        at += 4
-    }
-    for i in 0..used {
-        words[i] = vault.read(&raw[..size], at)
-        at += 8
-    }
-    front.Chunk { valid: true, counts, words, used }
+pub view Shelf {
+    pub store: vault.Store
 }
 
-pub fn save(store: vault.Store, key: &[u8], chunk: &front.Chunk) {
-    early !store.active || !chunk.valid || key.len() != 32
-    const size = 40 + chunk.counts.len() * 4 + chunk.used * 8
-    let raw = List.filled(size, blank)
-    early raw.len() != size
-    raw[..32].copy(key)
-    vault.encode(&var raw, 32, chunk.counts.len())
-    vault.encode(&var raw, 36, chunk.used)
-    let at: usize = 40
-    for i in 0..chunk.counts.len() {
-        vault.encode(&var raw, at, chunk.counts[i])
-        at += 4
+Shelf : Copy {}
+
+pub interface Store {
+    fn digest(self: &Self, scope: Scope, sum: &var [u8]) -> bool
+    fn keep(self: &Self, key: &[u8], built: &shard.Shard, span: graph.Range)
+    fn fetch(self: &Self, key: &[u8], span: graph.Range, budget: shard.Budget) -> shard.Shard
+    fn load(self: &Self, key: &[u8], count: usize) -> front.Chunk
+    fn save(self: &Self, key: &[u8], chunk: &front.Chunk)
+}
+
+Shelf : Store {
+    fn digest(self: &Shelf, scope: Scope, sum: &var [u8]) -> bool {
+        early !self.store.active || self.store.compiler.len() != 32 => false
+        early sum.len() != 32 || scope.span.count == 0 => false
+        const limit = (scope.span.start + scope.span.count) * catalog.stride
+        early limit > scope.table.len() => false
+        const body = measure(scope)
+        const need = 136 + limit * 8 + body * 8
+        let raw = List.filled(need, blank)
+        early raw.len() != need => false
+        raw[..32].copy(self.store.compiler)
+        vault.write(&var raw, 32, self.store.target)
+        vault.write(&var raw, 40, self.store.mode)
+        vault.write(&var raw, 48, scope.head.as<u64>())
+        vault.write(&var raw, 56, scope.span.start.as<u64>())
+        vault.write(&var raw, 64, scope.span.count.as<u64>())
+        early !vault.words(scope.meta, &var raw[72..104]) => false
+        early !vault.words(scope.runtime, &var raw[104..136]) => false
+        let at: usize = 136
+        for i in 0..limit { vault.write(&var raw, at + i * 8, scope.table[i]) }
+        at += limit * 8
+        for ordinal in scope.span.start..scope.span.start + scope.span.count {
+            const entry = catalog.entry(scope.table, ordinal)
+            for w in entry.start..entry.end {
+                vault.write(&var raw, at, scope.words[w])
+                at += 8
+            }
+        }
+        vault.hash(&raw[..at], sum)
     }
-    for i in 0..chunk.used {
-        vault.write(&var raw, at, chunk.words[i])
-        at += 8
+    fn keep(self: &Shelf, key: &[u8], built: &shard.Shard, span: graph.Range) {
+        early !self.store.active || !built.counts.ready || key.len() != 32
+        const imports = built.links.imports.len()
+        const size = total(built, span)
+        let raw = List.filled(size, blank)
+        early raw.len() != size
+        raw[..32].copy(key)
+        vault.encode(&var raw, 32, built.counts.used)
+        vault.encode(&var raw, 36, built.counts.blocks)
+        vault.encode(&var raw, 40, built.counts.patches)
+        vault.encode(&var raw, 44, built.counts.traps)
+        vault.encode(&var raw, 48, span.start)
+        vault.encode(&var raw, 52, span.count)
+        vault.encode(&var raw, 56, imports)
+        let at = header
+        (&var raw[at..at + built.counts.used]).copy(&built.bytes[..built.counts.used])
+        at += built.counts.used
+        for i in 0..span.count { vault.encode(&var raw, at + i * 4, built.offsets[span.start + i]) }
+        at += span.count * 4
+        for i in 0..built.counts.blocks { vault.encode(&var raw, at + i * 4, built.blocks[i]) }
+        at += built.counts.blocks * 4
+        for i in 0..built.counts.patches { vault.write(&var raw, at + i * 8, built.links.patches[i]) }
+        at += built.counts.patches * 8
+        for i in 0..built.counts.traps { vault.encode(&var raw, at + i * 4, built.links.traps[4 + i]) }
+        at += built.counts.traps * 4
+        for i in 0..imports {
+            vault.encode(&var raw, at + i * 8, built.links.imports[i].offset)
+            vault.encode(&var raw, at + i * 8 + 4, built.links.imports[i].ordinal)
+        }
+        at += imports * 8
+        early !vault.save(vault.Entry { store: self.store, shelf: "shards", key }, &raw[..at])
     }
-    const ignored = vault.save(vault.Entry { store, shelf: "ir", key }, &raw[..at])
+    fn fetch(self: &Shelf, key: &[u8], span: graph.Range, budget: shard.Budget) -> shard.Shard {
+        early !self.store.active || key.len() != 32 => shard.empty()
+        const cap = budget.bytes + budget.routines * 4 + budget.blocks * 8 + budget.patches * 8 + budget.imports * 8 + 4096
+        let raw = List.filled(cap, blank)
+        early raw.len() != cap => shard.empty()
+        const got = vault.load(vault.Entry { store: self.store, shelf: "shards", key }, &var raw[..cap])
+        early got < header.as<i64>() => shard.empty()
+        decode(&raw[..got.as<usize>()], key, span, budget)
+    }
+    fn load(self: &Shelf, key: &[u8], count: usize) -> front.Chunk {
+        early !self.store.active || key.len() != 32 => front.empty()
+        let raw = List.filled(4194304, blank)
+        early raw.len() != 4194304 => front.empty()
+        const got = vault.load(vault.Entry { store: self.store, shelf: "ir", key }, &var raw[..4194304])
+        early got < 40 => front.empty()
+        const size = got.as<usize>()
+        early !paths.same(&raw[..32], key) => front.empty()
+        const routines = vault.number(&raw[..size], 32)
+        const used = vault.number(&raw[..size], 36)
+        early routines != count || 40 + count * 4 + used * 8 != size => front.empty()
+        let counts = List.filled(count, 0)
+        let words = List.filled(used, zero)
+        early counts.len() != count || words.len() != used => front.empty()
+        for i in 0..count { counts[i] = vault.number(&raw[..size], 40 + i * 4) }
+        for i in 0..used { words[i] = vault.read(&raw[..size], 40 + count * 4 + i * 8) }
+        front.Chunk { valid: true, counts, words, used }
+    }
+    fn save(self: &Shelf, key: &[u8], chunk: &front.Chunk) {
+        early !self.store.active || !chunk.valid || key.len() != 32
+        const size = 40 + chunk.counts.len() * 4 + chunk.used * 8
+        let raw = List.filled(size, blank)
+        early raw.len() != size
+        raw[..32].copy(key)
+        vault.encode(&var raw, 32, chunk.counts.len())
+        vault.encode(&var raw, 36, chunk.used)
+        for i in 0..chunk.counts.len() { vault.encode(&var raw, 40 + i * 4, chunk.counts[i]) }
+        for i in 0..chunk.used { vault.write(&var raw, 40 + chunk.counts.len() * 4 + i * 8, chunk.words[i]) }
+        early !vault.save(vault.Entry { store: self.store, shelf: "ir", key }, &raw[..size])
+    }
 }

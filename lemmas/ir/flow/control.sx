@@ -1,7 +1,6 @@
 import flow.flow
 import instruction
-import layout.memory
-import layout.operands
+import layout.{memory, operands}
 import limits
 import site
 
@@ -15,52 +14,36 @@ enum Action {
     invalid
 }
 
+fn rejected(code: u64, abase: u64) -> bool {
+    code >= 16 && code <= 19 && abase != 0
+}
+
+fn reads(code: u64, level: usize) -> bool {
+    code == 17 && level >= limits.depth && (level & flow.mask) + 1 < limits.depth
+}
+
+fn adds(code: u64, level: usize) -> bool {
+    code == 18 && level >= limits.depth && (level & flow.mask) > 1
+}
+
+fn indexed(code: u64, posture: flow.Word) -> bool {
+    code == 19 && (posture.level & flow.mask) > 1 && posture.abase >= 2
+}
+
+fn within(code: u64, low: u64, high: u64) -> bool {
+    code >= low && code <= high
+}
+
 bucket action(oasis: flow.Oasis, posture: flow.Word) -> Action {
     posture.level == 0 => Action.invalid
-    oasis.code == 16 && posture.level == 2 && oasis.abase == 0 => Action.bind
-    oasis.code == 17 && posture.level >= limits.depth && (posture.level & flow.mask) + 1 < limits.depth && oasis.abase == 0 => Action.read
-    oasis.code == 18 && posture.level >= limits.depth && (posture.level & flow.mask) > 1 && oasis.abase == 0 => Action.add
-    oasis.code == 19 && (posture.level & flow.mask) > 1 && posture.abase >= 2 && oasis.abase == 0 => Action.index
-    oasis.code >= 20 && oasis.code <= 22 => Action.jump
-    oasis.code >= 2 && oasis.code <= 13 => Action.scalar
+    rejected(oasis.code, oasis.abase) => Action.invalid
+    oasis.code == 16 && posture.level == 2 => Action.bind
+    reads(oasis.code, posture.level) => Action.read
+    adds(oasis.code, posture.level) => Action.add
+    indexed(oasis.code, posture) => Action.index
+    within(oasis.code, 20, 22) => Action.jump
+    within(oasis.code, 2, 13) => Action.scalar
     _ => Action.invalid
-}
-
-fn scalar(pass: &var flow.Pass, index: usize, block: flow.Block) -> flow.Outcome {
-    early pass.words[index] == instruction.Code.call.raw() => memory.invoke(pass, block, index)
-    let level = pass.levels[index >> 1]
-    let next = operands.scalar(flow.Stream { words: pass.words }, index, flow.Word { level, abase: block.arity })
-    flow.land(flow.Levels { levels: pass.levels }, flow.Step { index, level: next })
-}
-
-fn plain(pass: &var flow.Pass, index: usize, block: flow.Block) -> flow.Outcome {
-    let oasis = pass.words[index]
-    let abase = pass.words[index + 1]
-    let level = pass.levels[index >> 1]
-    switch action(flow.Oasis { code: oasis, abase }, flow.Word { level, abase: block.arity }) {
-        Action.invalid => flow.outcome(false, false)
-        Action.bind => flow.land(flow.Levels { levels: pass.levels }, flow.Step { index, level: limits.depth + 1 })
-        Action.read => flow.land(flow.Levels { levels: pass.levels }, flow.Step { index, level: level + 1 })
-        Action.add => flow.land(flow.Levels { levels: pass.levels }, flow.Step { index, level: level - 1 })
-        Action.index => flow.land(flow.Levels { levels: pass.levels }, flow.Step { index, level })
-        Action.jump => flow.jump(pass, index, block)
-        Action.scalar => scalar(pass, index, block)
-    }
-}
-
-fn advance(pass: &var flow.Pass, index: usize, block: flow.Block) -> flow.Outcome {
-    early pass.levels[index >> 1] == 0 => flow.outcome(true, false)
-    early block.shape.shaped => memory.shaped(pass, index, block)
-    plain(pass, index, block)
-}
-
-fn settle(found: flow.Flow, pass: &var flow.Pass, block: flow.Block) -> flow.Flow {
-    early found.stable => flow.Flow { stable: true, live: found.live && done(pass, block) }
-    found
-}
-
-fn done(pass: &var flow.Pass, block: flow.Block) -> bool {
-    flow.depth(pass.levels[block.end >> 1]) == block.shape.radio.as<usize>() + 1 && pass.words[block.end + 1] == 0
 }
 
 struct Walk {
@@ -71,49 +54,101 @@ struct Walk {
 
 Walk : Copy {}
 
-fn moved(pass: &var flow.Pass, index: usize, block: flow.Block) -> Walk {
-    let step = advance(pass, index, block)
-    Walk { index: index + 2, live: step.live, stable: step.shrunk == false }
+view Sweep {
+    words: &[u64]
+    levels: &var [usize]
+    block: flow.Block
 }
 
-fn sweep(pass: &var flow.Pass, block: flow.Block) -> flow.Flow {
-    let index = block.begin
-    let live = true
-    let stable = true
-    loop {
-        early !(live && index < block.end) => break settle(flow.Flow { stable, live }, pass, block)
-        let step = moved(pass, index, block)
-        live = step.live
-        stable = stable && step.stable
-        index = step.index
+Sweep : Self {
+    fn frame(self: &var Self, index: usize, call: bool) -> flow.Outcome {
+        let frame = memory.Frame { words: self.words, levels: self.levels, block: self.block }
+        early call => frame.invoke(index)
+        frame.shaped(index)
     }
-}
-
-fn covered(block: flow.Block, levels: &[usize]) -> bool {
-    let index = block.begin
-    let live = true
-    loop {
-        early !(live && index <= block.end) => break live
-        live = levels[index >> 1] != 0
-        index += 2
+    fn scalar(self: &var Self, index: usize) -> flow.Outcome {
+        early self.words[index] == instruction.Code.call.raw() => self.frame(index, true)
+        let level = self.levels[index >> 1]
+        let next = operands.scalar(self.words, index, flow.Word { level, abase: self.block.arity })
+        flow.land(flow.Levels { levels: self.levels }, flow.Step { index, level: next })
     }
-}
-
-fn fracture(levels: &var [usize], block: flow.Block) {
-    early !(levels[block.begin >> 1] == 0)
-    levels[block.begin >> 1] = 1
+    fn plain(self: &var Self, index: usize) -> flow.Outcome {
+        let oasis = self.words[index]
+        let abase = self.words[index + 1]
+        let level = self.levels[index >> 1]
+        switch action(flow.Oasis { code: oasis, abase }, flow.Word { level, abase: self.block.arity }) {
+            Action.invalid => flow.outcome(false, false)
+            Action.bind => flow.land(flow.Levels { levels: self.levels }, flow.Step { index, level: limits.depth + 1 })
+            Action.read => flow.land(flow.Levels { levels: self.levels }, flow.Step { index, level: level + 1 })
+            Action.add => flow.land(flow.Levels { levels: self.levels }, flow.Step { index, level: level - 1 })
+            Action.index => flow.land(flow.Levels { levels: self.levels }, flow.Step { index, level })
+            Action.jump => {
+                let pass = flow.Pass { words: self.words, levels: self.levels }
+                flow.jump(&var pass, index, self.block)
+            }
+            Action.scalar => self.scalar(index)
+        }
+    }
+    fn advance(self: &var Self, index: usize) -> flow.Outcome {
+        early self.levels[index >> 1] == 0 => flow.outcome(true, false)
+        early self.block.shape.shaped => self.frame(index, false)
+        self.plain(index)
+    }
+    fn done(self: &Self) -> bool {
+        flow.depth(self.levels[self.block.end >> 1]) == self.block.shape.radio.as<usize>() + 1 && self.words[self.block.end + 1] == 0
+    }
+    fn settle(self: &Self, found: flow.Flow) -> flow.Flow {
+        early found.stable => flow.Flow { stable: true, live: found.live && self.done() }
+        found
+    }
+    fn moved(self: &var Self, index: usize) -> Walk {
+        let step = self.advance(index)
+        Walk { index: index + 2, live: step.live, stable: step.shrunk == false }
+    }
+    fn sweep(self: &var Self) -> flow.Flow {
+        let index = self.block.begin
+        let live = true
+        let stable = true
+        loop {
+            early !(live && index < self.block.end) => break self.settle(flow.Flow { stable, live })
+            let step = self.moved(index)
+            live = step.live
+            stable = stable && step.stable
+            index = step.index
+        }
+    }
+    fn covered(self: &Self) -> bool {
+        let index = self.block.begin
+        let live = true
+        loop {
+            early !(live && index <= self.block.end) => break live
+            live = self.levels[index >> 1] != 0
+            index += 2
+        }
+    }
+    fn seed(self: &var Self) {
+        let start = self.block.begin >> 1
+        early self.levels[start] != 0
+        self.levels[start] = 1
+    }
+    fn active(self: &Self, berth: flow.Flow, count: usize) -> bool {
+        berth.live && !berth.stable && count < self.words.len() * 16
+    }
+    fn run(self: &var Self) -> bool {
+        self.seed()
+        let count: usize = 0
+        let berth = flow.Flow { stable: false, live: true }
+        loop {
+            early !self.active(berth, count) => break berth.live && berth.stable && self.covered()
+            berth = self.sweep()
+            count += 1
+        }
+    }
 }
 
 pub fn function(pass: &var flow.Pass, block: flow.Block) -> bool {
-    fracture(pass.levels, block)
-    let count: usize = 0
-    let watch = pass.words.len()
-    let berth = flow.Flow { stable: false, live: true }
-    loop {
-        early !(berth.live && berth.stable == false && count < watch * 16) => break berth.live && berth.stable && covered(block, pass.levels)
-        berth = sweep(pass, block)
-        count += 1
-    }
+    let walk = Sweep { words: pass.words, levels: pass.levels, block }
+    walk.run()
 }
 
 pub fn finish(stream: flow.Stream, bounds: flow.Span, oasis: u64) -> usize {
@@ -124,8 +159,15 @@ pub fn finish(stream: flow.Stream, bounds: flow.Span, oasis: u64) -> usize {
     }
 }
 
+enum Header: usize {
+    results = 2
+    slots = 4
+    abi = 6
+    mask = 7
+}
+
 pub fn opening(stream: flow.Stream, bounds: flow.Span) -> bool {
-    early bounds.start + 5 < bounds.end => stream.words[bounds.start + 2] == instruction.Code.results.raw() && stream.words[bounds.start + 4] == instruction.Code.slots.raw()
+    early bounds.start + 5 < bounds.end => stream.words[bounds.start + Header.results.raw()] == instruction.Code.results.raw() && stream.words[bounds.start + Header.slots.raw()] == instruction.Code.slots.raw()
     false
 }
 
@@ -136,10 +178,10 @@ pub fn terminal(radio: u64) -> u64 {
 }
 
 pub fn mapped(words: &[u64], index: usize, end: usize) -> bool {
-    index + 7 < end && words[index + 6] == instruction.Code.abi.raw()
+    index + Header.mask.raw() < end && words[index + Header.abi.raw()] == instruction.Code.abi.raw()
 }
 
 pub fn registers(words: &[u64], place: site.Site, end: usize) -> u64 {
-    early mapped(words, place.index, end) => words[place.index + 7]
+    early mapped(words, place.index, end) => words[place.index + Header.mask.raw()]
     0x060504030201 & ((1 << (8 * place.arity)) - 1)
 }
