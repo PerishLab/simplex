@@ -25,31 +25,15 @@ struct Rule {
 
 Rule : Copy {}
 
-view Slice {
+view Source {
     source: &[u8]
-    offset: usize
 }
 
-Slice : Copy {}
+Source : Copy {}
 
 view Sink {
     out: &var [u8]
     used: usize
-}
-
-fn bounded(berth: Slice) -> usize {
-    early berth.offset < berth.source.len() => berth.offset
-    berth.source.len()
-}
-
-fn token(berth: Slice, lines: bool) -> Token {
-    let start: usize = berth.offset
-    loop {
-        const lexeme = scan.scan(berth.source, start, start == 0 || start > berth.offset || lines)
-        const kind = scan.tag(lexeme.kind)
-        early !(kind == 1 || (lines && kind == 2)) => break Token { kind, start, end: lexeme.end }
-        start = lexeme.end
-    }
 }
 
 fn finish(kind: usize, offset: usize) -> Edge {
@@ -63,7 +47,7 @@ fn fault(item: &Token, rule: Rule, previous: usize) -> Edge {
 }
 
 fn valid(source: &[u8], item: &Token) -> bool {
-    item.kind == 3 && item.start < item.end && source[item.start] >= 0x61 && source[item.start] <= 0x7a
+    item.kind == 3 && item.start < item.end && scan.lower(source[item.start])
 }
 
 fn said(source: &[u8], item: &Token, spelling: Text) -> bool {
@@ -87,56 +71,120 @@ bucket part(source: &[u8], item: &Token, segment: bool) -> Part {
     _ => Part.bad
 }
 
-fn local() -> Rule {
-    Rule { kind: 1, code: 2 }
+enum Directive {
+    local
+    dynamic
+    stop
+    bad
 }
 
-fn ended(source: &[u8], close: &Token, rule: Rule) -> Edge {
-    const stop = token(Slice { source, offset: close.end }, false)
-    early !(stop.kind == 0 || stop.kind == 2) => fault(&stop, rule, close.start)
-    Edge { kind: 1, offset: 0, start: 0, end: 0, next: stop.end }
+bucket directive(word: &[u8], kind: usize) -> Directive {
+    !scan.legal(kind) => Directive.bad
+    word == "import" => Directive.local
+    word == "dylib" => Directive.dynamic
+    _ => Directive.stop
 }
 
-fn leaf(source: &[u8], head: &Token, prior: Token, rule: Rule) -> Edge {
-    const item = token(Slice { source, offset: prior.end }, false)
-    early !valid(source, &item) => fault(&item, rule, prior.end)
-    const rest = token(Slice { source, offset: item.end }, false)
-    early said(source, &rest, ",") => Edge { kind: 1, offset: head.start, start: item.start, end: item.end, next: rest.start }
-    early !said(source, &rest, "}") => fault(&rest, rule, item.start)
-    const close = ended(source, &rest, rule)
-    early close.kind != 1 => close
-    Edge { kind: 1, offset: head.start, start: item.start, end: item.end, next: close.next }
-}
-
-fn check(source: &[u8], item: Token, rule: Rule) -> Edge {
-    let cursor = item
-    let previous = item.start
-    loop {
-        early !valid(source, &cursor) => break fault(&cursor, rule, previous)
-        const next = token(Slice { source, offset: cursor.end }, false)
-        early said(source, &next, "}") => break ended(source, &next, rule)
-        early !said(source, &next, ",") => break fault(&next, rule, cursor.start)
-        previous = cursor.start
-        cursor = token(Slice { source, offset: next.end }, false)
+Source : Self {
+    fn bounded(self: &Self, offset: usize) -> usize {
+        early offset < self.source.len() => offset
+        self.source.len()
+    }
+    fn token(self: &Self, offset: usize, lines: bool) -> Token {
+        let start: usize = offset
+        loop {
+            const lexeme = scan.scan(self.source, start, start == 0 || start > offset || lines)
+            const kind = scan.tag(lexeme.kind)
+            const at = start
+            start = lexeme.end
+            early kind == 1 => continue
+            early !lines => break Token { kind, start: at, end: lexeme.end }
+            early kind == 2 => continue
+            break Token { kind, start: at, end: lexeme.end }
+        }
+    }
+    fn ended(self: &Self, close: &Token, rule: Rule) -> Edge {
+        const stop = self.token(close.end, false)
+        early !(stop.kind == 0 || stop.kind == 2) => fault(&stop, rule, close.start)
+        Edge { kind: 1, offset: 0, start: 0, end: 0, next: stop.end }
+    }
+    fn leaf(self: &Self, head: &Token, prior: Token, rule: Rule) -> Edge {
+        const item = self.token(prior.end, false)
+        early !valid(self.source, &item) => fault(&item, rule, prior.end)
+        const rest = self.token(item.end, false)
+        early said(self.source, &rest, ",") => Edge { kind: 1, offset: head.start, start: item.start, end: item.end, next: rest.start }
+        early !said(self.source, &rest, "}") => fault(&rest, rule, item.start)
+        const close = self.ended(&rest, rule)
+        early close.kind != 1 => close
+        Edge { kind: 1, offset: head.start, start: item.start, end: item.end, next: close.next }
+    }
+    fn check(self: &Self, item: Token, rule: Rule) -> Edge {
+        let cursor = item
+        let previous = item.start
+        loop {
+            early !valid(self.source, &cursor) => break fault(&cursor, rule, previous)
+            const next = self.token(cursor.end, false)
+            early said(self.source, &next, "}") => break self.ended(&next, rule)
+            early !said(self.source, &next, ",") => break fault(&next, rule, cursor.start)
+            previous = cursor.start
+            cursor = self.token(next.end, false)
+        }
+    }
+    fn group(self: &Self, head: &Token, rule: Rule, open: Token) -> Edge {
+        early rule.kind != 1 => fault(&open, rule, head.start)
+        const rest = self.check(self.token(open.end, false), rule)
+        early rest.kind != 1 => rest
+        self.leaf(head, open, rule)
+    }
+    fn origin(self: &Self, offset: usize) -> usize {
+        let at = self.bounded(offset)
+        loop {
+            early at == 0 || self.source[at - 1] == 0x0a => break at
+            at -= 1
+        }
+    }
+    fn walk(self: &Self, head: &Token, first: Edge, comma: Token) -> Edge {
+        let edge = first
+        let want = comma.start
+        const rule = Rule { kind: 1, code: 2 }
+        loop {
+            early edge.kind != 1 || edge.next == want => break
+            early edge.next >= want => finish(0, want)
+            const item = self.token(edge.next, false)
+            early !said(self.source, &item, ",") => finish(0, want)
+            edge = self.leaf(head, item, rule)
+            early edge.next <= item.start => finish(0, want)
+        }
+        early edge.next == want => self.leaf(head, comma, rule)
+        edge
+    }
+    fn more(self: &Self, head: &Token) -> Edge {
+        early !said(self.source, head, ",") => finish(0, head.start)
+        const word = self.token(self.origin(head.start), false)
+        early directive(&self.source[word.start..word.end], word.kind) != Directive.local => finish(0, head.start)
+        const first = path(self, &word, Rule { kind: 1, code: 2 })
+        early first.kind != 1 => first
+        self.walk(&word, first, *head)
+    }
+    fn brace(self: &Self, edge: Edge) -> bool {
+        let at = edge.offset
+        loop {
+            early at >= edge.start || at >= self.source.len() => break false
+            early self.source[at] == 0x7b => break true
+            at += 1
+        }
     }
 }
 
-fn group(source: &[u8], head: &Token, rule: Rule, open: Token) -> Edge {
-    early rule.kind != 1 => fault(&open, rule, head.start)
-    const rest = check(source, token(Slice { source, offset: open.end }, false), rule)
-    early rest.kind != 1 => rest
-    leaf(source, head, open, rule)
-}
-
-fn path(source: &[u8], head: &Token, rule: Rule) -> Edge {
-    const first = token(Slice { source, offset: head.end }, false)
+fn path(view: &Source, head: &Token, rule: Rule) -> Edge {
+    const first = view.token(head.end, false)
     const start = first.start
     let item: Token = first
     let previous: usize = head.start
     let segment: bool = true
     let end: usize = start
     loop {
-        switch part(source, &item, segment) {
+        switch part(view.source, &item, segment) {
             Part.word => {
                 end = item.end
                 segment = false
@@ -153,119 +201,65 @@ fn path(source: &[u8], head: &Token, rule: Rule) -> Edge {
             }
             Part.brace => {
                 early end == start => break fault(&item, rule, previous)
-                break group(source, head, rule, item)
+                break view.group(head, rule, item)
             }
             Part.bad => break fault(&item, rule, previous)
         }
         previous = item.start
-        item = token(Slice { source, offset: item.end }, false)
+        item = view.token(item.end, false)
     }
-}
-
-fn origin(berth: Slice) -> usize {
-    let at = bounded(berth)
-    loop {
-        early at == 0 || berth.source[at - 1] == 0x0a => break at
-        at -= 1
-    }
-}
-
-fn walk(source: &[u8], head: &Token, first: Edge, comma: Token) -> Edge {
-    let edge = first
-    let want = comma.start
-    loop {
-        early edge.kind != 1 || edge.next == want => break
-        early edge.next >= want => finish(0, want)
-        const item = token(Slice { source, offset: edge.next }, false)
-        early !said(source, &item, ",") => finish(0, want)
-        edge = leaf(source, head, item, local())
-        early edge.next <= item.start => finish(0, want)
-    }
-    early edge.next == want => leaf(source, head, comma, local())
-    edge
-}
-
-fn more(source: &[u8], head: &Token) -> Edge {
-    early !said(source, head, ",") => finish(0, head.start)
-    const word = token(Slice { source, offset: origin(Slice { source, offset: head.start }) }, false)
-    early directive(&source[word.start..word.end], word.kind) != Directive.local => finish(0, head.start)
-    const first = path(source, &word, local())
-    early first.kind != 1 => first
-    walk(source, &word, first, *head)
-}
-
-enum Directive {
-    local
-    dynamic
-    stop
-    bad
-}
-
-bucket directive(word: &[u8], kind: usize) -> Directive {
-    !scan.legal(kind) => Directive.bad
-    word == "import" => Directive.local
-    word == "dylib" => Directive.dynamic
-    _ => Directive.stop
 }
 
 pub fn next(source: &[u8], offset: usize) -> Edge {
-    const head = token(Slice { source, offset: bounded(Slice { source, offset }) }, true)
+    const view = Source { source }
+    const head = view.token(view.bounded(offset), true)
     switch directive(&source[head.start..head.end], head.kind) {
         Directive.bad => finish(head.kind, head.start)
-        Directive.local => path(source, &head, local())
-        Directive.dynamic => path(source, &head, Rule { kind: 4, code: 5 })
-        Directive.stop => more(source, &head)
+        Directive.local => path(&view, &head, Rule { kind: 1, code: 2 })
+        Directive.dynamic => path(&view, &head, Rule { kind: 4, code: 5 })
+        Directive.stop => view.more(&head)
     }
 }
 
-fn copy(inflow: &[u8], sink: &var Sink) -> usize {
-    early sink.used + inflow.len() > sink.out.len() => 0
-    let i: usize = 0
-    loop {
-        early i >= inflow.len() => break sink.used + inflow.len()
-        sink.out[sink.used + i] = inflow[i]
-        i += 1
+Sink : Self {
+    fn copy(self: &var Self, inflow: &[u8]) -> usize {
+        early self.used + inflow.len() > self.out.len() => 0
+        let i: usize = 0
+        loop {
+            early i >= inflow.len() => break self.used + inflow.len()
+            self.out[self.used + i] = inflow[i]
+            i += 1
+        }
     }
-}
-
-fn dot(sink: &var Sink) -> usize {
-    early sink.used >= sink.out.len() => 0
-    sink.out[sink.used] = 0x2e
-    sink.used + 1
-}
-
-fn brace(source: &[u8], edge: Edge) -> bool {
-    let at = edge.offset
-    loop {
-        early at >= edge.start || at >= source.len() => break false
-        early source[at] == 0x7b => break true
-        at += 1
+    fn dot(self: &var Self) -> usize {
+        early self.used >= self.out.len() => 0
+        self.out[self.used] = 0x2e
+        self.used + 1
     }
-}
-
-fn store(source: &[u8], item: Token, sink: &var Sink) -> usize {
-    early valid(source, &item) => copy(&source[item.start..item.end], sink)
-    early said(source, &item, ".") => dot(sink)
-    0
-}
-
-fn prefix(source: &[u8], edge: Edge, sink: &var Sink) -> usize {
-    const head = token(Slice { source, offset: edge.offset }, false)
-    let item = token(Slice { source, offset: head.end }, false)
-    loop {
-        early said(source, &item, "{") => break sink.used
-        sink.used = store(source, item, sink)
-        early sink.used == 0 => break 0
-        item = token(Slice { source, offset: item.end }, false)
+    fn store(self: &var Self, source: &[u8], item: Token) -> usize {
+        early valid(source, &item) => self.copy(&source[item.start..item.end])
+        early said(source, &item, ".") => self.dot()
+        0
+    }
+    fn prefix(self: &var Self, view: &Source, edge: Edge) -> usize {
+        const head = view.token(edge.offset, false)
+        let item = view.token(head.end, false)
+        loop {
+            early said(view.source, &item, "{") => break self.used
+            self.used = self.store(view.source, item)
+            early self.used == 0 => break 0
+            item = view.token(item.end, false)
+        }
     }
 }
 
 pub fn spell(source: &[u8], edge: Edge, out: &var [u8]) -> usize {
     early edge.end < edge.start || edge.end > source.len() || edge.start > source.len() => 0
     const name = &source[edge.start..edge.end]
+    const view = Source { source }
     let sink = Sink { out, used: 0 }
-    early !brace(source, edge) => copy(name, &var sink)
-    sink.used = prefix(source, edge, &var sink)
+    early !view.brace(edge) => sink.copy(name)
+    sink.used = sink.prefix(&view, edge)
     early sink.used == 0 => 0
-    copy(name, &var sink)
+    sink.copy(name)
 }

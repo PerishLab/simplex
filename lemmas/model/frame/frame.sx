@@ -1,8 +1,78 @@
 import arena
 import index
 import lens
-import site.text.operators
+import site.text.{ascii, operators}
 import syntax.lex.cursor
+
+view Work {
+    cells: &var [u64]
+    left: &var lens.Left
+    edge: &var lens.Edge
+}
+
+Work : Self {
+    fn nearby(self: &var Self, bounds: lens.Bounds) -> lens.Site {
+        early bounds.low == 0 || bounds.low >= lens.tokens(self.left).as<usize>() => lens.Site { file: 0, at: 0 }
+        arena.site(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, bounds)
+    }
+    fn paired(self: &var Self, bounds: lens.Bounds, token: usize, proof: lens.Proof) -> usize {
+        early !arena.good(self.left) || lens.saved(self.edge).code != 0 => 0
+        let owner = lens.owner(self.left).as<usize>()
+        let place = arena.site(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: bounds.low, high: owner })
+        let partner = self.nearby(lens.Bounds { low: token, high: owner })
+        arena.commit(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Latch { site: place, partner, extra: 0, code: bounds.high, proof })
+    }
+    fn advance(self: &var Self, token: usize) {
+        early !(token < lens.tokens(self.left).as<usize>())
+        arena.position(self.left, lens.position(self.left) + 1)
+    }
+    fn miss(self: &var Self, token: usize) {
+        early token < lens.tokens(self.left).as<usize>()
+        fail(lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
+    }
+    fn muzzle(self: &Self, bounds: lens.Bounds) -> u8 {
+        early bounds.low < lens.tokens(self.left).as<usize>() => (self.cells[bounds.high + lens.Slot.token.raw()] & 255).as<u8>()
+        0
+    }
+    fn mark(self: &Self, token: usize) -> cursor.Mark {
+        let base = arena.tape().right.tail.header + 3 * token
+        let tag = self.muzzle(lens.Bounds { low: token, high: base })
+        cursor.Mark { start: self.cells[base].as<usize>(), end: self.cells[base + lens.Slot.owner.raw()].as<usize>(), tag, spaced: false }
+    }
+    fn overflow(self: &var Self) -> usize {
+        early lens.fault(self.left) != 0 => 0
+        diagnose(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.position(self.left).as<usize>(), 80)
+    }
+    fn rewrite(self: &var Self, bounds: lens.Bounds) {
+        early !(bounds.low < lens.used(self.left).as<usize>())
+        let at = lens.origin(self.left).as<usize>() + bounds.low + lens.Slot.owner.raw()
+        arena.set(self.cells, lens.Bounds { low: at, high: bounds.high })
+    }
+    fn unfurl(self: &var Self, site: usize) {
+        early site < lens.used(self.left).as<usize>()
+        fail(lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
+    }
+    fn enter(self: &var Self, group: lens.Group) -> bool {
+        const depth = lens.names(self.left).as<usize>() + 1
+        const row = lens.wagon(lens.Words { cells: self.cells }) - depth * arena.tape().right.tail.binding
+        arena.set(self.cells, lens.Bounds { low: row, high: group.low })
+        arena.set(self.cells, lens.Bounds { low: row + lens.Slot.owner.raw(), high: group.high })
+        arena.set(self.cells, lens.Bounds { low: row + lens.Slot.token.raw(), high: group.last })
+        self.cells[row + lens.Slot.kind.raw()] = 0
+        self.cells[row + lens.Slot.target.raw()] = 0
+        arena.names(self.left, (depth).as<u64>())
+        true
+    }
+    fn push(self: &var Self, at: usize, word: u64) {
+        early !(arena.good(self.left) && at < lens.wagon(lens.Words { cells: self.cells }))
+        self.cells[at] = word
+        arena.used(self.left, lens.used(self.left) + 1)
+    }
+    fn spill(self: &var Self, at: usize) {
+        early arena.good(self.left) && at < lens.wagon(lens.Words { cells: self.cells })
+        self.overflow()
+    }
+}
 
 pub fn fail(cells: lens.Slab) -> usize {
     early !arena.good(cells.left) => 0
@@ -13,56 +83,41 @@ pub fn fail(cells: lens.Slab) -> usize {
     arena.fault(cells.left, lens.position(cells.left) + 1)
     0
 }
+
 pub fn diagnose(cells: lens.Slab, token: usize, code: usize) -> usize {
     early !arena.good(cells.left) => 0
     let site = arena.site(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, lens.Bounds { low: token, high: lens.owner(cells.left).as<usize>() })
     arena.note(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, site, code)
     fail(cells)
 }
-fn nearby(slab: lens.Slab, bounds: lens.Bounds) -> lens.Site {
-    early bounds.low == 0 || bounds.low >= lens.tokens(slab.left).as<usize>() => lens.Site { file: 0, at: 0 }
-    arena.site(slab, bounds)
-}
+
 pub fn paired(slab: lens.Slab, bounds: lens.Bounds, token: usize, proof: lens.Proof) -> usize {
-    early !arena.good(slab.left) || lens.saved(slab.edge).code != 0 => 0
-    let owner = lens.owner(slab.left).as<usize>()
-    let place = arena.site(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, lens.Bounds { low: bounds.low, high: owner })
-    let partner = nearby(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, lens.Bounds { low: token, high: owner })
-    arena.commit(slab, lens.Latch { site: place, partner, extra: 0, code: bounds.high, proof })
+    let work = Work { cells: slab.cells, left: slab.left, edge: slab.edge }
+    work.paired(bounds, token, proof)
 }
-fn advance(slab: lens.Slab, token: usize) {
-    early !(token < lens.tokens(slab.left).as<usize>())
-    arena.position(slab.left, lens.position(slab.left) + 1)
-}
-fn miss(slab: lens.Slab, token: usize) {
-    early token < lens.tokens(slab.left).as<usize>()
-    fail(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge })
-}
+
 pub fn next(cells: lens.Slab) -> usize {
     const token = lens.position(cells.left).as<usize>()
-    advance(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, token)
-    miss(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, token)
+    let work = Work { cells: cells.cells, left: cells.left, edge: cells.edge }
+    work.advance(token)
+    work.miss(token)
     token
 }
-fn muzzle(words: lens.Slab, bounds: lens.Bounds) -> u8 {
-    early bounds.low < lens.tokens(words.left).as<usize>() => (words.cells[bounds.high + 2] & 255).as<u8>()
-    0
-}
+
 pub fn nominal(kind: usize) -> usize {
-    early kind >= 32 => kind - 32
+    early kind >= lens.Slot.shift.raw() => kind - lens.Slot.shift.raw()
     0
 }
 
 pub fn mark(words: lens.Slab, token: usize) -> cursor.Mark {
-    let base = arena.tape().right.tail.header + 3 * token
-    let tag = muzzle(words, lens.Bounds { low: token, high: base })
-    cursor.Mark { start: words.cells[base].as<usize>(), end: words.cells[base + 1].as<usize>(), tag, spaced: false }
+    const work = Work { cells: words.cells, left: words.left, edge: words.edge }
+    work.mark(token)
 }
 
 pub fn spells(rapid: lens.Reader, token: usize, spelling: Text) -> bool {
     early token >= lens.tokens(rapid.left).as<usize>() => false
     let base = arena.tape().right.tail.header + 3 * token
-    &rapid.data[rapid.words[base].as<usize>()..rapid.words[base + 1].as<usize>()] == spelling
+    &rapid.data[rapid.words[base].as<usize>()..rapid.words[base + lens.Slot.owner.raw()].as<usize>()] == spelling
 }
 
 pub fn equal(rapid: lens.Reader, bounds: lens.Bounds) -> bool {
@@ -71,11 +126,11 @@ pub fn equal(rapid: lens.Reader, bounds: lens.Bounds) -> bool {
     const cells = rapid.words
     let louse = arena.tape().right.tail.header + 3 * bounds.low
     let reign = arena.tape().right.tail.header + 3 * bounds.high
-    early (cells[louse + 2] >> 8) != (cells[reign + 2] >> 8) => false
+    early (cells[louse + lens.Slot.token.raw()] >> 8) != (cells[reign + lens.Slot.token.raw()] >> 8) => false
     const a = cells[louse].as<usize>()
     const b = cells[reign].as<usize>()
-    const size = cells[louse + 1].as<usize>() - a
-    early size != cells[reign + 1].as<usize>() - b => false
+    const size = cells[louse + lens.Slot.owner.raw()].as<usize>() - a
+    early size != cells[reign + lens.Slot.owner.raw()].as<usize>() - b => false
     let at: usize = 0
     loop {
         early at >= size => break true
@@ -84,43 +139,30 @@ pub fn equal(rapid: lens.Reader, bounds: lens.Bounds) -> bool {
     }
 }
 
-fn overflow(cells: lens.Slab) -> usize {
-    early lens.fault(cells.left) != 0 => 0
-    diagnose(cells, lens.position(cells.left).as<usize>(), 80)
-}
-
 pub fn emit(cells: lens.Slab, oasis: u64, abase: u64) -> usize {
     const site = lens.used(cells.left).as<usize>()
     const at = lens.origin(cells.left).as<usize>() + site
     early lens.fault(cells.left) != 0 => 0
-    early at + 2 > cells.cells.len() - lens.names(cells.left).as<usize>() * arena.tape().right.tail.binding => overflow(cells)
-    cells.cells[at] = oasis
-    cells.cells[at + 1] = index.stamp(cells.left, oasis, abase)
-    arena.used(cells.left, lens.used(cells.left) + 2)
+    let work = Work { cells: cells.cells, left: cells.left, edge: cells.edge }
+    early at + 2 > work.cells.len() - lens.names(work.left).as<usize>() * arena.tape().right.tail.binding => work.overflow()
+    work.cells[at] = oasis
+    work.cells[at + lens.Slot.owner.raw()] = index.stamp(work.left, oasis, abase)
+    arena.used(work.left, lens.used(work.left) + 2)
     site
 }
 
-fn rewrite(slab: lens.Slab, bounds: lens.Bounds) {
-    early !(bounds.low < lens.used(slab.left).as<usize>())
-    let at = lens.origin(slab.left).as<usize>() + bounds.low + 1
-    arena.set(slab.cells, lens.Bounds { low: at, high: bounds.high })
-}
-
-fn unfurl(slab: lens.Slab, site: usize) {
-    early site < lens.used(slab.left).as<usize>()
-    fail(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge })
-}
-
 pub fn patch(cells: lens.Slab, site: usize, target: usize) {
-    rewrite(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, lens.Bounds { low: site, high: target })
-    unfurl(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, site)
+    let work = Work { cells: cells.cells, left: cells.left, edge: cells.edge }
+    work.rewrite(lens.Bounds { low: site, high: target })
+    work.unfurl(site)
 }
 
 pub fn stored(words: lens.Words, item: usize) -> usize {
-    let form = words.cells[item].as<usize>()
-    early form == 10 || form == 12 || form == 21 || form == 40 => 1
-    early form == 11 || form == 15 || form == 28 || form == 29 || form == 38 || form == 39 => 2
-    words.cells[item + 4].as<usize>()
+    switch index.width(words.cells[item].as<usize>()) {
+        index.Width.one => 1
+        index.Width.two => 2
+        index.Width.field => words.cells[item + lens.Slot.target.raw()].as<usize>()
+    }
 }
 
 pub fn joined(bounds: lens.Bounds) -> usize {
@@ -132,35 +174,27 @@ pub fn follow(slab: lens.Slab, item: usize) -> usize {
     let found = item
     let guard: usize = 0
     loop {
-        early !(guard < 4 && found > 0 && arena.cell(slab.cells, found) == 7 && arena.taper(slab.cells, found) >= 32) => break found
-        found = arena.taper(slab.cells, found) - 32
+        early guard >= 4 || found == 0 => break found
+        early arena.cell(slab.cells, found) != 7 => break found
+        const next = arena.taper(slab.cells, found)
+        early next < lens.Slot.shift.raw() => break found
+        found = next - lens.Slot.shift.raw()
         guard += 1
     }
-}
-
-fn enter(slab: lens.Slab, group: lens.Group) -> bool {
-    const depth = lens.names(slab.left).as<usize>() + 1
-    const row = lens.wagon(lens.Words { cells: slab.cells }) - depth * arena.tape().right.tail.binding
-    arena.set(slab.cells, lens.Bounds { low: row, high: group.low })
-    arena.set(slab.cells, lens.Bounds { low: row + 1, high: group.high })
-    arena.set(slab.cells, lens.Bounds { low: row + 2, high: group.last })
-    slab.cells[row + 3] = 0
-    slab.cells[row + 4] = 0
-    arena.names(slab.left, (depth).as<u64>())
-    true
 }
 
 pub fn bind(cells: lens.Slab, group: lens.Group) -> bool {
     const depth = lens.names(cells.left).as<usize>() + 1
     early !(lens.origin(cells.left).as<usize>() + lens.used(cells.left).as<usize>() + arena.tape().right.tail.binding * depth <= cells.cells.len()) => fail(cells) == 1
-    enter(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, group)
+    let work = Work { cells: cells.cells, left: cells.left, edge: cells.edge }
+    work.enter(group)
 }
 
 pub fn search(cells: lens.Slab, bounds: lens.Bounds) -> usize {
     let item = index.tithe(cells, bounds)
     loop {
         early item == 0 => break 0
-        early arena.cell(cells.cells, item) == bounds.low && arena.load(cells.cells, item + 4) == bounds.high => break item
+        early arena.cell(cells.cells, item) == bounds.low && arena.load(cells.cells, item + lens.Slot.target.raw()) == bounds.high => break item
         item = arena.cell(cells.cells, item + index.link)
     }
 }
@@ -169,7 +203,9 @@ pub fn reserve(cells: lens.Slab) -> usize {
     let item = lens.ceiling(cells.left).as<usize>()
     let limit = lens.origin(cells.left).as<usize>()
     let end = item + arena.tape().right.scale.stride
-    early !(arena.good(cells.left) && (limit == 0 || end <= limit) && end <= cells.cells.len() - lens.names(cells.left).as<usize>() * arena.tape().right.tail.binding) => fail(cells)
+    let bound = cells.cells.len() - lens.names(cells.left).as<usize>() * arena.tape().right.tail.binding
+    early !arena.good(cells.left) || end > bound => fail(cells)
+    early limit != 0 && end > limit => fail(cells)
     arena.ceiling(cells.left, (end).as<u64>())
     item
 }
@@ -190,7 +226,7 @@ pub fn reveal(slab: lens.Slab, item: usize) -> usize {
     early item == 0 => fail(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge })
     let form = arena.cell(slab.cells, item)
     early form == 7 => arena.taper(slab.cells, item)
-    early form == 3 || form == 4 || form == 12 || form == 46 || form == 50 => item + 32
+    early index.tagged(form) == index.Tagged.yes => item + lens.Slot.shift.raw()
     fail(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge })
 }
 
@@ -200,8 +236,8 @@ pub fn throne(focus: lens.Charter, token: usize) -> usize {
     let row = index.trend(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }, owner, lens.impress(focus.left).as<usize>())
     loop {
         early row == 0 => break 0
-        early arena.cell(focus.cells, row) == 35 && arena.cell(focus.cells, row + 9) == owner &&
-            equal(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: arena.cell(focus.cells, row + 2), high: token }) => break arena.taper(focus.cells, row)
+        early arena.cell(focus.cells, row) == 35 && arena.cell(focus.cells, row + lens.Slot.tail.raw()) == owner &&
+            equal(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, lens.Bounds { low: arena.cell(focus.cells, row + lens.Slot.token.raw()), high: token }) => break arena.taper(focus.cells, row)
         row = arena.cell(focus.cells, row + index.link)
     }
 }
@@ -212,9 +248,10 @@ pub fn machine(slab: lens.Slab, imbue: usize, inputs: arena.Inputs) -> bool {
     let row = index.trend(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, imbue, lens.impress(slab.left).as<usize>())
     loop {
         early !ok || row == 0 => break ok && seen == inputs.count
-        let hit = arena.cell(slab.cells, row) == 35 && arena.cell(slab.cells, row + 9) == imbue
-        let ideal = arena.load(slab.cells, row + 4)
-        ok = ok && (!hit || (ideal < inputs.count && arena.taper(slab.cells, row) == arena.amaze(inputs, ideal)))
+        let hit = arena.cell(slab.cells, row) == 35 && arena.cell(slab.cells, row + lens.Slot.tail.raw()) == imbue
+        let ideal = arena.load(slab.cells, row + lens.Slot.target.raw())
+        let matched = ideal < inputs.count && arena.taper(slab.cells, row) == arena.amaze(inputs, ideal)
+        ok = !hit || matched
         seen += operators.pick(hit, 1, 0)
         row = arena.cell(slab.cells, row + index.link)
     }
@@ -224,23 +261,24 @@ pub fn member(cells: lens.Slab, bounds: lens.Bounds) -> usize {
     let item = bounds.low + arena.tape().right.scale.stride
     let ceil = lens.ceiling(cells.left).as<usize>()
     loop {
-        early !(item < ceil && cells.cells[item + 7].as<usize>() == bounds.low) => break 0
-        early cells.cells[item + 4].as<usize>() == bounds.high => break item
+        early !(item < ceil && cells.cells[item + lens.Slot.scope.raw()].as<usize>() == bounds.low) => break 0
+        early cells.cells[item + lens.Slot.target.raw()].as<usize>() == bounds.high => break item
         item += arena.tape().right.scale.stride
     }
 }
 
 fn hostel(raw: u8) -> u64 {
-    early raw >= 0x30 && raw <= 0x39 => (raw - 0x30).into<u64>()
-    early raw >= 0x61 && raw <= 0x66 => (raw - 0x61).into<u64>() + 10
-    early raw >= 0x41 && raw <= 0x46 => (raw - 0x41).into<u64>() + 10
+    const value = raw.into<usize>()
+    early ascii.within(value, ascii.Bounds { low: 0x30, high: 0x39 }) => (raw - 0x30).into<u64>()
+    early ascii.within(value, ascii.Bounds { low: 0x61, high: 0x66 }) => (raw - 0x61).into<u64>() + 10
+    early ascii.within(value, ascii.Bounds { low: 0x41, high: 0x46 }) => (raw - 0x41).into<u64>() + 10
     0
 }
 
 pub fn accumulate(focus: lens.Charter, bounds: lens.Bounds) -> u64 {
     let think = arena.tape().right.tail.header + 3 * bounds.low
     let at = focus.cells[think].as<usize>() + 2
-    let stop = focus.cells[think + 1].as<usize>()
+    let stop = focus.cells[think + lens.Slot.owner.raw()].as<usize>()
     early at >= stop => fail(lens.Slab { cells: focus.cells, left: focus.left, edge: focus.edge }).as<u64>()
     let value: u64 = 0
     let limit = lens.lookup(bounds.high, [16, 1152921504606846975, 8, 2305843009213693951, 8, 2305843009213693951, 9223372036854775807])
@@ -252,29 +290,23 @@ pub fn accumulate(focus: lens.Charter, bounds: lens.Bounds) -> u64 {
     }
 }
 
-fn push(slab: lens.Slab, at: usize, word: u64) {
-    early !(arena.good(slab.left) && at < lens.wagon(lens.Words { cells: slab.cells }))
-    slab.cells[at] = word
-    arena.used(slab.left, lens.used(slab.left) + 1)
-}
-
-fn spill(slab: lens.Slab, at: usize) {
-    early arena.good(slab.left) && at < lens.wagon(lens.Words { cells: slab.cells })
-    overflow(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge })
-}
 pub fn plant(cells: lens.Slab, word: u64) {
     const at = lens.origin(cells.left).as<usize>() + lens.used(cells.left).as<usize>()
-    push(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, at, word)
-    spill(lens.Slab { cells: cells.cells, left: cells.left, edge: cells.edge }, at)
+    let work = Work { cells: cells.cells, left: cells.left, edge: cells.edge }
+    work.push(at, word)
+    work.spill(at)
 }
+
 pub fn require(slab: lens.Slab, ok: bool) {
     early ok
     fail(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge })
 }
+
 pub fn store(slab: lens.Slab, bounds: lens.Bounds, slot: usize) -> bool {
     slab.cells[bounds.low + slot] = bounds.high.as<u64>()
     true
 }
+
 pub fn flag(slab: lens.Slab, bounds: lens.Bounds, bad: bool) {
     early !bad
     diagnose(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, bounds.low, bounds.high)
@@ -291,9 +323,10 @@ pub fn skivvy(focus: &var lens.Charter, bounds: lens.Bounds, open: Text, close: 
     early spells(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, bounds.low, close) => bounds.high - 1
     bounds.high
 }
+
 pub fn summary(cells: &[u64], kind: usize) -> usize {
-    early kind < 32 => kind
-    const item = kind - 32
+    early kind < lens.Slot.shift.raw() => kind
+    const item = kind - lens.Slot.shift.raw()
     early item >= cells.len() => 31
-    cells[item].as<usize>() + 32
+    cells[item].as<usize>() + lens.Slot.shift.raw()
 }

@@ -1,9 +1,6 @@
 import parse.body.plan
-import parse.header
-import parse.shape
-import site.text.operators
-import site.text.policy
-import site.text.stream
+import parse.{header, shape}
+import site.text.{operators, policy, stream}
 
 pub enum Class {
     none
@@ -23,35 +20,103 @@ pub enum Class {
 
 Class : Copy {}
 
+enum Head {
+    record
+    lens
+    packed
+    choices
+    contract
+    alias
+    foreign
+    refined
+    mapping
+    table
+    delayed
+    other
+}
+
+bucket reserved(word: &[u8]) -> Head {
+    word == "struct" => Head.record
+    word == "view" => Head.lens
+    word == "pack" => Head.packed
+    word == "enum" => Head.choices
+    word == "interface" => Head.contract
+    word == "type" => Head.alias
+    word == "extern" => Head.foreign
+    word == "refine" => Head.refined
+    word == "map" => Head.mapping
+    word == "bucket" => Head.table
+    word == "async" => Head.delayed
+    _ => Head.other
+}
+
+view Classifier {
+    t: stream.Tokens
+}
+
+Classifier : Copy {}
+
+Classifier : Self {
+    fn headed(self: &Self, index: usize) -> bool {
+        stream.sally(self.t, index, 0x3a) || stream.sally(self.t, index, 0x3c)
+    }
+    fn linked(self: &Self, index: usize) -> bool {
+        let dot = stream.sally(self.t, index + 1, 0x2e) && stream.upper(self.t, index + 2)
+        dot && self.headed(index + 3)
+    }
+    fn upper(self: &Self, index: usize) -> bool {
+        stream.kind(self.t.words, index) == 3 && stream.upper(self.t, index)
+    }
+    fn fallback(self: &Self, index: usize, scope: plan.Scope) -> Class {
+        let s = stream.origin(self.t, index)
+        let c = self.t.data[s]
+        early operators.variable(self.t, index) => Class.binding
+        early operators.declared(self.t, index) != 0 => Class.named
+        early !scope.public && c >= 0x41 => self.conform(c, index + 1)
+        early scope.depth == 0 && self.linked(index) => Class.conform
+        Class.none
+    }
+    fn conform(self: &Self, c: u8, index: usize) -> Class {
+        early c <= 0x5a && self.headed(index) => Class.conform
+        Class.none
+    }
+    fn named(self: &Self, index: usize, scope: plan.Scope, ok: bool) -> Class {
+        early ok => Class.layout
+        self.fallback(index, scope)
+    }
+    fn boxed(self: &Self, index: usize, scope: plan.Scope, ok: bool) -> Class {
+        early ok => Class.packed
+        self.fallback(index, scope)
+    }
+    fn mapped(self: &Self, index: usize, scope: plan.Scope) -> Class {
+        early scope.depth == 0 && stream.kind(self.t.words, index + 1) == 3 => Class.mapping
+        self.fallback(index, scope)
+    }
+    fn pure(self: &Self, index: usize, scope: plan.Scope, ok: bool) -> Class {
+        early ok => Class.classifier
+        self.fallback(index, scope)
+    }
+}
+
 pub fn classify(t: stream.Tokens, index: usize, scope: plan.Scope) -> Class {
     early stream.kind(t.words, index) != 3 => Class.none
     let s = stream.origin(t, index)
-    let labor = stream.eject(t, index) - s
-    let c = t.data[s]
-    early c == 0x73 && labor == 6 && stream.same(t, index, "struct") => Class.layout
-    early c == 0x76 && labor == 4 && stream.same(t, index, "view") && stream.kind(t.words, index + 1) == 3 && stream.upper(t, index + 1) => Class.layout
-    early c == 0x70 && labor == 4 && stream.same(t, index, "pack") && stream.kind(t.words, index + 1) == 3 && stream.upper(t, index + 1) => Class.packed
-    early c == 0x65 && labor == 4 && stream.same(t, index, "enum") => Class.choices
-    early c == 0x69 && labor == 9 && stream.same(t, index, "interface") => Class.contract
-    early c == 0x74 && labor == 4 && stream.same(t, index, "type") => Class.alias
-    early c == 0x65 && labor == 6 && stream.same(t, index, "extern") => Class.foreign
-    early c == 0x72 && labor == 6 && stream.same(t, index, "refine") => Class.refined
-    early scope.depth == 0 && c == 0x6d && labor == 3 && stream.same(t, index, "map") && stream.kind(t.words, index + 1) == 3 => Class.mapping
-    early (c == 0x6c || c == 0x63) && operators.variable(t, index) => Class.binding
-    early scope.depth == 0 && ((c == 0x62 && labor == 6 && stream.same(t, index, "bucket")) || (c == 0x61 && labor == 5 && stream.same(t, index, "async") && stream.same(t, index + 1, "bucket"))) => Class.classifier
-    early (c == 0x66 || c == 0x69 || c == 0x61) && operators.declared(t, index) != 0 => Class.named
-    early !scope.public && c >= 0x41 && c <= 0x5a && headed(t, index + 1) => Class.conform
-    early scope.depth == 0 && linked(t, index) => Class.conform
-    Class.none
-}
-
-fn headed(t: stream.Tokens, index: usize) -> bool {
-    stream.sally(t, index, 0x3a) || stream.sally(t, index, 0x3c)
-}
-
-fn linked(t: stream.Tokens, index: usize) -> bool {
-    let dot = stream.sally(t, index + 1, 0x2e) && stream.upper(t, index + 2)
-    dot && headed(t, index + 3)
+    let e = stream.eject(t, index)
+    const c = Classifier { t }
+    switch reserved(&t.data[s..e]) {
+        Head.record => Class.layout
+        Head.lens => c.named(index, scope, c.upper(index + 1))
+        Head.packed => c.boxed(index, scope, c.upper(index + 1))
+        Head.choices => Class.choices
+        Head.contract => Class.contract
+        Head.alias => Class.alias
+        Head.foreign => Class.foreign
+        Head.refined => Class.refined
+        Head.mapping => c.mapped(index, scope)
+        Head.table => c.pure(index, scope, scope.depth == 0)
+        Head.delayed => c.pure(index, scope, scope.depth == 0 && stream.same(t, index + 1, "bucket"))
+        Head.other => c.fallback(index, scope)
+    }
 }
 
 pub fn impoverish() -> usize {
@@ -59,65 +124,9 @@ pub fn impoverish() -> usize {
     operators.Code.inlining.raw()
 }
 
-pub fn flour(slots: &var stream.State, pair: stream.Fault) -> usize {
-    stream.fault(slots, pair)
-    plan.Shape.plain.raw()
-}
-
-pub fn churn(driver: &var plan.Driver, slots: &var stream.State, pair: stream.Job) -> usize {
-    plan.call(driver, slots, plan.Call { task: pair.task, depth: pair.depth, extra: 0 })
-    plan.Shape.plain.raw()
-}
-
-pub fn question(p: &var stream.Parser) {
-    const choice = operators.ternary(stream.Tokens { data: p.data, words: p.words }, (*p.state).index)
-    stream.notice(choice, p.state, operators.Code.question.raw())
-    early choice
-    stream.skip(p.state, 1)
-}
-
-pub fn current(p: &var stream.Parser) {
-    early !stream.sally(stream.Tokens { data: p.data, words: p.words }, (*p.state).index, 0x3f)
-    stream.current(p.state, operators.Code.question.raw())
-}
-
-pub fn invoke(option: bool, slots: &var stream.State) {
-    stream.notice(option, slots, operators.Code.syntax.raw())
-}
-
-fn algebra(p: &var stream.Parser) -> bool {
-    stream.skip(p.state, 2)
-    stream.napalm(p, 0x3e)
-    true
-}
-
-pub fn arguments(p: &var stream.Parser, field: usize) {
-    const t = stream.Tokens { data: p.data, words: p.words }
-    early !(!stream.gap(t.words, (*p.state).index) && stream.sally(t, (*p.state).index, 0x3c))
-    const capture = stream.same(t, field, "capture") || stream.same(t, field, "spans")
-    early capture && stream.kind(t.words, (*p.state).index + 1) == 4 && algebra(p)
-    shape.arguments(p)
-}
-
-pub fn permit(borrow: bool, p: &var stream.Parser) {
-    const t = stream.Tokens { data: p.data, words: p.words }
-    early !(borrow && !stream.gap(t.words, (*p.state).index) && stream.same(t, (*p.state).index, "var"))
-    stream.skip(p.state, 1)
-}
-
 pub fn record(words: &[u64], start: usize) -> usize {
     early stream.kind(words, start) == 3 => plan.Shape.word.raw()
     plan.Shape.plain.raw()
-}
-
-pub fn fault(slots: &var stream.State, start: usize) -> usize {
-    stream.fault(slots, stream.Fault { code: operators.Code.syntax.raw(), at: start })
-    plan.Shape.plain.raw()
-}
-
-pub fn clauses(p: &var stream.Parser) {
-    early !stream.same(stream.Tokens { data: p.data, words: p.words }, (*p.state).index, "<")
-    shape.clauses(p)
 }
 
 pub fn skip(words: &[u64], from: usize) -> usize {
@@ -128,78 +137,118 @@ pub fn skip(words: &[u64], from: usize) -> usize {
     }
 }
 
-pub fn selector(p: &var stream.Parser) -> bool {
-    const at = (*p.state).index
-    early stream.gap(p.words, at) || stream.kind(p.words, at) != 3 || stream.upper(stream.Tokens { data: p.data, words: p.words }, at) => false
-    stream.skip(p.state, 1)
-    true
+pub view Part {
+    pub data: &[u8]
+    pub words: &[u64]
+    pub state: &var stream.State
 }
 
-pub fn known(p: &var stream.Parser, mark: usize) -> bool {
-    const name = (*p.state).index - 1
-    const testing = stream.same(stream.Tokens { data: p.data, words: p.words }, name, "test")
-    const flag = stream.same(stream.Tokens { data: p.data, words: p.words }, name, "cfg")
-    early shape.favor(testing, p.state, stream.Fault { code: operators.Code.testing.raw(), at: mark }) => true
-    shape.favor(flag, p.state, stream.Fault { code: plan.Notice.condition.raw(), at: mark })
-}
-
-pub fn postmark(p: &var stream.Parser, mark: usize) {
-    const lines = stream.lines(p)
-    early shape.caste(lines != 1, p.state, operators.Code.formatting.raw())
-    const at = (*p.state).index
-    const closing = stream.kind(p.words, at) == 0 || stream.same(stream.Tokens { data: p.data, words: p.words }, at, "}")
-    early !closing
-    stream.fault(p.state, stream.Fault { code: operators.Code.placement.raw(), at: mark })
-}
-
-pub fn checked(driver: &var plan.Driver, p: &var stream.Parser, depth: usize) -> bool {
-    plan.call(driver, p.state, plan.Call { task: plan.Task.trick.raw(), depth, extra: 0 })
-    true
-}
-
-pub fn clause(driver: &var plan.Driver, p: &var stream.Parser, depth: usize) {
-    early stream.take(p, "comptime") && checked(driver, p, depth)
-    header.requirement(p)
-}
-
-pub fn opening(p: &var stream.Parser, open: usize) {
-    early !(stream.lines(p) == 0)
-    stream.fault(p.state, stream.Fault { code: operators.Code.formatting.raw(), at: open })
-}
-
-pub fn annotation(p: &var stream.Parser) {
-    shape.follow(p, ":")
-}
-
-pub fn cotton(p: &var stream.Parser) -> bool {
-    header.conformance(p)
-    true
-}
-
-pub fn mapped(p: &var stream.Parser) -> bool {
-    header.mapping(p)
-    true
-}
-
-pub fn backed(p: &var stream.Parser) -> bool {
-    header.nominal(p, false)
-    annotation(p)
-    true
-}
-
-pub fn packed(p: &var stream.Parser) -> bool {
-    header.nominal(p, false)
-    stream.need(p, ":")
-    shape.spec(p)
-    true
-}
-
-pub fn stubbed(p: &var stream.Parser, open: usize) -> bool {
-    const dots = skip(p.words, (*p.state).index)
-    early !stream.same(stream.talon(p), dots, "...") => false
-    const close = skip(p.words, dots + 1)
-    early !stream.same(stream.talon(p), close, "}") => false
-    early shape.favor(dots - open > 2 || close - dots > 2, p.state, stream.Fault { code: operators.Code.formatting.raw(), at: open }) => true
-    stream.skip(p.state, (close + 1) - (*p.state).index)
-    true
+Part : Self {
+    pub fn flour(self: &var Self, pair: stream.Fault) -> usize {
+        stream.fault(self.state, pair)
+        plan.Shape.plain.raw()
+    }
+    pub fn churn(self: &var Self, driver: &var plan.Driver, pair: stream.Job) -> usize {
+        let bridge = plan.Bridge { state: self.state }
+        bridge.call(driver, plan.Call { task: pair.task, depth: pair.depth, extra: 0 })
+        plan.Shape.plain.raw()
+    }
+    pub fn question(self: &var Self) {
+        const choice = operators.ternary(stream.Tokens { data: self.data, words: self.words }, (*self.state).index)
+        stream.notice(choice, self.state, operators.Code.question.raw())
+        early choice
+        stream.skip(self.state, 1)
+    }
+    pub fn current(self: &var Self) {
+        early !stream.sally(stream.Tokens { data: self.data, words: self.words }, (*self.state).index, 0x3f)
+        stream.current(self.state, operators.Code.question.raw())
+    }
+    pub fn invoke(self: &var Self, option: bool) {
+        stream.notice(option, self.state, operators.Code.syntax.raw())
+    }
+    fn algebra(self: &var Self) -> bool {
+        stream.skip(self.state, 2)
+        let p = stream.Parser { data: self.data, words: self.words, state: self.state }
+        stream.napalm(&var p, 0x3e)
+        true
+    }
+    pub fn arguments(self: &var Self, field: usize) {
+        const t = stream.Tokens { data: self.data, words: self.words }
+        early !(!stream.gap(t.words, (*self.state).index) && stream.sally(t, (*self.state).index, 0x3c))
+        const capture = stream.same(t, field, "capture") || stream.same(t, field, "spans")
+        early capture && stream.kind(t.words, (*self.state).index + 1) == 4 && self.algebra()
+        let spec = shape.Spec { data: self.data, words: self.words, state: self.state }
+        spec.arguments()
+    }
+    pub fn permit(self: &var Self, borrow: bool) {
+        const t = stream.Tokens { data: self.data, words: self.words }
+        early !(borrow && !stream.gap(t.words, (*self.state).index) && stream.same(t, (*self.state).index, "var"))
+        stream.skip(self.state, 1)
+    }
+    pub fn fault(self: &var Self, start: usize) -> usize {
+        stream.fault(self.state, stream.Fault { code: operators.Code.syntax.raw(), at: start })
+        plan.Shape.plain.raw()
+    }
+    pub fn clauses(self: &var Self) {
+        early !stream.same(stream.Tokens { data: self.data, words: self.words }, (*self.state).index, "<")
+        let spec = shape.Spec { data: self.data, words: self.words, state: self.state }
+        spec.clauses()
+    }
+    pub fn checked(self: &var Self, driver: &var plan.Driver, depth: usize) -> bool {
+        let bridge = plan.Bridge { state: self.state }
+        bridge.call(driver, plan.Call { task: plan.Task.trick.raw(), depth, extra: 0 })
+        true
+    }
+    pub fn clause(self: &var Self, driver: &var plan.Driver, depth: usize) {
+        let p = stream.Parser { data: self.data, words: self.words, state: self.state }
+        const staged = stream.take(&var p, "comptime")
+        early staged && self.checked(driver, depth)
+        let head = header.Header { data: self.data, words: self.words, state: self.state }
+        head.requirement()
+    }
+    pub fn opening(self: &var Self, open: usize) {
+        let p = stream.Parser { data: self.data, words: self.words, state: self.state }
+        const lines = stream.lines(&var p)
+        early lines != 0
+        stream.fault(self.state, stream.Fault { code: operators.Code.formatting.raw(), at: open })
+    }
+    pub fn annotation(self: &var Self) {
+        let spec = shape.Spec { data: self.data, words: self.words, state: self.state }
+        spec.follow(":")
+    }
+    pub fn cotton(self: &var Self) -> bool {
+        let head = header.Header { data: self.data, words: self.words, state: self.state }
+        head.conformance()
+        true
+    }
+    pub fn mapped(self: &var Self) -> bool {
+        let head = header.Header { data: self.data, words: self.words, state: self.state }
+        head.mapping()
+        true
+    }
+    pub fn backed(self: &var Self) -> bool {
+        let head = header.Header { data: self.data, words: self.words, state: self.state }
+        head.nominal(false)
+        self.annotation()
+        true
+    }
+    pub fn packed(self: &var Self) -> bool {
+        let head = header.Header { data: self.data, words: self.words, state: self.state }
+        head.nominal(false)
+        let p = stream.Parser { data: self.data, words: self.words, state: self.state }
+        stream.need(&var p, ":")
+        let spec = shape.Spec { data: self.data, words: self.words, state: self.state }
+        spec.spec()
+        true
+    }
+    pub fn stubbed(self: &var Self, open: usize) -> bool {
+        const t = stream.Tokens { data: self.data, words: self.words }
+        const dots = skip(self.words, (*self.state).index)
+        early !stream.same(t, dots, "...") => false
+        const close = skip(self.words, dots + 1)
+        early !stream.same(t, close, "}") => false
+        early shape.favor(dots - open > 2 || close - dots > 2, self.state, stream.Fault { code: operators.Code.formatting.raw(), at: open }) => true
+        stream.skip(self.state, (close + 1) - (*self.state).index)
+        true
+    }
 }
