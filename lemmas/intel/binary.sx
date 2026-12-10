@@ -174,13 +174,13 @@ Words : Self {
         segment.expand(segment.Target { words: &self.data[end + Tail.body.raw()..], bytes })
     }
     fn render(self: &Self, bytes: &var [u8], offsets: &var [usize], hosts: Words) -> artifact.Artifact {
-        const size = head(*self, hosts, bytes.len())
+        const size = self.head(hosts, bytes.len())
         early size == 0 => artifact.empty()
         let imports: [artifact.Relocation; 1] = [artifact.Relocation { offset: 0, ordinal: 0 }; 1]
         const source = body.Source { words: self.data, meta: &self.data[..0], runtime: hosts.data, head: size }
         let emitted = source.lower(bytes, offsets, &var imports[..0])
         switch emitted {
-            Option.some(code) => complete(*self, bytes, hosts, Layout { offsets, code, head: size })
+            Option.some(code) => self.complete(bytes, hosts, Layout { offsets, code, head: size })
             Option.none => artifact.empty()
         }
     }
@@ -191,49 +191,50 @@ Words : Self {
         early !(end > 0 && count > 0 && offsets.len() == count) => artifact.empty()
         self.render(bytes, &var offsets[..count], hosts)
     }
-}
-
-pub fn head(words: Words, hosts: Words, capacity: usize) -> usize {
-    const end = site.mark(words.data)
-    const entry = words.data[end + Tail.entry.raw()]
-    const place = site.site(words.data, entry)
-    const flags = survey.flags(words.data, &words.data[..0])
-    const target = Entry { arity: place.arity, registers: control.registers(words.data, place, end), heap: (flags & 1) != 0 }
-    const kind = startup(hosts.data.len())
-    const size = switch kind {
-        Startup.embedded => 5
-        Startup.trampoline => prefix(target)
+    pub fn head(self: &Self, hosts: Words, capacity: usize) -> usize {
+        const end = site.mark(self.data)
+        const entry = self.data[end + Tail.entry.raw()]
+        const place = site.site(self.data, entry)
+        const flags = survey.flags(self.data, &self.data[..0])
+        const target = Entry { arity: place.arity, registers: control.registers(self.data, place, end), heap: (flags & 1) != 0 }
+        const kind = startup(hosts.data.len())
+        const size = switch kind {
+            Startup.embedded => 5
+            Startup.trampoline => prefix(target)
+        }
+        const valid = switch kind {
+            Startup.embedded => place.arity == 0 && memory.rifle(self.data, place.index, end) == 1
+            Startup.trampoline => (flags & 2) == 0
+        }
+        early !valid || size > capacity => 0
+        size
     }
-    const valid = switch kind {
-        Startup.embedded => place.arity == 0 && memory.rifle(words.data, place.index, end) == 1
-        Startup.trampoline => (flags & 2) == 0
+    pub fn complete(self: &Self, bytes: &var [u8], hosts: Words, layout: Layout) -> artifact.Artifact {
+        const end = site.mark(self.data)
+        const entry = self.data[end + Tail.entry.raw()]
+        const place = site.site(self.data, entry)
+        const flags = survey.flags(self.data, &self.data[..0])
+        const target = Entry { arity: place.arity, registers: control.registers(self.data, place, end), heap: (flags & 1) != 0 }
+        const kind = startup(hosts.data.len())
+        const pool = self.pool(end).as<usize>()
+        early pool > bytes.len() - layout.code || layout.code + pool > 0x7fffffff => artifact.empty()
+        const size = layout.code + pool
+        const slot = layout.offsets[entry.as<usize>()] - layout.head
+        let writer = Writer { bytes, panel: slot }
+        switch kind {
+            Startup.embedded => writer.redirect()
+            Startup.trampoline => writer.trampoline(target)
+        }
+        self.pour(&var bytes[layout.code..size], end)
+        const image = panic.Image { code: layout.code, pool, head: layout.head, kind: 0, base: 0 }
+        switch panic.attach(bytes, image, self.data, layout.offsets) {
+            Option.some(grown) => artifact.Artifact { code: layout.code, pool: grown, entry: 0, flags, imports: 0 }
+            Option.none => artifact.Artifact { code: layout.code, pool, entry: 0, flags, imports: 0 }
+        }
     }
-    early !valid || size > capacity => 0
-    size
-}
-
-pub fn complete(words: Words, bytes: &var [u8], hosts: Words, layout: Layout) -> artifact.Artifact {
-    const end = site.mark(words.data)
-    const entry = words.data[end + Tail.entry.raw()]
-    const place = site.site(words.data, entry)
-    const flags = survey.flags(words.data, &words.data[..0])
-    const target = Entry { arity: place.arity, registers: control.registers(words.data, place, end), heap: (flags & 1) != 0 }
-    const kind = startup(hosts.data.len())
-    const held = words
-    const pool = held.pool(end).as<usize>()
-    early pool > bytes.len() - layout.code || layout.code + pool > 0x7fffffff => artifact.empty()
-    const size = layout.code + pool
-    const slot = layout.offsets[entry.as<usize>()] - layout.head
-    let writer = Writer { bytes, panel: slot }
-    switch kind {
-        Startup.embedded => writer.redirect()
-        Startup.trampoline => writer.trampoline(target)
-    }
-    held.pour(&var bytes[layout.code..size], end)
-    const image = panic.Image { code: layout.code, pool, head: layout.head, kind: 0, base: 0 }
-    switch panic.attach(bytes, image, words.data, layout.offsets) {
-        Option.some(grown) => artifact.Artifact { code: layout.code, pool: grown, entry: 0, flags, imports: 0 }
-        Option.none => artifact.Artifact { code: layout.code, pool, entry: 0, flags, imports: 0 }
+    pub fn trusted(self: &Self, bytes: &var [u8], hosts: Words) -> artifact.Artifact {
+        early effect.callable(self.data) && primed(hosts.data.len()) => self.lower(bytes, hosts)
+        artifact.empty()
     }
 }
 
@@ -248,11 +249,5 @@ pub fn linked(words: Words, bytes: &var [u8], hosts: Words) -> artifact.Artifact
     let verdict = validation.check(words.data)
     const held = words
     early verdict.live && effect.callable(words.data) && primed(hosts.data.len()) => held.lower(bytes, hosts)
-    artifact.empty()
-}
-
-pub fn trusted(words: Words, bytes: &var [u8], hosts: Words) -> artifact.Artifact {
-    const held = words
-    early effect.callable(words.data) && primed(hosts.data.len()) => held.lower(bytes, hosts)
     artifact.empty()
 }
