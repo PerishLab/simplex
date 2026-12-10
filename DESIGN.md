@@ -105,10 +105,12 @@ accumulate.
   initializer may depend on runtime inputs. A single `.sx` file admits at most
   6 module-level `const` declarations (`#149`); a seventh reports
   `module.constant` (`102`, exit 7) at that `const` keyword. `const` inside a
-  function does not count. The staged `surface.constant` check also refuses
+  function does not count. `surface.constant` also permanently refuses
   zero-argument functions whose body returns only a literal scalar, array,
-  tuple, or record construction. The global transition flag controls this check
-  and is disabled by default.
+  tuple, or record construction. All strict boolean structural, signature,
+  receiver, slot, unused-binding, control-flow, canonical formatting, and
+  purified-lexicon gates are permanently active with zero transition flags and
+  zero lexicon quarantine wordlists.
   A `let` binding permits reassignment.
   Both accept an optional type annotation. `comptime` selects compile-time
   evaluation, and `&var` denotes a mutable borrow.
