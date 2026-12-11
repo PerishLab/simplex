@@ -853,6 +853,15 @@ The matching Linux x86_64 seed SHA-256 is
 
 ## Target-neutral substrate and tri-OS binary ABI contract
 
+Compiler diagnostics use the routine's symbol and a byte offset within its
+source. The stack IR stores declaration offsets relative to the routine name
+and the byte widths of the three largest named locals in its frame header.
+SSA instructions retain the originating IR word index in their encoded
+operand ranges. A failed machine shard carries the rule and routine ordinal
+through the ordered merge. The CLI resolves these coordinates against the
+formatted source when it renders a diagnostic. Source attribution does not
+allocate a parallel instruction table or add sections to the emitted image.
+
 1. **Target-neutral compilation pipeline (`HIR -> LIR -> Target -> Object`)**:
    `simplex-hir` lowers monomorphized `.sx` modules into target-isomorphic
    Block-Arg SSA (`simplex-ir`) preserving aggregate byte layouts, hardware

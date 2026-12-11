@@ -6,6 +6,7 @@ import machine.plan.artifact
 import machine.plan.drive.shard
 import machine.plan.emit.patch
 import parallel.{mail, shards, vault, waves, workers}
+import site.rules
 import ssa.{catalog, graph}
 import thread
 
@@ -172,7 +173,7 @@ Stage : Run {
     }
 }
 
-fn lower(plan: Plan, target: shard.Target) -> Option<usize> {
+fn lower(plan: Plan, target: shard.Target, fault: &var [u64]) -> Option<usize> {
     const count = catalog.count(plan.source.words)
     early count == 0 || count > target.offsets.len() => Option.none
     let table = List.filled(count * catalog.stride, zero)
@@ -190,7 +191,7 @@ fn lower(plan: Plan, target: shard.Target) -> Option<usize> {
     early blocks.len() != opened.measure.blocks || patches.len() != opened.measure.patches => Option.none
     const origin = batch.start(target.bytes, plan.source)
     let haven = shard.Target { bytes: target.bytes, offsets: target.offsets, imports: target.imports }
-    let ledger = shard.Ledger { blocks: &var blocks, patches: &var patches }
+    let ledger = shard.Ledger { blocks: &var blocks, patches: &var patches, fault }
     let merge = shard.Merge { target: haven, ledger }
     let frame = Stage { source: plan.source, table: &table, plan: opened, budget, store: plan.store }
     const at = frame.driven(plan, origin, merge)?
@@ -215,8 +216,9 @@ fn assemble(order: Request, output: artifact.Output, head: usize) -> artifact.Ar
     module.table(order.meta, &var runtime)
     const source = body.Source { words: order.words, meta: order.meta, runtime: &runtime, head }
     let target = shard.Target { bytes: output.bytes, offsets: &var offsets[..count], imports: output.imports }
-    switch lower(Plan { source, schedule: order.schedule, store: order.store, jobs }, target) {
-        Option.none => artifact.empty()
+    let fault: [u64; 1] = [capacity(order.words)]
+    switch lower(Plan { source, schedule: order.schedule, store: order.store, jobs }, target, &var fault) {
+        Option.none => artifact.failed(fault[0])
         Option.some(code) => module.complete(source, output, &offsets[..count], code)
     }
 }
@@ -269,8 +271,13 @@ pub fn linked(link: Link, bytes: &var [u8]) -> artifact.Artifact {
     let imports: [artifact.Relocation; 1] = [artifact.Relocation { offset: 0, ordinal: 0 }; 1]
     const source = body.Source { words: link.words.data, meta: &link.words.data[..0], runtime: link.hosts.data, head }
     let target = shard.Target { bytes, offsets: &var offsets[..count], imports: &var imports[..0] }
-    switch lower(Plan { source, schedule: link.schedule, store: link.store, jobs }, target) {
-        Option.none => artifact.empty()
+    let fault: [u64; 1] = [capacity(link.words.data)]
+    switch lower(Plan { source, schedule: link.schedule, store: link.store, jobs }, target, &var fault) {
+        Option.none => artifact.failed(fault[0])
         Option.some(code) => link.words.complete(bytes, link.hosts, binary.Layout { offsets: &offsets[..count], code, head })
     }
+}
+
+fn capacity(words: &[u64]) -> u64 {
+    (site.Report { rule: rules.Code.capacity.raw(), ordinal: site.entry(words), at: 0 }).pack()
 }
