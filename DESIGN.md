@@ -343,9 +343,10 @@ overload with `@coordinator` or a `hanlin --tier leader` review.
   with `borrow.copy`. A non-`bool` condition or mismatched arms are rejected
   with `model.type`. Lowering is a conditional move (`cmovcc` on x86_64,
   `csel` on aarch64) and emits no conditional jump on the selection path.
-  `&[u8]` and `&var [u8]` project a compile-time window through
-  `.window<N>(offset)`, returning `Option<&[u8; N]>` whose mutable permission
-  follows the parent slice. The check is overflow-safe
+  A byte slice projects a fixed-width borrow through `.window<N>(offset)`.
+  The width `N` is a positive compile-time integer, and `offset` is a
+  `usize` evaluated at run time. The result is `Option<&[u8; N]>`. The
+  check is overflow-safe
   `offset <= len && N <= len - offset`. An out-of-range offset yields
   `Option.none`. The borrow stays tied to the parent and is rejected with
   `borrow.escape` when it outlives that slice. `.little()` and `.big()` on
@@ -357,7 +358,9 @@ overload with `@coordinator` or a `hanlin --tier leader` review.
   platform-neutral closed unsigned dual-word algebra via `u64` methods
   (`a.wide(b[, c[, d]])` satisfying $a \times b + c + d \le 2^{128}-1$,
   `a.carry(b[, carry])`, `a.borrow(b[, borrow])`, `a.clmul(b)`) as well as
-  associated constructors `Carry.{mul, mac, add, sub, clmul}` and global
+  associated constructors `Carry.mul(a, b)`, `Carry.mac(a, b, c, d)`,
+  `Carry.add(a, b, carry)`, `Carry.sub(a, b, borrow)`, `Carry.clmul(a, b)`
+  and global
   `clmul(a, b)` for 64-bit $\mathbb{F}_2[x]$ carryless multiplication.
   Zero-import built-in `Copy` 16-byte register vector `u8x16` provides
   `[u8; 16].lanes()` / `&[u8; 16].lanes()`, `u8x16.from([u8; 16] | &[u8; 16])`,
@@ -872,6 +875,14 @@ The matching Linux x86_64 seed SHA-256 is
   cross-`dylib` conformances, library-internal monomorphization and transparent
   layouts), targeting millisecond incremental builds so black-box integration
   trials run at inner-loop speed.
+- **Deterministic SSA optimization (#368)**. Contification joins eligible
+  direct leaf calls before SSA optimization and retains the original call
+  when its eligibility or expansion budget fails. The SSA pass shares pure
+  expressions along the dominator tree in one traversal. For eligible large
+  aggregate returns, destination-passing style lets a forwarding routine
+  pass its caller's return buffer to the callee. The callee constructs the
+  result in that buffer, eliminating an intermediate copy on both native
+  architectures.
 
 ## Target-neutral substrate and tri-OS binary ABI contract
 
@@ -1000,14 +1011,19 @@ allocate a parallel instruction table or add sections to the emitted image.
      ranking or fallback, leaving channel admission policy to repository guards.
 2. **Lockfile-free manifests (`simplex.lemma/v1`, `simplex.workspace/v1`)**:
    Lemma manifests (`simplex.toml`) declare `[lemma]` (zero `entry` field;
-   directory-is-Lemma), optional `terms` (`<= 16` domain acronyms, no compounds;
+   directory-is-Lemma), optional `terms` (`<= 20` domain words, no compounds;
    `#154`), and `[dependencies]` using only complete 4-tuple
    coordinates, `{ workspace = "*" }`, or `{ workspace = "pkg.sub" }` workspace
    references, with multi-Lemma workspaces organized under `lemmas/*`. Fuzzy
    version ranges (`^`, `~`, `>=`, `*`), missing `channel` fields, `[library]`,
    `entry`, and any `simplex.lock` file fail closed: because every external edge
-   names an immutable SHA-256-sealed 4-tuple coordinate, dependency graphs are
-   deterministic without a lockfile. During `seal` and `publish`, workspace
+   names an immutable SHA-256-sealed 4-tuple coordinate. Before loading
+   source, `build`, `specs`, `seal`, and `publish` resolve transitive
+   manifests to one coordinate per `(scope, name)`. Requests must agree on
+   epoch `x`, minor `y`, and channel. The resolved coordinate uses the
+   highest requested patch `z` in that group. Incompatible requests report
+   `dependency coordinate conflict`, print both introduction chains, and
+   exit 7. During `seal` and `publish`, workspace
    entries are mechanically rewritten to each workspace member's exact
    `Coordinate`, refusing unpublished workspace dependencies.
 3. **Deterministic `source.tar` and mechanical `simplex.seal/v1` audit**:
@@ -1015,11 +1031,16 @@ allocate a parallel instruction table or add sections to the emitted image.
    the Lemma directory (zero barrel entry file; directory-wide `pub` surface),
    and Lemma assets in strict lexicographic path order with normalized metadata
    (`mtime=0`, `uid=0`, `gid=0`, `mode=0o644`). `seal.toml` records 64-hex
-   SHA-256 digests for `source`, `api` (canonical `pub` surface, invariant to
-   private items and function bodies) and `abi` (canonical `pub` struct, enum,
-   vtable and `pub dylib` footprints) plus locked dependency digests,
-   mechanically auditing `x.y.z` transitions against the channel baseline before
-   upload.
+   SHA-256 digests for `source`, `api`, and `abi` plus dependency digests.
+   The frontend resolves aliases and records normalized public signatures,
+   constants, variants, and conformances in the API contract. The ABI contract
+   records physical size, alignment, field offsets, enum payload layout,
+   vtable order, and native call shape, including private types that determine
+   a public layout. The `[contract]` section stores the individual surface
+   and layout hashes. When auditing a semantic baseline, a patch must retain
+   every prior contract record. Removed or changed records require a minor
+   bump within the epoch. The API and ABI digests also bind incremental
+   cache reuse.
 4. **Create-Only S3 object store and `<16hex>` `dylib` isolation**:
    `AWS SigV4` (`AWS4-HMAC-SHA256`) publishes exclusively to
    `<scope>/<name>/<x.y.z>/<channel>/{source.tar, seal.toml}` with
@@ -1032,7 +1053,7 @@ allocate a parallel instruction table or add sections to the emitted image.
    + prefix`) to isolate symbols under `sx$<16hex>$<module>$<item>` and
    compiles `dylib` dependencies from verified source into `<16hex>.{so,dll,dylib}`
    shared libraries (zero `lib` prefix) with compile-time hash and output-path
-   collision refusal so multiple versions or channels coexist without collision.
+   collision refusal.
 
 ## Native workspace
 
@@ -1104,12 +1125,17 @@ for that untouched package.
 Both frontend and backend stages schedule work along the topological waves of
 the acyclic Lemma dependency graph. Uncached sibling Lemmas in the same wave
 run concurrently on worker threads for lexing, surface auditing, type and
-borrow checking, lowering, and native machine-code generation, while the main
-thread merges chunks and writes cache artifacts in deterministic topological
-order. Because merging order and per-routine layout depend solely on the
-canonical graph order rather than thread completion timing, single-core runs,
-multi-core runs configured via `--jobs`, cold builds, and warm builds emit
-byte-for-byte identical binaries across Linux, Windows, and Apple Silicon.
+borrow checking, lowering, and native machine-code generation, and heavy
+multi-unit Lemmas further partition backend routine spans across range-sized
+worker shards while the main thread merges chunks and writes cache artifacts in
+deterministic topological order. Standard workspace executables built from
+`apps/<name>/main.sx` embed a 4096-byte `RELEASE.IDENT.V2` slot (`.relid` on
+ELF64 and PE32+, `__DATA,__relid` on Mach-O 64) carrying the normalized `<NAME>`
+field prefix for offline Wharf binding. Because merging order and per-routine
+layout depend solely on the canonical graph order rather than thread completion
+timing, single-core runs, multi-core runs configured via `--jobs` or
+`SIMPLEX_JOBS`, cold builds, and warm builds emit byte-for-byte identical
+binaries across Linux, Windows, and Apple Silicon.
 
 External unit specifications run through `simplex specs` over files placed
 under `specs` directories outside production seats. Compatible cases are

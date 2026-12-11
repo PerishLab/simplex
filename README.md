@@ -12,18 +12,14 @@ Wharf bootstraps each new release across `x86_64-unknown-linux-gnu`,
 `simplex` channel on `https://releases.simplex.perish.uk`; the user-facing
 `SKILL.md` brief is hosted on Depot (`https://depot.simplex.perish.uk`).
 
-On Linux, a repeat workspace build keeps a byte-identical executable with its
-original inode and modification time. For a single native app, the compiler
-stores a 160-byte SHA-256 receipt in `.simplex-build` at the workspace root.
-It checks the running compiler, source contents and file boundaries, resolved
-graph and selected entries, and executable contents and mode before reusing
-a successful compilation. Discovery, import resolution, manifest checks and
-formatting run on each build. Removing the receipt or running without a kernel
-SHA-256 socket takes the full build path.
+Build and verification receipts live in `SIMPLEX_HOME/cache`. The compiler
+checks the running compiler, source and manifest inputs, resolved dependencies,
+and cached artifact integrity before reuse. Use `--home` or `SIMPLEX_HOME` to
+select the cache location.
 
 `simplex --help` prints command usage. `simplex --version` prints the
 Wharf-bound release marker, or `simplex 0.0.0` for a local unbound build.
-Release builds of the Simplex app embed a 4096-byte `RELEASE.IDENT.V2`
+Builds of standard workspace app entries embed a 4096-byte `RELEASE.IDENT.V2`
 region in ELF `.relid`, Mach-O `__DATA,__relid`, or PE `.relid`. The emitted
 target determines the origin triple. The compiler leaves the commit and
 binding payload empty for Wharf to bind offline. Windows builds also carry
@@ -50,14 +46,33 @@ successfully. `build --verify`, a directory build without `-o`, `outline`,
 containing skeleton stubs complete verification and exit with code four
 before emission. `seal` and `publish` refuse stubs with exit code seven.
 `--target` accepts `linux-x86_64`, `windows-x86_64` and `darwin-aarch64`.
+Build an app's reachable graph for a chosen target with
+`simplex build <app> --target <target> -o <output>`.
+
+Use `pick` for eager selection between two `Copy` values. Use
+`bytes.window<N>(offset)` for a checked fixed-width byte borrow and
+`.little<T>()` or `.big<T>()` to decode it at the matching integer width.
+`Carry` and `u8x16` provide wide arithmetic, carryless multiplication, and
+byte-lane operations without imports. The language contracts and operand
+forms are in [DESIGN.md](DESIGN.md#3-types-abstraction-memory-and-control).
+
+The package resolver selects one coordinate per `(scope, name)` before
+loading source. Requests sharing an epoch, minor, and channel converge on the
+highest requested patch. If the resolver prints `dependency coordinate conflict`,
+follow both reported introduction chains and align the conflicting upstream
+manifests. The seal audits resolved public signatures and physical ABI layouts.
+See [Library identity and seals](DESIGN.md#library-identity-mechanical-seal-and-s3-distribution).
 
 The read-only recovery command `simplex cookbook [--json] [CODE]` lists codes
 and their exit conditions, including `surface.bucket` and `module.file`.
-Run `simplex cookbook lexical.compound` for a worked naming prescription, or
-add `--json` for the same entry as an object.
+Run `simplex cookbook model.type` for operand and byte-width recovery, or add
+`--json` for the same entry as an object. `simplex cookbook borrow.escape` covers
+the lifetime of a projected window.
 
-Rebuild the compiler through three generations and compare the last two
-binaries byte for byte.
+Rebuild the compiler through three generations on each native host and compare
+G2 and G3 byte for byte. The commands below use a POSIX shell. On Windows, use
+`sxc.exe`, `simplex.exe` and `simplex2.exe` as the outputs and
+`fc.exe /b simplex.exe simplex2.exe` for the comparison.
 
 ```sh
 simplex build lemmas/cli/process.sx -o ./sxc

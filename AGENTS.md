@@ -24,7 +24,7 @@ Simplex（正式封域 / Standing Bailiwick，`Project #13 · Simplex · Native`
   ./sxc build simplex -o ./simplex
   ./simplex build simplex -o ./simplex2
   ```
-  同一源码连续构建字节级完全一致，可观测源码变动则产物随之变化。`apps/simplex` 内嵌 `RELEASE.IDENT.V2` 发行槽位，`simplex --version`（`-V`）输出 Wharf 绑定发行标识（未绑定本地构建输出 `simplex 0.0.0`）。驱动默认取宿主机目标，支持显式 `--target`（`linux-x86_64`、`windows-x86_64`、`darwin-aarch64`），三端均零系统链接器直出二进制。正式子命令包括 `format`、`build`、`specs`、`seal`、`publish`、`cookbook`、`entropy`、`outline` 和 `run`。未知子命令返回用法退出码二。
+  同一源码连续构建字节级完全一致，可观测源码变动则产物随之变化。标准应用入口 `apps/<app>/main.sx` 均按规范化 `<APP>` 前缀内嵌 4096 字节 `RELEASE.IDENT.V2` 发行槽位，`simplex --version`（`-V`）输出 Wharf 绑定发行标识（未绑定本地构建输出 `simplex 0.0.0`）。驱动默认取宿主机目标，支持显式 `--target`（`linux-x86_64`、`windows-x86_64`、`darwin-aarch64`），三端均零系统链接器直出二进制。正式子命令包括 `format`、`build`、`specs`、`seal`、`publish`、`cookbook`、`entropy`、`outline` 和 `run`。未知子命令返回用法退出码二。
 - 导入搜索依次尝试导入文件所在目录、入口目录、同级 `pass/` 目录、所属 Lemma 根（`lemmas/<name>/`）及 `lemmas/` 加点分路径（如 `import witness.mark` 打开 `lemmas/witness/mark.sx`）；外部依赖从 `--home` 或 `SIMPLEX_HOME` 解析并在解包至 `<home>/cache` 前校验归档摘要。常量池超 `limits.bytes` 时 `build` 打印 `emit.pool` 及所需/可用字节数并退出 `7`；源码定位的编译拒绝输出 `path:line:col: rule` 并退出 `7`（含未归类类型/借用回退码 `model.type` 与内存池/输出缓冲溢出 `module.capacity`）；`seal` 与 `publish` 保持工作树只读并以 `surface.format`（退出 `7`）拒绝未格式化文件；未解析导入退出 `9`；字节缓冲的 `List.filled` 须传 `u8` 填充值，裸整数 `0` 不是 `[u8]` 切片。
 
 - 按需可达子图、逐包热缓存与拓扑波次并发：针对单个应用的构建与核验仅加载并编译从该入口经导入边可达的源码子图，不会因为工作区内其他无关席位存在坏文件而受阻；无入口的全工作区构建与核验继续审查整封域共享图。本地热缓存统一落盘于 `SIMPLEX_HOME` 下的 `cache` 目录（可通过环境变量或 `--home` 覆盖），工作区仓库内不新增缓存目录或状态文件：其中 `lemmas` 分区按编译器自身摘要、工作区与包清单、印章、包内源码和可用的上游 API、ABI 摘要存放已验词法带，`ir` 分区用上游解析后的契约摘要复用已验接口与降级后的中间表示，`shards` 分区按目标平台三元组、构建形态与例程区段存放原生机器码分片，`build` 与 `verify` 分区存放整图热命中回执与产物，所有条目均附带完整性摘要并在损坏或版本变动时自动重建。编译前后端均沿无环 Lemma 依赖图的拓扑波次推进，同一波次内无依赖关系的兄弟包由工作线程并发执行词法表层审计、类型与借用检查降级以及原生机器码生成，主线程按确定性拓扑顺序归并结果，确保单核与多核以及冷热缓存产出的三端二进制字节完全一致（可通过 `--jobs` 控制并发度）。
@@ -44,6 +44,10 @@ Simplex（正式封域 / Standing Bailiwick，`Project #13 · Simplex · Native`
 ## Invariants
 
 具名声明均以其种类关键字起始：单次绑定用 `const`，可重赋绑定用 `let`；局部初始化允许运行期值，种子跨静态导入解析整型模块常量；需要可变或运行期初始化模块存储、或跨 `dylib` 读取数据绑定的函数报 `module.storage`。
+
+- **无分支急切选择与定宽字节借用（#365）**。 `pick` 接受 `bool` 条件和同一 `Copy` 类型的双臂，双臂均求值。 `.window<N>(offset)` 从字节切片取得带边界检查的 `Option<&[u8; N]>`，借用来源为原切片。 `.little()` 与 `.big()` 将 `u16`、`u32`、`u64`、`u128` 编码为定长数组，对等宽数组及其借用调用带类型实参的同名方法可解码。
+- **宽乘进位与字节向量（#369）**。零导入 `Carry` 承载双字宽乘加、进借位和 `clmul` 的低高字。 `u8x16` 提供逐位操作与 `.shuffle`，越界索引对应字节为零。x86_64 的 `clmul` 和 `.shuffle` 由启动时 CPU 能力选择硬件路径或等价标量路径。
+- **确定性优化与诊断归因（#367、#368）**。合格叶调用可内联，SSA 按支配树共享纯表达式，合格的大聚合返回可转递目的缓冲区。后端将例程定位和源码字节偏移回传 CLI，以规范排版后的源码报告故障。栈槽容量诊断可附带最大的三个具名局部槽位宽度。
 
 - **实装真值优先**：`AGENTS.md` 仅记录已实装真值；目标架构与在途演化归入 [DESIGN.md](DESIGN.md) 与原生 GitHub Issues。
 - **测试边界**要求零权能单测经公开接口调用被测模块。涉及真实运行环境的黑盒场景由 Seatrial 经正式分发产物的公开接口执行。
