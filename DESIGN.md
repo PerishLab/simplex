@@ -337,6 +337,21 @@ overload with `@coordinator` or a `hanlin --tier leader` review.
   reborrows cleanly across local, static-import, and `dylib` module boundaries
   while preserving overlap, provenance, and escape checks (`borrow.conflict`,
   `borrow.mutable`, `borrow.escape`).
+- **Branchless `pick`, fixed byte windows, and endian bijections (`#365`)**:
+  `pick(cond, on_true, on_false)` evaluates both arms eagerly and yields their
+  common `Copy` type. `cond` must be `bool`. A non-`Copy` result is rejected
+  with `borrow.copy`. A non-`bool` condition or mismatched arms are rejected
+  with `model.type`. Lowering is a conditional move (`cmovcc` on x86_64,
+  `csel` on aarch64) and emits no conditional jump on the selection path.
+  `&[u8]` and `&var [u8]` project a compile-time window through
+  `.window<N>(offset)`, returning `Option<&[u8; N]>` whose mutable permission
+  follows the parent slice. The check is overflow-safe
+  `offset <= len && N <= len - offset`. An out-of-range offset yields
+  `Option.none`. The borrow stays tied to the parent and is rejected with
+  `borrow.escape` when it outlives that slice. `.little()` and `.big()` on
+  `u16`, `u32`, `u64`, and `u128` build `[u8; 2|4|8|16]`. `.little<T>()` and
+  `.big<T>()` on those arrays, and on borrows of them, invert the mapping.
+  Width `N` must match `T`. The bijection is explicit shifts and masks.
 - **Native `async` and linear `Fiber<T>` concurrency**: Asynchronous functions
   and `interface` methods are first-class values (`async (...) -> T`) producing
   uniform address-stable `Fiber<T>` handles without `Pin<Box<dyn Future>>` type
