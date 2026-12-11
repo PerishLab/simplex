@@ -1,36 +1,63 @@
 import image.linux.{filing, socket, worker}
+import intel.machine.dispatch
 import site.text.operators
 
 pub fn size(flags: u64) -> usize {
     operators.pick((flags & 16384) != 0, filing.size, 0) +
         operators.pick((flags & 32768) != 0, socket.size, 0) +
-        operators.pick((flags & 65536) != 0, worker.size, 0)
+        operators.pick((flags & 65536) != 0, worker.size, 0) +
+        operators.pick((flags & dispatch.flag) != 0, dispatch.size, 0)
 }
 
 pub fn net(flags: u64) -> usize {
     early (flags & 32768) == 0 => 0
-    socket.size + operators.pick((flags & 65536) != 0, worker.size, 0)
+    socket.size + operators.pick((flags & 65536) != 0, worker.size, 0) + operators.pick((flags & dispatch.flag) != 0, dispatch.size, 0)
 }
 
 pub fn task(flags: u64) -> usize {
-    operators.pick((flags & 65536) != 0, worker.size, 0)
+    early (flags & 65536) == 0 => 0
+    worker.size + operators.pick((flags & dispatch.flag) != 0, dispatch.size, 0)
 }
 
-fn shelf(data: &var [u8], active: bool) -> usize {
-    early !active => 0
-    filing.install(&var data[..filing.size])
-    filing.size
+pub fn ring(flags: u64) -> usize {
+    operators.pick((flags & dispatch.flag) != 0, dispatch.size, 0)
 }
 
-fn weave(data: &var [u8], active: bool) -> usize {
-    early !active => 0
-    socket.install(&var data[..socket.size])
-    socket.size
+pub fn shuffle(flags: u64) -> usize {
+    operators.pick((flags & dispatch.flag) != 0, dispatch.size - 32, 0)
+}
+
+view Writer {
+    data: &var [u8]
+}
+
+Writer : Self {
+    fn shelf(self: &var Self, active: bool) -> usize {
+        early !active => 0
+        filing.install(&var self.data[..filing.size])
+        filing.size
+    }
+    fn weave(self: &var Self, at: usize, active: bool) -> usize {
+        early !active => at
+        socket.install(&var self.data[at..at + socket.size])
+        at + socket.size
+    }
+    fn run(self: &var Self, at: usize, active: bool) -> usize {
+        early !active => at
+        worker.install(&var self.data[at..at + worker.size])
+        at + worker.size
+    }
+}
+
+pub fn place(data: &var [u8], flags: u64, mode: dispatch.Mode, entry: usize) {
+    let writer = Writer { data }
+    const first = writer.shelf((flags & 16384) != 0)
+    const second = writer.weave(first, (flags & 32768) != 0)
+    const third = writer.run(second, (flags & 65536) != 0)
+    early (flags & dispatch.flag) == 0
+    dispatch.install(&var writer.data[third..third + dispatch.size], mode, entry)
 }
 
 pub fn install(data: &var [u8], flags: u64) {
-    const first = shelf(data, (flags & 16384) != 0)
-    const second = first + weave(&var data[first..], (flags & 32768) != 0)
-    early (flags & 65536) == 0
-    worker.install(&var data[second..])
+    place(data, flags, dispatch.Mode.linux, 0)
 }

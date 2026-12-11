@@ -1,0 +1,211 @@
+import expression.walk.driver
+import ir.instruction
+import model.frame.{arena, frame, lens, stack, table}
+import model.kind.array
+
+enum Lane {
+    pack
+    fill
+    words
+    other
+}
+
+bucket lane(word: &[u8]) -> Lane {
+    word == "from" => Lane.pack
+    word == "splat" => Lane.fill
+    word == "words" => Lane.words
+    _ => Lane.other
+}
+
+enum Member {
+    bytes
+    low
+    high
+    invert
+    shuffle
+    other
+}
+
+bucket member(word: &[u8]) -> Member {
+    word == "bytes" => Member.bytes
+    word == "low" => Member.low
+    word == "high" => Member.high
+    word == "invert" => Member.invert
+    word == "shuffle" => Member.shuffle
+    _ => Member.other
+}
+
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+Scope : Self {
+    fn local(self: &var Self, kind: usize) -> usize {
+        const slot = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: 0, high: kind })
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: slot, high: kind })
+        slot
+    }
+    fn load(self: &var Self, slot: usize, kind: usize) {
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: slot, high: kind })
+    }
+    fn take(self: &var Self, eager: &var driver.Eager, want: usize, end: Text) -> bool {
+        const prior = self.left.hint()
+        arena.Cursor { left: self.left }.hint(want.as<u64>())
+        const got = eager.value(lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
+        arena.Cursor { left: self.left }.hint(prior)
+        early got == 0 || self.left.fault() != 0 => false
+        early arena.compatible(got, want) && table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, end) => true
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(self.left.position().as<usize>() - 1, 79)
+        false
+    }
+    fn packed(self: &Self, kind: usize) -> bool {
+        early !(kind >= lens.Slot.shift.raw() && lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: array.alter })) => false
+        (array.Words { words: lens.Words { cells: self.cells } }).eaten(kind) == 2 &&
+            (array.Words { words: lens.Words { cells: self.cells } }).lasso(kind) == 16
+    }
+    fn unpack(self: &var Self, kind: usize) -> bool {
+        early self.packed(kind) => true
+        const inner = (array.Words { words: lens.Words { cells: self.cells } }).thank(kind)
+        early !self.packed(inner) => false
+        const level = self.left.names().as<usize>()
+        const slot = self.local(3)
+        for index in 0..2 {
+            self.load(slot, 3)
+            frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), 2)
+            frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), index.as<u64>())
+            frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.read.raw(), 8)
+        }
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        true
+    }
+    fn pack(self: &var Self, eager: &var driver.Eager) -> usize {
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "(")
+        const want = (array.Scope { cells: self.cells, left: self.left, edge: self.edge }).make(lens.Bounds { low: 2, high: 16 })
+        const prior = self.left.hint()
+        arena.Cursor { left: self.left }.hint(want.as<u64>())
+        const got = eager.value(lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
+        arena.Cursor { left: self.left }.hint(prior)
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ")")
+        early got == 0 || self.left.fault() != 0 => 0
+        early self.unpack(got) => 23
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(self.left.position().as<usize>() - 1, 79)
+    }
+    fn fill(self: &var Self, eager: &var driver.Eager) -> usize {
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "(")
+        early !self.take(eager, 2, ")") => 0
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), 255)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.and.raw(), 0)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), 0x0101010101010101)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.multiply.raw(), 0)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.pick.raw(), 0)
+        23
+    }
+    fn words(self: &var Self, eager: &var driver.Eager) -> usize {
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "(")
+        early !self.take(eager, 7, ",") || !self.take(eager, 7, ")") => 0
+        23
+    }
+    pub fn vector(self: &var Self, eager: &var driver.Eager) -> usize {
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".")
+        const token = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).next()
+        const mark = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token)
+        switch lane(&self.data[mark.start..mark.end]) {
+            Lane.pack => self.pack(eager)
+            Lane.fill => self.fill(eager)
+            Lane.words => self.words(eager)
+            Lane.other => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).fail()
+        }
+    }
+    fn close(self: &var Self, result: usize) -> usize {
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "(")
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ")")
+        result
+    }
+    fn low(self: &var Self) -> usize {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.drop.raw(), 0)
+        self.close(7)
+    }
+    fn high(self: &var Self) -> usize {
+        const level = self.left.names().as<usize>()
+        const slot = self.local(7)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.drop.raw(), 0)
+        self.load(slot, 7)
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        self.close(7)
+    }
+    fn invert(self: &var Self) -> usize {
+        const level = self.left.names().as<usize>()
+        const slot = self.local(7)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), 0xffffffffffffffff)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.xor.raw(), 0)
+        self.load(slot, 7)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), 0xffffffffffffffff)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.xor.raw(), 0)
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        self.close(23)
+    }
+    fn shuffle(self: &var Self, eager: &var driver.Eager) -> usize {
+        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "(")
+        early !self.take(eager, 23, ")") => 0
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.carry.raw(), 5)
+        23
+    }
+    fn lanes(self: &var Self, kind: usize, token: usize) -> usize {
+        early !frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "lanes") => 0
+        early !self.unpack(kind) => 0
+        arena.Cursor { left: self.left }.position((token + 1).as<u64>())
+        self.close(23)
+    }
+    pub fn offer(self: &var Self, eager: &var driver.Eager, kind: usize) -> usize {
+        const token = self.left.position().as<usize>()
+        early token >= self.left.tokens().as<usize>() => 0
+        early kind != 23 => self.lanes(kind, token)
+        const mark = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token)
+        const choice = member(&self.data[mark.start..mark.end])
+        early choice == Member.other => 0
+        arena.Cursor { left: self.left }.position((token + 1).as<u64>())
+        switch choice {
+            Member.bytes => self.close((array.Scope { cells: self.cells, left: self.left, edge: self.edge }).make(lens.Bounds { low: 2, high: 16 }))
+            Member.low => self.low()
+            Member.high => self.high()
+            Member.invert => self.invert()
+            Member.shuffle => self.shuffle(eager)
+            Member.other => 0
+        }
+    }
+    fn apply(self: &var Self, code: u64, match: bool) -> usize {
+        const level = self.left.names().as<usize>()
+        const right = self.local(23)
+        const left = self.local(23)
+        for index in 0..2 {
+            self.load(left + index, 7)
+            self.load(right + index, 7)
+            early match && self.step(instruction.Code.xor.raw()) => continue
+            frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(code, 0)
+        }
+        early match => self.fold(level, code)
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        23
+    }
+    fn step(self: &var Self, code: u64) -> bool {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(code, 0)
+        true
+    }
+    fn fold(self: &var Self, level: usize, code: u64) -> usize {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.or.raw(), 0)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), 0)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(code, 0)
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        1
+    }
+    pub fn combine(self: &var Self, pair: lens.Bounds, code: u64) -> usize {
+        early pair.low != 23 || pair.high != 23 => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).diagnose(self.left.position().as<usize>() - 1, 79)
+        early code == 10 || code == 11 => self.apply(code, false)
+        early code == 67 => self.apply(code, false)
+        early code == 4 || code == 5 => self.apply(code, true)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(self.left.position().as<usize>() - 1, 79)
+    }
+}
