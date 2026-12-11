@@ -1,18 +1,13 @@
 import ir.instruction
-import lower.prologue
 import machine.plan.artifact
 import machine.plan.drive.shard
-import model.frame.{arena, lens}
-import parallel.{front, vault}
+import parallel.{front, keys, vault}
 import site.file.paths
-import site.text.operators
 import ssa.{catalog, graph}
-import syntax.graph.modules
 
 const blank: u8 = 0
 const zero: u64 = 0
 const header: usize = 60
-const tag: u64 = 4611686018427387904
 
 pub view Scope {
     pub words: &[u64]
@@ -25,31 +20,17 @@ pub view Scope {
 
 Scope : Copy {}
 
-pub view Bound {
-    pub ceiling: u64
-    pub routines: usize
-}
-
-Bound : Copy {}
-
-pub view Cache {
-    pub store: vault.Store
-    pub bound: Bound
-}
-
-Cache : Copy {}
-
 fn reference(code: u64) -> bool {
     early code == instruction.Code.call.raw() || code == instruction.Code.dual.raw() => true
     code == instruction.Code.invoke.raw() || code == instruction.Code.pointer.raw()
 }
 
-fn invalid(raw: u64, bound: Bound, symbols: u64) -> bool {
+fn invalid(raw: u64, bound: keys.Bound, symbols: u64) -> bool {
     early symbols >= bound.ceiling => true
     (raw & 0x7fffffffffffffff) >= bound.ceiling - symbols
 }
 
-pub fn clean(chunk: &front.Chunk, bound: Bound, symbols: u64) -> bool {
+pub fn clean(chunk: &front.Chunk, bound: keys.Bound, symbols: u64) -> bool {
     for pair in 0..(chunk.used / 2) {
         const code = chunk.words[pair * 2]
         const raw = chunk.words[pair * 2 + 1]
@@ -117,98 +98,6 @@ fn decode(raw: &[u8], key: &[u8], span: graph.Range, budget: shard.Budget) -> sh
         links: shard.Links { patches: fixes, traps: sites, imports: links },
         counts: shard.Counts { used, blocks, patches, traps, ready: true },
     }
-}
-
-fn reach(slab: lens.Slab, span: graph.Range, ceil: usize) -> usize {
-    const last = prologue.routine(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, span.start + span.count - 1)
-    const owner = slab.cells[last + 1]
-    const step = arena.tape().right.scale.stride
-    let at = last + step
-    loop {
-        early at >= ceil => break ceil
-        early slab.cells[at + 1] != owner => break at
-        at += step
-    }
-}
-
-struct Window {
-    start: u64
-    end: u64
-}
-
-Window : Copy {}
-
-fn fits(v: u64, window: Window) -> bool {
-    v >= window.start && v < window.end
-}
-
-fn normalize(value: u64, window: Window) -> u64 {
-    early fits(value, window) => value - window.start
-    const shifted = Window { start: window.start + 32, end: window.end + 32 }
-    early fits(value, shifted) => tag | (value - shifted.start)
-    const low = value & 4294967295
-    const up = value >> 32
-    early up == 0 => value
-    early fits(low, window) => (up << 32) | (low - window.start)
-    early fits(low, shifted) => (up << 32) | (low - shifted.start)
-    value
-}
-
-fn mark(seen: &var [u8], owner: usize) -> usize {
-    early owner >= seen.len() || seen[owner] != 0 => 0
-    seen[owner] = 1
-    1
-}
-
-pub fn token(cache: Cache, g: modules.Graph, slab: lens.Slab, span: graph.Range) -> Option<[u8; 32]> {
-    const store = cache.store
-    early !store.active || store.compiler.len() != 32 || span.count == 0 => Option.none
-    const symbols = slab.left.symbols().as<usize>()
-    const ceil = cache.bound.ceiling.as<usize>()
-    early ceil > slab.left.ceiling().as<usize>() => Option.none
-    const end = reach(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, span, ceil)
-    const first = prologue.routine(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, span.start)
-    early end <= symbols || first == 0 => Option.none
-    const rows = end - symbols
-    let seen = List.filled(g.files.len(), blank)
-    early seen.len() != g.files.len() => Option.none
-    let files: usize = 0
-    let row = symbols
-    const step = arena.tape().right.scale.stride
-    loop {
-        early row >= end => break
-        files += mark(&var seen[..g.files.len()], slab.cells[row + 1].as<usize>())
-        row += step
-    }
-    const need = 88 + rows * 8 + files * 32
-    let raw = List.filled(need, blank)
-    early raw.len() != need => Option.none
-    raw[..32].copy(store.compiler)
-    vault.write(&var raw, 32, store.target)
-    vault.write(&var raw, 40, store.mode)
-    vault.write(&var raw, 48, slab.left.exported())
-    vault.write(&var raw, 56, span.start.as<u64>())
-    vault.write(&var raw, 64, span.count.as<u64>())
-    const slot = first + 5
-    vault.write(&var raw, 72, slab.cells[slot])
-    vault.write(&var raw, 80, 26995)
-    let at: usize = 88
-    const window = Window { start: symbols.as<u64>(), end: ceil.as<u64>() }
-    for i in 0..rows {
-        const slot = i % step
-        const v = operators.widen(slot == 11 || slot == 14, 0, normalize(slab.cells[symbols + i], window))
-        vault.write(&var raw, at + i * 8, v)
-    }
-    at += rows * 8
-    for f in 0..g.files.len() {
-        early seen[f] == 0 => continue
-        const file = g.files[f]
-        early !vault.hash(&g.data[file.source..file.end], &var raw[at..at + 32]) => Option.none
-        at += 32
-    }
-    let sum: [u8; 32] = [blank; 32]
-    early !vault.hash(&raw[..at], &var sum) => Option.none
-    Option.some(sum)
 }
 
 pub view Shelf {

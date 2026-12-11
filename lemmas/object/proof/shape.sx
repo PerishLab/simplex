@@ -1,0 +1,144 @@
+import check.domain.width
+import model.frame.{arena, frame, lens}
+import model.kind.{array, native}
+import object.parallel.vault
+import site.file.paths
+import syntax.graph.modules
+
+enum Lane: usize {
+    empty = 0
+    single = 1
+    double = 2
+}
+
+bucket lanes(kind: usize) -> Lane on kind {
+    0 => Lane.empty
+    4 | 5 | 8 | 10 | 14 | 19 => Lane.double
+    _ => Lane.single
+}
+
+enum Measure: usize {
+    lane = 0
+    byte = 1
+    half = 2
+    word = 4
+}
+
+bucket measure(kind: usize) -> Measure on kind {
+    1 | 2 | 17 => Measure.byte
+    12 | 18 => Measure.half
+    13 | 15 | 20 => Measure.word
+    _ => Measure.lane
+}
+
+pub view Cursor {
+    pub bytes: &var [u8]
+    pub at: usize
+}
+
+Cursor : Self {
+    pub fn word(self: &var Self, value: u64) -> bool {
+        early self.at + 8 > self.bytes.len() => false
+        vault.write(self.bytes, self.at, value)
+        self.at += 8
+        true
+    }
+    pub fn text(self: &var Self, value: &[u8]) -> bool {
+        early !self.word(value.len().as<u64>()) || self.at + value.len() > self.bytes.len() => false
+        (&var self.bytes[self.at..self.at + value.len()]).copy(value)
+        self.at += value.len()
+        true
+    }
+}
+
+pub view Reader {
+    pub data: &[u8]
+    pub cells: &[u64]
+    pub left: &lens.Left
+    pub files: &[modules.File]
+}
+
+Reader : Copy {}
+
+Reader : Self {
+    pub fn token(self: &Self, item: usize) -> &[u8] {
+        early item >= self.left.tokens().as<usize>() => &self.data[..0]
+        const head = arena.tape().right.tail.header
+        const start = lens.skirt(self.cells, head, item, 0)
+        const stop = lens.skirt(self.cells, head, item, 1)
+        &self.data[start..stop]
+    }
+    pub fn name(self: &Self, row: usize) -> &[u8] {
+        self.token(self.cells[row + lens.Slot.token.raw()].as<usize>())
+    }
+    pub fn exported(self: &Self, row: usize) -> u64 {
+        const at = self.cells[row + lens.Slot.token.raw()].as<usize>()
+        early at < 2 => 0
+        early self.token(at - 2) == "dylib" => 1
+        early at < 3 || self.token(at - 2) != "async" => 0
+        early self.token(at - 3) == "dylib" => 1
+        0
+    }
+    pub fn access(self: &Self, row: usize) -> u64 {
+        const at = self.cells[row + lens.Slot.next.raw()].as<usize>()
+        early at == 0 || self.token(at) != "&" => 0
+        early self.token(at + 1) == "var" => 2
+        1
+    }
+    pub fn origin(self: &Self, row: usize) -> &[u8] {
+        const owner = self.cells[row + lens.Slot.owner.raw()].as<usize>()
+        early owner >= self.files.len() => &self.data[..0]
+        const file = self.files[owner]
+        const path = &self.data[file.path..file.start]
+        &path[paths.directory(path)..]
+    }
+    fn nominal(self: &Self, row: usize, sink: &var Cursor) -> bool {
+        early !sink.word(self.cells[row]) => false
+        sink.text(self.origin(row)) && sink.text(self.name(row))
+    }
+    fn tagged(self: &Self, row: usize, sink: &var Cursor, depth: usize) -> bool {
+        const tag = self.cells[row + lens.Slot.rank.raw()]
+        const step = arena.tape().right.scale.stride
+        const second = self.cells[row + step * 2 + lens.Slot.kind.raw()].as<usize>()
+        early !sink.word(tag) => false
+        early tag == native.obtund.as<u64>() => self.describe(second, sink, depth)
+        const first = self.cells[row + step + lens.Slot.kind.raw()].as<usize>()
+        self.describe(first, sink, depth) && self.describe(second, sink, depth)
+    }
+    fn wrapped(self: &Self, row: usize, sink: &var Cursor, depth: usize) -> bool {
+        const form = self.cells[row]
+        early !sink.word(form) => false
+        early form == array.alter.as<u64>() && !sink.word(self.cells[row + lens.Slot.body.raw()]) => false
+        self.describe(self.cells[row + lens.Slot.kind.raw()].as<usize>(), sink, depth)
+    }
+    pub fn describe(self: &Self, kind: usize, sink: &var Cursor, depth: usize) -> bool {
+        early depth > 64 => false
+        early kind < lens.Slot.shift.raw() => sink.word(kind.as<u64>())
+        const row = frame.nominal(kind)
+        early row >= self.left.ceiling().as<usize>() => false
+        const form = self.cells[row]
+        early form == 7 => self.describe(self.cells[row + lens.Slot.kind.raw()].as<usize>(), sink, depth + 1)
+        early form == 3 && self.cells[row + lens.Slot.rank.raw()] > 0 && self.name(row).len() == 0 => self.tagged(row, sink, depth + 1)
+        early self.cells[row + lens.Slot.token.raw()] > 0 => self.nominal(row, sink)
+        self.wrapped(row, sink, depth + 1)
+    }
+    pub fn bytes(self: &Self, kind: usize) -> usize {
+        const actual = self.resolve(kind)
+        const size = measure(actual).raw()
+        early size > 0 => size
+        self.span(actual)
+    }
+    pub fn resolve(self: &Self, kind: usize) -> usize {
+        early kind < lens.Slot.shift.raw() => kind
+        const row = frame.nominal(kind)
+        early self.cells[row] != 7 => kind
+        self.resolve(self.cells[row + lens.Slot.kind.raw()].as<usize>())
+    }
+    pub fn span(self: &Self, kind: usize) -> usize {
+        early kind < lens.Slot.shift.raw() => lanes(kind).raw() * 8
+        const row = frame.nominal(kind)
+        early self.cells[row] == 7 => self.span(self.cells[row + lens.Slot.kind.raw()].as<usize>())
+        early self.cells[row] == 50 => width.breadth(self.cells[row + lens.Slot.next.raw()].as<usize>()) / 8
+        (frame.Words { words: lens.Words { cells: self.cells } }).stored(row) * 8
+    }
+}

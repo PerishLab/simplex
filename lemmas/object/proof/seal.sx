@@ -1,0 +1,258 @@
+import dylib.symbols
+import lower.{input, record}
+import model.frame.{arena, lens}
+import object.parallel.vault
+import shape
+import syntax.graph.modules
+
+const blank: u8 = 0
+const zero: u64 = 0
+
+pub view Proof {
+    pub about: &var [u8]
+    pub abi: &var [u8]
+}
+
+pub struct Counts {
+    pub about: usize
+    pub abi: usize
+    pub valid: bool
+}
+
+Counts : Copy {}
+
+enum Group {
+    record
+    other
+}
+
+bucket structure(form: u64) -> Group on form {
+    3 | 4 | 12 | 50 => Group.record
+    _ => Group.other
+}
+
+bucket storage(form: u64) -> Group on form {
+    3 | 4 | 7 | 50 => Group.record
+    _ => Group.other
+}
+
+fn aggregate(form: u64) -> bool {
+    structure(form) == Group.record
+}
+
+fn layout(form: u64) -> bool {
+    storage(form) == Group.record
+}
+
+view Finish {
+    shape: shape.Reader
+}
+
+view Hash {
+    bytes: &var [u8]
+    sum: &var [u8]
+    layout: bool
+}
+
+fn earlier(left: &[u8], right: &[u8]) -> bool {
+    let index: usize = 0
+    loop {
+        early index >= left.len() => break false
+        early left[index] != right[index] => break left[index] < right[index]
+        index += 1
+    }
+}
+
+fn order(bytes: &var [u8], end: usize, sum: &[u8]) -> usize {
+    early end + 32 > bytes.len() => 0
+    let at = end
+    loop {
+        early at == 0 || !earlier(sum, &bytes[at - 32..at]) => break
+        let prior: [u8; 32] = [blank; 32]
+        (&var prior).copy(&bytes[at - 32..at])
+        (&var bytes[at..at + 32]).copy(&prior)
+        at -= 32
+    }
+    (&var bytes[at..at + 32]).copy(sum)
+    end + 32
+}
+
+Finish : Self {
+    fn word(self: &Self, row: usize, slot: record.Field) -> u64 {
+        self.shape.cells[row + slot.raw()]
+    }
+    fn literal(self: &Self, row: usize, writer: &var shape.Cursor) -> bool {
+        const value = self.word(row, record.Field.ordinal)
+        const kind = self.word(row, record.Field.body)
+        const mode = self.word(row, record.Field.limit)
+        early !writer.word(kind) || !writer.word(mode) => false
+        early kind == 5 || mode != 0 => writer.text(self.shape.token(value.as<usize>()))
+        writer.word(value)
+    }
+    fn callable(self: &Self, row: usize, writer: &var shape.Cursor) -> bool {
+        const abi = symbols.Signature { cells: self.shape.cells, ceiling: self.shape.left.ceiling().as<usize>() }.layout(row)
+        early !writer.word(abi.arity) || !writer.word(abi.width) => false
+        early !writer.word(abi.shapes) => false
+        self.fields(row, writer, true)
+    }
+    fn extent(self: &Self, row: usize, writer: &var shape.Cursor) -> bool {
+        const size = self.shape.span(row + lens.Slot.shift.raw())
+        const form = self.shape.cells[row]
+        early !writer.word(size.as<u64>()) => false
+        early form == 50 => writer.word(size.as<u64>())
+        writer.word(8)
+    }
+    fn register(self: &Self, kind: usize, writer: &var shape.Cursor) -> bool {
+        const wide = self.shape.bytes(kind)
+        const actual = self.shape.resolve(kind)
+        const float = actual == 20 || actual == 21
+        early !writer.word(wide.as<u64>()) => false
+        early float => writer.word(1)
+        writer.word(0)
+    }
+    fn placement(self: &Self, row: usize, parent: usize, writer: &var shape.Cursor) -> bool {
+        const form = self.shape.cells[parent]
+        const kind = self.word(row, record.Field.result).as<usize>()
+        const size = self.shape.span(kind)
+        const offset = self.word(row, record.Field.ordinal)
+        early form == 50 => writer.word(offset) && writer.word(self.word(row, record.Field.limit))
+        early form == 3 => self.payload(lens.Bounds { low: size, high: offset.as<usize>() }, writer)
+        early !writer.word(offset * 8) || !writer.word(size.as<u64>()) => false
+        self.register(kind, writer)
+    }
+    fn payload(self: &Self, bounds: lens.Bounds, writer: &var shape.Cursor) -> bool {
+        const tag = self.shape.span(2)
+        early !writer.word(tag.as<u64>()) => false
+        writer.word(bounds.low.as<u64>()) && writer.word(bounds.high.as<u64>())
+    }
+    fn fields(self: &Self, row: usize, writer: &var shape.Cursor, layout: bool) -> bool {
+        const form = self.shape.cells[row]
+        const step = arena.tape().right.scale.stride
+        let part = row + step
+        let ok = true
+        loop {
+            early !ok || part >= self.shape.left.ceiling().as<usize>() => break ok
+            early self.word(part, record.Field.parent) != row.as<u64>() => break ok
+            const kind = self.word(part, record.Field.result).as<usize>()
+            const expose = self.word(part, record.Field.exposed) > 0 || form != 4
+            const stamp = layout || expose
+            ok = !stamp || self.field(lens.Group { low: part, high: row, last: kind }, writer, layout)
+            part += step
+        }
+    }
+    fn field(self: &Self, group: lens.Group, writer: &var shape.Cursor, layout: bool) -> bool {
+        const row = group.low
+        const form = self.shape.cells[row]
+        early !writer.word(form) => false
+        early layout => self.placement(row, group.high, writer)
+        const named = form == 6 || writer.text(self.shape.name(row))
+        const flags = self.word(row, record.Field.flags)
+        early !named || !writer.word(flags) => false
+        early !writer.word(self.shape.access(row)) => false
+        early !self.shape.describe(group.last, writer, 0) => false
+        early form == 13 || form == 36 => self.fields(row, writer, false)
+        early self.shape.cells[group.high] == 3 => writer.word(self.word(row, record.Field.arity))
+        true
+    }
+    fn header(self: &Self, row: usize, writer: &var shape.Cursor) -> bool {
+        const parent = self.word(row, record.Field.parent).as<usize>()
+        const form = self.shape.cells[row]
+        early !writer.word(form) || !writer.text(self.shape.name(row)) => false
+        early !writer.text(self.shape.origin(row)) => false
+        early !writer.word(self.shape.exported(row)) => false
+        early parent == 0 => writer.word(0)
+        writer.text(self.shape.name(parent))
+    }
+    fn about(self: &Self, row: usize, writer: &var shape.Cursor) -> bool {
+        const form = self.shape.cells[row]
+        early !self.header(row, writer) => false
+        early form == 8 => self.literal(row, writer)
+        const kind = self.word(row, record.Field.result).as<usize>()
+        early !writer.word(self.word(row, record.Field.flags)) => false
+        early !aggregate(form) && !writer.word(self.shape.access(row)) => false
+        early !aggregate(form) && !self.shape.describe(kind, writer, 0) => false
+        self.fields(row, writer, false)
+    }
+    fn alias(self: &Self, row: usize, writer: &var shape.Cursor) -> bool {
+        self.register(self.word(row, record.Field.result).as<usize>(), writer)
+    }
+    fn layout(self: &Self, row: usize, writer: &var shape.Cursor) -> bool {
+        early !self.header(row, writer) => false
+        const form = self.shape.cells[row].as<usize>()
+        early record.routine(form) == record.Routine.present => self.callable(row, writer)
+        early form == 7 => self.alias(row, writer)
+        self.extent(row, writer) && self.fields(row, writer, true)
+    }
+    fn sign(self: &Self, row: usize, task: Hash) -> bool {
+        let writer = shape.Cursor { bytes: task.bytes, at: 0 }
+        const ready = self.record(row, &var writer, task.layout)
+        const size = writer.at
+        ready && vault.hash(&task.bytes[..size], task.sum)
+    }
+    fn record(self: &Self, row: usize, writer: &var shape.Cursor, layout: bool) -> bool {
+        early layout => self.layout(row, writer)
+        self.about(row, writer)
+    }
+    fn digest(self: &Self, out: Proof, owners: &[u8]) -> Counts {
+        let scratch = List.filled(65536, blank)
+        early scratch.len() != 65536 => Counts { about: 0, abi: 0, valid: false }
+        let about: usize = 0
+        let abi: usize = 0
+        const step = arena.tape().right.scale.stride
+        const start = self.shape.left.symbols().as<usize>()
+        const stop = self.shape.left.ceiling().as<usize>()
+        let row = start
+        loop {
+            early row >= stop => break Counts { about, abi, valid: true }
+            const item = row
+            row += step
+            const owner = self.word(item, record.Field.owner).as<usize>()
+            early owner >= owners.len() || owners[owner] == 0 => continue
+            const form = self.shape.cells[item].as<usize>()
+            early form == 5 || form == 6 => continue
+            early self.word(item, record.Field.exposed) == 0 => continue
+            let sum: [u8; 32] = [blank; 32]
+            early !self.sign(item, Hash { bytes: &var scratch, sum: &var sum, layout: false }) => break Counts { about, abi, valid: false }
+            about = order(out.about, about, &sum)
+            early about == 0 => break Counts { about, abi, valid: false }
+            early !layout(form.as<u64>()) && record.routine(form) == record.Routine.absent => continue
+            early !self.sign(item, Hash { bytes: &var scratch, sum: &var sum, layout: true }) => break Counts { about, abi, valid: false }
+            abi = order(out.abi, abi, &sum)
+            early abi == 0 => break Counts { about, abi, valid: false }
+        }
+    }
+}
+
+pub view Scope {
+    pub graph: modules.Graph
+    pub owners: &[u8]
+}
+
+Scope : Self {
+    pub fn inspect(self: &Self, packed: &[usize], out: Proof) -> Counts {
+        const total = self.graph.data.len() * 24 + 131072
+        let cells = List.filled(total, zero)
+        early cells.len() != total => Counts { about: 0, abi: 0, valid: false }
+        let left = lens.fresh()
+        let edge = lens.edge()
+        let slab = lens.Slab { cells: &var cells, left: &var left, edge: &var edge }
+        early !input.workspace(self.graph, packed, slab) => Counts { about: 0, abi: 0, valid: false }
+        Finish { shape: shape.Reader { data: self.graph.data, cells: &cells, left: &left, files: self.graph.files } }.digest(out, self.owners)
+    }
+}
+
+pub fn digest(reader: shape.Reader, owner: usize, out: &var [u8]) -> bool {
+    let owners = List.filled(owner + 1, blank)
+    early owners.len() != owner + 1 || out.len() != 32 => false
+    const one: u8 = 1
+    owners[owner] = one
+    let records = List.filled(32768, blank)
+    early records.len() != 32768 => false
+    const marks = Finish { shape: reader }.digest(Proof { about: &var records[..16384], abi: &var records[16384..] }, &owners)
+    early !marks.valid => false
+    let pair: [u8; 64] = [blank; 64]
+    const about = vault.hash(&records[..marks.about], &var pair[..32])
+    const abi = vault.hash(&records[16384..16384 + marks.abi], &var pair[32..])
+    early !about || !abi => false
+    vault.hash(&pair, out)
+}

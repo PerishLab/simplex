@@ -1,16 +1,16 @@
 import check.fiber.{abi, layout}
-import ir.{instruction, limits}
+import ir.limits
 import lower.ingest.tiers
 import lower.{lower, prologue}
 import model.frame.{arena, frame, lens}
-import parallel.{front, mail, shards, vault, waves, workers}
+import object.proof.offset
+import parallel.{front, keys, mail, shards, vault, waves, workers}
 import site.text.operators
 import ssa.graph
 import syntax.graph.modules
 import thread
 
 const zero: u64 = 0
-const high: u64 = 9223372036854775808
 
 view Frame {
     data: &[u8]
@@ -52,17 +52,6 @@ struct Mask {
 
 Mask : Copy {}
 
-fn deflate(code: u64, raw: u64, symbols: u64) -> u64 {
-    early code == instruction.Code.text.raw() && (raw >> 63) == 1 => high | ((raw & 0x7fffffffffffffff) - symbols)
-    raw
-}
-
-fn inflate(code: u64, raw: u64, base: u64, symbols: u64) -> u64 {
-    early code >= 20 && code <= 22 => raw + base
-    early code == instruction.Code.text.raw() && (raw >> 63) == 1 => high | ((raw & 0x7fffffffffffffff) + symbols)
-    raw
-}
-
 fn pick(spans: &[graph.Range], at: usize) -> graph.Range {
     early at < spans.len() => spans[at]
     graph.Range { start: 0, count: 0 }
@@ -71,7 +60,6 @@ fn pick(spans: &[graph.Range], at: usize) -> graph.Range {
 Frame : Self {
     fn process(self: &Frame, span: graph.Range) -> front.Chunk {
         const origin = self.left.origin().as<usize>()
-        const symbols = self.left.symbols().as<u64>()
         const ceiling = self.left.ceiling()
         const routines = self.left.routines()
         const cap = origin + span.count * 256 + 66560 + arena.tape().right.tail.binding * (limits.parameters + limits.locals).as<usize>()
@@ -97,12 +85,11 @@ Frame : Self {
         early focus.left.ceiling() != ceiling || focus.left.routines() != routines => front.empty()
         let words = List.filled(used, zero)
         early words.len() != used => front.empty()
-        for pair in 0..(used / 2) {
-            const code = focus.cells[origin + pair * 2]
-            words[pair * 2] = code
-            words[pair * 2 + 1] = deflate(code, focus.cells[origin + pair * 2 + 1], symbols)
+        let work = offset.Work { cells: focus.cells, left: focus.left, edge: focus.edge, span }
+        switch work.pack(offset.Output { words: &var words, counts: &counts }) {
+            Option.none => front.empty()
+            Option.some(size) => front.Chunk { valid: true, counts, words, used: size }
         }
-        front.Chunk { valid: true, counts, words, used }
     }
     fn run(self: &Frame, span: graph.Range, active: bool) -> front.Chunk {
         early !active => front.empty()
@@ -147,13 +134,13 @@ interface Grade {
     fn pure(self: &var Self, span: graph.Range) -> bool
     fn splice(self: &var Self, span: graph.Range, chunk: &front.Chunk) -> bool
     fn plain(self: &var Self, start: usize, count: usize, open: bool) -> bool
-    fn probe(self: &var Self, cache: shards.Cache, span: graph.Range) -> front.Chunk
-    fn commit(self: &var Self, cache: shards.Cache, choice: Choice) -> bool
-    fn solo(self: &var Self, span: graph.Range, cache: shards.Cache) -> bool
-    fn parallel(self: &var Self, spans: &[graph.Range], cache: shards.Cache) -> Option<bool>
-    fn direct(self: &var Self, spans: &[graph.Range], cache: shards.Cache) -> bool
-    fn wave(self: &var Self, spans: &[graph.Range], cache: shards.Cache) -> bool
-    fn sweep(self: &var Self, schedule: &[u64], cache: shards.Cache) -> bool
+    fn probe(self: &var Self, cache: keys.Cache, span: graph.Range) -> front.Chunk
+    fn commit(self: &var Self, cache: keys.Cache, choice: Choice) -> bool
+    fn solo(self: &var Self, span: graph.Range, cache: keys.Cache) -> bool
+    fn parallel(self: &var Self, spans: &[graph.Range], cache: keys.Cache) -> Option<bool>
+    fn direct(self: &var Self, spans: &[graph.Range], cache: keys.Cache) -> bool
+    fn wave(self: &var Self, spans: &[graph.Range], cache: keys.Cache) -> bool
+    fn sweep(self: &var Self, schedule: &[u64], cache: keys.Cache) -> bool
     fn fallback(self: &var Self) -> bool
 }
 
@@ -180,25 +167,7 @@ Session : Grade {
         true
     }
     fn splice(self: &var Session, span: graph.Range, chunk: &front.Chunk) -> bool {
-        early !chunk.valid || chunk.counts.len() != span.count => false
-        const origin = self.left.origin().as<usize>()
-        const base = self.left.used().as<usize>()
-        const symbols = self.left.symbols().as<u64>()
-        early origin + base + chunk.used > lens.wagon(lens.Words { cells: self.cells }) => false
-        for pair in 0..(chunk.used / 2) {
-            const code = chunk.words[pair * 2]
-            self.cells[origin + base + pair * 2] = code
-            self.cells[origin + base + pair * 2 + 1] = inflate(code, chunk.words[pair * 2 + 1], base.as<u64>(), symbols)
-        }
-        let at = base
-        for i in 0..span.count {
-            const item = prologue.routine(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, span.start + i)
-            const slot = item + 14
-            self.cells[slot] = (at.as<u64>() << 32) | chunk.counts[i].as<u64>()
-            at += chunk.counts[i]
-        }
-        arena.Cursor { left: self.left }.used((base + chunk.used).as<u64>())
-        true
+        offset.Work { cells: self.cells, left: self.left, edge: self.edge, span }.splice(chunk)
     }
     fn plain(self: &var Session, start: usize, count: usize, open: bool) -> bool {
         let focus = lens.Charter { data: self.g.data, cells: self.cells, left: self.left, edge: self.edge }
@@ -211,19 +180,21 @@ Session : Grade {
             ordinal += 1
         }
     }
-    fn probe(self: &var Session, cache: shards.Cache, span: graph.Range) -> front.Chunk {
+    fn probe(self: &var Session, cache: keys.Cache, span: graph.Range) -> front.Chunk {
         const symbols = self.left.symbols()
         let shelf = shards.Shelf { store: cache.store }
-        switch shards.token(cache, self.g, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, span) {
+        switch keys.token(cache, self.g, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, span) {
             Option.none => front.empty()
             Option.some(sum) => {
                 const chunk = shelf.load(&sum, span.count)
                 early !shards.clean(&chunk, cache.bound, symbols) => front.empty()
+                let work = offset.Work { cells: self.cells, left: self.left, edge: self.edge, span }
+                early !work.verify(&chunk) => front.empty()
                 chunk
             }
         }
     }
-    fn commit(self: &var Session, cache: shards.Cache, choice: Choice) -> bool {
+    fn commit(self: &var Session, cache: keys.Cache, choice: Choice) -> bool {
         const cached = choice.cached
         const built = choice.built
         early cached.valid => self.splice(choice.span, cached)
@@ -231,7 +202,7 @@ Session : Grade {
         early !cache.store.active || self.left.ceiling() != cache.bound.ceiling || self.left.routines().as<usize>() != cache.bound.routines => true
         early !shards.clean(built, cache.bound, self.left.symbols()) => true
         let shelf = shards.Shelf { store: cache.store }
-        switch shards.token(cache, self.g, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, choice.span) {
+        switch keys.token(cache, self.g, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, choice.span) {
             Option.none => true
             Option.some(sum) => {
                 shelf.save(&sum, built)
@@ -239,7 +210,7 @@ Session : Grade {
             }
         }
     }
-    fn solo(self: &var Session, span: graph.Range, cache: shards.Cache) -> bool {
+    fn solo(self: &var Session, span: graph.Range, cache: keys.Cache) -> bool {
         early !self.pure(span) => self.plain(span.start, span.count, false)
         const hit = self.probe(cache, span)
         early hit.valid => self.splice(span, &hit)
@@ -247,7 +218,7 @@ Session : Grade {
         const built = work.process(span)
         self.commit(cache, Choice { span, cached: &hit, built: &built })
     }
-    fn parallel(self: &var Session, spans: &[graph.Range], cache: shards.Cache) -> Option<bool> {
+    fn parallel(self: &var Session, spans: &[graph.Range], cache: keys.Cache) -> Option<bool> {
         const one = spans[1]
         const two = pick(spans, 2)
         const three = pick(spans, 3)
@@ -265,11 +236,11 @@ Session : Grade {
         early three.count > 0 && !self.commit(cache, Choice { span: three, cached: &cold, built: &built.tail }) => Option.some(false)
         Option.some(true)
     }
-    fn direct(self: &var Session, spans: &[graph.Range], cache: shards.Cache) -> bool {
+    fn direct(self: &var Session, spans: &[graph.Range], cache: keys.Cache) -> bool {
         for i in 0..spans.len() { early !self.solo(spans[i], cache) => false }
         true
     }
-    fn wave(self: &var Session, spans: &[graph.Range], cache: shards.Cache) -> bool {
+    fn wave(self: &var Session, spans: &[graph.Range], cache: keys.Cache) -> bool {
         early spans.len() == 0 => true
         early spans.len() == 1 => self.solo(spans[0], cache)
         let all = true
@@ -280,7 +251,7 @@ Session : Grade {
             Option.none => self.direct(spans, cache)
         }
     }
-    fn sweep(self: &var Session, schedule: &[u64], cache: shards.Cache) -> bool {
+    fn sweep(self: &var Session, schedule: &[u64], cache: keys.Cache) -> bool {
         const jobs = workers.limit()
         let items: [graph.Range; 4] = [graph.Range { start: 0, count: 0 }; 4]
         let cursor: usize = 0
@@ -306,9 +277,10 @@ pub fn routines(g: modules.Graph, slab: lens.Slab, store: vault.Store) -> bool {
     const layers = (waves.Graph { graph: g }).schedule(lens.Slab { cells: session.cells, left: session.left, edge: session.edge }, &var schedule)
     const ceiling = session.left.ceiling()
     const total = session.left.routines().as<usize>()
-    const bound = shards.Bound { ceiling, routines: total }
+    const bound = keys.Bound { ceiling, routines: total }
     early layers == 0 || tiers.tail(schedule[layers - 1]) != total => session.fallback()
-    const pass = session.sweep(&schedule[..layers], shards.Cache { store, bound })
+    const marks = keys.Source { graph: g }.contracts(lens.Slab { cells: session.cells, left: session.left, edge: session.edge }, store.active)
+    const pass = session.sweep(&schedule[..layers], keys.Cache { store, bound, marks: &marks })
     early !arena.good(session.left) => false
     early !pass => session.fallback()
     early session.left.routines().as<usize>() <= total && session.left.ceiling() == ceiling => true
@@ -316,7 +288,7 @@ pub fn routines(g: modules.Graph, slab: lens.Slab, store: vault.Store) -> bool {
     early (layout.Frame { cells: session.cells, left: session.left, edge: session.edge }).herald() => session.fallback()
     arena.Cursor { left: session.left }.used(0)
     let empty: [u8; 1] = [0; 1]
-    const again = session.sweep(&schedule[..layers], shards.Cache { store: vault.none(&empty), bound })
+    const again = session.sweep(&schedule[..layers], keys.Cache { store: vault.none(&empty), bound, marks: &empty[..0] })
     early !arena.good(session.left) => false
     early !again => session.fallback()
     session.plain(total, 0, true) && arena.good(session.left)

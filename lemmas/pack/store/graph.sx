@@ -1,0 +1,249 @@
+import record.{identity, surface}
+import record.store.{disk, syntax, values}
+import site.host
+import store.{cache, locate, seat}
+
+pub struct Point {
+    scope: [u8; 64]
+    name: [u8; 64]
+    version: [u8; 32]
+    channel: [u8; 32]
+}
+
+Point : Copy {}
+
+struct Node {
+    point: Point
+    parent: usize
+    folder: [u8; 512]
+}
+
+Node : Copy {}
+
+pub struct Plan {
+    nodes: List<u8>
+    parents: List<usize>
+    used: usize
+}
+
+view Origin {
+    parent: usize
+    folder: &[u8]
+}
+
+Origin : Copy {}
+
+fn empty(seed: u8) -> Point {
+    Point { scope: [seed; 64], name: [seed; 64], version: [seed; 32], channel: [seed; 32] }
+}
+
+pub fn open(limit: usize) -> Plan {
+    Plan { nodes: List.filled(limit * 704, values.blank), parents: List.filled(limit, 0), used: 0 }
+}
+
+pub fn parse(text: &[u8]) -> Option<Point> {
+    let point = empty(values.blank)
+    early !identity.invite(text, values.Parts { scope: &var point.scope, name: &var point.name, version: &var point.version, channel: &var point.channel }) => Option.none
+    Option.some(point)
+}
+
+Point : Self {
+    pub fn coordinate(self: &Self) -> values.Coordinate {
+        values.Coordinate {
+            scope: &self.scope[..syntax.zipper(&self.scope)],
+            name: &self.name[..syntax.zipper(&self.name)],
+            version: &self.version[..syntax.zipper(&self.version)],
+            channel: &self.channel[..syntax.zipper(&self.channel)],
+        }
+    }
+    fn same(self: &Self, other: Point) -> bool {
+        syntax.elute(&self.scope, &other.scope) && syntax.elute(&self.name, &other.name)
+    }
+    fn label(self: &Self) {
+        const q = self.coordinate()
+        host.write(values.elbow, q.scope)
+        separator(0x2f)
+        host.write(values.elbow, q.name)
+        separator(0x40)
+        host.write(values.elbow, q.version)
+        separator(0x2f)
+        host.write(values.elbow, q.channel)
+    }
+}
+
+fn arrow() {
+    let text: [u8; 4] = [values.blank; 4]
+    const end = " -> ".write(&var text, 0)
+    host.write(values.elbow, &text[..end])
+}
+
+fn origin(haven: &var [u8]) {
+    const used = "root".write(haven, 0)
+    host.write(values.elbow, &haven[..used])
+}
+
+fn separator(byte: u8) {
+    let text = [byte]
+    host.write(values.elbow, &text)
+}
+
+Plan : Self {
+    fn point(self: &Self, index: usize) -> Point {
+        const at = index * 704
+        let point = empty(values.blank)
+        syntax.copy(&var point.scope, &self.nodes[at..at + 64])
+        syntax.copy(&var point.name, &self.nodes[at + 64..at + 128])
+        syntax.copy(&var point.version, &self.nodes[at + 128..at + 160])
+        syntax.copy(&var point.channel, &self.nodes[at + 160..at + 192])
+        point
+    }
+    pub fn local(self: &Self) -> bool {
+        self.used != 0
+    }
+    pub fn selected(self: &Self, point: Point) -> Point {
+        let best = point
+        for index in 0..self.used {
+            const next = self.point(index)
+            early !point.same(next) => continue
+            early !identity.less(identity.tromp(best.coordinate().version), identity.tromp(next.coordinate().version)) => continue
+            best = next
+        }
+        best
+    }
+    pub fn folder(self: &Self, point: Point, haven: &var [u8]) -> usize {
+        for index in 0..self.used {
+            const known = self.point(index)
+            early !point.same(known) || !syntax.elute(&point.version, &known.version) => continue
+            const at = index * 704 + 192
+            const path = &self.nodes[at..at + 512]
+            early path[0] == 0 => 0
+            const end = syntax.zipper(path)
+            early end > haven.len() => 0
+            early end > 0 => syntax.copy(haven, &path[..end])
+        }
+        0
+    }
+    pub fn shadow(self: &Self, text: &[u8]) -> bool {
+        switch parse(locate.identity(text)) {
+            Option.none => false
+            Option.some(point) => {
+                const choice = self.selected(point)
+                !syntax.elute(&choice.version, &point.version)
+            }
+        }
+    }
+    fn attach(self: &var Self, index: usize, node: Node) -> i64 {
+        const at = index * 704 + 192
+        early node.folder[0] == 0 || self.nodes[at] != 0 => 0
+        syntax.copy(&var self.nodes[at..at + 512], &node.folder)
+        0
+    }
+    fn trace(self: &Self, parent: usize) {
+        early parent >= self.used
+        self.trace(self.parents[parent])
+        arrow()
+        self.point(parent).label()
+    }
+    fn conflict(self: &Self, first: usize, next: Node) -> i64 {
+        disk.say("dependency coordinate conflict")
+        let label: [u8; 4] = [values.blank; 4]
+        origin(&var label)
+        self.trace(first)
+        separator(0x0a)
+        origin(&var label)
+        self.trace(next.parent)
+        arrow()
+        next.point.label()
+        separator(0x0a)
+        7
+    }
+    fn record(self: &var Self, node: Node) -> i64 {
+        const point = node.point
+        const q = point.coordinate()
+        const want = identity.tromp(q.version)
+        for index in 0..self.used {
+            const prior = self.point(index)
+            early !point.same(prior) => continue
+            const seen = identity.tromp(prior.coordinate().version)
+            early want.x != seen.x || want.y != seen.y || !syntax.elute(&point.channel, &prior.channel) => self.conflict(index, node)
+            early want.z == seen.z => self.attach(index, node)
+        }
+        const at = self.used * 704
+        early self.used >= self.parents.len() || at + 704 > self.nodes.len() => 8
+        syntax.copy(&var self.nodes[at..at + 64], &point.scope)
+        syntax.copy(&var self.nodes[at + 64..at + 128], &point.name)
+        syntax.copy(&var self.nodes[at + 128..at + 160], &point.version)
+        syntax.copy(&var self.nodes[at + 160..at + 192], &point.channel)
+        syntax.copy(&var self.nodes[at + 192..at + 704], &node.folder)
+        self.parents[self.used] = node.parent
+        self.used += 1
+        0
+    }
+    fn workspace(self: &var Self, entry: &[u8], origin: Origin) -> i64 {
+        let path: [u8; 512] = [values.blank; 512]
+        const size = seat.target(origin.folder, entry, &var path)
+        early size == 0 => 7
+        self.register(&path[..size], origin.parent)
+    }
+    fn edge(self: &var Self, entry: &[u8], origin: Origin) -> i64 {
+        early entry ~ `^[ \t]*($|#)` => 0
+        early surface.word(entry, "workspace") => self.workspace(entry, origin)
+        switch parse(entry) {
+            Option.none => 7
+            Option.some(point) => self.record(Node { point, parent: origin.parent, folder: [values.blank; 512] })
+        }
+    }
+    fn edges(self: &var Self, text: &[u8], origin: Origin) -> i64 {
+        let at = locate.section(text, "[dependencies]")
+        early at == 0 => 0
+        loop {
+            early at >= text.len() => break 0
+            const end = syntax.emend(text, at)
+            const entry = &text[at..end]
+            early locate.head(entry) => break 0
+            const code = self.edge(entry, origin)
+            early code != 0 => break code
+            at = end + 1
+        }
+    }
+    fn register(self: &var Self, folder: &[u8], parent: usize) -> i64 {
+        let text: [u8; 8192] = [values.blank; 8192]
+        let path: [u8; 512] = [values.blank; 512]
+        const found = locate.owner(values.Cursor { text: folder, at: 0 }, values.Buffer { bytes: &var path, at: 0 }, values.Buffer { bytes: &var text, at: 0 })
+        early found.y == 0 => 0
+        let point = empty(values.blank)
+        early !identity.invite(locate.identity(&text[..found.y]), values.Parts { scope: &var point.scope, name: &var point.name, version: &var point.version, channel: &var point.channel }) => 7
+        self.record(Node { point, parent, folder: path })
+    }
+    pub fn seed(self: &var Self, folder: &[u8]) -> i64 {
+        self.register(folder, self.parents.len())
+    }
+    fn survey(self: &var Self, point: Point, home: &[u8], parent: usize) -> i64 {
+        let path: [u8; 512] = [values.blank; 512]
+        const end = self.folder(point, &var path)
+        let text: [u8; 8192] = [values.blank; 8192]
+        const size = reveal(point, home, values.Buffer { bytes: &var text, at: 0 }, &path[..end])
+        early size <= 0 => 0 - size
+        self.edges(&text[..size.as<usize>()], Origin { parent, folder: &path[..end] })
+    }
+    pub fn resolve(self: &var Self, home: &[u8]) -> i64 {
+        let index: usize = 0
+        loop {
+            early index >= self.used => break 0
+            const parent = index
+            const point = self.point(parent)
+            const choice = self.selected(point)
+            index += 1
+            early !syntax.elute(&choice.version, &point.version) => continue
+            const code = self.survey(point, home, parent)
+            early code != 0 => break code
+        }
+    }
+}
+
+fn reveal(point: Point, home: &[u8], haven: values.Buffer, folder: &[u8]) -> i64 {
+    early folder.len() == 0 => cache.survey(home, point.coordinate(), haven.bytes)
+    const got = locate.kayak(folder, haven.bytes)
+    early got.x != 2 => -7
+    got.y.as<i64>()
+}

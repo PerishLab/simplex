@@ -1,0 +1,141 @@
+import ir.instruction
+import lower.prologue
+import model.frame.{arena, index, lens}
+import object.parallel.front
+import ssa.graph
+
+const local: u64 = 0x2000000000000000
+const mask: u64 = 0x1fffffffffffffff
+const pattern: u64 = 0x4000000000000000
+const high: u64 = 0x8000000000000000
+const bits: u64 = 0x1ffffffff
+
+struct Band {
+    item: usize
+    start: u64
+    end: u64
+    tokens: u64
+    symbols: u64
+}
+
+Band : Copy {}
+
+Band : Self {
+    fn has(self: &Self, token: u64) -> bool {
+        early token >= self.tokens => false
+        token >= self.start && token <= self.end
+    }
+    fn text(self: &Self, raw: u64) -> Option<u64> {
+        early (raw & high) != 0 => Option.some(high | ((raw & (high - 1)) - self.symbols))
+        const token = raw & mask
+        early !self.has(token) => Option.none
+        Option.some((raw & pattern) | local | (token - self.start))
+    }
+    fn pack(self: &Self, code: u64, raw: u64) -> Option<u64> {
+        early code == instruction.Code.text.raw() => self.text(raw)
+        const position = raw >> 33
+        early !index.trapping(code) || position == 0 => Option.some(raw)
+        early !self.has(position - 1) => Option.none
+        Option.some((raw & bits) | ((position - self.start) << 33))
+    }
+    fn verify(self: &Self, code: u64, raw: u64) -> bool {
+        early code == instruction.Code.text.raw() => self.literal(raw)
+        const position = raw >> 33
+        early !index.trapping(code) || position == 0 => true
+        self.has(self.start + position - 1)
+    }
+    fn literal(self: &Self, raw: u64) -> bool {
+        early (raw & high) != 0 => true
+        early (raw & local) == 0 => false
+        self.has(self.start + (raw & mask))
+    }
+    fn unpack(self: &Self, raw: u64) -> u64 {
+        early (raw & high) != 0 => high | ((raw & (high - 1)) + self.symbols)
+        (raw & pattern) | (self.start + (raw & mask))
+    }
+    fn place(self: &Self, code: u64, raw: u64, base: u64) -> u64 {
+        early code == instruction.Code.text.raw() => self.unpack(raw)
+        early code >= 20 && code <= 22 => raw + base
+        early index.trapping(code) && raw >> 33 != 0 => raw + (self.start << 33)
+        raw
+    }
+}
+
+pub view Work {
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+    pub span: graph.Range
+}
+
+pub view Output {
+    pub words: &var [u64]
+    pub counts: &[usize]
+}
+
+Work : Self {
+    fn band(self: &var Self, index: usize) -> Band {
+        const link = lens.Slab { cells: self.cells, left: self.left, edge: self.edge }
+        const item = prologue.routine(link, self.span.start + index)
+        Band {
+            item,
+            start: self.cells[item + lens.Slot.token.raw()],
+            end: self.cells[item + lens.Slot.limit.raw()],
+            tokens: self.left.tokens(),
+            symbols: self.left.symbols(),
+        }
+    }
+    pub fn pack(self: &var Self, output: Output) -> Option<usize> {
+        const origin = self.left.origin().as<usize>()
+        let at: usize = 0
+        for index in 0..output.counts.len() {
+            const band = self.band(index)
+            const count = output.counts[index]
+            early count % 2 != 0 => Option.none
+            for pair in 0..count / 2 {
+                const slot = at + pair * 2
+                const code = self.cells[origin + slot]
+                output.words[slot] = code
+                output.words[slot + 1] = band.pack(code, self.cells[origin + slot + 1])?
+            }
+            at += count
+        }
+        Option.some(at)
+    }
+    pub fn verify(self: &var Self, chunk: &front.Chunk) -> bool {
+        early chunk.counts.len() != self.span.count || chunk.used != chunk.words.len() => false
+        let at: usize = 0
+        for index in 0..self.span.count {
+            const count = chunk.counts[index]
+            early count % 2 != 0 || count > chunk.used - at => false
+            const band = self.band(index)
+            for pair in 0..count / 2 {
+                const slot = at + pair * 2
+                early !band.verify(chunk.words[slot], chunk.words[slot + 1]) => false
+            }
+            at += count
+        }
+        at == chunk.used
+    }
+    pub fn splice(self: &var Self, chunk: &front.Chunk) -> bool {
+        early !chunk.valid => false
+        const origin = self.left.origin().as<usize>()
+        const base = self.left.used().as<usize>()
+        early origin + base + chunk.used > lens.wagon(lens.Words { cells: self.cells }) => false
+        let at: usize = 0
+        for index in 0..self.span.count {
+            const band = self.band(index)
+            const count = chunk.counts[index]
+            for pair in 0..count / 2 {
+                const slot = at + pair * 2
+                const code = chunk.words[slot]
+                self.cells[origin + base + slot] = code
+                self.cells[origin + base + slot + 1] = band.place(code, chunk.words[slot + 1], base.as<u64>())
+            }
+            self.cells[band.item + lens.Slot.extra.raw()] = ((base + at).as<u64>() << 32) | count.as<u64>()
+            at += count
+        }
+        arena.Cursor { left: self.left }.used((base + chunk.used).as<u64>())
+        true
+    }
+}
