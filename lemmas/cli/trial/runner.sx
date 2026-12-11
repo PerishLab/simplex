@@ -1,15 +1,16 @@
 import cache.{entry, key, lemmas, store}
-import command.driver.{loader, stage}
+import command.driver.{intake, loader, stage}
 import command.{ledger, report, spec}
 import object.bundle
 import object.dylib.roles
-import pack.store.environment
+import pack.store.{environment, graph}
 import site.file.{output, paths, platform}
 import site.host
 import site.text.operators
 import syntax.graph.{audit, modules}
 import syntax.words.envelope
 import trial.{guard, plan}
+import workspace.closure
 
 const blank: u8 = 0
 const batch: usize = 64
@@ -109,7 +110,7 @@ fn solo(entry: &[u8], home: &[u8]) -> i64 {
     early !(words.len() == spec.Capacity.terms.raw()) => 8
     early !(bytes.len() == spec.Capacity.extent.raw()) => 8
     configure(store.Room { bytes: &var data[..spec.Capacity.storage.raw()] }, home)
-    const loaded = loader.begin(&var data[..spec.Capacity.storage.raw()], &var table[..spec.Capacity.ceiling.raw()], entry, spec.Audit { mode: spec.Mode.trial, receipt: true, format: spec.Format.raw })
+    const loaded = intake.begin(&var data[..spec.Capacity.storage.raw()], &var table[..spec.Capacity.ceiling.raw()], entry, spec.Audit { mode: spec.Mode.trial, receipt: true, format: spec.Format.raw })
     early loaded.code != 0 => loaded.code
     words[ledger.Field.length.raw()] = loaded.used.as<u64>()
     words[ledger.Field.count.raw()] = loaded.count.as<u64>()
@@ -150,8 +151,11 @@ pub fn run(token: &var [u8], home: &var [u8]) -> i64 {
     let paths = List.filled(65536, blank)
     let items: [plan.Item; 256] = [plan.Item { start: 0, length: 0, mode: 0 }; 256]
     early paths.len() != 65536 => 8
-    let arena = plan.Arena { paths: &var paths[..65536], items: &var items, home, scratch: token }
-    const roster = arena.collect()
+    const raw = plan.Arena { paths: &var paths[..65536], items: &var items, home, scratch: token }.collect()
+    early raw.code != 0 => raw.code
+    const status = Batch { paths: &paths, items: &items[..raw.count] }.prepare(&home[..raw.home])
+    early status != 0 => status
+    const roster = plan.Arena { paths: &var paths[..65536], items: &var items, home, scratch: token }.prepare(raw)
     early roster.code != 0 => roster.code
     let index: usize = 0
     loop {
@@ -180,6 +184,21 @@ Batch : Self {
             inflow.cursor.owner += 1
         }
     }
+    fn prepare(self: &Self, home: &[u8]) -> i64 {
+        let base: [u8; 4096] = [blank; 4096]
+        const size = environment.install(home, &var base)
+        early size < 0 || size.as<usize>() > base.len() => 8
+        let dependencies = graph.open(256)
+        self.resolve(&var dependencies, &base[..size.as<usize>()])
+    }
+    fn resolve(self: &Self, dependencies: &var graph.Plan, home: &[u8]) -> i64 {
+        for index in 0..self.items.len() {
+            const item = self.items[index]
+            const status = closure.Sweep { plan: dependencies }.seed(&self.paths[item.start..item.start + item.length])
+            early status != 0 => status
+        }
+        closure.Sweep { plan: dependencies }.finish(home)
+    }
     fn group(self: &Self, home: &[u8]) -> i64 {
         const list = *self
         let data = List.filled(spec.Capacity.storage.raw(), blank)
@@ -192,10 +211,14 @@ Batch : Self {
         early !(words.len() == spec.Capacity.terms.raw()) => 8
         early !(bytes.len() == spec.Capacity.extent.raw()) => 8
         configure(store.Room { bytes: &var data[..spec.Capacity.storage.raw()] }, home)
+        let dependencies = graph.open(256)
+        const at = spec.Capacity.room.raw() + spec.Capacity.limit.raw() * 2
+        const code = self.resolve(&var dependencies, &data[at..at + spec.Capacity.limit.raw()])
+        early code != 0 => code
         const root = harness(store.Room { bytes: &var data[..spec.Capacity.storage.raw()] }, list)
         table[0] = root
         let cursor = spec.Cursor { count: 1, used: root.end, rooted: true, owner: 0, span: spec.Range { path: 0, mark: 0, end: 0 } }
-        let inflow = loader.Intake { data: &var data[..spec.Capacity.storage.raw()], table: &var table[..spec.Capacity.ceiling.raw()], cursor, audit: spec.Audit { mode: spec.Mode.trial, receipt: true, format: spec.Format.raw } }
+        let inflow = loader.Intake { data: &var data[..spec.Capacity.storage.raw()], table: &var table[..spec.Capacity.ceiling.raw()], cursor, plan: &dependencies, audit: spec.Audit { mode: spec.Mode.trial, receipt: true, format: spec.Format.raw } }
         const status = self.load(&var inflow)
         early status != 0 => status
         words[ledger.Field.length.raw()] = inflow.cursor.used.as<u64>()

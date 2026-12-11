@@ -1,0 +1,253 @@
+import lower.{prologue, record}
+import model.frame.{arena, index, lens}
+import object.proof.{seal, shape}
+import parallel.vault
+import ssa.graph
+import syntax.graph.modules
+
+const blank: u8 = 0
+const tag: u64 = 4611686018427387904
+
+pub view Bound {
+    pub ceiling: u64
+    pub routines: usize
+}
+
+Bound : Copy {}
+
+pub view Cache {
+    pub store: vault.Store
+    pub bound: Bound
+    pub marks: &[u8]
+}
+
+Cache : Copy {}
+
+fn reach(slab: lens.Slab, span: graph.Range, ceil: usize) -> usize {
+    const last = prologue.routine(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, span.start + span.count - 1)
+    const owner = slab.cells[last + 1]
+    const step = arena.tape().right.scale.stride
+    let at = last + step
+    loop {
+        early at >= ceil => break ceil
+        early slab.cells[at + 1] != owner => break at
+        at += step
+    }
+}
+
+struct Window {
+    start: u64
+    end: u64
+}
+
+Window : Copy {}
+
+fn fits(v: u64, window: Window) -> bool {
+    v >= window.start && v < window.end
+}
+
+fn normalize(value: u64, window: Window) -> u64 {
+    early fits(value, window) => value - window.start
+    const shifted = Window { start: window.start + 32, end: window.end + 32 }
+    early fits(value, shifted) => tag | (value - shifted.start)
+    const low = value & 4294967295
+    const up = value >> 32
+    early up == 0 => value
+    early fits(low, window) => (up << 32) | (low - window.start)
+    early fits(low, shifted) => (up << 32) | (low - shifted.start)
+    value
+}
+
+enum Cell {
+    name
+    body
+    ordinal
+    rank
+    empty
+    value
+}
+
+bucket cell(slot: usize) -> Cell on slot {
+    2 => Cell.name
+    4 => Cell.ordinal
+    5 | 6 | 10 => Cell.body
+    12 => Cell.rank
+    11 | 14 | 15 => Cell.empty
+    _ => Cell.value
+}
+
+enum Anchor {
+    annotation
+    other
+}
+
+bucket anchor(form: usize) -> Anchor on form {
+    5 | 6 | 7 | 8 | 19 => Anchor.annotation
+    _ => Anchor.other
+}
+
+fn borrow(form: usize) -> bool {
+    anchor(form) == Anchor.annotation
+}
+
+view Tape {
+    reader: shape.Reader
+    window: Window
+}
+
+Tape : Self {
+    fn name(self: &Self, value: u64) -> u64 {
+        early value == 0 || value >= self.reader.left.tokens() => value
+        const token = value.as<usize>()
+        const head = arena.tape().right.tail.header
+        const low = lens.skirt(self.reader.cells, head, token, 0)
+        const high = lens.skirt(self.reader.cells, head, token, 1)
+        index.humor(self.reader.data, lens.Span { start: low, stop: high })
+    }
+    fn next(self: &Self, row: usize, form: usize) -> u64 {
+        const value = self.reader.cells[row + 10]
+        early borrow(form) || record.routine(form) == record.Routine.present => self.reader.access(row)
+        early form == 3 || form == 50 => value
+        early value >= self.window.start => normalize(value, self.window)
+        0
+    }
+    fn body(self: &Self, row: usize, slot: usize) -> u64 {
+        const form = self.reader.cells[row].as<usize>()
+        early slot == 10 => self.next(row, form)
+        const value = self.reader.cells[row + slot]
+        early form == 8 || form == 37 => value
+        early form == 0 || value >= self.window.start => normalize(value, self.window)
+        early form == 5 && slot == 6 => self.width(row, value)
+        0
+    }
+    fn width(self: &Self, row: usize, value: u64) -> u64 {
+        const parent = self.reader.cells[row + lens.Slot.scope.raw()].as<usize>()
+        early parent >= self.reader.left.ceiling().as<usize>() => 0
+        early self.reader.cells[parent] == 50 => value
+        0
+    }
+    fn ordinal(self: &Self, row: usize, value: u64) -> u64 {
+        const form = self.reader.cells[row]
+        early form == 8 => self.literal(row, value)
+        early (form == 32 || form == 27) && value < self.window.start => self.name(value)
+        normalize(value, self.window)
+    }
+    fn literal(self: &Self, row: usize, value: u64) -> u64 {
+        early self.reader.cells[row + 5] == 5 || self.reader.cells[row + 6] != 0 => self.name(value)
+        value
+    }
+    fn rank(self: &Self, row: usize, value: u64) -> u64 {
+        const form = self.reader.cells[row]
+        early form == 3 || form == 13 => normalize(value, self.window)
+        early value > 42 && value < self.reader.left.tokens() => self.name(value)
+        normalize(value, self.window)
+    }
+    fn word(self: &Self, row: usize, slot: usize) -> u64 {
+        const value = self.reader.cells[row + slot]
+        switch cell(slot) {
+            Cell.name => self.name(value)
+            Cell.body => self.body(row, slot)
+            Cell.ordinal => self.ordinal(row, value)
+            Cell.rank => self.rank(row, value)
+            Cell.empty => 0
+            Cell.value => normalize(value, self.window)
+        }
+    }
+}
+
+fn mark(seen: &var [u8], owner: usize) -> usize {
+    early owner >= seen.len() || seen[owner] != 0 => 0
+    seen[owner] = 1
+    1
+}
+
+pub fn token(cache: Cache, g: modules.Graph, slab: lens.Slab, span: graph.Range) -> Option<[u8; 32]> {
+    const store = cache.store
+    early !store.active || store.compiler.len() != 32 || span.count == 0 => Option.none
+    const symbols = slab.left.symbols().as<usize>()
+    const ceil = cache.bound.ceiling.as<usize>()
+    early ceil > slab.left.ceiling().as<usize>() => Option.none
+    const end = reach(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, span, ceil)
+    const first = prologue.routine(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, span.start)
+    early end <= symbols || first == 0 => Option.none
+    const rows = end - symbols
+    let seen = List.filled(g.files.len(), blank)
+    early seen.len() != g.files.len() => Option.none
+    let files: usize = 0
+    let row = symbols
+    const step = arena.tape().right.scale.stride
+    loop {
+        early row >= end => break
+        files += mark(&var seen[..g.files.len()], slab.cells[row + 1].as<usize>())
+        row += step
+    }
+    let own = List.filled(g.files.len(), blank)
+    early own.len() != g.files.len() => Option.none
+    for ordinal in span.start..span.start + span.count {
+        const item = prologue.routine(lens.Slab { cells: slab.cells, left: slab.left, edge: slab.edge }, ordinal)
+        const owner = slab.cells[item + 1].as<usize>()
+        mark(&var own, owner)
+    }
+    const need = 88 + rows * 8 + files * 32
+    let raw = List.filled(need, blank)
+    early raw.len() != need => Option.none
+    raw[..32].copy(store.compiler)
+    vault.write(&var raw, 32, store.target)
+    vault.write(&var raw, 40, store.mode)
+    const window = Window { start: symbols.as<u64>(), end: ceil.as<u64>() }
+    vault.write(&var raw, 48, normalize(slab.left.exported(), window))
+    vault.write(&var raw, 56, span.start.as<u64>())
+    vault.write(&var raw, 64, span.count.as<u64>())
+    vault.write(&var raw, 72, normalize(first.as<u64>(), window))
+    vault.write(&var raw, 80, 26998)
+    let at: usize = 88
+    const reader = shape.Reader { data: g.data, cells: slab.cells, left: slab.left, files: g.files }
+    const tape = Tape { reader, window }
+    for i in 0..rows {
+        const slot = i % step
+        const row = symbols + i - slot
+        vault.write(&var raw, at + i * 8, tape.word(row, slot))
+    }
+    at += rows * 8
+    for f in 0..g.files.len() {
+        early seen[f] == 0 => continue
+        const file = g.files[f]
+        const slice = &var raw[at..at + 32]
+        const signed = own[f] == 0 && stamp(cache.marks, f, slice)
+        const ready = signed || vault.hash(&g.data[file.source..file.end], slice)
+        early !ready => Option.none
+        at += 32
+    }
+    let sum: [u8; 32] = [blank; 32]
+    early !vault.hash(&raw[..at], &var sum) => Option.none
+    Option.some(sum)
+}
+
+fn stamp(marks: &[u8], index: usize, out: &var [u8]) -> bool {
+    const at = index * 33
+    early at + 33 > marks.len() => false
+    early marks[at] == 0 => false
+    out.copy(&marks[at + 1..at + 33])
+    true
+}
+
+pub view Source {
+    pub graph: modules.Graph
+}
+
+Source : Self {
+    pub fn contracts(self: &Self, slab: lens.Slab, active: bool) -> List<u8> {
+        early !active => List.filled(0, blank)
+        const size = self.graph.files.len() * 33
+        let marks = List.filled(size, blank)
+        early marks.len() != size => marks
+        const reader = shape.Reader { data: self.graph.data, cells: slab.cells, left: slab.left, files: self.graph.files }
+        const one: u8 = 1
+        for index in 0..self.graph.files.len() {
+            const at = index * 33
+            early !seal.digest(reader, index, &var marks[at + 1..at + 33]) => continue
+            marks[at] = one
+        }
+        marks
+    }
+}

@@ -1,0 +1,75 @@
+import command.spec
+import pack.store.{borrow, graph}
+import site.file.{paths, store}
+import syntax.lex.directives
+
+view Cursor {
+    source: &[u8]
+    folder: &[u8]
+    bytes: &var [u8]
+    mark: usize
+    used: usize
+    plan: &graph.Plan
+}
+
+Cursor : Self {
+    fn clip(self: &Self, start: usize) -> spec.Span {
+        const space = self.source.prefixat(start, `[ \t]+`)
+        const offset = start + space
+        const size = self.source.prefixat(offset, `[a-z][a-z0-9]*\.`)
+        early size == 0 => spec.Span { start: offset, end: offset }
+        spec.Span { start: offset, end: offset + size - 1 }
+    }
+    fn rewrite(self: &var Self, edge: directives.Edge) -> bool {
+        const span = self.clip(edge.offset + 6)
+        early span.end <= span.start || self.mark > span.start => true
+        const prior = &self.source[span.start..span.end]
+        let name: [u8; 64] = [spec.blank; 64]
+        const size = borrow.Import { folder: self.folder, name: prior, plan: self.plan }.expand(&var name)
+        early size == 0 || paths.same(prior, &name[..size]) => true
+        const need = span.start - self.mark + size
+        early need > self.bytes.len() - self.used => false
+        const at = store.waver(store.Buffer { haven: self.bytes, at: self.used }, &self.source[self.mark..span.start])
+        self.used = store.waver(store.Buffer { haven: self.bytes, at }, &name[..size])
+        self.mark = span.end
+        true
+    }
+    fn settle(self: &var Self) -> i64 {
+        early self.mark == 0 => self.source.len().as<i64>()
+        early self.source.len() - self.mark > self.bytes.len() - self.used => -8
+        const used = store.waver(store.Buffer { haven: self.bytes, at: self.used }, &self.source[self.mark..])
+        used.as<i64>()
+    }
+    fn walk(self: &var Self) -> i64 {
+        let offset: usize = 0
+        loop {
+            const edge = directives.next(self.source, offset)
+            early edge.kind == 0 || edge.next <= offset => break self.settle()
+            offset = edge.next
+            early edge.kind != 1 => continue
+            early !self.rewrite(edge) => break -8
+        }
+    }
+}
+
+pub fn apply(path: &[u8], source: &var [u8], size: usize, plan: &graph.Plan) -> i64 {
+    early size == 0 => 0
+    const end = paths.directory(path)
+    let dot: [u8; 1] = [0x2e; 1]
+    early end == 0 => rewrite(&dot, source, size, plan)
+    early end == 1 => rewrite(&path[..end], source, size, plan)
+    rewrite(&path[..end - 1], source, size, plan)
+}
+
+fn rewrite(folder: &[u8], source: &var [u8], size: usize, plan: &graph.Plan) -> i64 {
+    const cap = size * 4 + 512
+    let bytes = List.filled(cap, spec.blank)
+    early bytes.len() != cap => -8
+    let cursor = Cursor { source: &source[..size], folder, bytes: &var bytes, mark: 0, used: 0, plan }
+    const used = cursor.walk()
+    const changed = cursor.mark != 0
+    early used < 0 || !changed => used
+    early used.as<usize>() > source.len() => -8
+    spec.transfer(&bytes[..used.as<usize>()], source)
+    used
+}
