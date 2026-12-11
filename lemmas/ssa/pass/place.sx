@@ -1,0 +1,127 @@
+import graph
+import ssa.catalog
+
+fn wide(header: graph.Header) -> bool {
+    header.radio > 4 && header.arity < 6
+}
+
+fn touch(values: usize, routine: &var graph.Routine, range: graph.Range) {
+    for slot in 0..range.count {
+        const value = routine.arena.inputs[range.start + slot].as<usize>()
+        early value >= values => continue
+        routine.arena.scratch[value] += 1
+    }
+}
+
+enum Band {
+    none
+    single
+    pair
+}
+
+bucket band(raw: u64) -> Band on raw {
+    0 | 1 => Band.none
+    2 | 3 => Band.single
+    _ => Band.pair
+}
+
+fn note(values: usize, routine: &var graph.Routine, index: usize) {
+    early index >= values
+    routine.arena.scratch[index] += 1
+}
+
+fn clear(values: usize, routine: &var graph.Routine) {
+    for index in 0..values { routine.arena.scratch[index] = 0 }
+    for block in 0..routine.tally.blocks {
+        const entry = graph.block(routine.arena.blocks, block)
+        for step in 0..entry.nodes.count {
+            const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+            early item.opcode == 0 => continue
+            touch(values, routine, item.inputs)
+        }
+        early entry.term == graph.Term.leave => continue
+        touch(values, routine, entry.taken.inputs)
+        early entry.term.raw() < 2 => continue
+        touch(values, routine, entry.fall.inputs)
+        switch band(entry.term.raw()) {
+            Band.single => note(values, routine, entry.condition.as<usize>())
+            Band.pair => {
+                const pair = graph.unpack(entry.condition)
+                note(values, routine, pair.start)
+                note(values, routine, pair.count)
+            }
+            Band.none => {}
+        }
+    }
+}
+
+fn same(count: usize, routine: &graph.Routine, lane: graph.Branch, item: graph.Node) -> bool {
+    early lane.inputs.count != count || item.outputs.count != count => false
+    let slot: usize = 0
+    loop {
+        early slot >= count => break true
+        early routine.arena.inputs[lane.inputs.start + slot] != (item.outputs.start + slot).as<u64>() => break false
+        slot += 1
+    }
+}
+
+fn idle(scratch: &[u64], item: graph.Node) -> bool {
+    let slot: usize = 0
+    loop {
+        early slot >= item.outputs.count => break true
+        early scratch[item.outputs.start + slot] != 0 => break false
+        slot += 1
+    }
+}
+
+enum Call {
+    yes
+    no
+}
+
+bucket called(opcode: u64) -> Call on opcode {
+    12 | 35 | 47 => Call.yes
+    _ => Call.no
+}
+
+view Route {
+    table: &[u64]
+}
+
+Route : Self {
+    fn relay(self: &Self, routine: &var graph.Routine, block: usize, index: usize) -> bool {
+        const item = graph.node(routine.arena.nodes, index)
+        early called(item.opcode) == Call.no || item.flags != 0 => false
+        early !idle(routine.arena.scratch, item) => false
+        const at = item.operand.as<usize>() * catalog.stride + 4
+        early at >= self.table.len() || ((self.table[at] >> 3) & 3) != 2 => false
+        const entry = graph.block(routine.arena.blocks, block)
+        early !same(routine.header.radio.as<usize>(), routine, entry.taken, item) => false
+        graph.write(routine.arena.nodes, index, graph.Node { flags: graph.carried, ..item })
+        graph.store(routine.arena.blocks, block, graph.Block { condition: 1, ..entry })
+        true
+    }
+    fn forward(self: &Self, routine: &var graph.Routine, block: usize) -> bool {
+        const entry = graph.block(routine.arena.blocks, block)
+        early entry.term != graph.Term.leave || entry.condition != 0 => false
+        let remaining = entry.nodes.count
+        loop {
+            early remaining == 0 => break false
+            remaining -= 1
+            const index = entry.nodes.start + remaining
+            early graph.node(routine.arena.nodes, index).opcode == 0 => continue
+            break self.relay(routine, block, index)
+        }
+    }
+}
+
+pub fn apply(table: &[u64], routine: &var graph.Routine, ordinal: usize) -> bool {
+    const at = ordinal * catalog.stride + 4
+    early at >= table.len() || ((table[at] >> 3) & 3) != 2 => false
+    early !wide(routine.header) || routine.tally.values > routine.arena.scratch.len() => false
+    clear(routine.tally.values, routine)
+    const route = Route { table }
+    let changed = false
+    for block in 0..routine.tally.blocks { changed = route.forward(routine, block) || changed }
+    changed
+}
