@@ -4,6 +4,7 @@ import plan.machine.tape
 import register.rule
 import site.text.operators
 import ssa.{catalog, graph, pipeline}
+import ssa.lift.join
 
 pub const floor: usize = 65536
 
@@ -21,6 +22,8 @@ Measure : Copy {}
 pub struct Bounds {
     pub blocks: usize
     pub patches: usize
+    pub steps: usize
+    pub slots: usize
 }
 
 Bounds : Copy {}
@@ -39,16 +42,42 @@ bucket classify(opcode: u64) -> Kind on opcode {
     _ => Kind.plain
 }
 
-fn extra(opcode: u64, operand: u64, entries: &[u64]) -> Bounds {
-    switch classify(opcode) {
-        Kind.branch => Bounds { blocks: 2, patches: 0 }
-        Kind.call => {
-            const index = operand.as<usize>()
-            const valid = table.read(entries, index).expand
-            Bounds { blocks: 0, patches: operators.pick(valid, 16, 1) }
+view Survey {
+    words: &[u64]
+    entries: &[u64]
+}
+
+Survey : Self {
+    fn relay(self: &Self, index: usize, graft: bool) -> Bounds {
+        const plain = Bounds { blocks: 0, patches: 1, steps: 0, slots: 0 }
+        early index >= self.entries.len() / catalog.stride => plain
+        early table.read(self.entries, index).expand => Bounds { blocks: 0, patches: 16, steps: 0, slots: 0 }
+        early !graft => plain
+        const target = catalog.entry(self.entries, index)
+        const count = (target.end - target.begin) / 2 + 1
+        const arity = target.header.arity.as<usize>()
+        const slots = target.header.slots.as<usize>()
+        early count > join.budget || target.header.radio > 4 || arity > 4 => plain
+        let blocks: usize = 0
+        let patches: usize = 1
+        let leaf = true
+        for step in 0..count {
+            const at = target.begin + step * 2
+            const kind = classify(instruction.opcode(self.words[at]))
+            blocks += operators.pick(kind == Kind.branch, 2, 0)
+            patches += operators.pick(kind == Kind.patch, 1, 0)
+            leaf = leaf && kind != Kind.call
         }
-        Kind.patch => Bounds { blocks: 0, patches: 1 }
-        Kind.plain => Bounds { blocks: 0, patches: 0 }
+        early !leaf || blocks == 0 || blocks > join.arms * 2 => plain
+        Bounds { blocks: blocks + 4, patches, steps: count + arity, slots: slots + arity }
+    }
+    fn extra(self: &Self, at: usize, graft: bool) -> Bounds {
+        switch classify(instruction.opcode(self.words[at])) {
+            Kind.branch => Bounds { blocks: 2, patches: 0, steps: 0, slots: 0 }
+            Kind.call => self.relay(self.words[at + 1].as<usize>(), graft)
+            Kind.patch => Bounds { blocks: 0, patches: 1, steps: 0, slots: 0 }
+            Kind.plain => Bounds { blocks: 0, patches: 0, steps: 0, slots: 0 }
+        }
     }
 }
 
@@ -57,25 +86,35 @@ pub fn measure(words: &[u64], meta: &[u64], table: &var [u64], limits: plan.Limi
     early !summary.live => Measure { routines: 0, blocks: 0, patches: 0, peak: 0, slots: 0, end: 0 }
     const input = bind.Input { words, meta }
     input.bind(summary, limits, table)
+    const survey = Survey { words, entries: table }
     let blocks: usize = 16
     let patches: usize = 16
+    let peak = summary.peak
+    let slots = summary.slots
     for ordinal in 0..summary.routines {
-        const item = catalog.entry(table, ordinal)
+        const item = catalog.entry(survey.entries, ordinal)
         const steps = (item.end - item.begin) / 2 + 1
+        let length = steps
+        let locals = item.header.slots.as<usize>()
         blocks += 2
         for step in 0..steps {
             const at = item.begin + step * 2
-            const delta = extra(instruction.opcode(words[at]), words[at + 1], table)
+            const delta = survey.extra(at, steps <= join.cap)
             blocks += delta.blocks
             patches += delta.patches
+            length += delta.steps
+            locals += delta.slots
         }
+        const top = operators.pick(length > join.cap, join.cap, length)
+        peak = operators.pick(top > peak, top, peak)
+        slots = operators.pick(locals > slots, locals, slots)
     }
     Measure {
         routines: summary.routines,
         blocks,
         patches: patches + blocks * 2,
-        peak: summary.peak,
-        slots: summary.slots,
+        peak,
+        slots,
         end: summary.end,
     }
 }

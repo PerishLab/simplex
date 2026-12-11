@@ -65,6 +65,8 @@ fn branch(opcode: u64) -> graph.Term {
 view Builder {
     source: frame.Source
     spec: locals.Spec
+    origin: &[u64]
+    sites: &[u64]
 }
 
 Builder : Self {
@@ -178,12 +180,16 @@ Builder : Self {
     fn item(self: &Self, arena: &var graph.Arena, cursor: &var expand.Cursor, step: Step) -> Option<bool> {
         const handled = self.scalar(arena, cursor, step)?
         early handled => Option.some(true)
-        early call(step.opcode) == Call.yes && cursor.expand(self.source, arena, expand.Call { opcode: step.opcode, operand: step.operand, spec: self.spec }) => Option.some(true)
+        early call(step.opcode) == Call.yes && cursor.expand(frame.Source { words: self.origin, ..self.source }, arena, expand.Call { opcode: step.opcode, operand: step.operand, spec: self.spec }) => Option.some(true)
         const form = catalog.shape(step.opcode, step.operand, self.source.table)
         early !form.live => Option.none
         early !cursor.emit(arena, self.spec.offset + self.spec.locals, catalog.decode(step.opcode, step.operand, form)) => Option.none
         graph.mark(arena.nodes, graph.Range { start: cursor.nodes - 1, count: step.at })
         Option.some(true)
+    }
+    fn locate(self: &Self, step: usize, at: usize) -> usize {
+        early step >= self.sites.len() => at
+        self.sites[step].as<usize>()
     }
     fn body(self: &Self, arena: &var graph.Arena, cursor: &var expand.Cursor) -> Option<u64> {
         const start = frame.base(self.spec.layout, 0)
@@ -195,9 +201,10 @@ Builder : Self {
             const at = self.source.entry.begin + step * 2
             const opcode = instruction.opcode(self.source.words[at])
             const operand = self.source.words[at + 1]
+            const site = self.locate(step, at)
             step += 1
             early close(opcode) != Close.body => break Option.some(opcode)
-            self.item(arena, cursor, Step { opcode, operand, arity: self.source.entry.header.arity, at })?
+            self.item(arena, cursor, Step { opcode, operand, arity: self.source.entry.header.arity, at: site })?
         }
     }
     fn leave(self: &Self, arena: &var graph.Arena, cursor: &var expand.Cursor, nodes: graph.Range) -> Option<bool> {
@@ -262,32 +269,48 @@ Builder : Self {
             early !fine => break false
         }
     }
+    fn compile(self: &Self, arena: &var graph.Arena) -> Option<graph.Tally> {
+        const source = self.source
+        const plan = locals.analyze(source, arena.pinned, arena.scratch)?
+        const count = (source.entry.end - source.entry.begin) / 2 + 1
+        const layout = frame.Layout { count, slots: source.entry.header.slots.as<usize>(), blocks: plan.blocks, words: plan.words }
+        const spec = locals.Spec { layout, locals: plan.locals, offset: plan.offset }
+        early plan.offset + plan.locals >= arena.scratch.len() => Option.none
+        const values = spec.prepare(arena)?
+        const arity = source.entry.header.arity.as<usize>()
+        early arity * graph.width > arena.nodes.len() => Option.none
+        const zero = graph.Range { start: 0, count: 0 }
+        for index in 0..arity {
+            graph.write(arena.nodes, index, graph.Node {
+                opcode: instruction.Code.argument.raw(),
+                flags: 0,
+                extra: 0,
+                operand: index.as<u64>(),
+                inputs: zero,
+                outputs: graph.Range { start: values + index, count: 1 },
+            })
+            graph.mark(arena.nodes, graph.Range { start: index, count: 0 })
+        }
+        let cursor = expand.Cursor { nodes: arity, values: values + arity, edges: 0, height: 0, block: 0, base: values }
+        const builder = Builder { source, spec, origin: self.origin, sites: self.sites }
+        early !builder.finish(arena, &var cursor) => Option.none
+        const blocks = expand.shift(arena.blocks, plan.blocks, arity)?
+        Option.some(graph.Tally { blocks, nodes: cursor.nodes, values: cursor.values, edges: cursor.edges, pinned: plan.pinned })
+    }
+}
+
+pub view Mapping {
+    pub origin: &[u64]
+    pub sites: &[u64]
+}
+
+Mapping : Self {
+    pub fn compile(self: &Self, source: frame.Source, arena: &var graph.Arena) -> Option<graph.Tally> {
+        const spec = locals.Spec { layout: frame.Layout { count: 0, slots: 0, blocks: 0, words: 0 }, locals: 0, offset: 0 }
+        Builder { source, spec, origin: self.origin, sites: self.sites }.compile(arena)
+    }
 }
 
 pub fn build(source: frame.Source, arena: &var graph.Arena) -> Option<graph.Tally> {
-    const plan = locals.analyze(source, arena.pinned, arena.scratch)?
-    const count = (source.entry.end - source.entry.begin) / 2 + 1
-    const layout = frame.Layout { count, slots: source.entry.header.slots.as<usize>(), blocks: plan.blocks, words: plan.words }
-    const spec = locals.Spec { layout, locals: plan.locals, offset: plan.offset }
-    early plan.offset + plan.locals >= arena.scratch.len() => Option.none
-    const values = spec.prepare(arena)?
-    const arity = source.entry.header.arity.as<usize>()
-    early arity * graph.width > arena.nodes.len() => Option.none
-    const zero = graph.Range { start: 0, count: 0 }
-    for index in 0..arity {
-        graph.write(arena.nodes, index, graph.Node {
-            opcode: instruction.Code.argument.raw(),
-            flags: 0,
-            extra: 0,
-            operand: index.as<u64>(),
-            inputs: zero,
-            outputs: graph.Range { start: values + index, count: 1 },
-        })
-        graph.mark(arena.nodes, graph.Range { start: index, count: 0 })
-    }
-    let cursor = expand.Cursor { nodes: arity, values: values + arity, edges: 0, height: 0, block: 0, base: values }
-    const builder = Builder { source, spec }
-    early !builder.finish(arena, &var cursor) => Option.none
-    const blocks = expand.shift(arena.blocks, plan.blocks, arity)?
-    Option.some(graph.Tally { blocks, nodes: cursor.nodes, values: cursor.values, edges: cursor.edges, pinned: plan.pinned })
+    Mapping { origin: source.words, sites: source.words[..0] }.compile(source, arena)
 }

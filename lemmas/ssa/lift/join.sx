@@ -1,0 +1,326 @@
+import graph
+import ir.instruction
+import lift.{expand, frame}
+import ssa.catalog
+
+pub const cap: usize = 256
+pub const budget: usize = 24
+pub const arms: usize = 3
+
+struct Leaf {
+    entry: catalog.Entry
+    arguments: usize
+    steps: usize
+    ordinal: usize
+}
+
+Leaf : Copy {}
+
+enum Kind {
+    argument
+    leave
+    local
+    wide
+    flow
+    call
+    frame
+    other
+}
+
+bucket kind(opcode: u64) -> Kind on opcode {
+    3 => Kind.argument
+    14 | 27 | 46 => Kind.leave
+    16 | 17 | 18 => Kind.local
+    63 => Kind.wide
+    20 | 21 | 22 => Kind.flow
+    12 | 35 | 47 => Kind.call
+    19 | 33 => Kind.frame
+    _ => Kind.other
+}
+
+fn length(entry: catalog.Entry) -> usize {
+    (entry.end - entry.begin) / 2 + 1
+}
+
+fn word(entry: catalog.Entry, step: usize) -> usize {
+    entry.begin + step * 2
+}
+
+view Session {
+    source: frame.Source
+}
+
+fn unique(session: Session, ordinal: usize) -> bool {
+    const source = session.source
+    let seen = false
+    let at: usize = 0
+    loop {
+        early at + 1 >= source.words.len() => break seen
+        const opcode = instruction.opcode(source.words[at])
+        early opcode == instruction.Code.end.raw() => break seen
+        const operand = source.words[at + 1]
+        at += 2
+        early kind(opcode) != Kind.call || operand != ordinal.as<u64>() => continue
+        early seen => break false
+        seen = true
+    }
+}
+
+fn accept(session: Session, ordinal: usize) -> Option<Leaf> {
+    const source = session.source
+    early ordinal >= source.table.len() / catalog.stride => Option.none
+    const entry = catalog.entry(source.table, ordinal)
+    const caller = source.entry
+    early entry.start == caller.start || entry.end < entry.begin => Option.none
+    let count = length(entry)
+    early count < 2 || count > budget => Option.none
+    early entry.header.arity > 4 => Option.none
+    early entry.header.slots > 16 || entry.header.radio > 4 => Option.none
+    let flow: usize = 0
+    let calls: usize = 0
+    let arguments: usize = 0
+    let step: usize = 0
+    loop {
+        early step >= count => break
+        const at = word(entry, step)
+        step += 1
+        early at >= source.words.len() => continue
+        switch kind(instruction.opcode(source.words[at])) {
+            Kind.flow => { flow += 1 }
+            Kind.call | Kind.frame => { calls += 1 }
+            Kind.argument => { arguments += 1 }
+            Kind.leave | Kind.local | Kind.wide | Kind.other => {}
+        }
+    }
+    early calls != 0 => Option.none
+    early flow == 0 || flow > arms => Option.none
+    early arguments != entry.header.arity.as<usize>() => Option.none
+    early count > 12 && !unique(session, ordinal) => Option.none
+    Option.some(Leaf { entry, arguments, steps: count, ordinal })
+}
+
+view Tape {
+    image: &var [u64]
+    sites: &var [u64]
+}
+
+struct Step {
+    code: u64
+    operand: u64
+    at: usize
+    cursor: usize
+}
+
+Step : Copy {}
+
+fn emit(tape: Tape, cursor: usize, step: Step) -> bool {
+    early cursor + 1 >= tape.image.len() || cursor / 2 >= tape.sites.len() => false
+    tape.image[cursor] = step.code
+    tape.image[cursor + 1] = step.operand
+    tape.sites[cursor / 2] = step.at.as<u64>()
+    true
+}
+
+fn moved(operand: u64, base: usize) -> u64 {
+    (operand & 0xffffffff) + base.as<u64>() | (operand & 0xffffffff00000000)
+}
+
+fn aimed(operand: u64, entry: catalog.Entry) -> Option<usize> {
+    early operand < entry.begin.as<u64>() => Option.none
+    let step = (operand.as<usize>() - entry.begin) / 2
+    early step >= length(entry) => Option.none
+    Option.some(step)
+}
+
+struct Goal {
+    cursor: usize
+    base: usize
+    next: usize
+}
+
+Goal : Copy {}
+
+fn plant(session: Session, hit: Leaf, tape: Tape, goal: Goal) -> bool {
+    const source = session.source
+    let local: [usize; 32] = [0xffffffff; 32]
+    let at = goal.cursor
+    let spill = hit.arguments
+    let home = goal.base + hit.entry.header.slots.as<usize>()
+    let saved = loop {
+        early spill == 0 => break true
+        spill -= 1
+        early !emit(tape, at, Step { code: instruction.Code.store.raw(), operand: (home + spill).as<u64>(), at: word(hit.entry, 0), cursor: 0 }) => break false
+        at += 2
+    }
+    early !saved => false
+    let step: usize = 0
+    let laid = loop {
+        early step >= hit.steps => break true
+        const origin = word(hit.entry, step)
+        early origin + 1 >= source.words.len() => break false
+        const opcode = instruction.opcode(source.words[origin])
+        const operand = source.words[origin + 1]
+        let code = source.words[origin]
+        let next = operand
+        switch kind(opcode) {
+            Kind.argument => {
+                code = (code & 0xffffffffffff0000) | instruction.Code.load.raw()
+                next = (home + (operand & 0xffffffff).as<usize>()).as<u64>()
+            }
+            Kind.leave => {
+                code = (code & 0xffffffffffff0000) | instruction.Code.jump.raw()
+                next = goal.next.as<u64>()
+            }
+            Kind.local | Kind.wide => { next = moved(operand, goal.base) }
+            Kind.flow => { next = 0 }
+            Kind.call | Kind.frame | Kind.other => { next = expand.stamp(opcode, operand, hit.ordinal) }
+        }
+        local[step] = at
+        early !emit(tape, at, Step { code, operand: next, at: origin, cursor: 0 }) => break false
+        step += 1
+        at += 2
+    }
+    early !laid || at != goal.next => false
+    let step: usize = 0
+    loop {
+        early step >= hit.steps => break true
+        const origin = word(hit.entry, step)
+        const opcode = instruction.opcode(source.words[origin])
+        let current = step
+        step += 1
+        early kind(opcode) != Kind.flow => continue
+        switch aimed(source.words[origin + 1], hit.entry) {
+            Option.some(found) => {
+                early local[found] == 0xffffffff => break false
+                tape.image[local[current] + 1] = local[found].as<u64>()
+            }
+            Option.none => break false
+        }
+    }
+}
+
+struct Cursor {
+    step: usize
+    slots: usize
+    out: usize
+    room: usize
+}
+
+Cursor : Copy {}
+
+view Place {
+    map: &var [usize]
+    slots: usize
+    words: usize
+    live: bool
+    room: usize
+}
+
+fn inlineable(cursor: Cursor, source: frame.Source) -> Option<Leaf> {
+    early cursor.step + 1 >= length(source.entry) => Option.none
+    const at = word(source.entry, cursor.step)
+    early at + 1 >= source.words.len() => Option.none
+    early kind(instruction.opcode(source.words[at])) != Kind.call => Option.none
+    const hit = accept(Session { source }, source.words[at + 1].as<usize>())?
+    early !expand.matches(instruction.opcode(source.words[at]), hit.entry.header.radio.as<usize>()) => Option.none
+    let next = cursor.slots + hit.entry.header.slots.as<usize>() + hit.arguments
+    let emitted = (hit.steps + hit.arguments) * 2
+    early next > cursor.room || cursor.out + emitted > cap * 2 => Option.none
+    Option.some(hit)
+}
+
+fn reserve(cursor: Cursor, source: frame.Source, map: &var [usize]) -> Place {
+    let slots = cursor.slots
+    let count = length(source.entry)
+    let out = cursor.out
+    let live = false
+    let step: usize = 0
+    loop {
+        early step >= count => break
+        map[step] = out
+        const hit = inlineable(Cursor { step, slots, out, room: cursor.room }, source)
+        switch hit {
+            Option.some(found) => {
+                live = true
+                slots += found.entry.header.slots.as<usize>() + found.arguments
+                out += (found.steps + found.arguments) * 2
+            }
+            Option.none => { out += 2 }
+        }
+        step += 1
+    }
+    Place { map, slots, words: out, live, room: cursor.room }
+}
+
+fn link(tape: Tape, map: &[usize], entry: catalog.Entry, step: Step) -> bool {
+    switch aimed(step.operand, entry) {
+        Option.some(found) => emit(tape, step.cursor, Step { operand: map[found].as<u64>(), cursor: 0, ..step })
+        Option.none => false
+    }
+}
+
+view Job {
+    source: frame.Source
+    cursor: Cursor
+}
+
+fn graft(tape: Tape, job: Job) -> usize {
+    const cursor = job.cursor
+    switch inlineable(cursor, job.source) {
+        Option.none => 0x4000000000000000
+        Option.some(found) => {
+            let emitted = (found.steps + found.arguments) * 2
+            early !plant(Session { source: job.source }, found, tape, Goal { cursor: cursor.out, base: cursor.slots, next: cursor.out + emitted }) => 0x8000000000000000
+            found.entry.header.slots.as<usize>() + found.arguments
+        }
+    }
+}
+
+fn write(place: Place, tape: Tape, source: frame.Source) -> bool {
+    const entry = source.entry
+    let slots = entry.header.slots.as<usize>()
+    let step: usize = 0
+    let count = length(entry)
+    loop {
+        early step >= count => break true
+        const at = word(entry, step)
+        early at + 1 >= source.words.len() => break false
+        const opcode = instruction.opcode(source.words[at])
+        const operand = source.words[at + 1]
+        const cursor = place.map[step]
+        switch kind(opcode) {
+            Kind.call => {
+                const added = graft(tape, Job { source, cursor: Cursor { step, slots, out: cursor, room: place.room } })
+                early (added >> 63) != 0 => break false
+                early (added & 0x4000000000000000) != 0 && !emit(tape, cursor, Step { code: source.words[at], operand, at, cursor: 0 }) => break false
+                slots += added & 0xffff
+            }
+            Kind.flow => {
+                early !link(tape, place.map, entry, Step { code: source.words[at], operand, at, cursor }) => break false
+            }
+            Kind.argument | Kind.leave | Kind.local | Kind.wide | Kind.frame | Kind.other => {
+                early !emit(tape, cursor, Step { code: source.words[at], operand, at, cursor: 0 }) => break false
+            }
+        }
+        step += 1
+    }
+}
+
+pub fn open(image: &var [u64], sites: &var [u64], source: frame.Source, room: usize) -> Option<catalog.Entry> {
+    const entry = source.entry
+    let count = length(entry)
+    early count < 2 || count > cap => Option.none
+    early room < entry.header.slots.as<usize>() => Option.none
+    let map: [usize; 256] = [0; 256]
+    let place = reserve(Cursor { step: 0, slots: entry.header.slots.as<usize>(), out: 0, room }, source, &var map)
+    early !place.live || place.words < 2 => Option.none
+    early place.words > image.len() || place.words / 2 > sites.len() => Option.none
+    let tape = Tape { image, sites }
+    early !write(place, tape, source) => Option.none
+    Option.some(catalog.Entry {
+        start: entry.start,
+        begin: 0,
+        end: place.words - 2,
+        header: graph.Header { slots: place.slots.as<u64>(), ..entry.header },
+    })
+}

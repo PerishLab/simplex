@@ -1,0 +1,147 @@
+import fold
+import graph
+
+struct Fact {
+    node: usize
+    literal: u64
+    live: bool
+}
+
+Fact : Copy {}
+
+fn log(value: u64) -> Option<u64> {
+    early value < 2 => Option.none
+    early (value & (value - 1)) != 0 => Option.none
+    let bits: u64 = 0
+    let cursor = value
+    loop {
+        early cursor == 1 => break Option.some(bits)
+        cursor = cursor >> 1
+        bits += 1
+        early bits > 63 => break Option.none
+    }
+}
+
+fn fact(value: u64, routine: &graph.Routine) -> Fact {
+    let index: usize = 0
+    loop {
+        early index >= routine.tally.nodes => break Fact { node: 0, literal: 0, live: false }
+        const item = graph.node(routine.arena.nodes, index)
+        let found = item.opcode == 2 && item.outputs.count == 1 && item.outputs.start == value.as<usize>()
+        early found => break Fact { node: index, literal: item.operand, live: true }
+        index += 1
+    }
+}
+
+fn uses(bound: u64, routine: &var graph.Routine) {
+    let values = bound.as<usize>()
+    for index in 0..values { routine.arena.scratch[index] = 0 }
+    for block in 0..routine.tally.blocks {
+        const entry = graph.block(routine.arena.blocks, block)
+        for step in 0..entry.nodes.count {
+            const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+            early item.opcode == 0 => continue
+            for slot in 0..item.inputs.count {
+                const value = routine.arena.inputs[item.inputs.start + slot].as<usize>()
+                early value >= values => continue
+                routine.arena.scratch[value] += 1
+            }
+        }
+        for slot in 0..entry.taken.inputs.count {
+            const value = routine.arena.inputs[entry.taken.inputs.start + slot].as<usize>()
+            early value >= values => continue
+            routine.arena.scratch[value] += 1
+        }
+        early entry.term.raw() < 2 => continue
+        for slot in 0..entry.fall.inputs.count {
+            const value = routine.arena.inputs[entry.fall.inputs.start + slot].as<usize>()
+            early value >= values => continue
+            routine.arena.scratch[value] += 1
+        }
+        switch form(entry.term) {
+            Form.skip => {}
+            Form.flag => { bump(entry.condition.as<usize>(), routine) }
+            Form.pair => {
+                const pair = graph.unpack(entry.condition)
+                bump(pair.start, routine)
+                bump(pair.count, routine)
+            }
+        }
+    }
+}
+
+enum Form {
+    skip
+    flag
+    pair
+}
+
+fn form(term: graph.Term) -> Form {
+    early term.raw() < 2 => Form.skip
+    early term.raw() < 4 => Form.flag
+    Form.pair
+}
+
+fn bump(value: usize, routine: &var graph.Routine) -> bool {
+    early value >= routine.tally.values => false
+    routine.arena.scratch[value] += 1
+    true
+}
+
+struct Pick {
+    known: Fact
+    value: u64
+    other: u64
+}
+
+Pick : Copy {}
+
+fn pick(one: Fact, two: Fact, left: u64, right: u64) -> Pick {
+    early one.live => Pick { known: one, value: left, other: right }
+    Pick { known: two, value: right, other: left }
+}
+
+fn rewrite(index: usize, routine: &var graph.Routine) -> bool {
+    const item = graph.node(routine.arena.nodes, index)
+    early item.opcode != 48 || item.flags != 0 => false
+    early item.inputs.count != 2 || item.outputs.count != 1 => false
+    const left = routine.arena.inputs[item.inputs.start]
+    const right = routine.arena.inputs[item.inputs.start + 1]
+    const one = fact(left, routine)
+    const two = fact(right, routine)
+    early one.live == two.live => false
+    const chosen = pick(one, two, left, right)
+    let known = chosen.known
+    let value = chosen.value
+    let other = chosen.other
+    early value.as<usize>() >= routine.tally.values || routine.arena.scratch[value.as<usize>()] != 1 => false
+    const bits = switch log(known.literal) {
+        Option.some(found) => found
+        Option.none => 0
+    }
+    early bits == 0 => false
+    let node = graph.node(routine.arena.nodes, known.node)
+    graph.write(routine.arena.nodes, known.node, graph.Node { operand: bits, ..node })
+    routine.arena.inputs[item.inputs.start] = other
+    routine.arena.inputs[item.inputs.start + 1] = value
+    graph.write(routine.arena.nodes, index, graph.Node { opcode: 55, ..item })
+    true
+}
+
+pub enum Pass {
+    share
+}
+
+Pass : graph.Pass {
+    fn apply(self: &Pass, routine: &var graph.Routine) -> bool {
+        early routine.tally.values > routine.arena.scratch.len() => false
+        uses(routine.tally.values.as<u64>(), routine)
+        let changed = false
+        for index in 0..routine.tally.nodes {
+            const item = graph.node(routine.arena.nodes, index)
+            early fold.branchless(item.opcode) || item.opcode == 0 => continue
+            changed = rewrite(index, routine) || changed
+        }
+        changed
+    }
+}
