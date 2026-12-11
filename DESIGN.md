@@ -344,8 +344,9 @@ overload with `@coordinator` or a `hanlin --tier leader` review.
   and `List<Fiber<T>>` batches compose via postfix `.await`, `.all().await` and
   cancellation-safe `.race().await`, with compile-time linear settlement
   (forbidding detached fibers) and NLL borrow tracking across suspension points.
-  I/O parks inside a caller-owned 4096-byte per-thread Reactor: Linux `epoll`,
-  Darwin `kqueue`, Windows IOCP. Monotonic `Deadline` values sit in a min-heap.
+  I/O parks inside a caller-owned per-thread Reactor buffer (`11328` bytes with
+  an `8192`-byte payload window): Linux `epoll`, Darwin `kqueue`, Windows
+  `select`/IOCP. Monotonic `Deadline` values sit in a min-heap.
   Fiber `Drop` deregisters wait slots before `CLOSE`. `import net` binds
   `Host.net` (crest 14, flag 32768) only into binaries that import `net`.
 
@@ -620,18 +621,29 @@ Linux uses direct syscalls with zero libc dependencies. Darwin binds
 `KERNEL32.dll` and uses `ntdll.dll` for directory-relative repair of
 malformed UTF-16 names. Native builds consume the checked-in shim encodings.
 
-#### Network capability (#168)
+#### Network capability (#168, #371)
 
-`import net` provides `Kind` (`stream`, `packet`, `local`) and `Socket` with a
-caller-owned 4096-byte Reactor list. Wrappers park on `Host.net` `WAIT` when a
-call returns `Fault.busy`, and `close` issues `DROP` then `CLOSE`. Combined
-buffers keep the I/O header at offset 3104 and payload at 3136. Linux extras
-are `.text` syscalls with zero libc. Darwin binds `libSystem.B.dylib` kqueue
-entry points. PE32+ binds `ws2_32.dll` and `KERNEL32.dll` only when `import net`
-is present. Windows IOCP stores a persistent `OVERLAPPED` and `WSABUF` in each
-of 32 wait slots (64 bytes plus leftover buffer space); Unix keeps 64 slots of
-32 bytes. Sub-millisecond remainders round up to at least 1 ms for epoll and
-`GetQueuedCompletionStatus`; kqueue keeps remaining nanoseconds on `timespec`.
+`import net` provides `Kind` (`stream` IPv4 TCP, `packet` IPv4 UDP, `local` Unix
+stream, `wide` IPv6 TCP, `gram` IPv6 UDP), linear `Socket` with a caller-owned
+11328-byte Reactor + I/O buffer (3136-byte reactor/header plus an 8192-byte
+payload window), and 14 public operations (`open`, `close`, `bind`, `listen`,
+`connect`, `accept`, `read`, `write`, `local`, `peer`, `arm`, `poll`, `wait`,
+`free`). Combined buffers place the I/O header at offset 3104 (`handle` at 3104,
+`value` at 3112, `fiber` at 3120, explicit payload length `length` at 3128) and
+payload at 3136. Wrappers return `Fault.busy` when non-blocking operations park
+a wait slot, enabling either synchronous `poll` or asynchronous `wait(...).await`
+readiness waits; `connect` checks `SO_ERROR` and `EISCONN` for idempotent
+non-blocking completion and async error detection; `close` issues `DROP` then
+`CLOSE`. Linux extras are `.text` syscalls with zero libc (`MSG_NOSIGNAL` on
+writes). Darwin binds `libSystem.B.dylib` kqueue and POSIX socket entry points
+(`SO_NOSIGPIPE`, `FD_CLOEXEC`, `O_NONBLOCK` on opened and accepted descriptors).
+PE32+ binds `ws2_32.dll` and `KERNEL32.dll` only when `import net` is present,
+initializes Winsock2 via `WSAStartup` on first reactor boot, waits on socket
+readiness via `select` (monitoring `wfds` and `efds` for non-blocking `connect`)
+while keeping `GetQueuedCompletionStatus` for pure timer `arm` slots.
+Sub-millisecond remainders round up to at least 1 ms for epoll and
+`GetQueuedCompletionStatus`; kqueue keeps remaining nanoseconds on `timespec`
+and Winsock `select` rounds up to microseconds on `timeval`.
 
 #### Structured OS threads and Futex-family `Lock<T>` (#173)
 
