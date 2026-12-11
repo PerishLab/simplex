@@ -1,6 +1,7 @@
 import data.{ink, tables}
-import frame.{arena, frame, index, lens}
-import ir.{instruction, site}
+import frame.{arena, edit, frame, index, lens}
+import ir.{instruction, limits, site}
+import site.rules
 import site.text.operators
 import syntax.graph.modules
 import syntax.lex.cursor
@@ -9,6 +10,9 @@ struct Pool {
     tail: usize
     size: usize
     sink: ink.Sink
+    ordinal: usize
+    routine: usize
+    token: usize
 }
 
 struct Claim {
@@ -75,11 +79,32 @@ Builder : Self {
         next
     }
     fn gather(self: &var Self, site: usize, pool: &var Pool) {
-        early !(self.cells[site] == instruction.Code.text.raw() && arena.good(self.left))
+        pool.ordinal += operators.pick(self.cells[site] == instruction.Code.frame.raw(), 1, 0)
+        early !(instruction.opcode(self.cells[site]) == instruction.Code.text.raw() && arena.good(self.left))
+        const raw = self.cells[site + lens.Slot.owner.raw()]
         pool.tail = self.head(pool.tail)
         pool.size = self.text(lens.Bounds { low: site, high: pool.size }, &var pool.sink)
+        early pool.size.as<u64>() <= limits.bytes || pool.routine != 0
+        pool.routine = pool.ordinal
+        pool.token = self.token(raw)
+    }
+    fn token(self: &var Self, raw: u64) -> usize {
+        early (raw >> 63) != 0 => arena.load(self.cells, (raw & 0x7fffffffffffffff).as<usize>() + lens.Slot.token.raw())
+        (raw & (tables.pattern - 1)).as<usize>()
+    }
+    fn excess(self: &var Self, pool: &Pool) {
+        const symbol = (index.Scope { cells: self.cells, left: self.left, edge: self.edge }).grasp(pool.routine - 1)
+        const owner = arena.load(self.cells, symbol + lens.Slot.owner.raw())
+        const name = arena.load(self.cells, symbol + lens.Slot.token.raw())
+        let scope = arena.Scope { cells: self.cells, left: self.left, edge: self.edge }
+        const routine = scope.site(lens.Bounds { low: name, high: owner })
+        edit.origin(scope.edge, routine)
+        const place = scope.site(lens.Bounds { low: pool.token, high: owner })
+        const prior = lens.clear()
+        scope.commit(lens.Latch { site: place, extra: pool.size, code: rules.Code.pool.raw(), ..prior })
     }
     fn close(self: &var Self, pool: &Pool) {
+        early pool.routine != 0 => self.excess(pool)
         early !(pool.tail > 0)
         frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.patch(pool.tail, pool.size)
     }
@@ -149,7 +174,7 @@ Roster : Self {
 
 pub fn finish(data: &[u8], cells: lens.Slab) -> bool {
     let end = cells.left.used().as<usize>()
-    let pool = Pool { tail: 0, size: 0, sink: ink.Sink { head: 0, depth: 0 } }
+    let pool = Pool { tail: 0, size: 0, sink: ink.Sink { head: 0, depth: 0 }, ordinal: 0, routine: 0, token: 0 }
     let builder = Builder { data, cells: cells.cells, left: cells.left, edge: cells.edge }
     for pair in 0..(end / 2) {
         const site = builder.left.origin().as<usize>() + pair * 2

@@ -1,12 +1,14 @@
 import abi.{runtime, select}
 import encode
 import encoding
+import ir.site
 import machine.{cache, execute, frame, operation, transfer}
 import machine.plan.artifact
 import machine.plan.call.plan
 import machine.plan.drive.{module, space, unit}
 import machine.plan.emit.{panic, patch, trap}
 import machine.register.pool
+import site.rules
 import site.text.operators
 import slab
 import ssa.{catalog, graph}
@@ -206,6 +208,8 @@ Runner : Self {
     }
     fn place(self: &var Self, site: &var runtime.Site, routine: &var graph.Routine, scratch: execute.Scratch) -> bool {
         const state = site.state
+        const report = state.inspect(routine)
+        early !report.live => self.invalid(report.origin(routine))
         const cursor = graph.Range { start: site.base[Base.ordinal.raw()], count: site.base[Base.blocks.raw()] }
         const score = switch execute.allocate(state, routine, scratch, cursor) {
             Option.none => unit.Score { ordinal: 0, origin: 0, reached: 0, spills: 0, saved: 0, pact: plan.stack(0) }
@@ -218,8 +222,13 @@ Runner : Self {
         site.base[Base.blocks.raw()] += tally.blocks
         true
     }
+    fn invalid(self: &var Self, at: usize) -> bool {
+        self.stream.fault(rules.Code.verify.raw(), at)
+        false
+    }
     fn step(self: &var Self, site: &var runtime.Site, storage: &var [u64], pads: &var [u64]) -> bool {
         const ordinal = site.base[Base.ordinal.raw()]
+        self.stream.routine(ordinal)
         early site.foreign(self.stream, ordinal) => true
         const state = site.state
         const entry = catalog.entry(state.table, ordinal)
@@ -241,6 +250,7 @@ Runner : Self {
 
 pub fn slice(work: Work, stream: &var patch.Stream, labels: Labels, traps: &var [usize]) -> bool {
     let zero: u64 = 0
+    stream.routine(work.span.start)
     early traps.len() < 4 => false
     let storage = List.filled(work.plan.storage, zero)
     early storage.len() != work.plan.storage => false
@@ -263,25 +273,32 @@ pub fn slice(work: Work, stream: &var patch.Stream, labels: Labels, traps: &var 
 }
 
 Source : Self {
-    pub fn lower(self: &Self, bytes: &var [u8], offsets: &var [usize], imports: &var [artifact.Relocation]) -> Option<usize> {
+    fn checked(self: &Self, table: &var [u64], fault: u64) -> Result<module.Plan, u64> {
+        switch module.open(self.words, self.meta, table, plan.Limits { passed: 6, returned: 4, indirect: true, leaf: true }) {
+            Option.some(opened) => Result.ok(opened)
+            Option.none => Result.err(fault)
+        }
+    }
+    pub fn lower(self: &Self, bytes: &var [u8], offsets: &var [usize], imports: &var [artifact.Relocation]) -> Result<usize, u64> {
         const count = catalog.count(self.words)
         let zero: u64 = 0
-        early count == 0 || count > offsets.len() => Option.none
+        const fault = (site.Report { rule: rules.Code.capacity.raw(), ordinal: site.entry(self.words), at: 0 }).pack()
+        early count == 0 || count > offsets.len() => Result.err(fault)
         let table = List.filled(count * catalog.stride, zero)
-        early table.len() != count * catalog.stride => Option.none
-        const plan = module.open(self.words, self.meta, &var table, plan.Limits { passed: 6, returned: 4, indirect: true, leaf: true })?
+        early table.len() != count * catalog.stride => Result.err(fault)
+        const plan = self.checked(&var table, fault)?
         let storage = List.filled(plan.storage, zero)
-        early storage.len() != plan.storage => Option.none
+        early storage.len() != plan.storage => Result.err(fault)
         let pads = List.filled(space.floor, zero)
-        early pads.len() != space.floor => Option.none
+        early pads.len() != space.floor => Result.err(fault)
         let work = List.filled(plan.transfer, zero)
-        early work.len() != plan.transfer => Option.none
+        early work.len() != plan.transfer => Result.err(fault)
         let blocks = List.filled(plan.measure.blocks, 0)
-        early blocks.len() != plan.measure.blocks => Option.none
+        early blocks.len() != plan.measure.blocks => Result.err(fault)
         let patches = patch.records(plan.measure.patches)
-        early patches.len() != plan.measure.patches => Option.none
+        early patches.len() != plan.measure.patches => Result.err(fault)
         let position: [usize; 3] = [0, 0, self.head]
-        let cursor: [usize; 1] = [self.head]
+        let cursor: [usize; 2] = [self.head, fault.as<usize>()]
         let tally: [usize; 1] = [0]
         let planted = panic.plant(bytes, self.head, panic.mode(self.meta))
         cursor[0] = self.head + planted
@@ -295,10 +312,15 @@ Source : Self {
             site.base[Base.ordinal.raw()] = ordinal
             fine = runner.step(&var site, &var storage, &var pads)
         }
-        early !fine || cursor[0] > bytes.len() || cursor[0] > 0x7fffffff => Option.none
+        early !fine || cursor[0] > bytes.len() || cursor[0] > 0x7fffffff => Result.err(cursor[1].as<u64>())
         const used = site.base[Base.blocks.raw()]
         const labels = patch.Labels { blocks: &blocks[..used], routines: &offsets[..count], runtime: self.runtime, pool: cursor[0] }
-        patch.apply(&var bytes[..cursor[0]], &patches[..tally[0]], labels)?
-        Option.some(cursor[0])
+        switch patch.apply(&var bytes[..cursor[0]], &patches[..tally[0]], labels) {
+            Result.ok(done) => {
+                early done != tally[0] => Result.err(cursor[1].as<u64>())
+                Result.ok(cursor[0])
+            }
+            Result.err(fault) => Result.err(fault)
+        }
     }
 }

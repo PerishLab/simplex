@@ -1,5 +1,48 @@
 import check.core.receiver
-import model.frame.{arena, frame, lens, stack}
+import ir.{instruction, site}
+import model.frame.{arena, edit, frame, lens, stack}
+import site.rules
+import syntax.graph.modules
+
+enum Word: usize {
+    state = 3
+    rule = 4
+    file = 5
+    mark = 6
+    mode = 7
+}
+
+pub view Source {
+    pub graph: modules.Graph
+}
+
+Source : Copy {}
+
+Source : Self {
+    pub fn reject(self: &Self, words: &var [u64], rule: usize) -> usize {
+        early self.graph.files.len() == 0 || words.len() <= Word.mode.raw() => 0
+        early words[Word.mode.raw()] == 2 => 0
+        const file = self.graph.files[0]
+        early file.source > file.end || file.end > self.graph.data.len() => 0
+        const text = &self.graph.data[file.source..file.end]
+        const entry = text.find(`(?m)^pub fn main\(`)
+        early entry[0] < entry[1] => note(words, lens.Bounds { low: entry[0] + 7, high: rule }, true)
+        const name = text.find(`(?m)^(?:pub )?(?:async |dylib )?fn `)
+        early name[0] < name[1] => note(words, lens.Bounds { low: name[1], high: rule }, true)
+        const start = text.find(`\S`)
+        note(words, lens.Bounds { low: start[0], high: rule }, false)
+    }
+}
+
+fn note(words: &var [u64], place: lens.Bounds, named: bool) -> usize {
+    words[Word.state.raw()] = 1
+    words[Word.rule.raw()] = place.high.as<u64>()
+    words[Word.file.raw()] = 0
+    words[Word.mark.raw()] = place.low.as<u64>()
+    early !named || words.len() <= site.Field.routine.raw() => 0
+    words[site.Field.routine.raw()] = site.join(0, place.low)
+    0
+}
 
 pub view Parameters {
     pub cells: &var [u64]
@@ -8,6 +51,33 @@ pub view Parameters {
 }
 
 Parameters : Self {
+    pub fn locals(self: &var Self, start: usize) {
+        early !arena.good(self.left) || self.left.used().as<usize>() < start + 6
+        const base = self.left.origin().as<usize>() + start
+        early !instruction.shaped(self.cells, base)
+        const seen = (*self.edge)
+        const absolute = arena.tape().right.scale.absolute
+        early seen.routine.at.as<u64>() < absolute
+        const name = seen.routine.at.as<u64>() - absolute
+        for lane in 0..3 {
+            const entry = seen.largest[lane]
+            const offset = entry & 0xffffffff
+            early offset <= name || entry >> 32 > 0xffff => continue
+            early offset - name > 0xffff => continue
+            const at = base + lane * 2 + 1
+            self.cells[at] = self.cells[at] | (((entry & 0xffffffff00000000) | (offset - name)) << 16)
+        }
+    }
+    pub fn invalid(self: &var Self, row: usize) -> bool {
+        const file = arena.load(self.cells, row + Field.owner.raw())
+        const name = arena.load(self.cells, row + Field.name.raw())
+        let scope = arena.Scope { cells: self.cells, left: self.left, edge: self.edge }
+        const site = scope.site(lens.Bounds { low: name, high: file })
+        edit.origin(scope.edge, site)
+        edit.edge(scope.edge, edit.Mark.closed, 0)
+        const prior = lens.clear()
+        scope.commit(lens.Latch { site, code: rules.Code.lower.raw(), ..prior }) == 1
+    }
     pub fn bind(self: &var Self, item: usize, spread: usize) -> usize {
         let offset: usize = 0
         loop {

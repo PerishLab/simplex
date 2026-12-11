@@ -1,5 +1,7 @@
+import ir.site
 import plan.artifact
 import plan.emit.patch
+import site.rules
 import ssa.graph
 
 const blank: u8 = 0
@@ -11,6 +13,7 @@ pub struct Counts {
     pub patches: usize
     pub traps: usize
     pub ready: bool
+    pub fault: u64
 }
 
 Counts : Copy {}
@@ -65,6 +68,7 @@ pub view Target {
 pub view Ledger {
     pub blocks: &var [usize]
     pub patches: &var [u64]
+    pub fault: &var [u64]
 }
 
 pub view Merge {
@@ -73,13 +77,27 @@ pub view Merge {
 }
 
 pub fn empty() -> Shard {
+    failed(zero)
+}
+
+pub fn failed(fault: u64) -> Shard {
     Shard {
         bytes: List.filled(0, blank),
         offsets: List.filled(0, 0),
         blocks: List.filled(0, 0),
         links: Links { patches: List.filled(0, zero), traps: List.filled(0, 0), imports: artifact.relocations(0) },
-        counts: Counts { used: 0, blocks: 0, patches: 0, traps: 0, ready: false },
+        counts: Counts { used: 0, blocks: 0, patches: 0, traps: 0, ready: false, fault },
     }
+}
+
+fn missing(merge: Merge, step: Step, fault: u64) -> Option<Cursor> {
+    early fault != 0 => mark(merge.ledger.fault, fault)
+    mark(merge.ledger.fault, (site.Report { rule: rules.Code.capacity.raw(), ordinal: step.span.start, at: 0 }).pack())
+}
+
+fn mark(fault: &var [u64], raw: u64) -> Option<Cursor> {
+    fault[0] = raw
+    Option.none
 }
 
 fn imported(meta: &[u64], ordinal: usize) -> usize {
@@ -107,8 +125,9 @@ fn rebind(shard: &Shard, meta: &[u64], target: Target, pair: graph.Range) {
 
 pub fn join(shard: &Shard, meta: &[u64], step: Step, merge: Merge) -> Option<Cursor> {
     const at = step.at
-    early !shard.counts.ready || at.bytes + shard.counts.used > merge.target.bytes.len() => Option.none
-    early at.blocks + shard.counts.blocks > merge.ledger.blocks.len() || at.patches + shard.counts.patches > merge.ledger.patches.len() => Option.none
+    early !shard.counts.ready => missing(merge, step, shard.counts.fault)
+    early at.bytes + shard.counts.used > merge.target.bytes.len() => missing(merge, step, 0)
+    early at.blocks + shard.counts.blocks > merge.ledger.blocks.len() || at.patches + shard.counts.patches > merge.ledger.patches.len() => missing(merge, step, 0)
     const end = at.bytes + shard.counts.used
     (&var merge.target.bytes[at.bytes..end]).copy(&shard.bytes[..shard.counts.used])
     for i in 0..shard.counts.traps {

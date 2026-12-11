@@ -8,6 +8,7 @@ import machine.plan.artifact
 import machine.plan.call.plan
 import machine.plan.drive.{module, shard}
 import machine.plan.emit.{panic, patch}
+import site.rules
 import site.text.operators
 import ssa.catalog
 
@@ -49,14 +50,15 @@ Position : Self {
     }
 }
 
-fn apply(bytes: &var [u8], records: &[u64], labels: patch.Labels, base: usize) -> Option<usize> {
+fn apply(bytes: &var [u8], records: &[u64], labels: patch.Labels, base: usize) -> Result<usize, u64> {
     let index: usize = 0
     loop {
-        early index == records.len() => break Option.some(bytes.len())
+        early index == records.len() => break Result.ok(bytes.len())
         const packed = records[index]
-        const target = patch.address(packed, labels)?
-        const position = Position { at: patch.site(packed), target, base: base.as<u64>() }
-        early !position.settle(bytes) => break Option.none
+        const at = patch.location(packed)
+        const target = patch.destination(packed, labels)?
+        const position = Position { at, target, base: base.as<u64>() }
+        early !position.settle(bytes) => break Result.err(patch.blame(labels, at))
         index += 1
     }
 }
@@ -106,7 +108,8 @@ view Build {
 }
 
 Build : Self {
-    fn render(self: &Self, output: artifact.Output, offsets: &var [usize], end: usize) -> Option<usize> {
+    fn render(self: &Self, output: artifact.Output, offsets: &var [usize], cursor: &var [usize]) -> Option<usize> {
+        const end = site.mark(self.source.words)
         const count = offsets.len()
         let table = List.filled(count * catalog.stride, word.wager)
         early table.len() != count * catalog.stride => Option.none
@@ -115,9 +118,8 @@ Build : Self {
         let records = patch.records(measure.patches)
         let blocks = List.filled(measure.blocks, word.scarp)
         early records.len() != measure.patches || blocks.len() != measure.blocks => Option.none
-        let cursor: [usize; 1] = [self.source.head]
         let tally: [usize; 1] = [0]
-        let stream = patch.Stream { bytes: output.bytes, cursor: &var cursor, patches: &var records, tally: &var tally }
+        let stream = patch.Stream { bytes: output.bytes, cursor, patches: &var records, tally: &var tally }
         const input = body.Module { source: self.source, table: &table, plan }
         const reached = body.lower(input, &var stream, body.Labels { routines: offsets, blocks: &var blocks, imports: output.imports })?
         const code = cursor[0]
@@ -125,20 +127,25 @@ Build : Self {
         const pool = (words.pool(end) + 3) & 0xfffffffffffffffc
         early code > 0x07ffffff || code + pool > output.bytes.len() => Option.none
         const labels = patch.Labels { blocks: &blocks[..reached], routines: offsets, runtime: self.source.meta, pool: code }
-        const patched = apply(&var output.bytes[..code], &records[..tally[0]], labels, output.base)?
+        const patched = switch apply(&var output.bytes[..code], &records[..tally[0]], labels, output.base) {
+            Result.ok(size) => size
+            Result.err(fault) => fail(cursor, fault)
+        }
+        early patched == 0 => Option.none
         words.prance(&var output.bytes[code..code + pool], end)
         Option.some(patched)
     }
     fn emit(self: &Self, output: artifact.Output) -> artifact.Artifact {
-        const end = site.mark(self.source.words)
         const count = catalog.count(self.source.words)
         let offsets = List.filled(count, word.scarp)
         early offsets.len() != count => artifact.empty()
-        const code = switch self.render(artifact.Output { bytes: output.bytes, exports: output.exports, imports: output.imports, base: output.base }, &var offsets, end) {
+        const fault = (site.Report { rule: rules.Code.capacity.raw(), ordinal: site.entry(self.source.words), at: 0 }).pack()
+        let cursor: [usize; 2] = [self.source.head, fault.as<usize>()]
+        const code = switch self.render(artifact.Output { bytes: output.bytes, exports: output.exports, imports: output.imports, base: output.base }, &var offsets, &var cursor) {
             Option.none => 0
             Option.some(size) => size
         }
-        early code == 0 => artifact.empty()
+        early code == 0 => artifact.failed(cursor[1].as<u64>())
         finish(self.source, output, &offsets, code)
     }
 }
@@ -150,9 +157,21 @@ pub fn seal(merge: shard.Merge, source: body.Source, at: shard.Cursor, base: usi
     const pool = (words.pool(end) + 3) & 0xfffffffffffffffc
     early code > 0x07ffffff || code + pool > merge.target.bytes.len() => Option.none
     const labels = patch.Labels { blocks: &merge.ledger.blocks[..at.blocks], routines: merge.target.offsets, runtime: source.meta, pool: code }
-    const patched = apply(&var merge.target.bytes[..code], &merge.ledger.patches[..at.patches], labels, base)?
-    words.prance(&var merge.target.bytes[code..code + pool], end)
-    Option.some(patched)
+    switch apply(&var merge.target.bytes[..code], &merge.ledger.patches[..at.patches], labels, base) {
+        Result.ok(patched) => {
+            words.prance(&var merge.target.bytes[code..code + pool], end)
+            Option.some(patched)
+        }
+        Result.err(fault) => {
+            merge.ledger.fault[0] = fault
+            Option.none
+        }
+    }
+}
+
+fn fail(cursor: &var [usize], fault: u64) -> usize {
+    cursor[1] = fault.as<usize>()
+    0
 }
 
 fn valid(words: &[u64]) -> usize {

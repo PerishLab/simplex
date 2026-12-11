@@ -2,6 +2,7 @@ import branch
 import emit.call.{calls, foreign}
 import emit.{encode, execute}
 import frame.word
+import ir.site
 import machine.plan.artifact
 import machine.plan.call.{plan, table}
 import machine.plan.drive.{module, space, unit}
@@ -10,6 +11,7 @@ import machine.plan.machine.{code, tape}
 import machine.register.{assign, pool, rule}
 import operand
 import select.{cursor, facts, opcode, pass}
+import site.rules
 import site.text.operators
 import ssa.{catalog, graph}
 
@@ -170,11 +172,11 @@ Site : Self {
         early hints.len() != values => Option.none
         let machine = unit.machine(slab.words, slab.shape, values)
         let count: [usize; 1] = [0]
-        let failed: [bool; 1] = [false]
+        let failed: [usize; 2] = [0; 2]
         let builder = cursor.Tape { words: machine.words, bounds: machine.bounds, hints: &var hints, count: &var count, failed: &var failed }
         const source = pass.Source { routine, entries: self.state.table, meta: self.meta, pact, slot: routine.tally.values }
         let select = pass.Lower { tape: &var builder, table: &chart }
-        early !select.run(source, reached) => Option.none
+        early !select.run(source, reached) => fault(stream, &failed)
         let program = tape.Tape { words: &var machine.words[..count[0] * code.width], bounds: machine.bounds }
         let band = assign.Band { homes: machine.homes, scratch: machine.scratch }
         const outcome = band.flow(assign.Input { program: &program, routine, hints: &hints }, self.state.pool)
@@ -190,6 +192,7 @@ Site : Self {
     }
     fn step(self: &var Self, stream: &var patch.Stream, storage: &var [u64]) -> Option<usize> {
         const ordinal = self.cursor[1]
+        stream.routine(ordinal)
         self.labels.routines[ordinal] = stream.position()
         const index = calls.flare(self.meta, ordinal)
         early index < self.labels.imports.len() => self.imported(stream, index)
@@ -199,12 +202,24 @@ Site : Self {
         const tally = state.lift(&var stock.arena, entry)?
         early tally.blocks == 0 => Option.none
         let routine = graph.Routine { header: entry.header, tally, arena: stock.arena }
-        early !state.prepare(&var routine) => Option.none
+        const report = state.inspect(&var routine)
+        early !report.live => invalid(stream, report.origin(&routine))
         self.build(stream, &var routine, stock.words)
     }
 }
 
+fn invalid(stream: &var patch.Stream, at: usize) -> Option<usize> {
+    stream.fault(rules.Code.verify.raw(), at)
+    Option.none
+}
+
+fn fault(stream: &var patch.Stream, cause: &[usize; 2]) -> Option<usize> {
+    stream.fault(cause[0], cause[1])
+    Option.none
+}
+
 pub fn slice(work: Work, stream: &var patch.Stream, labels: Labels, traps: &var [usize]) -> bool {
+    stream.routine(work.span.start)
     let storage = List.filled(work.plan.storage, word.wager)
     let scratch = List.filled(work.plan.transfer, word.wager)
     early storage.len() != work.plan.storage || scratch.len() != work.plan.transfer => false
@@ -229,6 +244,7 @@ pub fn lower(input: Module, stream: &var patch.Stream, labels: Labels) -> Option
     const source = input.source
     const plan = input.plan
     const count = labels.routines.len()
+    stream.routine(site.entry(source.words))
     early plan.measure.routines != count => Option.none
     let storage = List.filled(plan.storage, word.wager)
     let work = List.filled(plan.transfer, word.wager)

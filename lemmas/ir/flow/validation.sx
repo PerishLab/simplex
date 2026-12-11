@@ -56,7 +56,7 @@ Scan : Self {
     fn header(self: &Self, bounds: flow.Span) -> flow.Head {
         let index = bounds.start
         let end = bounds.end
-        let arity = self.words[index + Header.arity.raw()]
+        let arity = instruction.opcode(self.words[index + Header.arity.raw()])
         early !control.opening(flow.Stream { words: self.words }, bounds) => flow.Head {
             begin: index + 2,
             term: instruction.Code.exit.raw(),
@@ -64,8 +64,8 @@ Scan : Self {
             limit: end,
             shape: flow.Shape { radio: 1, slots: 1, shaped: false },
         }
-        let radio = self.words[index + Header.results.raw()]
-        let slots = self.words[index + Header.slots.raw()]
+        let radio = instruction.opcode(self.words[index + Header.results.raw()])
+        let slots = instruction.opcode(self.words[index + Header.slots.raw()])
         let term = control.terminal(radio)
         let mapped = control.mapped(self.words, index, end)
         let start = begin(mapped, index)
@@ -84,40 +84,42 @@ Scan : Self {
             end: bounds.end,
             limit: head.limit,
             shape: head.shape,
-            arity: self.words[bounds.start + 1],
+            arity: instruction.opcode(self.words[bounds.start + 1]),
             base: 0,
         }
     }
-    fn windows(self: &var Self, baste: flow.Block) -> bool {
+    fn windows(self: &var Self, baste: flow.Block) -> usize {
         let part = baste
         let pass = flow.Pass { words: self.words, levels: self.levels }
-        let live = control.function(&var pass, part)
+        let fault = control.inspect(&var pass, part)
         loop {
-            early !(live && part.base + 48 < part.shape.slots) => break live
+            early fault != 0 || part.base + 48 >= part.shape.slots => break fault
             for index in (part.begin >> 1)..((part.end >> 1) + 1) { pass.levels[index] = 0 }
             part.base += 48
-            live = control.function(&var pass, part)
+            fault = control.inspect(&var pass, part)
         }
     }
     fn accept(self: &var Self, index: usize, head: flow.Head) -> Take {
         let stop = control.finish(flow.Stream { words: self.words }, flow.Span { start: head.begin, end: head.limit }, head.term)
-        early !(stop < head.limit && self.words[stop] == head.term) => Take { index, valid: false }
+        early !(stop < head.limit && instruction.opcode(self.words[stop]) == head.term) => Take { index, valid: false }
         const baste = self.block(flow.Span { start: index, end: stop }, head)
-        Take { index: stop + 2, valid: self.windows(baste) }
+        const fault = self.windows(baste)
+        early fault != 0 => Take { index: fault - 1, valid: false }
+        Take { index: stop + 2, valid: true }
     }
     fn take(self: &var Self, bounds: flow.Span) -> Take {
         let index = bounds.start
         let head = self.header(bounds)
-        early self.words[index] == instruction.Code.frame.raw() && self.words[index + 1] <= limits.parameters && head.live => self.accept(index, head)
+        early self.words[index] == instruction.Code.frame.raw() && instruction.opcode(self.words[index + 1]) <= limits.parameters && head.live => self.accept(index, head)
         Take { index, valid: false }
     }
-    fn functions(self: &var Self, end: usize) -> bool {
+    fn functions(self: &var Self, end: usize) -> usize {
         let index: usize = 0
-        let valid = true
         loop {
-            early !(valid && index < end) => break valid && index == end
+            early index == end => break 0
+            early index > end => break end + 1
             let step = self.take(flow.Span { start: index, end })
-            valid = step.valid
+            early !step.valid => break step.index + 1
             index = step.index
         }
     }
@@ -133,9 +135,10 @@ Scan : Self {
     }
 }
 
-fn reforge(words: &[u64], end: usize, levels: &var [usize]) -> bool {
+fn reforge(words: &[u64], end: usize, levels: &var [usize]) -> usize {
     let scan = Scan { words, levels }
-    scan.directory(end) && scan.functions(end)
+    early !scan.directory(end) => end + 1
+    scan.functions(end)
 }
 
 fn valid(place: site.Site, words: &[u64], end: usize) -> bool {
@@ -148,6 +151,7 @@ fn extended(words: &[u64]) -> site.Verdict {
     let entry = words[end + 1]
     let place = site.site(words, entry)
     let levels = List.filled(words.len(), 0)
-    let live = levels.len() == words.len() && valid(place, words, end) && reforge(words, end, &var levels)
-    site.judgment(entry, live)
+    early levels.len() != words.len() || !valid(place, words, end) => site.Verdict { entry, live: false, at: place.index + 1 }
+    const at = reforge(words, end, &var levels)
+    site.Verdict { entry, live: at == 0, at }
 }

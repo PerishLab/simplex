@@ -1,3 +1,5 @@
+import ir.{instruction, site}
+import site.rules
 import site.text.operators
 
 pub enum Target {
@@ -92,25 +94,44 @@ pub fn address(packed: u64, labels: Labels) -> Option<u64> {
     resolve(decode(packed), labels)
 }
 
-pub fn site(packed: u64) -> usize {
+pub fn location(packed: u64) -> usize {
     (packed & 0x7fffffff).as<usize>()
 }
 
-fn displacement(packed: u64, labels: Labels, bytes: &var [u8]) -> Option<u64> {
-    const at = site(packed)
-    const target = address(packed, labels)?
-    early at + 4 > bytes.len() => Option.none
+fn displacement(packed: u64, labels: Labels, bytes: &var [u8]) -> Result<u64, u64> {
+    const at = location(packed)
+    const target = destination(packed, labels)?
+    early at + 4 > bytes.len() => Result.err(blame(labels, at))
     const delta = target - (at + 4).as<u64>()
-    early delta > 0x7fffffff && delta < 0xffffffff80000000 => Option.none
+    early delta > 0x7fffffff && delta < 0xffffffff80000000 => Result.err(blame(labels, at))
     write(bytes, at, 4, delta)
-    Option.some(delta)
+    Result.ok(delta)
 }
 
-pub fn apply(bytes: &var [u8], patches: &[u64], labels: Labels) -> Option<usize> {
+pub fn destination(packed: u64, labels: Labels) -> Result<u64, u64> {
+    switch address(packed, labels) {
+        Option.some(target) => Result.ok(target)
+        Option.none => Result.err(blame(labels, location(packed)))
+    }
+}
+
+pub fn blame(labels: Labels, at: usize) -> u64 {
+    let owner: usize = 0
+    let offset: usize = 0
+    for ordinal in 0..labels.routines.len() {
+        const here = labels.routines[ordinal]
+        early here > at || here < offset => continue
+        owner = ordinal
+        offset = here
+    }
+    (site.Report { rule: rules.Code.capacity.raw(), ordinal: owner, at: 0 }).pack()
+}
+
+pub fn apply(bytes: &var [u8], patches: &[u64], labels: Labels) -> Result<usize, u64> {
     for index in 0..patches.len() {
         displacement(patches[index], labels, bytes)?
     }
-    Option.some(patches.len())
+    Result.ok(patches.len())
 }
 
 enum Branch {
@@ -126,7 +147,7 @@ bucket branch(opcode: u64) -> Branch on opcode {
 pub fn capacity(words: &[u64]) -> usize {
     let total: usize = 1
     for slot in 0..(words.len() / 2) {
-        total += operators.pick(branch(words[slot * 2]) == Branch.yes, 1, 0)
+        total += operators.pick(branch(instruction.opcode(words[slot * 2])) == Branch.yes, 1, 0)
     }
     total
 }
@@ -143,6 +164,15 @@ pub fn write(bytes: &var [u8], at: usize, width: usize, value: u64) {
 }
 
 Stream : Self {
+    pub fn routine(self: &var Self, ordinal: usize) {
+        early self.cursor.len() < 2
+        self.cursor[1] = (site.Report { rule: rules.Code.capacity.raw(), ordinal, at: 0 }).pack().as<usize>()
+    }
+    pub fn fault(self: &var Self, rule: usize, at: usize) {
+        early self.cursor.len() < 2
+        const prior = site.decode(self.cursor[1].as<u64>())
+        self.cursor[1] = (site.Report { rule, at, ..prior }).pack().as<usize>()
+    }
     pub fn position(self: &Self) -> usize {
         self.cursor[0]
     }
@@ -212,7 +242,7 @@ pub struct Offset {
 Offset : Copy {}
 
 pub fn rebase(packed: u64, offset: Offset) -> u64 {
-    const at = site(packed) + offset.bytes
+    const at = location(packed) + offset.bytes
     const tag = (packed >> 31) & 3
     const raw = (packed >> 33).as<usize>()
     const value = operators.pick(tag == 0, raw + offset.blocks, raw)
