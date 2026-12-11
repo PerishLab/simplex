@@ -352,6 +352,28 @@ overload with `@coordinator` or a `hanlin --tier leader` review.
   `u16`, `u32`, `u64`, and `u128` build `[u8; 2|4|8|16]`. `.little<T>()` and
   `.big<T>()` on those arrays, and on borrows of them, invert the mapping.
   Width `N` must match `T`. The bijection is explicit shifts and masks.
+- **Closed dual-word carry algebra, `clmul`, `u8x16`/`shuffle`, and `x86_64` CPUID Auto-FMV (`#369`)**:
+  Zero-import built-in `Copy` struct `Carry { low: u64, high: u64 }` exposes
+  platform-neutral closed unsigned dual-word algebra via `u64` methods
+  (`a.wide(b[, c[, d]])` satisfying $a \times b + c + d \le 2^{128}-1$,
+  `a.carry(b[, carry])`, `a.borrow(b[, borrow])`, `a.clmul(b)`) as well as
+  associated constructors `Carry.{mul, mac, add, sub, clmul}` and global
+  `clmul(a, b)` for 64-bit $\mathbb{F}_2[x]$ carryless multiplication.
+  Zero-import built-in `Copy` 16-byte register vector `u8x16` provides
+  `[u8; 16].lanes()` / `&[u8; 16].lanes()`, `u8x16.from([u8; 16] | &[u8; 16])`,
+  `u8x16.splat(u8)`, `u8x16.words(u64, u64)`, `.bytes()`, `.low()`, `.high()`,
+  `.invert()`, bitwise `^`/`&`/`|`, constant-time `==`/`!=`, and constant-time
+  16-byte table permutation `.shuffle(index: u8x16)` with exact out-of-range
+  zeroing (`index[i] < 16 ? table[index[i]] : 0`). All six algebraic primitives
+  lower through pure dual-output SSA IR (`Code.carry`): `aarch64` statically
+  emits native `MUL`/`UMULH`/`ADDS`/`ADC`/`SUBS`/`CSET`/`CINC`, `PMULL`, and
+  NEON `TBL`; `x86_64` emits inline `MUL`/`ADD`/`ADC`/`SUB` for wide carry
+  arithmetic and single-binary startup `CPUID` Auto-FMV dispatch pairing
+  `PCLMULQDQ` and `PADDUSB + PSHUFB` fast paths with constant-time
+  bit-sliced/SWAR scalar fallbacks, locking the Linux dispatch page `PROT_READ`
+  via `mprotect` before `main` (and supporting downward-only
+  `SIMPLEX_CPU=portable` / `SIMPLEX_FMV={0..3}` masking for forced-path
+  equivalence testing).
 - **Native `async` and linear `Fiber<T>` concurrency**: Asynchronous functions
   and `interface` methods are first-class values (`async (...) -> T`) producing
   uniform address-stable `Fiber<T>` handles without `Pin<Box<dyn Future>>` type

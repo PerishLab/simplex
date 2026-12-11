@@ -1,0 +1,146 @@
+import expression.walk.{driver, vector}
+import ir.instruction
+import model.frame.{arena, frame, lens, table}
+import model.kind.seed
+
+enum Form {
+    product
+    chain
+    plus
+    minus
+    ring
+    other
+}
+
+bucket form(word: &[u8]) -> Form {
+    word == "mul" => Form.product
+    word == "mac" => Form.chain
+    word == "add" => Form.plus
+    word == "sub" => Form.minus
+    word == "clmul" => Form.ring
+    _ => Form.other
+}
+
+enum Scalar {
+    wide
+    carry
+    borrow
+    ring
+    other
+}
+
+bucket scalar(word: &[u8]) -> Scalar {
+    word == "wide" => Scalar.wide
+    word == "carry" => Scalar.carry
+    word == "borrow" => Scalar.borrow
+    word == "clmul" => Scalar.ring
+    _ => Scalar.other
+}
+
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+Scope : Self {
+    fn slab(self: &var Self) -> lens.Slab {
+        lens.Slab { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn emit(self: &var Self, code: u64, value: u64) {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(code, value)
+    }
+    fn read(self: &var Self, eager: &var driver.Eager, want: usize) -> bool {
+        const prior = self.left.hint()
+        arena.Cursor { left: self.left }.hint(want.as<u64>())
+        const got = eager.value(self.slab())
+        arena.Cursor { left: self.left }.hint(prior)
+        early got == 0 || self.left.fault() != 0 => false
+        early arena.compatible(got, want) => true
+        self.reject()
+    }
+    fn argument(self: &var Self, eager: &var driver.Eager, want: usize, more: bool) -> bool {
+        early !self.read(eager, want) => false
+        early more && !table.take(self.data, self.slab(), ",") => self.reject()
+        early !more && !table.take(self.data, self.slab(), ")") => self.reject()
+        true
+    }
+    fn reject(self: &var Self) -> bool {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(self.left.position().as<usize>() - 1, 79)
+        false
+    }
+    fn finish(self: &var Self, code: u64) -> usize {
+        self.emit(instruction.Code.carry.raw(), code)
+        seed.Scope { cells: self.cells, left: self.left, edge: self.edge }.carried()
+    }
+    fn invoke(self: &var Self, eager: &var driver.Eager, count: usize, code: u64) -> usize {
+        table.need(self.data, self.slab(), "(")
+        let index: usize = 0
+        const fine = loop {
+            early index >= count => break true
+            early !self.argument(eager, 7, index + 1 < count) => break false
+            index += 1
+        }
+        early !fine => 0
+        self.finish(code)
+    }
+    pub fn ring(self: &var Self, eager: &var driver.Eager) -> usize {
+        self.invoke(eager, 2, 4)
+    }
+    pub fn carry(self: &var Self, eager: &var driver.Eager) -> usize {
+        table.need(self.data, self.slab(), ".")
+        const token = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).next()
+        const mark = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token)
+        switch form(&self.data[mark.start..mark.end]) {
+            Form.product => self.invoke(eager, 2, 0)
+            Form.chain => self.invoke(eager, 4, 1)
+            Form.plus => self.invoke(eager, 3, 2)
+            Form.minus => self.invoke(eager, 3, 3)
+            Form.ring => self.invoke(eager, 2, 4)
+            Form.other => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).fail()
+        }
+    }
+    fn wide(self: &var Self, eager: &var driver.Eager) -> usize {
+        table.need(self.data, self.slab(), "(")
+        early !self.read(eager, 7) => 0
+        early table.take(self.data, self.slab(), ")") => self.finish(0)
+        table.need(self.data, self.slab(), ",")
+        early !self.read(eager, 7) => 0
+        early table.take(self.data, self.slab(), ")") => self.padded(1)
+        table.need(self.data, self.slab(), ",")
+        early !self.argument(eager, 7, false) => 0
+        self.finish(1)
+    }
+    fn padded(self: &var Self, code: u64) -> usize {
+        self.emit(instruction.Code.literal.raw(), 0)
+        self.finish(code)
+    }
+    fn pair(self: &var Self, eager: &var driver.Eager, code: u64) -> usize {
+        table.need(self.data, self.slab(), "(")
+        early !self.read(eager, 7) => 0
+        early table.take(self.data, self.slab(), ")") => self.padded(code)
+        table.need(self.data, self.slab(), ",")
+        early !self.argument(eager, 7, false) => 0
+        self.finish(code)
+    }
+    fn suffix(self: &var Self, eager: &var driver.Eager, token: usize) -> usize {
+        const mark = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token)
+        const choice = scalar(&self.data[mark.start..mark.end])
+        early choice == Scalar.other => 0
+        arena.Cursor { left: self.left }.position((token + 1).as<u64>())
+        switch choice {
+            Scalar.wide => self.wide(eager)
+            Scalar.carry => self.pair(eager, 2)
+            Scalar.borrow => self.pair(eager, 3)
+            Scalar.ring => self.invoke(eager, 1, 4)
+            Scalar.other => 0
+        }
+    }
+    pub fn offer(self: &var Self, eager: &var driver.Eager, kind: usize) -> usize {
+        const token = self.left.position().as<usize>()
+        early token >= self.left.tokens().as<usize>() => 0
+        early kind == 7 => self.suffix(eager, token)
+        (vector.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).offer(eager, kind)
+    }
+}
