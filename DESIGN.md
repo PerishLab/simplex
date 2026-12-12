@@ -1097,6 +1097,11 @@ emitting binaries. `seal` and `publish` refuse stubs with exit 7. Unknown
 subcommands such as `check` return usage exit 2.
 A bare entry name resolves to an App at `apps/<name>/main.sx`.
 
+`simplex outline ENTRY` lists a module's public declarations in source order.
+Public methods in type implementation blocks have their own rows, with the
+method's source line and a qualified signature such as
+`pub fn Device.mirror(self: &Self, source: &place.Place) -> Status`.
+
 ### Demand-driven builds, hot cache, and zero-capability specs
 
 Targeting a single application loads and compiles only the subgraph

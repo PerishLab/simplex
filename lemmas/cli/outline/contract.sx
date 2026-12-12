@@ -1,6 +1,7 @@
 import site.rules.cite
-import site.text.{ascii, stream}
+import site.text.{ascii, operators, stream}
 import syntax.parse.body.{part, plan}
+import syntax.parse.{header, shape}
 
 struct Line {
     number: usize
@@ -43,6 +44,15 @@ fn close(depth: usize, brace: bool) -> usize {
     depth
 }
 
+fn balance(t: stream.Tokens, mark: usize, depth: usize) -> usize {
+    const opened = ascii.step(stream.sally(t, mark, 0x7b), depth)
+    close(opened, stream.sally(t, mark, 0x7d))
+}
+
+fn cursor(mark: usize) -> stream.State {
+    stream.State { index: mark, code: 0, at: 0, control: 0, mark: 0, count: 0 }
+}
+
 pub fn list(t: stream.Tokens, bytes: &var [u8], used: usize) -> usize {
     let out = Paper { tokens: t, bytes, used, line: Line { number: 1, offset: 0 } }
     let at: usize = 0
@@ -51,10 +61,9 @@ pub fn list(t: stream.Tokens, bytes: &var [u8], used: usize) -> usize {
         early stream.kind(t.words, at) == 0 => break out.used
         const mark = at
         at += 1
-        depth = ascii.step(stream.sally(t, mark, 0x7b), depth)
-        depth = close(depth, stream.sally(t, mark, 0x7d))
-        early depth != 0 || !stream.same(t, mark, "pub") => continue
-        out.contract(mark)
+        depth = balance(t, mark, depth)
+        early depth != 0 => continue
+        at = out.declaration(mark)
     }
 }
 
@@ -62,15 +71,17 @@ Paper : Self {
     fn overflow(self: &var Self) {
         self.used = self.bytes.len()
     }
-    fn row(self: &var Self, span: stream.Span, nested: bool) {
-        early span.end <= span.start
-        const start = stream.origin(self.tokens, span.start)
-        const end = stream.eject(self.tokens, span.end - 1)
+    fn lead(self: &var Self, start: usize, nested: bool) {
         const line = position(&var self.line, self.tokens.data, start)
         let at = "  ".write(self.bytes, self.used)
         at = cite.digits(cite.Writer { haven: self.bytes, at }, line)
         at = ": ".write(self.bytes, at)
-        at = indent(self.bytes, at, nested)
+        self.used = indent(self.bytes, at, nested)
+    }
+    fn copy(self: &var Self, span: stream.Span) {
+        const start = span.start
+        const end = span.end
+        let at = self.used
         early at + end - start + 1 >= self.bytes.len() => self.overflow()
         let index = start
         loop {
@@ -81,7 +92,67 @@ Paper : Self {
             at += 1
             index += 1
         }
-        self.used = "\n".write(self.bytes, at)
+        self.used = at
+    }
+    fn finish(self: &var Self, span: stream.Span) {
+        self.copy(span)
+        early self.used >= self.bytes.len()
+        self.used = "\n".write(self.bytes, self.used)
+    }
+    fn row(self: &var Self, span: stream.Span, nested: bool) {
+        early span.end <= span.start
+        const start = stream.origin(self.tokens, span.start)
+        const end = stream.eject(self.tokens, span.end - 1)
+        self.lead(start, nested)
+        self.finish(stream.Span { start, end })
+    }
+    fn method(self: &var Self, mark: usize, owner: stream.Span) {
+        const t = self.tokens
+        const name = operators.declared(t, mark + 1)
+        early name == 0
+        let state = cursor(mark)
+        let spec = shape.Spec { data: t.data, words: t.words, state: &var state }
+        spec.recline()
+        early state.code != 0
+        const start = stream.origin(t, mark)
+        const split = stream.origin(t, name)
+        const end = stream.eject(t, state.index - 1)
+        self.lead(start, false)
+        self.copy(stream.Span { start, end: split })
+        self.copy(owner)
+        early self.used >= self.bytes.len()
+        self.used = ".".write(self.bytes, self.used)
+        self.finish(stream.Span { start: split, end })
+    }
+    fn methods(self: &var Self, at: usize, owner: stream.Span) -> usize {
+        let next = at
+        let depth: usize = 1
+        loop {
+            early depth == 0 || stream.kind(self.tokens.words, next) == 0 => break next
+            const mark = next
+            next += 1
+            depth = balance(self.tokens, mark, depth)
+            early depth != 1 || !stream.same(self.tokens, mark, "pub") => continue
+            self.method(mark, owner)
+        }
+    }
+    fn conform(self: &var Self, mark: usize) -> usize {
+        const t = self.tokens
+        const next = mark + 1
+        early mark > 0 && stream.kind(t.words, mark - 1) != 2 => next
+        early part.classify(t, mark, plan.Scope { depth: 0, public: false }) != part.Class.conform => next
+        let state = cursor(mark)
+        let head = header.Header { data: t.data, words: t.words, state: &var state }
+        head.conformance()
+        early state.code != 0 || !stream.same(t, state.index, "{") => next
+        const name = operators.pick(stream.same(t, next, "."), mark + 2, mark)
+        const owner = stream.Span { start: stream.origin(t, mark), end: stream.eject(t, name) }
+        self.methods(state.index + 1, owner)
+    }
+    fn declaration(self: &var Self, mark: usize) -> usize {
+        early !stream.same(self.tokens, mark, "pub") => self.conform(mark)
+        self.contract(mark)
+        mark + 1
     }
     fn shown(self: &Self, mark: usize, kind: part.Class) -> bool {
         switch kind {
