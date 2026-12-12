@@ -69,6 +69,11 @@ Run `simplex cookbook model.type` for operand and byte-width recovery, or add
 `--json` for the same entry as an object. `simplex cookbook borrow.escape` covers
 the lifetime of a projected window.
 
+If a code is unknown, the command exits with status 2 and writes a hint to
+stderr. Stdout stays empty even with `--json`. Run `simplex cookbook` to list
+diagnostic codes. For library APIs, run `simplex outline <file.sx>` on the
+module or read its source.
+
 Rebuild the compiler through three generations on each native host and compare
 G2 and G3 byte for byte. The commands below use a POSIX shell. On Windows, use
 `sxc.exe`, `simplex.exe` and `simplex2.exe` as the outputs and
