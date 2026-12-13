@@ -1,0 +1,81 @@
+import cache.store
+import command.report
+import site.file.{digest, paths, platform}
+import site.host
+import syntax.parse.verdict
+
+const blank: u8 = 0
+const width: usize = 32
+const slots: usize = 2048
+const size: usize = (slots + 1) * width
+
+pub struct Book {
+    data: List<u8>
+    path: [u8; 1024]
+    end: usize
+    dirty: bool
+}
+
+struct Mark {
+    sum: [u8; 32]
+    at: usize
+    ready: bool
+}
+
+Mark : Copy {}
+
+pub fn open(active: bool) -> Book {
+    let book = Book { data: List.filled(0, blank), path: [blank; 1024], end: 0, dirty: false }
+    early !active || platform.native() != 0 => book
+    let key: [u8; 32] = [blank; 32]
+    let image: [u8; 14] = [blank; 14]
+    const length = "/proc/self/exe".write(&var image, 0)
+    const file = platform.File { handle: host.open(&image[..length], 0), program: false }
+    early !platform.digest(file, &var key) => book
+    let base: [u8; 1024] = [blank; 1024]
+    const used = store.root(&key[..0], store.Room { bytes: &var base[..1024] })
+    const end = store.locate(store.Address { base: &base[..used], key: &key }, "syntax", store.Room { bytes: &var book.path[..1024] })
+    early end == 0 => book
+    book.data = List.filled(size + width, blank)
+    early book.data.len() != size + width => book
+    book.end = end
+    const got = store.load(&book.path[..end], store.Room { bytes: &var book.data[..size + width] })
+    early got == size.as<i64>() && paths.same(&key, &book.data[..width]) => book
+    for i in width..size { book.data[i] = blank }
+    book.data[..width].copy(&key)
+    book
+}
+
+Book : Self {
+    fn probe(self: &Self, source: &[u8], capacity: usize) -> Mark {
+        let sum: [u8; 32] = [blank; 32]
+        const room = verdict.room(source.len())
+        early room == 0 || room > capacity => Mark { sum, at: 0, ready: false }
+        early !platform.hash(source, &var sum) && !digest.digest(source, &var sum) => Mark { sum, at: 0, ready: false }
+        const empty: [u8; 32] = [blank; 32]
+        early paths.same(&sum, &empty) => Mark { sum, at: 0, ready: false }
+        const seed = sum[0].as<usize>() * 256 + sum[1].as<usize>()
+        for i in 0..8 {
+            const at = width + ((seed + i) % slots) * width
+            const entry = &self.data[at..at + width]
+            early paths.same(entry, &sum) => Mark { sum, at, ready: true }
+            early paths.same(entry, &empty) => Mark { sum, at, ready: false }
+        }
+        Mark { sum, at: width + (seed % slots) * width, ready: false }
+    }
+    pub fn inspect(self: &var Self, view: report.View, checked: usize, scratch: &var [u64]) -> i64 {
+        early self.end == 0 || view.cursor.owner < checked => view.inspect(checked, scratch)
+        const file = view.table[view.cursor.owner]
+        early file.source >= file.end || file.end > view.data.len() => view.inspect(checked, scratch)
+        const mark = self.probe(&view.data[file.source..file.end], scratch.len() - 128)
+        const code = view.gloss(scratch, mark.ready)
+        early code != 0 || mark.ready || mark.at == 0 => code
+        self.data[mark.at..mark.at + width].copy(&mark.sum)
+        self.dirty = true
+        0
+    }
+    pub fn flush(self: &Self) {
+        early !self.dirty
+        store.save(&self.path[..self.end], &self.data[..size])
+    }
+}
