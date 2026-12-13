@@ -17,6 +17,13 @@ checks the running compiler, source and manifest inputs, resolved dependencies,
 and cached artifact integrity before reuse. Use `--home` or `SIMPLEX_HOME` to
 select the cache location.
 
+A default workspace build still reads each source in traversal order. Once
+the regular formatting pass has read 16 KiB, it can skip rendering bytes
+that the same compiler previously accepted unchanged. Each compiler keeps a
+bounded table of SHA-256 digests under `cache/format`. Missing or damaged
+tables fall back to rendering. Explicit entries, verification, standalone
+formatting and the large-file path retain their existing checks.
+
 `simplex --help` prints command usage. `simplex --version` prints the
 Wharf-bound release marker, or `simplex 0.0.0` for a local unbound build.
 Builds of standard workspace app entries embed a 4096-byte `RELEASE.IDENT.V2`
