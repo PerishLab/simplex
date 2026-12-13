@@ -41,14 +41,69 @@ pub fn clean(chunk: &front.Chunk, bound: keys.Bound, symbols: u64) -> bool {
     true
 }
 
-fn measure(scope: Scope) -> usize {
-    let words: usize = 0
-    for ordinal in scope.span.start..scope.span.start + scope.span.count {
-        const entry = catalog.entry(scope.table, ordinal)
-        early entry.end <= entry.start => continue
-        words += entry.end - entry.start
+pub fn calls(words: &[u64], count: usize, active: bool) -> List<u8> {
+    early !active => List.filled(0, blank)
+    let uses = List.filled(count, blank)
+    early uses.len() != count => uses
+    for i in 0..(words.len() / 2) {
+        const code = instruction.opcode(words[i * 2])
+        early code == instruction.Code.end.raw() => break
+        early !reference(code) || code == instruction.Code.pointer.raw() => continue
+        const target = words[i * 2 + 1].as<usize>()
+        early target >= count || uses[target] >= 2 => continue
+        uses[target] += 1
     }
-    words
+    uses
+}
+
+Scope : Self {
+    fn select(self: &Self, seen: &var [u8]) -> bool {
+        for ordinal in self.span.start..self.span.start + self.span.count {
+            const entry = catalog.entry(self.table, ordinal)
+            early entry.end + 1 >= self.words.len() || entry.end < entry.begin => false
+            seen[ordinal] = 1
+            let at = entry.begin
+            loop {
+                early at > entry.end => break
+                const code = instruction.opcode(self.words[at])
+                const target = self.words[at + 1].as<usize>()
+                at += 2
+                early !reference(code) => continue
+                early target >= seen.len() => false
+                seen[target] = 1
+            }
+        }
+        true
+    }
+    fn measure(self: &Self, seen: &[u8]) -> usize {
+        let words: usize = 0
+        for ordinal in 0..seen.len() {
+            early seen[ordinal] == 0 => continue
+            const entry = catalog.entry(self.table, ordinal)
+            early entry.end + 1 >= self.words.len() || entry.end < entry.start => 0
+            words += catalog.stride + 4 + entry.end - entry.start
+        }
+        words
+    }
+    fn write(self: &Self, seen: &[u8], uses: &[u8], out: &var [u8]) -> bool {
+        let at: usize = 0
+        for ordinal in 0..seen.len() {
+            early seen[ordinal] == 0 => continue
+            const entry = catalog.entry(self.table, ordinal)
+            vault.write(out, at, ordinal.as<u64>())
+            vault.write(out, at + 8, uses[ordinal].as<u64>())
+            at += 16
+            for i in 0..catalog.stride {
+                vault.write(out, at, self.table[ordinal * catalog.stride + i])
+                at += 8
+            }
+            for w in entry.start..entry.end + 2 {
+                vault.write(out, at, self.words[w])
+                at += 8
+            }
+        }
+        at == out.len()
+    }
 }
 
 fn total(built: &shard.Shard, span: graph.Range) -> usize {
@@ -107,7 +162,7 @@ pub view Shelf {
 Shelf : Copy {}
 
 pub interface Store {
-    fn digest(self: &Self, scope: Scope, sum: &var [u8]) -> bool
+    fn digest(self: &Self, scope: Scope, uses: &[u8], sum: &var [u8]) -> bool
     fn keep(self: &Self, key: &[u8], built: &shard.Shard, span: graph.Range)
     fn fetch(self: &Self, key: &[u8], span: graph.Range, budget: shard.Budget) -> shard.Shard
     fn load(self: &Self, key: &[u8], count: usize) -> front.Chunk
@@ -115,12 +170,19 @@ pub interface Store {
 }
 
 Shelf : Store {
-    fn digest(self: &Shelf, scope: Scope, sum: &var [u8]) -> bool {
+    fn digest(self: &Shelf, scope: Scope, uses: &[u8], sum: &var [u8]) -> bool {
         early !self.store.active || self.store.compiler.len() != 32 => false
         early sum.len() != 32 || scope.span.count == 0 => false
         const limit = (scope.span.start + scope.span.count) * catalog.stride
         early limit > scope.table.len() => false
-        const body = measure(scope)
+        const count = scope.table.len() / catalog.stride
+        early uses.len() != count => false
+        let seen = List.filled(count, blank)
+        early seen.len() != count => false
+        let survey = scope
+        early !survey.select(&var seen[..count]) => false
+        const body = survey.measure(&seen[..count])
+        early body == 0 => false
         const need = 136 + limit * 8 + body * 8
         let raw = List.filled(need, blank)
         early raw.len() != need => false
@@ -135,14 +197,8 @@ Shelf : Store {
         let at: usize = 136
         for i in 0..limit { vault.write(&var raw, at + i * 8, scope.table[i]) }
         at += limit * 8
-        for ordinal in scope.span.start..scope.span.start + scope.span.count {
-            const entry = catalog.entry(scope.table, ordinal)
-            for w in entry.start..entry.end {
-                vault.write(&var raw, at, scope.words[w])
-                at += 8
-            }
-        }
-        vault.hash(&raw[..at], sum)
+        early !survey.write(&seen[..count], uses, &var raw[at..need]) => false
+        vault.hash(&raw[..need], sum)
     }
     fn keep(self: &Shelf, key: &[u8], built: &shard.Shard, span: graph.Range) {
         early !self.store.active || !built.counts.ready || key.len() != 32
