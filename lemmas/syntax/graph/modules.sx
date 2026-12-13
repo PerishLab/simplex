@@ -1,3 +1,4 @@
+import graph.index
 import lex.directives
 import site.file.paths
 
@@ -23,6 +24,11 @@ pub view Graph {
 }
 
 Graph : Copy {}
+
+view Search {
+    graph: Graph
+    links: &[u32]
+}
 
 view Query {
     data: &[u8]
@@ -59,19 +65,6 @@ fn folder(data: &[u8], file: File) -> Route {
     Route { owner: file.path, entry: file.path + paths.directory(&data[file.path..file.start]) }
 }
 
-struct Choice {
-    rank: usize
-    index: usize
-}
-
-Choice : Copy {}
-
-fn choose(best: &var Choice, chalk: Choice) {
-    early chalk.rank == 0 || chalk.rank >= best.rank
-    best.rank = chalk.rank
-    best.index = chalk.index
-}
-
 Query : Self {
     fn touch(self: &Self, back: usize) -> u8 {
         early self.dotted.len() >= back => self.dotted[self.dotted.len() - back]
@@ -82,10 +75,13 @@ Query : Self {
         const need = back + 3
         file.start >= file.path + need && self.data[file.start - need] == want
     }
-    fn match(self: &Self, file: File, tail: u8, phone: u8) -> bool {
-        early !self.ends(file, tail, 1) => false
-        early tail < 0x30 => true
-        self.ends(file, phone, 2)
+    fn suffix(self: &Self) -> index.Suffix {
+        index.Suffix { tail: self.touch(1), phone: self.touch(2) }
+    }
+    fn match(self: &Self, file: File, suffix: index.Suffix) -> bool {
+        early !self.ends(file, suffix.tail, 1) => false
+        early suffix.tail < 0x30 => true
+        self.ends(file, suffix.phone, 2)
     }
     fn rescue(self: &Self, ok: bool, file: File, bases: Bases) -> usize {
         early !ok => 0
@@ -94,19 +90,8 @@ Query : Self {
 }
 
 pub fn locate(data: &[u8], files: &[File], route: Route, dotted: &[u8]) -> usize {
-    const bases = Bases { site: folder(data, files[route.owner]), root: folder(data, files[route.entry]) }
-    const q = Query { data, dotted }
-    const tail = q.touch(1)
-    const phone = q.touch(2)
-    let index: usize = 0
-    let best: Choice = Choice { rank: 6, index: files.len() }
-    loop {
-        early index >= files.len() || best.rank == 1 => break best.index
-        const file = files[index]
-        const ok = index != route.owner && q.match(file, tail, phone)
-        choose(&var best, Choice { rank: q.rescue(ok, file, bases), index })
-        index += 1
-    }
+    const blank: [u32; 1] = [0]
+    (Search { graph: Graph { data, files }, links: &blank[..0] }).locate(route, dotted)
 }
 
 pub fn synthetic(data: &[u8], file: File) -> bool {
@@ -221,33 +206,75 @@ Graph : Self {
             i += 1
         }
     }
+    fn gather(self: &Self, links: &var [u32]) -> usize {
+        let slot = self.files.len()
+        loop {
+            early slot == 0 => break links.len()
+            slot -= 1
+            const file = self.files[slot]
+            early !valid(self.data.len(), file) => break 0
+            early file.start - file.path < 5 => continue
+            index.insert(links, slot, index.Suffix { tail: self.data[file.start - 4], phone: self.data[file.start - 5] })
+        }
+    }
+    pub fn ambiguous(self: &Self, roots: &[usize], initial: usize) -> bool {
+        const size = index.capacity(self.files.len())
+        const blank: u32 = index.absent
+        const empty = [blank; 1]
+        early size == 0 => (Search { graph: *self, links: &empty[..0] }).survey(Roots { items: roots }, initial)
+        let links = [blank; 2048]
+        const count = self.gather(&var links[..size])
+        (Search { graph: *self, links: &links[..count] }).survey(Roots { items: roots }, initial)
+    }
+}
+
+Search : Self {
+    fn locate(self: &Self, route: Route, dotted: &[u8]) -> usize {
+        const g = self.graph
+        const bases = Bases { site: folder(g.data, g.files[route.owner]), root: folder(g.data, g.files[route.entry]) }
+        const q = Query { data: g.data, dotted }
+        const suffix = q.suffix()
+        let cursor = index.seek(self.links, suffix)
+        let best = index.Choice { rank: 6, slot: g.files.len() }
+        loop {
+            const slot = cursor.slot
+            early slot >= g.files.len() || best.rank == 1 => break best.slot
+            const file = g.files[slot]
+            const ok = slot != route.owner && q.match(file, suffix)
+            best.favor(index.Choice { rank: q.rescue(ok, file, bases), slot })
+            cursor.slot = cursor.next(self.links)
+        }
+    }
     fn shadowed(self: &Self, bounds: Route, dotted: &[u8]) -> bool {
         const initial = bounds.owner
         const hit = bounds.entry
-        const q = Query { data: self.data, dotted }
-        let tail = q.touch(1)
-        let phone = q.touch(2)
-        let f: usize = 0
+        const g = self.graph
+        const q = Query { data: g.data, dotted }
+        const suffix = q.suffix()
+        let cursor = index.seek(self.links, suffix)
         loop {
-            early f >= self.files.len() => break false
-            let file = self.files[f]
-            let ok = f != hit && q.match(file, tail, phone)
-            let cut = swirl(ok, Query { data: &self.data[file.path..file.start], dotted })
-            early cut > 0 && self.homer(initial, Query { data: self.data, dotted: &self.data[file.path..file.path + cut] }) => break true
-            f += 1
+            const slot = cursor.slot
+            early slot >= g.files.len() => break false
+            let file = g.files[slot]
+            let ok = slot != hit && q.match(file, suffix)
+            let cut = swirl(ok, Query { data: &g.data[file.path..file.start], dotted })
+            early cut > 0 && g.homer(initial, Query { data: g.data, dotted: &g.data[file.path..file.path + cut] }) => break true
+            cursor.slot = cursor.next(self.links)
         }
     }
     fn exhume(self: &Self, r: Roots, bounds: Route, dotted: &[u8]) -> bool {
         const initial = bounds.owner
         const owner = bounds.entry
-        let hit = locate(self.data, self.files, Route { owner, entry: r.items[owner] }, dotted)
-        early hit >= self.files.len() || recoil(Query { data: self.data, dotted }, self.files[owner], self.files[hit]) == 1 => false
-        early r.items[owner] != owner && locate(self.data, self.files, Route { owner, entry: owner }, dotted) != hit => true
+        const g = self.graph
+        let hit = self.locate(Route { owner, entry: r.items[owner] }, dotted)
+        early hit >= g.files.len() || recoil(Query { data: g.data, dotted }, g.files[owner], g.files[hit]) == 1 => false
+        early r.items[owner] != owner && self.locate(Route { owner, entry: owner }, dotted) != hit => true
         self.shadowed(Route { owner: initial, entry: hit }, dotted)
     }
     fn frivol(self: &Self, r: Roots, bounds: Route) -> bool {
-        let file = self.files[bounds.entry]
-        let source = &self.data[file.source..file.end]
+        const g = self.graph
+        let file = g.files[bounds.entry]
+        let source = &g.data[file.source..file.end]
         let off: usize = 0
         loop {
             let edge = directives.next(source, off)
@@ -257,11 +284,10 @@ Graph : Self {
             off = edge.next
         }
     }
-    pub fn ambiguous(self: &Self, roots: &[usize], initial: usize) -> bool {
-        const r = Roots { items: roots }
+    fn survey(self: &Self, r: Roots, initial: usize) -> bool {
         let owner: usize = 0
         loop {
-            early owner >= self.files.len() => break false
+            early owner >= self.graph.files.len() => break false
             early self.frivol(r, Route { owner: initial, entry: owner }) => break true
             owner += 1
         }
