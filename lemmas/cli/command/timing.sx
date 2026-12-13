@@ -1,0 +1,100 @@
+import clock
+import command.buffer
+import pack.record.store.values
+import pack.store.environment
+import site.host
+import site.rules.cite
+
+const blank: u8 = 0
+const disabled: i64 = -1
+
+pub enum Lane: usize {
+    review = 0
+    scan = 1
+    externs = 2
+}
+
+pub struct Meter {
+    pub enabled: bool
+    pub mark: i64
+    pub lapse: [i64; 3]
+    pub count: [i64; 3]
+}
+
+fn now() -> i64 {
+    switch clock.steady() {
+        Result.ok(value) => value.as<i64>()
+        Result.err(fault) => -2
+    }
+}
+
+pub fn start() -> i64 {
+    let flag: [u8; 8] = [blank; 8]
+    early environment.lookup("SIMPLEX_TIMINGS", &var flag) != 1 || flag[0] != 0x31 => disabled
+    early !buffer.fits(1, &var flag, "build") => disabled
+    now()
+}
+
+fn field(line: &var [u8], at: usize, value: i64) -> usize {
+    let index = " ".write(line, at)
+    early value >= 0 => cite.digits(cite.Writer { haven: line, at: index }, value.as<usize>())
+    index = "-".write(line, index)
+    cite.digits(cite.Writer { haven: line, at: index }, (0 - value).as<usize>())
+}
+
+pub fn finish(begin: i64, phase: Text, code: i64) -> i64 {
+    early begin == disabled => code
+    const end = now()
+    let line: [u8; 128] = [blank; 128]
+    let at = "simplex.time/v1 ".write(&var line, 0)
+    at = phase.write(&var line, at)
+    at = field(&var line, at, begin)
+    at = field(&var line, at, end)
+    at = field(&var line, at, code)
+    at = "\n".write(&var line, at)
+    early at > line.len() => code
+    host.write(2, &line[..at])
+    code
+}
+
+pub fn accepted(begin: i64, phase: Text, found: bool) -> bool {
+    finish(begin, phase, values.inter(found, 1, 0))
+    found
+}
+
+pub fn seed(clock: i64) -> Meter {
+    Meter { enabled: clock != disabled, mark: 0, lapse: [0; 3], count: [0; 3] }
+}
+
+Meter : Self {
+    pub fn hold(self: &var Self) {
+        early !self.enabled
+        self.mark = now()
+    }
+    pub fn take(self: &var Self, lane: Lane, code: i64) -> i64 {
+        early !self.enabled => code
+        const end = now()
+        const index = lane.raw()
+        self.count[index] = self.count[index] + 1
+        early self.lapse[index] < 0 => code
+        self.lapse[index] = pick(self.mark < 0 || end < self.mark, -2, self.lapse[index] + (end - self.mark))
+        code
+    }
+    fn emit(self: &Self, phase: Text, lane: Lane) {
+        let line: [u8; 128] = [blank; 128]
+        let at = "simplex.work/v1 ".write(&var line, 0)
+        at = phase.write(&var line, at)
+        at = field(&var line, at, self.lapse[lane.raw()])
+        at = field(&var line, at, self.count[lane.raw()])
+        at = "\n".write(&var line, at)
+        early at > line.len()
+        host.write(2, &line[..at])
+    }
+    pub fn settle(self: &Self, code: i64) -> i64 {
+        early !self.enabled => code
+        self.emit("inspect.view", Lane.review)
+        self.emit("inspect.scan", Lane.scan)
+        self.emit("inspect.externs", Lane.externs)
+        code
+    }
+}

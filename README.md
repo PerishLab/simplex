@@ -17,6 +17,51 @@ checks the running compiler, source and manifest inputs, resolved dependencies,
 and cached artifact integrity before reuse. Use `--home` or `SIMPLEX_HOME` to
 select the cache location.
 
+Set `SIMPLEX_TIMINGS=1` to trace a single `build`, including `--verify`.
+Leave it unset for normal output. To compare the first and second build of
+this workspace, use an isolated cache for both invocations.
+
+```sh
+cache=$(mktemp -d) || exit 1
+SIMPLEX_HOME="$cache" SIMPLEX_TIMINGS=1 simplex build simplex -o ./sxc 2>cold.log
+SIMPLEX_HOME="$cache" SIMPLEX_TIMINGS=1 simplex build simplex -o ./sxc 2>warm.log
+```
+
+Keep diagnostics separate by selecting only stderr lines starting with
+`simplex.time/v1 ` or `simplex.work/v1 `. Each time record contains five
+space-separated fields `simplex.time/v1 phase start_ns end_ns result`.
+Times use the process's monotonic clock. A record is written when its
+interval ends. Count records to count calls. Subtract the union of child
+intervals from their parent for exclusive time. The final `total` covers
+build dispatch through completion. Measure process startup, shutdown and
+any surrounding Guard separately. Treat missing totals, truncated lines,
+negative or reversed timestamps and inconsistent nesting as incomplete
+evidence. Tracing is best effort.
+
+Aggregate work records use four fields
+`simplex.work/v1 phase elapsed_ns count` and are written immediately before
+the enclosing time interval ends. Elapsed time sums the sequential calls
+within that interval. Do not add it to the parent again. Count includes
+the call that aborted a walk. A zero count indicates no calls.
+A negative elapsed value means the clock failed. The driver checks the
+setting before the loop. With tracing off, the loop reads no clocks and
+emits no records.
+
+Each instrumented walk reports three rows in order. `inspect.view`
+counts calls to the file review routine, including early exits for
+already checked files. `inspect.scan` includes import traversal, path
+resolution and reading discovered files. `inspect.externs` covers the
+trailing extern audit. Treat an incomplete group as missing evidence.
+
+| Phase | Result and coverage |
+|---|---|
+| `workspace.build`, `workspace.verify`, `entry.build`, `entry.verify` | Requested scope and mode after option parsing. Directory arguments can take the shared verification path. |
+| `format`, `topology`, `shared`, `inspect`, `audit`, `vertex`, `fallback` | Workspace driver stages. A `fallback` interval confirms per-entry processing. `shared` or `fallback` can return `-2` to continue with per-App emission. Only `total` reports the final exit code. |
+| `load.raw`, `load.audit` | Initial load before reuse and regular load respectively. Each can contain `resolve`, `primary` and `graph.files`. The latter and `seed.files` report file counts, including partial progress on failure. `graph.files` and `inspect` can emit `inspect.view`, `inspect.scan` and `inspect.externs` work records for per-file review, import scanning, and the trailing extern audit. |
+| `probe`, `produce`, `lemmas`, `compile` | A negative probe result continues to regular loading. Lemma preparation reports planned units. Compile reports the internal size or check result. The interval includes any concurrent work. |
+| `slot.ready`, `key.compiler`, `key.source`, `key.manifests` | Slot preparation and compiler and source digests use one for success. Manifest processing reports the number of candidate manifest folders, including App and Lemma roots. |
+| `slot.hit`, `build.hit`, `verify.hit`, `check.hit` | One means reuse succeeded at this lookup. Zero means no reuse, including an unavailable slot. A build receipt can include output restoration. An absent event makes no claim about a hit. |
+
 A default workspace build still reads each source in traversal order. Once
 the regular formatting pass has read 16 KiB, it can skip rendering bytes
 that the same compiler previously accepted unchanged. Each compiler keeps a
