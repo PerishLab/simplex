@@ -14,12 +14,20 @@ const ratio: [usize; 3] = [96, 2, 5]
 view Group {
     root: &[u8]
     rooted: bool
-    slot: u8
+    slot: usize
     fresh: bool
     start: usize
 }
 
 Group : Copy {}
+
+view Roster {
+    starts: &[usize]
+    lengths: &[usize]
+    rooted: bool
+}
+
+Roster : Copy {}
 
 struct Scope {
     rooted: bool
@@ -37,7 +45,7 @@ view Collected {
 Collected : Copy {}
 
 view Sheet {
-    owners: &[u8]
+    owners: &[usize]
     table: &var [u64]
     root: &[u8]
     spent: &var u32
@@ -65,21 +73,6 @@ fn exceeded(tally: cursor.Tally) -> bool { tally.unique * ratio[2] > ratio[0] * 
 fn clear(table: &var [u64]) -> bool {
     for index in 0..table.len() { table[index] = zero }
     true
-}
-
-fn insert(seen: &var [u64], count: usize, key: u64) -> usize {
-    early count >= seen.len() => count - 1
-    seen[count] = key
-    count
-}
-
-fn intern(seen: &var [u64], count: usize, key: u64) -> usize {
-    let index: usize = 0
-    loop {
-        early index >= count => break insert(seen, count, key)
-        early seen[index] == key => break index
-        index += 1
-    }
 }
 
 fn reject(pair: store.Clip, rule: usize, at: usize) -> i64 {
@@ -118,6 +111,17 @@ fn measured(got: i64) -> usize {
 }
 
 Runner : Self {
+    fn intern(self: &Self, root: &[u8], roster: Roster) -> usize {
+        early root.len() == 0 => roster.starts.len()
+        let index: usize = 0
+        loop {
+            early index >= roster.starts.len() => break index
+            let file = self.graph.files[roster.starts[index]]
+            let path = owner.trim(self.graph.data, file, roster.rooted)
+            early ascii.equal(&path[..roster.lengths[index]], root) => break index
+            index += 1
+        }
+    }
     fn conclude(self: &Self, first: modules.File, rooted: bool, tally: cursor.Tally) -> i64 {
         early !exceeded(tally) => 0
         reject(store.Clip { left: owner.trim(self.graph.data, first, rooted), right: &self.graph.data[first.source..first.end] }, rules.Code.terms.raw(), 0)
@@ -182,49 +186,51 @@ Runner : Self {
         early !foreign && (bits & terms.cover(owned)) != terms.cover(owned) && self.chase(group, sheet.whole, seen) => reject(store.Clip { left: group.root, right: &group.root[..0] }, rules.Code.terms.raw(), 0)
         self.conclude(self.graph.files[group.start], group.rooted, tally)
     }
-    fn sweep(self: &Self, rooted: bool, sheet: &var Sheet) -> i64 {
-        let seen: [u64; 64] = [zero; 64]
-        let starts: [usize; 64] = [0; 64]
-        let owners: [u8; 1024] = [blank; 1024]
-        early self.graph.files.len() > owners.len() => 8
+    fn sweep(self: &Self, rooted: bool, table: &var [u64], bank: &var Bank) -> i64 {
+        let size = self.graph.files.len()
+        let starts = List.filled(size, 0)
+        let lengths = List.filled(size, 0)
+        let owners = List.filled(size, 0)
+        early starts.len() != size || lengths.len() != size || owners.len() != size => 8
         let count: usize = 0
         let root: [u8; 512] = [blank; 512]
         let index: usize = 0
         loop {
-            early index >= self.graph.files.len() => break
+            early index >= size => break
             let current = index
             let file = self.graph.files[current]
             index += 1
             early modules.synthetic(self.graph.data, file) => continue
-            let length = owner.root(owner.trim(self.graph.data, file, rooted), &var root)
-            let slot = intern(&var seen, count, cursor.hash(&root[..length]))
-            owners[current] = (slot + 1).as<u8>()
+            let path = owner.trim(self.graph.data, file, rooted)
+            let length = owner.root(path, &var root)
+            let slot = self.intern(&path[..length], Roster { starts: &starts[..count], lengths: &lengths[..count], rooted })
+            owners[current] = slot + 1
             early slot < count => continue
             starts[count] = current
+            lengths[count] = length
             count += 1
         }
-        let local = Sheet { owners: &owners[..self.graph.files.len()], table: sheet.table, root: sheet.root, spent: sheet.spent, whole: sheet.whole }
+        let local = Sheet { owners: &owners[..size], table, root: bank.root, spent: bank.spent, whole: bank.whole }
         let roots = local.root.len() / terms.stride
         let group: usize = 0
         loop {
             early group >= count && !local.whole => break 0
             early group >= count && cursor.read(local.spent) == terms.cover(roots) => break 0
             early group >= count => break reject(store.Clip { left: &local.root[..0], right: &local.root[..0] }, rules.Code.terms.raw(), 0)
-            let first = starts[group]
-            let length = owner.root(owner.trim(self.graph.data, self.graph.files[first], rooted), &var root)
-            let item = Group { root: &root[..length], rooted, slot: (group + 1).as<u8>(), fresh: group == 0, start: first }
+            let start = starts[group]
+            let length = lengths[group]
+            let first = self.graph.files[start]
+            let path = owner.trim(self.graph.data, first, rooted)
+            early length == 0 => break reject(store.Clip { left: path, right: &self.graph.data[first.source..first.end] }, rules.Code.capacity.raw(), 0)
+            let item = Group { root: &path[..length], rooted, slot: group + 1, fresh: group == 0, start }
             let code = self.unit(item, &var local)
             early code != 0 => break code
             group += 1
         }
     }
-    fn drive(self: &Self, rooted: bool, table: &var [u64], bank: &var Bank) -> i64 {
-        let sheet = Sheet { owners: &bank.root[..0], table, root: bank.root, spent: bank.spent, whole: bank.whole }
-        self.sweep(rooted, &var sheet)
-    }
     fn narrow(self: &Self, rooted: bool, bank: &var Bank) -> i64 {
         let table: [u64; 1024] = [zero; 1024]
-        self.drive(rooted, &var table, bank)
+        self.sweep(rooted, &var table, bank)
     }
 }
 
@@ -240,7 +246,7 @@ pub fn batch(graph: modules.Graph, base: bool, whole: bool) -> i64 {
     early graph.files.len() <= 4 => runner.narrow(base, &var bank)
     let table = List.filled(slots, zero)
     early table.len() != slots => 8
-    runner.drive(base, &var table[..slots], &var bank)
+    runner.sweep(base, &var table[..slots], &var bank)
 }
 
 fn traverse(bundle: Collected, buffer: &var [u8], ledger: &var cursor.Ledger) -> i64 {
