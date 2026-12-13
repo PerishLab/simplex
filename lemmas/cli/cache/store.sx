@@ -21,13 +21,76 @@ fn own(sum: &var [u8]) -> bool {
     hash(&bytes[..got.as<usize>()], sum)
 }
 
+fn executable() -> i64 {
+    let name: [u8; 14] = [blank; 14]
+    const end = "/proc/self/exe".write(&var name, 0)
+    host.open(&name[..end], 0)
+}
+
 pub fn compiler(sum: &var [u8]) -> bool {
     early sum.len() != 32 => false
     early platform.native() != 0 => own(sum)
-    let name: [u8; 14] = [blank; 14]
-    const end = "/proc/self/exe".write(&var name, 0)
-    early platform.digest(platform.File { handle: host.open(&name[..end], 0), program: false }, sum) => true
+    early platform.digest(platform.File { handle: executable(), program: false }, sum) => true
     own(sum)
+}
+
+pub struct Compiler {
+    identity: [u8; 56]
+    digest: [u8; 32]
+    known: bool
+}
+
+pub fn image() -> Compiler {
+    Compiler { identity: [blank; 56], digest: [blank; 32], known: false }
+}
+
+fn signature(handle: i64) -> Option<[u8; 56]> {
+    let status: [u8; 144] = [blank; 144]
+    early host.finish(handle, &var status, 9) != 0 => Option.none
+    early (status[25] & 0xf0) != 0x80 => Option.none
+    let identity: [u8; 56] = [blank; 56]
+    (&var identity[..16]).copy(&status[..16])
+    (&var identity[16..24]).copy(&status[48..56])
+    (&var identity[24..56]).copy(&status[88..120])
+    Option.some(identity)
+}
+
+Compiler : Self {
+    fn refresh(self: &var Self, file: platform.File, identity: &[u8; 56], sum: &var [u8]) -> bool {
+        self.known = false
+        const measured = platform.measure(file, sum)
+        const after = signature(file.handle)
+        host.close(file.handle)
+        early !measured => own(sum)
+        switch after {
+            Option.some(mark) => {
+                early !paths.same(identity, &mark) => compiler(sum)
+                (&var self.identity).copy(identity)
+                (&var self.digest).copy(sum)
+                self.known = true
+                true
+            }
+            Option.none => compiler(sum)
+        }
+    }
+    pub fn check(self: &var Self, sum: &var [u8]) -> bool {
+        early sum.len() != 32 => false
+        early platform.native() != 0 => own(sum)
+        const file = platform.File { handle: executable(), program: false }
+        switch signature(file.handle) {
+            Option.some(identity) => {
+                early !self.known || !paths.same(&self.identity, &identity) => self.refresh(file, &identity, sum)
+                host.close(file.handle)
+                sum.copy(&self.digest)
+                true
+            }
+            Option.none => {
+                self.known = false
+                early platform.digest(file, sum) => true
+                own(sum)
+            }
+        }
+    }
 }
 
 pub fn hex(sum: &[u8], haven: &var [u8]) -> usize {
@@ -127,25 +190,43 @@ fn ensure(target: &[u8]) -> bool {
 }
 
 pub fn save(target: &[u8], payload: &[u8]) -> bool {
-    early target.len() == 0 || !ensure(target) => false
+    retain(paths.Both { left: target, right: &target[..0] }, payload)
+}
+
+pub fn load(target: &[u8], room: Room) -> i64 {
+    recover(paths.Both { left: target, right: &target[..0] }, room)
+}
+
+fn checksum(pair: paths.Both, sum: &var [u8]) -> bool {
+    early pair.right.len() == 0 => hash(pair.left, sum)
+    early pair.right.len() != 32 => false
+    let binding: [u8; 65] = [blank; 65]
+    binding[0] = 1
+    (&var binding[1..33]).copy(pair.right)
+    early !hash(pair.left, &var binding[33..65]) => false
+    hash(&binding, sum)
+}
+
+pub fn retain(pair: paths.Both, payload: &[u8]) -> bool {
+    early pair.left.len() == 0 || !ensure(pair.left) => false
     const total = payload.len() + 32
     let sealed = List.filled(total, blank)
     early sealed.len() != total => false
     sealed[..payload.len()].copy(payload)
-    early !hash(payload, &var sealed[payload.len()..total]) => false
-    output.store(target, &sealed, 5) == 0
+    early !checksum(paths.Both { left: payload, right: pair.right }, &var sealed[payload.len()..total]) => false
+    output.store(pair.left, &sealed, 5) == 0
 }
 
-pub fn load(target: &[u8], room: Room) -> i64 {
-    early target.len() == 0 || room.bytes.len() < 32 => -1
-    const handle = host.open(target, 0)
+pub fn recover(pair: paths.Both, room: Room) -> i64 {
+    early pair.left.len() == 0 || room.bytes.len() < 32 => -1
+    const handle = host.open(pair.left, 0)
     early handle < 0 => -1
     const got = report.fill(handle, store.Buffer { haven: room.bytes, at: 0 })
     host.close(handle)
     early got < 32 => -1
     const size = got.as<usize>() - 32
     let check: [u8; 32] = [blank; 32]
-    early !hash(&room.bytes[..size], &var check) => -1
+    early !checksum(paths.Both { left: &room.bytes[..size], right: pair.right }, &var check) => -1
     early !paths.same(&check, &room.bytes[size..size + 32]) => -1
     size.as<i64>()
 }
