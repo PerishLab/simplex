@@ -30,7 +30,7 @@ bucket indexed(opcode: u64) -> Element on opcode {
 }
 
 bucket sized(width: u64) -> Element on width {
-    1 | 4 | 8 => Element.yes
+    1 | 2 | 4 | 8 => Element.yes
     _ => Element.no
 }
 
@@ -57,7 +57,7 @@ fn postpone(last: &var usize, index: usize, owned: u64) -> bool {
 Scan : Self {
     pub fn offset(self: &Self, item: graph.Node) -> u64 {
         const value = self.literals[self.inputs[item.inputs.start + 2].as<usize>()]
-        encoding.displacement(value, width(item.opcode, item.operand, item.extra))
+        slab.displacement(value, width(item.opcode, item.operand, item.extra))
     }
     pub fn skip(self: &Self, item: graph.Node) -> bool {
         early indexed(item.opcode) == Element.no => false
@@ -173,7 +173,7 @@ Emitter : Self {
         self.cold(pad, 0x87, reason)
         self.frame.put(&[0x49, 0x29, 0xcb])
         early size == 0 => self.span(item)
-        self.frame.put(&[0x48, 0x8d, 0x04, 8 + encoding.scale(size)])
+        self.frame.put(&[0x48, 0x8d, 0x04, 8 + slab.scale(size)])
         self.frame.receive(item, &[0, 11])
         true
     }
@@ -200,15 +200,15 @@ Emitter : Self {
     fn route(self: &var Self, item: graph.Node) -> encoding.Index {
         const base = self.frame.peek(item, 0)
         const lane = self.frame.peek(item, 2)
-        const scale = encoding.scale(width(item.opcode, item.operand, item.extra))
-        early base < 16 && lane < 16 => encoding.Index { base, lane, scale }
+        const step = slab.scale(width(item.opcode, item.operand, item.extra))
+        early base < 16 && lane < 16 => encoding.Index { base, lane, scale: step }
         self.frame.gather(item, &[0, 1], &[0, 2])
-        encoding.Index { base: 0, lane: 1, scale }
+        encoding.Index { base: 0, lane: 1, scale: step }
     }
     fn fixed(self: &var Self, item: graph.Node, word: encoding.Notch, offset: u64) -> bool {
         const base = self.frame.pull(encoding.Register { code: 0 }, item, 0)
-        let emit = self.frame.encoding()
-        emit.displaced(encoding.Memory { base, offset, width: width(item.opcode, item.operand, item.extra) }, word)
+        let emit = self.frame.encode()
+        emit.half(encoding.Memory { base, offset, width: width(item.opcode, item.operand, item.extra) }, word)
         self.frame.flush(encoding.Register { code: word.goal }, item, 0)
         true
     }
@@ -216,24 +216,24 @@ Emitter : Self {
         self.verify(item, pad)
         const goal = self.frame.goal(encoding.Register { code: 0 }, item, 0)
         const size = width(item.opcode, item.operand, item.extra)
-        const opcode = ascii.select(addressed, [0x8d, ascii.select(size == 1, [0xb6, 0x8b])])
+        const opcode = ascii.select(addressed, [0x8d, ascii.select(size == 1, [0xb6, ascii.select(size == 2, [0xb7, 0x8b])])])
         const word = encoding.Notch { goal, opcode }
-        const shift = encoding.displacement(self.frame.literal(self.frame.input(item.inputs.start + 2).as<usize>()), size)
+        const shift = slab.displacement(self.frame.literal(self.frame.input(item.inputs.start + 2).as<usize>()), size)
         early shift != pool.absent => self.fixed(item, word, shift)
         const site = self.route(item)
-        let emit = self.frame.encoding()
-        emit.indexed(site, word)
+        let emit = self.frame.encode()
+        emit.stepped(site, word)
         self.frame.flush(encoding.Register { code: goal }, item, 0)
         true
     }
     fn paint(self: &var Self, site: encoding.Memory, word: encoding.Notch) -> bool {
-        let emit = self.frame.encoding()
-        emit.displaced(site, word)
+        let emit = self.frame.encode()
+        emit.half(site, word)
         true
     }
     fn stitch(self: &var Self, site: encoding.Index, word: encoding.Notch) -> bool {
-        let emit = self.frame.encoding()
-        emit.indexed(site, word)
+        let emit = self.frame.encode()
+        emit.stepped(site, word)
         true
     }
     fn anchor(self: &var Self, item: graph.Node, site: encoding.Memory, code: u8) -> bool {
@@ -259,23 +259,23 @@ Emitter : Self {
     fn plated(self: &var Self, item: graph.Node, site: encoding.Memory, value: u64) -> bool {
         const base = self.frame.pull(encoding.Register { code: 0 }, item, 0)
         const opcode = ascii.select(site.width == 1, [0xc6, 0xc7])
-        let emit = self.frame.encoding()
-        emit.displaced(encoding.Memory { base, ..site }, encoding.Notch { goal: 0, opcode })
-        self.frame.little(ascii.select(site.width == 1, [1, 4]).as<usize>(), value)
+        let emit = self.frame.encode()
+        emit.half(encoding.Memory { base, ..site }, encoding.Notch { goal: 0, opcode })
+        self.frame.little(slab.width(site.width), value)
         true
     }
     fn stamp(self: &var Self, item: graph.Node, shift: u64, value: u64) -> bool {
         early shift != pool.absent => self.plated(item, encoding.Memory { base: 0, offset: shift, width: item.extra }, value)
         const opcode = ascii.select(item.extra == 1, [0xc6, 0xc7])
         const site = self.route(item)
-        let emit = self.frame.encoding()
-        emit.indexed(site, encoding.Notch { goal: 0, opcode })
-        self.frame.little(ascii.select(item.extra == 1, [1, 4]).as<usize>(), value)
+        let emit = self.frame.encode()
+        emit.stepped(site, encoding.Notch { goal: 0, opcode })
+        self.frame.little(slab.width(item.extra), value)
         true
     }
     pub fn write(self: &var Self, item: graph.Node, pad: &var trap.Trap) {
         self.verify(item, pad)
-        const shift = encoding.displacement(self.frame.literal(self.frame.input(item.inputs.start + 2).as<usize>()), width(item.opcode, item.operand, item.extra))
+        const shift = slab.displacement(self.frame.literal(self.frame.input(item.inputs.start + 2).as<usize>()), width(item.opcode, item.operand, item.extra))
         const value = self.frame.literal(self.frame.input(item.inputs.start + 3).as<usize>())
         early direct(item.inputs.count, item) && value != pool.bridge && self.stamp(item, shift, value)
         const source = self.frame.peek(item, 3)
@@ -283,11 +283,10 @@ Emitter : Self {
         const code = ascii.select(item.extra == 1, [0x88, 0x89])
         early shift != pool.absent && self.place(item, encoding.Memory { base, offset: shift, width: item.extra }, code)
         const lane = self.frame.peek(item, 2)
-        const scale = encoding.scale(item.extra)
-        early ready(source, base, lane) && self.stitch(encoding.Index { base, lane, scale }, encoding.Notch { goal: source, opcode: code })
+        const step = slab.scale(item.extra)
+        early ready(source, base, lane) && self.stitch(encoding.Index { base, lane, scale: step }, encoding.Notch { goal: source, opcode: code })
         self.frame.gather(item, &[0, 1, 11], &[0, 2, 3])
-        let emit = self.frame.encoding()
-        emit.indexed(encoding.Index { base: 0, lane: 1, scale }, encoding.Notch { goal: 11, opcode: code })
+        self.stitch(encoding.Index { base: 0, lane: 1, scale: step }, encoding.Notch { goal: 11, opcode: code })
     }
     fn fetch(self: &var Self, item: graph.Node) {
         const offset = frame.argument(self.frame.shape().arity - item.operand - 1)
