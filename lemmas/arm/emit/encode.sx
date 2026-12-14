@@ -1,3 +1,4 @@
+import emit.vector
 import frame.word
 import machine.plan.emit.{patch, trap}
 import machine.register.pool
@@ -48,7 +49,8 @@ pub fn register(home: u64) -> usize {
 }
 
 fn spill(home: Home) -> Slot {
-    Slot { base: 29, offset: 0 - (home.slots + pool.slot(home.owned).as<u64>() + 1) * 8 }
+    early pool.dropped(home.owned) => Slot { base: 29, offset: vector.spill(home.slots, pool.slot(home.owned)) }
+    Slot { base: 29, offset: 0 - ((home.slots & 0xffffffff) + pool.slot(home.owned).as<u64>() + 1) * 8 }
 }
 
 fn within(offset: u64) -> bool {
@@ -80,7 +82,9 @@ Writer : Self {
         const small = slot.offset.as<usize>()
         early slot.offset < 4096 && self.direct(target, slot, small)
         early slot.offset >= 0xfffffffffffff001 && self.direct(target, slot, (0 - slot.offset).as<usize>() | 4096)
-        const scratch = operators.pick(slot.base == 17 || target.code == 16, 16, 17)
+        const reuse = target.code != slot.base && target.code != 31
+        const spare = operators.pick(slot.base == 17, 16, 17)
+        const scratch = operators.pick(reuse, target.code, spare)
         self.immediate(Register { code: scratch }, slot.offset)
         self.emit(0x8b206000 | (scratch << 16) | (slot.base << 5) | target.code)
     }
@@ -98,7 +102,9 @@ Writer : Self {
         const scaled = word.scaled(slot.offset, 8)
         early scaled && self.access(register, slot.base, 0xf9000000 | flag | ((slot.offset.as<usize>() / 8) << 10))
         early self.nearby(register, slot, flag)
-        const scratch = operators.pick(register.code == 17 || slot.base == 17, 16, 17)
+        const reuse = load && register.code != slot.base && register.code != 31
+        const spare = operators.pick(register.code == 17 || slot.base == 17, 16, 17)
+        const scratch = operators.pick(reuse, register.code, spare)
         self.address(Register { code: scratch }, slot)
         self.access(register, scratch, 0xf9000000 | flag)
     }
@@ -130,25 +136,40 @@ Writer : Self {
         self.move(target, source)
         true
     }
+    fn take(self: &var Self, target: Register, lane: usize) {
+        let emit = vector.Writer { stream: self.stream }
+        emit.extract(target.code, lane, true)
+    }
+    fn give(self: &var Self, lane: usize, source: Register) {
+        let emit = vector.Writer { stream: self.stream }
+        emit.insert(lane, source.code, true)
+    }
     pub fn fetch(self: &var Self, target: Register, home: Home) {
         const code = register(home.owned)
         early code < 32 && self.relay(target, Register { code })
-        early !pool.spilled(home.owned) && self.stream.reject()
+        early pool.vector(home.owned) => self.take(target, pool.lane(home.owned))
+        early !pool.spilled(home.owned) && !pool.dropped(home.owned) && self.stream.reject()
         self.load(target, spill(home))
     }
     pub fn keep(self: &var Self, source: Register, home: Home) {
         const code = register(home.owned)
         early code < 32 && self.relay(Register { code }, source)
         early home.owned == pool.absent
-        early !pool.spilled(home.owned) && self.stream.reject()
+        early pool.vector(home.owned) => self.give(pool.lane(home.owned), source)
+        early !pool.spilled(home.owned) && !pool.dropped(home.owned) && self.stream.reject()
         self.store(source, spill(home))
     }
     fn settle(self: &var Self, target: Home, source: Register) -> bool {
         self.keep(source, target)
         true
     }
+    fn shifted(self: &var Self, target: Home, source: Home) -> bool {
+        let emit = vector.Writer { stream: self.stream }
+        emit.glide(target.owned, source.owned, target.slots)
+    }
     pub fn glide(self: &var Self, target: Home, source: Home) {
         early target.owned == pool.absent
+        early self.shifted(target, source)
         const code = register(source.owned)
         early code < 32 && self.settle(target, Register { code })
         const scratch = Register { code: 16 }

@@ -4,6 +4,7 @@ import machine.plan.emit.patch
 import machine.register.pool
 import site.text.ascii
 import ssa.graph
+import vector
 
 pub struct Move {
     pub goal: u8
@@ -18,13 +19,6 @@ pub struct Access {
 }
 
 Access : Copy {}
-
-struct Slot {
-    code: u8
-    offset: u64
-}
-
-Slot : Copy {}
 
 pub view Writer {
     pub stream: &var patch.Stream
@@ -146,21 +140,24 @@ Writer : Self {
     }
     fn direct(self: &var Self, left: u8, right: u8, pair: [encoding.Word; 2]) -> bool {
         early self.paired(left, right) => true
-        early left < 16 => self.access(Access { opcode: 0x3b, code: left }, home(pair[1]))
+        early left < 16 && !pool.vector(pair[1].owned) => self.access(Access { opcode: 0x3b, code: left }, home(pair[1]))
         false
     }
     pub fn compare(self: &var Self, pair: [encoding.Word; 2]) {
         let left = placed(pair[0].owned)
         let right = placed(pair[1].owned)
         early self.direct(left, right, pair)
-        early right < 16 && right != 3 && self.access(Access { opcode: 0x39, code: right }, home(pair[0]))
+        const open = right < 16 && right != 3 && !pool.vector(pair[0].owned)
+        early open && self.access(Access { opcode: 0x39, code: right }, home(pair[0]))
         self.stream.put(&[0x53])
-        self.load(encoding.Register { code: 3 }, home(pair[0]))
+        self.fetch(encoding.Register { code: 3 }, pair[0])
         early right < 16 && self.weigh(right)
+        early pool.vector(pair[1].owned) => (vector.Writer { stream: self.stream }).weigh(pool.lane(pair[1].owned).as<u8>())
         self.access(Access { opcode: 0x3b, code: 3 }, home(pair[1]))
         self.stream.put(&[0x5b])
     }
     fn buried(self: &var Self, word: encoding.Word, term: graph.Term) -> u8 {
+        early pool.vector(word.owned) => (vector.Writer { stream: self.stream }).probe(pool.lane(word.owned).as<u8>(), term == graph.Term.zero)
         self.access(Access { opcode: 0x83, code: 7 }, home(word))
         self.stream.byte(0)
         early term == graph.Term.zero => 0x84
@@ -198,62 +195,69 @@ Writer : Self {
         true
     }
     pub fn fetch(self: &var Self, goal: encoding.Register, word: encoding.Word) {
-        let code = placed(word.owned)
+        const code = placed(word.owned)
         early self.relay(Move { goal: goal.code, source: code }, code < 16)
-        early !pool.spilled(word.owned)
+        early pool.vector(word.owned) => (vector.Writer { stream: self.stream }).extract(vector.Lane { goal: goal.code, source: pool.lane(word.owned).as<u8>() }, true)
+        early !pool.spilled(word.owned) && !pool.dropped(word.owned)
         self.load(goal, home(word))
     }
     pub fn settle(self: &var Self, source: encoding.Register, word: encoding.Word) {
-        let code = placed(word.owned)
+        const code = placed(word.owned)
         early self.relay(Move { goal: code, source: source.code }, code < 16)
-        early !pool.spilled(word.owned)
+        early pool.vector(word.owned) => (vector.Writer { stream: self.stream }).insert(vector.Lane { goal: pool.lane(word.owned).as<u8>(), source: source.code }, true)
+        early !pool.spilled(word.owned) && !pool.dropped(word.owned)
         self.store(source, home(word))
     }
     fn moved(self: &var Self, into: encoding.Word, from: encoding.Word) -> bool {
-        let source = placed(from.owned)
-        let goal = placed(into.owned)
+        let emit = vector.Writer { stream: self.stream }
+        early emit.glide(into.owned, from.owned, [home(into), home(from)]) => true
+        const source = placed(from.owned)
+        const goal = placed(into.owned)
         early source < 16 && goal < 16 => self.relay(Move { goal, source }, true)
-        early source < 16 && pool.spilled(into.owned) => self.access(Access { opcode: 0x89, code: source }, home(into))
+        early source < 16 && (pool.spilled(into.owned) || pool.dropped(into.owned)) => self.access(Access { opcode: 0x89, code: source }, home(into))
         false
     }
     pub fn glide(self: &var Self, into: encoding.Word, from: encoding.Word) -> bool {
         early into.owned == from.owned => true
         early self.moved(into, from) => true
-        let goal = placed(into.owned)
-        early goal < 16 && pool.spilled(from.owned) => self.access(Access { opcode: 0x8b, code: goal }, home(from))
+        const goal = placed(into.owned)
+        early goal < 16 && (pool.spilled(from.owned) || pool.dropped(from.owned)) => self.access(Access { opcode: 0x8b, code: goal }, home(from))
         self.access(Access { opcode: 0xff, code: 6 }, home(from))
         self.access(Access { opcode: 0x8f, code: 0 }, home(into))
-    }
-    fn exchange(self: &var Self, slot: Slot) -> bool {
-        self.stream.byte(encoding.marker(slot.code, 0))
-        self.stream.byte(0x87)
-        early encoding.short(slot.offset) => self.displaced(0x45 + ((slot.code & 7) << 3), slot.offset)
-        self.stream.byte(0x85 + ((slot.code & 7) << 3))
-        self.stream.little(4, slot.offset)
-        true
     }
     fn flip(self: &var Self, move: Move) -> bool {
         self.stream.put(&[encoding.marker(move.goal, move.source), 0x87, 0xc0 + ((move.goal & 7) << 3) + (move.source & 7)])
         true
     }
     fn traded(self: &var Self, left: u64, right: u64, depth: u64) -> bool {
-        let first = placed(left)
-        let second = placed(right)
-        early first < 16 && second < 16 => self.flip(Move { goal: first, source: second })
-        early first < 16 && pool.spilled(right) => self.exchange(Slot { code: first, offset: home(encoding.Word { owned: right, depth }) })
+        let emit = vector.Writer { stream: self.stream }
+        const first = home(encoding.Word { owned: left, depth })
+        const second = home(encoding.Word { owned: right, depth })
+        early emit.swap(left, right, [first, second]) => true
+        const one = placed(left)
+        const two = placed(right)
+        early one < 16 && two < 16 => self.flip(Move { goal: one, source: two })
+        early one < 16 && (pool.spilled(right) || pool.dropped(right)) => self.access(Access { opcode: 0x87, code: one }, second)
         false
+    }
+    fn via(self: &var Self, code: u8, pair: [u64; 2], depth: u64) -> bool {
+        const high = code >= 8
+        const push: [u8; 2] = [0x41, 0x50 + (code & 7)]
+        const pop: [u8; 2] = [0x41, 0x58 + (code & 7)]
+        self.stream.put(&push[ascii.select(high, [0, 1]).as<usize>()..])
+        self.fetch(encoding.Register { code }, encoding.Word { owned: pair[0], depth })
+        self.glide(encoding.Word { owned: pair[0], depth }, encoding.Word { owned: pair[1], depth })
+        self.settle(encoding.Register { code }, encoding.Word { owned: pair[1], depth })
+        self.stream.put(&pop[ascii.select(high, [0, 1]).as<usize>()..])
+        true
     }
     pub fn swap(self: &var Self, left: u64, right: u64, depth: u64) -> bool {
         early left == right => true
         early self.traded(left, right, depth) => true
-        let second = placed(right)
-        early second < 16 && pool.spilled(left) => self.exchange(Slot { code: second, offset: home(encoding.Word { owned: left, depth }) })
-        self.stream.put(&[0x53])
-        self.load(encoding.Register { code: 3 }, home(encoding.Word { owned: left, depth }))
-        self.exchange(Slot { code: 3, offset: home(encoding.Word { owned: right, depth }) })
-        self.store(encoding.Register { code: 3 }, home(encoding.Word { owned: left, depth }))
-        self.stream.put(&[0x5b])
-        true
+        const second = placed(right)
+        early second < 16 && (pool.spilled(left) || pool.dropped(left)) => self.access(Access { opcode: 0x87, code: second }, home(encoding.Word { owned: left, depth }))
+        const code = ascii.select(placed(left) == 3 || second == 3, [11, 3])
+        self.via(code, [left, right], depth)
     }
     pub fn fork(self: &var Self, target: patch.Target, opcode: u8) {
         self.stream.byte(0x0f)

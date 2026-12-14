@@ -1,0 +1,212 @@
+import frame.word
+import machine.plan.emit.patch
+import machine.register.pool
+import site.text.operators
+
+pub struct Place {
+    pub base: usize
+    pub offset: u64
+}
+
+Place : Copy {}
+
+pub view Writer {
+    pub stream: &var patch.Stream
+}
+
+pub fn spill(slots: u64, index: usize) -> u64 {
+    0 - ((slots >> 32) + (index.as<u64>() + 1) * 2) * 8
+}
+
+pub fn count(saved: u64) -> usize {
+    const bits = (saved >> 32) & 0xff00
+    let total: usize = 0
+    for index in 8..16 { total += ((bits >> index.as<u64>()) & 1).as<usize>() }
+    total
+}
+
+fn narrow(slots: u64, index: usize) -> u64 {
+    0 - ((slots & 0xffffffff) + index.as<u64>() + 1) * 8
+}
+
+fn lane(owned: u64) -> usize {
+    early owned == pool.bridge => 8
+    early pool.machine(owned) => pool.slot(owned)
+    32
+}
+
+fn scratch(target: usize, base: usize, mode: usize) -> usize {
+    const reuse = mode == 1 && target != base && target != 31
+    const spare = operators.pick(base == 17 || ((mode & 2) == 0 && target == 17), 16, 17)
+    operators.pick(reuse, target, spare)
+}
+
+Writer : Self {
+    pub fn emit(self: &var Self, opcode: usize) {
+        self.stream.little(4, opcode.as<u64>())
+    }
+    fn load(self: &var Self, target: usize, value: u64) {
+        for shift in 0..4 {
+            const part = (value >> (shift * 16).as<u64>()) & 0xffff
+            early shift > 0 && part == 0 => continue
+            const base = operators.pick(shift == 0, 0xd2800000, 0xf2800000)
+            self.emit(word.march(target, word.Immediate { value: part.as<usize>(), shift, base }))
+        }
+    }
+    fn locate(self: &var Self, target: usize, place: Place) {
+        const offset = place.offset
+        early offset < 4096 => self.emit(0x91000000 | (offset.as<usize>() << 10) | (place.base << 5) | target)
+        early offset >= 0xfffffffffffff001 => self.emit(0xd1000000 | (((0 - offset).as<usize>() & 4095) << 10) | (place.base << 5) | target)
+        const reuse = target != place.base && target != 31
+        const spare = operators.pick(place.base == 17, 16, 17)
+        const chosen = operators.pick(reuse, target, spare)
+        self.load(chosen, offset)
+        self.emit(0x8b206000 | (chosen << 16) | (place.base << 5) | target)
+    }
+    fn put(self: &var Self, lane: usize, base: usize, opcode: usize) -> bool {
+        self.emit(opcode | (base << 5) | lane)
+        true
+    }
+    fn reach(self: &var Self, lane: usize, place: Place, mode: usize) {
+        const load = (mode & 1) != 0
+        const wide = (mode & 2) != 0
+        const flag = operators.pick(load, 0x00400000, 0)
+        const step = operators.pick(wide, 16, 8)
+        const head = operators.pick(wide, 0x3d800000, 0xf9000000) | flag
+        const near = operators.pick(wide, 0x3c800000, 0xf8000000) | flag
+        early word.scaled(place.offset, step.as<u64>()) && self.put(lane, place.base, head | ((place.offset.as<usize>() / step) << 10))
+        early place.offset < 256 && self.put(lane, place.base, near | (place.offset.as<usize>() << 12))
+        early place.offset >= 0xffffffffffffff00 && self.put(lane, place.base, near | ((place.offset.as<usize>() & 511) << 12))
+        const chosen = scratch(lane, place.base, mode)
+        self.locate(chosen, place)
+        self.put(lane, chosen, head)
+    }
+    pub fn quad(self: &var Self, lane: usize, place: Place, load: bool) {
+        self.reach(lane, place, operators.pick(load, 3, 2))
+    }
+    fn paired(self: &var Self, lanes: [usize; 2], place: Place, load: bool) {
+        const base = operators.pick(load, 0xad400000, 0xad000000) | (lanes[1] << 10)
+        const fit = (place.offset & 15) == 0 && (place.offset <= 1008 || place.offset >= 0xfffffffffffffc00)
+        early fit && self.put(lanes[0], place.base, base | ((((place.offset >> 4) & 127).as<usize>()) << 15))
+        const scratch = operators.pick(place.base == 17, 16, 17)
+        self.locate(scratch, place)
+        self.put(lanes[0], scratch, base)
+    }
+    pub fn preserve(self: &var Self, saved: u64, start: u64, load: bool) {
+        const bits = (saved >> 32) & 0xff00
+        early bits == 0
+        let list: [usize; 8] = [0; 8]
+        let used: usize = 0
+        for index in 8..16 {
+            early (bits & (1 << index.as<u64>())) == 0 => continue
+            list[used] = index
+            used += 1
+        }
+        let rank: u64 = 0
+        let at: usize = 0
+        loop {
+            early at + 1 >= used => break
+            const offset = 0 - (start + (rank + 2) * 2) * 8
+            self.paired([list[at + 1], list[at]], Place { base: 29, offset }, load)
+            rank += 2
+            at += 2
+        }
+        early at >= used
+        const offset = 0 - (start + (rank + 1) * 2) * 8
+        self.quad(list[at], Place { base: 29, offset }, load)
+    }
+    pub fn copy(self: &var Self, target: usize, source: usize) {
+        early target == source
+        self.emit(0x4ea01c00 | (source << 16) | (source << 5) | target)
+    }
+    pub fn extract(self: &var Self, target: usize, lane: usize, wide: bool) {
+        const base = operators.pick(wide, 0x9e660000, 0x1e260000)
+        self.emit(base | (lane << 5) | target)
+    }
+    pub fn insert(self: &var Self, lane: usize, source: usize, wide: bool) {
+        const base = operators.pick(wide, 0x9e670000, 0x1e270000)
+        self.emit(base | (source << 5) | lane)
+    }
+    fn duplicate(self: &var Self, target: usize, source: usize) -> bool {
+        self.copy(target, source)
+        true
+    }
+    fn save(self: &var Self, lane: usize, place: Place, load: bool) -> bool {
+        self.quad(lane, place, load)
+        true
+    }
+    fn bounce(self: &var Self, target: Place, source: Place) -> bool {
+        self.reach(16, source, 1)
+        self.reach(16, target, 0)
+        self.reach(16, Place { base: source.base, offset: source.offset + 8 }, 1)
+        self.reach(16, Place { base: target.base, offset: target.offset + 8 }, 0)
+        true
+    }
+    fn push(self: &var Self, opcode: usize) -> bool {
+        self.emit(opcode)
+        true
+    }
+    fn stash(self: &var Self, source: u64, slots: u64) -> bool {
+        early pool.vector(source) => self.push(0x3c9f0fe0 | pool.lane(source))
+        self.emit(0xd10043ff)
+        self.bounce(Place { base: 31, offset: 0 }, Place { base: 29, offset: spill(slots, pool.slot(source)) })
+    }
+    fn restore(self: &var Self, target: u64, slots: u64) -> bool {
+        early pool.vector(target) => self.push(0x3cc107e0 | pool.lane(target))
+        self.bounce(Place { base: 29, offset: spill(slots, pool.slot(target)) }, Place { base: 31, offset: 0 })
+        self.emit(0x910043ff)
+        true
+    }
+    fn wire(self: &var Self, first: usize, second: usize, into: bool) -> bool {
+        early into => self.enter(first, second)
+        self.extract(first, second, true)
+        true
+    }
+    fn enter(self: &var Self, lane: usize, source: usize) -> bool {
+        self.insert(lane, source, true)
+        true
+    }
+    fn bridge(self: &var Self, lane: usize, offset: u64, load: bool) -> bool {
+        early load => self.fetch(lane, offset)
+        self.extract(16, lane, true)
+        self.reach(16, Place { base: 29, offset }, 0)
+        true
+    }
+    fn fetch(self: &var Self, lane: usize, offset: u64) -> bool {
+        self.reach(16, Place { base: 29, offset }, 1)
+        self.insert(lane, 16, true)
+        true
+    }
+    fn spill(self: &var Self, target: u64, source: u64, slots: u64) -> bool {
+        early pool.vector(target) && pool.dropped(source) => self.save(pool.lane(target), Place { base: 29, offset: spill(slots, pool.slot(source)) }, true)
+        early pool.dropped(target) && pool.dropped(source) => self.bounce(Place { base: 29, offset: spill(slots, pool.slot(target)) }, Place { base: 29, offset: spill(slots, pool.slot(source)) })
+        false
+    }
+    fn pure(self: &var Self, target: u64, source: u64, slots: u64) -> bool {
+        early pool.vector(target) && pool.vector(source) => self.duplicate(pool.lane(target), pool.lane(source))
+        early pool.vector(source) && pool.dropped(target) => self.save(pool.lane(source), Place { base: 29, offset: spill(slots, pool.slot(target)) }, false)
+        self.spill(target, source, slots)
+    }
+    fn narrow(self: &var Self, target: u64, source: u64, slots: u64) -> bool {
+        early pool.vector(target) && pool.spilled(source) => self.bridge(pool.lane(target), narrow(slots, pool.slot(source)), true)
+        early pool.spilled(target) && pool.vector(source) => self.bridge(pool.lane(source), narrow(slots, pool.slot(target)), false)
+        false
+    }
+    fn cross(self: &var Self, target: u64, source: u64, slots: u64) -> bool {
+        const goal = lane(target)
+        const from = lane(source)
+        early pool.vector(target) && from < 32 => self.wire(pool.lane(target), from, true)
+        early goal < 32 && pool.vector(source) => self.wire(goal, pool.lane(source), false)
+        self.narrow(target, source, slots)
+    }
+    fn swap(self: &var Self, target: u64, source: u64, slots: u64) -> bool {
+        early target == pool.relay => self.stash(source, slots)
+        early source == pool.relay => self.restore(target, slots)
+        false
+    }
+    pub fn glide(self: &var Self, target: u64, source: u64, slots: u64) -> bool {
+        early target == source || self.swap(target, source, slots) => true
+        early self.pure(target, source, slots) => true
+        self.cross(target, source, slots)
+    }
+}

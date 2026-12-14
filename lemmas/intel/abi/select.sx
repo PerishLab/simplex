@@ -1,5 +1,5 @@
 import encoding
-import intel.encode
+import intel.{encode, vector}
 import ir.layout.memory
 import machine.frame
 import machine.plan.call.{plan, table}
@@ -9,16 +9,7 @@ import site.text.{ascii, operators}
 import slab
 import ssa.{catalog, graph}
 
-pub struct Mode {
-    pub depth: u64
-    pub arity: u64
-    pub native: bool
-    pub fast: bool
-    pub turn: bool
-    pub anchor: u64
-}
-
-Mode : Copy {}
+pub type Mode = encoding.Mode
 
 pub view Frame {
     pub stream: &var patch.Stream
@@ -48,14 +39,14 @@ Frame : Self {
     pub fn encode(self: &var Self) -> encode.Writer {
         encode.Writer { stream: self.stream }
     }
+    pub fn vector(self: &var Self) -> vector.Writer {
+        vector.Writer { stream: self.stream }
+    }
     pub fn encoding(self: &var Self) -> encoding.Writer {
         encoding.Writer { stream: self.stream }
     }
     pub fn slab(self: &var Self) -> slab.Writer {
         slab.Writer { stream: self.stream }
-    }
-    pub fn frame(self: &var Self) -> frame.Writer {
-        frame.Writer { stream: self.stream }
     }
     pub fn home(self: &Self, value: usize) -> u64 {
         self.homes[value]
@@ -150,30 +141,33 @@ Frame : Self {
         let emit = self.slab()
         emit.parallel(&var work, count, depth)
     }
-    fn haul(self: &var Self, goal: encoding.Register, offset: u64) -> bool {
-        let emit = self.encode()
-        emit.recall(goal, offset)
-        true
+    fn bridge(self: &var Self, lane: u8, offset: u64, load: bool) -> bool {
+        let emit = self.vector()
+        emit.bridge(encoding.Memory { base: 4, offset, width: 8 }, lane, load)
     }
-    fn stash(self: &var Self, word: encoding.Word, offset: u64) -> bool {
-        early !pool.spilled(word.owned) => true
+    fn lift(self: &var Self, word: encoding.Word, offset: u64) -> bool {
+        let code = encode.placed(word.owned)
+        early code < 16 => self.recall(code, offset)
+        early pool.vector(word.owned) => self.bridge(pool.lane(word.owned).as<u8>(), offset, true)
+        early !pool.spilled(word.owned) && !pool.dropped(word.owned) => true
         let emit = self.encode()
         emit.stack(encode.Access { opcode: 0xff, code: 6 }, offset)
         emit.access(encode.Access { opcode: 0x8f, code: 0 }, encode.home(word))
     }
-    fn lift(self: &var Self, word: encoding.Word, offset: u64) -> bool {
-        let code = encode.placed(word.owned)
-        early code < 16 => self.haul(encoding.Register { code }, offset)
-        self.stash(word, offset)
-    }
-    fn store(self: &var Self, source: encoding.Register, offset: u64) -> bool {
+    fn recall(self: &var Self, code: u8, offset: u64) -> bool {
         let emit = self.encode()
-        emit.plant(source, offset)
+        emit.recall(encoding.Register { code }, offset)
+        true
+    }
+    fn store(self: &var Self, source: u8, offset: u64) -> bool {
+        let emit = self.encode()
+        emit.plant(encoding.Register { code: source }, offset)
         true
     }
     fn deposit(self: &var Self, word: encoding.Word, offset: u64) -> bool {
         const index = encode.placed(word.owned)
-        early index < 16 => self.store(encoding.Register { code: index }, offset)
+        early index < 16 => self.store(index, offset)
+        early pool.vector(word.owned) => self.bridge(pool.lane(word.owned).as<u8>(), offset, false)
         let emit = self.encode()
         emit.access(encode.Access { opcode: 0xff, code: 6 }, encode.home(word))
         emit.stack(encode.Access { opcode: 0x8f, code: 0 }, offset)
@@ -188,13 +182,13 @@ Frame : Self {
     fn wide(self: &var Self, item: graph.Node, radio: usize, pad: u64) -> bool {
         const depth = self.mode.depth
         for index in 0..radio { self.lift(encoding.Word { owned: self.homes[item.outputs.start + index], depth }, ((radio - 1 - index) * 8).as<u64>()) }
-        let emit = self.frame()
+        let emit = frame.Writer { stream: self.stream }
         emit.bump(radio.as<u64>() * 8 + pad)
         true
     }
     fn results(self: &var Self, item: graph.Node, pad: u64) {
         self.receive(item, &[0, 2])
-        let emit = self.frame()
+        let emit = frame.Writer { stream: self.stream }
         emit.bump(pad)
     }
     fn pass(self: &var Self, item: graph.Node, arity: usize, radio: usize) -> u64 {
@@ -249,11 +243,17 @@ Frame : Self {
         early mode != plan.Mode.indirect => false
         self.plant(item, ordinal)
     }
+    fn clean(self: &var Self) {
+        early !self.mode.has(8)
+        let emit = self.vector()
+        emit.upper()
+    }
     pub fn invoke(self: &var Self, item: graph.Node, ordinal: usize) -> bool {
         const target = catalog.entry(self.table, ordinal)
         let arity = target.header.arity.as<usize>()
         let radio = target.header.radio.as<usize>()
         const pad = self.pass(item, arity, radio)
+        self.clean()
         const turn = self.mode.turn
         let emit = self.encode()
         emit.ring(patch.Target.routine(ordinal), turn)
@@ -263,7 +263,7 @@ Frame : Self {
     }
     fn parked(self: &var Self, item: graph.Node, count: usize) -> bool {
         self.place(item, count)
-        const lanes = channels(self.mode.native)
+        const lanes = channels(self.mode.has(1))
         let emit = self.encode()
         for index in 0..3 { emit.recall(encoding.Register { code: lanes[index] }, ((count - 1 - index) * 8).as<u64>()) }
         true
@@ -271,13 +271,14 @@ Frame : Self {
     fn deliver(self: &var Self, item: graph.Node, count: usize) {
         early count == 0
         early count > 3 && self.parked(item, count)
-        const lanes = channels(self.mode.native)
+        const lanes = channels(self.mode.has(1))
         self.arrange(item, &lanes[..count])
     }
     pub fn host(self: &var Self, item: graph.Node) {
         let count = memory.henna(item.operand)
         early item.operand == 0 && self.stream.reject()
         self.deliver(item, count)
+        self.clean()
         const turn = self.mode.turn
         let emit = self.encode()
         emit.ring(patch.Target.runtime(operators.widen(item.operand >= 9, item.operand + 3, item.operand - 1).as<usize>()), turn)

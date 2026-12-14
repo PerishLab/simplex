@@ -1,42 +1,12 @@
-import plan.machine.{code, operand, tape}
+import plan.machine.tape
+import register.dual.bank
 import register.{hint, pool, rule, span}
 import site.text.operators
 import ssa.graph
 
-struct Active {
-    owned: [u64; 32]
-    until: [u64; 32]
-    bound: [u64; 32]
-    used: usize
-}
-
-struct Spills {
-    until: [u64; 128]
-    used: usize
-}
-
-struct Window {
-    value: usize
-    open: u64
-    stop: u64
-}
-
-Window : Copy {}
-
-struct Seat {
-    saved: u64
-    value: usize
-    open: u64
-    stop: u64
-    across: bool
-    slot: usize
-}
-
-Seat : Copy {}
-
 view State {
-    active: &var Active
-    spills: &var Spills
+    active: &var bank.Active
+    spills: &var bank.Spills
     kind: pool.Pool
 }
 
@@ -53,182 +23,55 @@ view Scan {
 
 Scan : Copy {}
 
-Active : Self {
-    fn expire(self: &var Self, start: u64) {
-        let next: usize = 0
-        for index in 0..self.used {
-            early self.until[index] < start => continue
-            self.owned[next] = self.owned[index]
-            self.until[next] = self.until[index]
-            self.bound[next] = self.bound[index]
-            next += 1
-        }
-        self.used = next
-    }
-    fn taken(self: &Self, slot: usize) -> bool {
-        let found = false
-        for index in 0..self.used {
-            early found || self.owned[index] != slot.as<u64>() => continue
-            found = true
-        }
-        found
-    }
-    fn search(self: &Self, mask: u64, count: usize) -> usize {
-        let found = count
-        for index in 0..count {
-            early found < count || (mask & (1 << index.as<u64>())) == 0 || self.taken(index) => continue
-            found = index
-        }
-        found
-    }
-    fn choose(self: &Self, kind: pool.Pool, across: bool) -> usize {
-        early across => self.search(kind.callee, kind.count)
-        let found = self.search(kind.caller, kind.count)
-        early found < kind.count => found
-        self.search(kind.callee, kind.count)
-    }
-    fn prefer(self: &Self, pick: usize, index: usize) -> usize {
-        early pick == self.used => index
-        let longer = self.until[index] > self.until[pick]
-        let tie = self.until[index] == self.until[pick] && self.bound[index] > self.bound[pick]
-        early longer || tie => index
-        pick
-    }
-    fn evict(self: &Self, mask: u64) -> usize {
-        let pick = self.used
-        for index in 0..self.used {
-            early (mask & (1 << self.owned[index])) == 0 => continue
-            pick = self.prefer(pick, index)
-        }
-        pick
-    }
-    fn insert(self: &var Self, slot: usize, stop: u64, value: usize) {
-        self.owned[self.used] = slot.as<u64>()
-        self.until[self.used] = stop
-        self.bound[self.used] = value.as<u64>()
-        self.used += 1
-    }
-    fn inherit(self: &var Self, item: code.Code, seat: Seat, mask: u64) -> bool {
-        early !item.effect.reuse || item.left.kind != operand.Kind.virtual => false
-        const source = operand.index(item.left).as<u64>()
-        const point = seat.open - 2
-        const allowed = mask & (item.effect.hazard ^ 0xffffffffffffffff)
-        let found = false
-        for index in 0..self.used {
-            early found || !hint.allowed(self.owned[index], allowed) => continue
-            early self.bound[index] != source || self.until[index] != point => continue
-            self.bound[index] = seat.value.as<u64>()
-            self.until[index] = seat.stop
-            found = true
-        }
-        found
-    }
-    fn offer(self: &Self, kind: pool.Pool, mask: u64, bias: u64) -> usize {
-        early hint.allowed(bias, mask) && !self.taken(bias.as<usize>()) => bias.as<usize>()
-        const free = self.search(mask & kind.caller, kind.count)
-        early free < kind.count => free
-        self.search(mask & kind.callee, kind.count)
-    }
-    fn replaceable(self: &Self, index: usize, stop: u64) -> bool {
-        index < self.used && self.until[index] > stop
-    }
-    fn displace(self: &var Self, index: usize, seat: Seat) -> Window {
-        const freed = self.owned[index]
-        const prior = self.bound[index].as<usize>()
-        const stop = self.until[index]
-        self.owned[index] = freed
-        self.until[index] = seat.stop
-        self.bound[index] = seat.value.as<u64>()
-        Window { value: prior, open: freed, stop }
-    }
-}
-
-Spills : Self {
-    fn count(self: &Self) -> usize {
-        self.used
-    }
-    fn update(self: &var Self, index: usize, window: Window) -> usize {
-        self.until[index] = window.stop
-        index
-    }
-    fn reuse(self: &var Self, window: Window) -> usize {
-        let limit = operators.widen(self.used > 128, 128, self.used.as<u64>()).as<usize>()
-        let found = limit
-        for index in 0..limit {
-            early found < limit || self.until[index] >= window.open => continue
-            found = index
-        }
-        early found < limit => self.update(found, window)
-        let fresh = self.used
-        self.used += 1
-        early fresh < 128 => self.update(fresh, window)
-        fresh
-    }
-    fn spill(self: &var Self, home: &var [u64], window: Window) -> usize {
-        let slot = self.reuse(window)
-        home[window.value] = 256 + slot.as<u64>()
-        self.used
-    }
-}
-
-fn instruction(words: &[u64], point: u64) -> code.Code {
-    early point % 3 != 2 => code.plain(0)
-    code.read(words, (point / 3).as<usize>())
-}
-
-fn relay(homes: &var [u64], item: code.Code, seat: Seat) -> u64 {
-    homes[seat.value] = homes[operand.index(item.left)]
-    seat.saved
-}
-
-State : Self {
-    fn claim(self: &var Self, home: &var [u64], seat: Seat) -> u64 {
-        home[seat.value] = seat.slot.as<u64>()
-        self.active.insert(seat.slot, seat.stop, seat.value)
-        early (self.kind.callee & (1 << seat.slot.as<u64>())) == 0 => seat.saved
-        seat.saved | (1 << seat.slot.as<u64>())
-    }
-    fn place(self: &var Self, home: &var [u64], tape: &span.Tape, seat: Seat) -> pool.Outcome {
-        let slot = self.active.choose(self.kind, seat.across)
-        let found = Seat { slot, ..seat }
-        early slot < self.kind.count => pool.Outcome { spills: self.spills.count(), saved: self.claim(home, found), live: true }
-        let mask = operators.widen(seat.across, self.kind.callee, self.kind.callee | self.kind.caller)
-        let old = self.active.evict(mask)
-        early !self.active.replaceable(old, seat.stop) => pool.Outcome { spills: self.spills.spill(home, Window { value: seat.value, open: seat.open, stop: seat.stop }), saved: seat.saved, live: true }
-        let prior = self.active.displace(old, seat)
-        let freed = prior.open
-        let next = self.spills.spill(home, Window { open: tape.opening(prior.value), ..prior })
-        home[seat.value] = freed
-        let kept = operators.widen((self.kind.callee & (1 << freed)) != 0, seat.saved | (1 << freed), seat.saved)
-        pool.Outcome { spills: next, saved: kept, live: true }
-    }
-    fn select(self: &var Self, scan: Scan, homes: &var [u64], seat: Seat) -> u64 {
-        const open = seat.open
-        const stop = seat.stop
-        self.active.expire(open - open % 3)
-        const kind = self.kind
-        const blocked = scan.ranges.blocked(rule.Range { start: open.as<usize>(), stop: stop.as<usize>() })
-        const mask = (kind.caller | kind.callee) & (blocked ^ 0xffffffffffffffff)
-        const item = instruction(scan.words, open)
-        early self.active.inherit(item, seat, mask) => relay(homes, item, seat)
-        const slot = self.active.offer(kind, mask, hint.at(scan.hints, seat.value))
-        early slot < kind.count => self.claim(homes, Seat { slot, ..seat })
-        self.spills.spill(homes, Window { value: seat.value, open, stop })
-        seat.saved
-    }
-}
-
 pub view Input {
     pub program: &tape.Tape
     pub routine: &graph.Routine
     pub hints: &[u64]
 }
 
+State : Self {
+    fn claim(self: &var Self, home: &var [u64], seat: bank.Seat, slot: usize) -> u64 {
+        home[seat.value] = slot.as<u64>()
+        self.active.insert(slot, seat.stop, seat.value)
+        early (self.kind.callee & (1 << slot.as<u64>())) == 0 => seat.saved
+        seat.saved | (1 << slot.as<u64>())
+    }
+    fn place(self: &var Self, home: &var [u64], tape: &span.Tape, seat: bank.Seat) -> pool.Outcome {
+        const across = seat.class != 0
+        const slot = self.active.choose(self.kind, across)
+        early slot < self.kind.count => pool.Outcome { spills: self.spills.count(), saved: self.claim(home, seat, slot), live: true }
+        const mask = operators.widen(across, self.kind.callee, self.kind.callee | self.kind.caller)
+        const old = self.active.evict(mask)
+        early !self.active.replaceable(old, seat.stop) => pool.Outcome { spills: self.spills.spill(home, bank.Window { value: seat.value, open: seat.open, stop: seat.stop, class: 0 }), saved: seat.saved, live: true }
+        const prior = self.active.displace(old, seat)
+        const freed = prior.open
+        const next = self.spills.spill(home, bank.Window { open: tape.opening(prior.value), class: 0, ..prior })
+        home[seat.value] = freed
+        const kept = operators.widen((self.kind.callee & (1 << freed)) != 0, seat.saved | (1 << freed), seat.saved)
+        pool.Outcome { spills: next, saved: kept, live: true }
+    }
+    fn select(self: &var Self, scan: Scan, homes: &var [u64], seat: bank.Seat) -> u64 {
+        const open = seat.open
+        const stop = seat.stop
+        self.active.expire(open - open % 3)
+        const kind = self.kind
+        const blocked = scan.ranges.blocked(rule.Range { start: open.as<usize>(), stop: stop.as<usize>() })
+        const mask = (kind.caller | kind.callee) & (blocked ^ 0xffffffffffffffff)
+        const item = bank.instruction(scan.words, open)
+        const allowed = mask & (item.effect.hazard ^ 0xffffffffffffffff)
+        early self.active.inherit(item, seat, allowed) => bank.relay(homes, item, seat)
+        const slot = self.active.offer(kind, mask, hint.at(scan.hints, seat.value))
+        early slot < kind.count => self.claim(homes, seat, slot)
+        self.spills.spill(homes, bank.Window { value: seat.value, open, stop, class: 0 })
+        seat.saved
+    }
+}
+
 fn walk(scan: Scan, kind: pool.Pool, homes: &var [u64], changed: u64) -> pool.Outcome {
     const ranges = scan.ranges
     for value in 0..homes.len() { homes[value] = pool.absent }
-    let active = Active { owned: [pool.absent; 32], until: [0; 32], bound: [0; 32], used: 0 }
-    let spills = Spills { until: [0; 128], used: 0 }
+    let active = bank.Active { owned: [pool.absent; 32], until: [0; 32], bound: [0; 32], used: 0 }
+    let spills = bank.Spills { until: [0; 128], used: 0 }
     let state = State { active: &var active, spills: &var spills, kind }
     let saved = changed & kind.callee
     for point in 0..ranges.heads.len() {
@@ -236,7 +79,7 @@ fn walk(scan: Scan, kind: pool.Pool, homes: &var [u64], changed: u64) -> pool.Ou
         loop {
             early value == pool.absent => break
             const index = value.as<usize>()
-            const seat = Seat { saved, value: index, open: ranges.opens[index], stop: ranges.stops[index], across: false, slot: 0 }
+            const seat = bank.Seat { saved, value: index, open: ranges.opens[index], stop: ranges.stops[index], class: 0, mask: 0 }
             saved = state.select(scan, homes, seat)
             value = ranges.links[index]
         }
@@ -246,28 +89,28 @@ fn walk(scan: Scan, kind: pool.Pool, homes: &var [u64], changed: u64) -> pool.Ou
 
 Band : Self {
     pub fn assign(self: &var Self, routine: &var graph.Routine, kind: pool.Pool) -> pool.Outcome {
-        let values = routine.tally.values
-        let blocks = routine.tally.blocks
-        let nodes = routine.tally.nodes
+        const values = routine.tally.values
+        const blocks = routine.tally.blocks
+        const nodes = routine.tally.nodes
         let homes = self.homes
         let scratch = self.scratch
         const fail = pool.Outcome { spills: 0, saved: 0, live: false }
         early kind.count == 0 || kind.count > 32 || values > homes.len() => fail
         early !span.build(routine, scratch) => fail
         for index in 0..values { homes[index] = pool.absent }
-        let active = Active { owned: [pool.absent; 32], until: [0; 32], bound: [0; 32], used: 0 }
-        let spills = Spills { until: [0; 128], used: 0 }
+        let active = bank.Active { owned: [pool.absent; 32], until: [0; 32], bound: [0; 32], used: 0 }
+        let spills = bank.Spills { until: [0; 128], used: 0 }
         let saved: u64 = 0
         for index in 0..values {
-            let tape = span.Tape { scratch, values, blocks, nodes }
-            let value = tape.ordered(index)
-            let open = tape.opening(value)
+            const tape = span.Tape { scratch, values, blocks, nodes }
+            const value = tape.ordered(index)
+            const open = tape.opening(value)
             early open == pool.absent => continue
             active.expire(open)
-            let stop = tape.closing(value)
-            let across = tape.crosses(open, stop)
+            const stop = tape.closing(value)
+            const across = operators.widen(tape.crosses(open, stop), 1, 0)
             let state = State { active: &var active, spills: &var spills, kind }
-            let step = state.place(homes, &tape, Seat { saved, value, open, stop, across, slot: 0 })
+            const step = state.place(homes, &tape, bank.Seat { saved, value, open, stop, class: across, mask: 0 })
             saved = step.saved
         }
         pool.Outcome { spills: spills.used, saved, live: true }

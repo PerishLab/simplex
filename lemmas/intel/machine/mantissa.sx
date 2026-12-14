@@ -1,90 +1,198 @@
-import machine.plan.emit.patch
+import abi.select
+import encoding
+import intel.{encode, vector}
+import machine.register.pool
 import site.text.ascii
+import ssa.graph
 
 pub view Emitter {
-    pub stream: &var patch.Stream
+    pub frame: &var select.Frame
 }
 
-fn prefix(wide: bool) -> u8 {
-    ascii.select(wide, [0xf2, 0xf3])
+fn operation(code: u8) -> u8 {
+    ascii.select(code == 31, [0x58, ascii.select(code == 30, [0x5c, ascii.select(code == 48, [0x59, 0x5e])])])
 }
 
-fn transfer(wide: bool) -> u8 {
-    ascii.select(wide, [0x48, 0x40])
+fn predicate(code: u8) -> u8 {
+    ascii.select(code == 4, [0, ascii.select(code == 5, [4, ascii.select(code == 6 || code == 8, [1, 2])])])
 }
 
 Emitter : Self {
-    fn arithmetic(self: &var Self, code: u8, wide: bool) {
-        const opcode = ascii.select(code == 31, [0x58, ascii.select(code == 30, [0x5c, ascii.select(code == 48, [0x59, 0x5e])])])
-        self.stream.put(&[prefix(wide), 0x0f, opcode, 0xc1])
+    fn load(self: &var Self, word: encoding.Word, scratch: u8) -> u8 {
+        let emit = self.frame.vector()
+        emit.slot(scratch, encode.home(word), 1)
+        scratch
     }
-    fn compare(self: &var Self, code: u8, wide: bool) -> bool {
+    fn enter(self: &var Self, scratch: u8, code: u8, wide: bool) -> u8 {
+        let emit = self.frame.vector()
+        emit.insert(vector.Lane { goal: scratch, source: code }, wide)
+        scratch
+    }
+    fn pull(self: &var Self, word: encoding.Word, scratch: u8, wide: bool) -> u8 {
+        early pool.vector(word.owned) => pool.lane(word.owned).as<u8>()
+        early pool.dropped(word.owned) => self.load(word, scratch)
+        const code = encode.placed(word.owned)
+        early code < 16 => self.enter(scratch, code, wide)
+        let emit = self.frame.vector()
+        emit.slot(scratch, encode.home(word), 2)
+        scratch
+    }
+    fn stage(self: &var Self, word: encoding.Word, goal: u8, wide: bool) {
+        const lane = self.pull(word, goal, wide)
+        early lane == goal
+        let emit = self.frame.vector()
+        emit.copy(vector.Lane { goal, source: lane })
+    }
+    fn move(self: &var Self, goal: u8, lane: u8) {
+        early goal == lane
+        let emit = self.frame.vector()
+        emit.copy(vector.Lane { goal, source: lane })
+    }
+    fn store(self: &var Self, lane: u8, word: encoding.Word, wide: bool) {
+        early word.owned == pool.absent
+        early pool.vector(word.owned) => self.move(pool.lane(word.owned).as<u8>(), lane)
+        let emit = self.frame.vector()
+        early pool.dropped(word.owned) && emit.slot(lane, encode.home(word), 0)
+        const code = encode.placed(word.owned)
+        early code < 16 => emit.extract(vector.Lane { goal: code, source: lane }, wide)
+        early emit.slot(lane, encode.home(word), 3)
+    }
+    fn finish(self: &var Self, item: graph.Node, peer: u8) {
+        const wide = (item.operand >> 8) != 0
+        const code = item.operand.as<u8>()
+        self.test(peer, predicate(code), wide)
+        const goal = self.frame.goal(encoding.Register { code: 0 }, item, 0)
+        self.take(goal)
+        self.frame.put(&[ascii.select(goal >= 8, [0x41, 0x40]), 0x83, 0xe0 + (goal & 7), 0x01])
+        self.frame.flush(encoding.Register { code: goal }, item, 0)
+    }
+    fn test(self: &var Self, peer: u8, kind: u8, wide: bool) {
+        let emit = self.frame.vector()
+        emit.compare(vector.Lane { goal: 0, source: peer }, kind, wide)
+    }
+    fn take(self: &var Self, goal: u8) {
+        let emit = self.frame.vector()
+        emit.extract(vector.Lane { goal, source: 0 }, false)
+    }
+    fn apply(self: &var Self, lane: vector.Lane, opcode: u8, wide: bool) {
+        let emit = self.frame.vector()
+        emit.scalar(lane, opcode, wide)
+    }
+    fn shift(self: &var Self, right: u8) -> u8 {
+        early right != 0 => right
+        let emit = self.frame.vector()
+        emit.copy(vector.Lane { goal: 1, source: 0 })
+        1
+    }
+    fn compare(self: &var Self, item: graph.Node, code: u8, wide: bool) {
         const reverse = code == 8 || code == 9
-        const predicate = ascii.select(code == 4, [0, ascii.select(code == 5, [4, ascii.select(code == 6 || code == 8, [1, 2])])])
-        self.stream.put(&[prefix(wide), 0x0f, 0xc2, ascii.select(reverse, [0xc8, 0xc1]), predicate])
-        self.stream.put(&[0x66, 0x0f, 0x7e, ascii.select(reverse, [0xc8, 0xc0]), 0x83, 0xe0, 0x01])
-        true
+        const first = self.frame.word(item, ascii.select(reverse, [1, 0]).as<usize>())
+        const second = self.frame.word(item, ascii.select(reverse, [0, 1]).as<usize>())
+        const peer = self.shift(self.pull(second, 1, wide))
+        self.stage(first, 0, wide)
+        self.finish(item, peer)
     }
-    fn result(self: &var Self, wide: bool) {
-        self.stream.put(&[0x66, transfer(wide), 0x0f, 0x7e, 0xc0])
+    fn flip(self: &var Self, goal: u8, temp: u8) {
+        let emit = self.frame.vector()
+        emit.clear(vector.Lane { goal, source: temp })
+        emit.clear(vector.Lane { goal: temp, source: goal })
+        emit.clear(vector.Lane { goal, source: temp })
     }
-    pub fn binary(self: &var Self, value: u64) {
-        const wide = (value >> 8) != 0
-        const lead = transfer(wide)
-        const code = value.as<u8>()
-        self.stream.put(&[0x66, lead, 0x0f, 0x6e, 0xc0, 0x66, lead, 0x0f, 0x6e, 0xc9])
-        early code < 10 && self.compare(code, wide)
-        self.arithmetic(code, wide)
-        self.result(wide)
+    fn flipped(self: &var Self, item: graph.Node, goal: u8, wide: bool) {
+        const temp = ascii.select(goal == 0, [1, 0])
+        const code = item.operand.as<u8>()
+        const out = encoding.Word { owned: self.frame.home(item.outputs.start), depth: self.frame.shape().depth }
+        self.flip(goal, temp)
+        self.apply(vector.Lane { goal, source: temp }, operation(code), wide)
+        self.store(goal, out, wide)
+    }
+    fn alias(self: &var Self, item: graph.Node, goal: u8, wide: bool) {
+        const temp = ascii.select(goal == 0, [1, 0])
+        const left = self.frame.word(item, 0)
+        const one = ascii.select(pool.vector(left.owned), [pool.lane(left.owned).as<u8>(), 255])
+        early one == temp => self.flipped(item, goal, wide)
+        const code = item.operand.as<u8>()
+        const out = encoding.Word { owned: self.frame.home(item.outputs.start), depth: self.frame.shape().depth }
+        self.move(temp, goal)
+        self.stage(left, goal, wide)
+        self.apply(vector.Lane { goal, source: temp }, operation(code), wide)
+        self.store(goal, out, wide)
+    }
+    fn compute(self: &var Self, item: graph.Node, code: u8, wide: bool) {
+        const out = encoding.Word { owned: self.frame.home(item.outputs.start), depth: self.frame.shape().depth }
+        const goal = ascii.select(pool.vector(out.owned), [pool.lane(out.owned).as<u8>(), 0])
+        const temp = ascii.select(goal == 0, [1, 0])
+        const left = self.frame.word(item, 0)
+        const right = self.frame.word(item, 1)
+        const one = ascii.select(pool.vector(left.owned), [pool.lane(left.owned).as<u8>(), 255])
+        const two = ascii.select(pool.vector(right.owned), [pool.lane(right.owned).as<u8>(), 255])
+        early two == goal && one != goal => self.alias(item, goal, wide)
+        self.stage(left, goal, wide)
+        const other = self.pull(right, temp, wide)
+        self.apply(vector.Lane { goal, source: other }, operation(code), wide)
+        self.store(goal, out, wide)
+    }
+    pub fn binary(self: &var Self, item: graph.Node) {
+        const wide = (item.operand >> 8) != 0
+        const code = item.operand.as<u8>()
+        early code < 10 => self.compare(item, code, wide)
+        self.compute(item, code, wide)
     }
     fn positive(self: &var Self, wide: bool) -> bool {
-        const mode = prefix(wide)
-        self.stream.put(&[0x48, 0x85, 0xc0, 0x79, 0x17])
-        self.stream.put(&[0x48, 0x89, 0xc1, 0x83, 0xe1, 0x01, 0x48, 0xd1, 0xe8, 0x48, 0x09, 0xc8])
-        self.stream.put(&[mode, 0x48, 0x0f, 0x2a, 0xc0, mode, 0x0f, 0x58, 0xc0, 0xeb, 0x05])
-        self.stream.put(&[mode, 0x48, 0x0f, 0x2a, 0xc0])
+        const mode = vector.prefix(wide)
+        self.frame.put(&[0x48, 0x85, 0xc0, 0x79, 0x17])
+        self.frame.put(&[0x48, 0x89, 0xc1, 0x83, 0xe1, 0x01, 0x48, 0xd1, 0xe8, 0x48, 0x09, 0xc8])
+        self.frame.put(&[mode, 0x48, 0x0f, 0x2a, 0xc0, mode, 0x0f, 0x58, 0xc0, 0xeb, 0x05])
+        self.frame.put(&[mode, 0x48, 0x0f, 0x2a, 0xc0])
         true
     }
     fn integral(self: &var Self, wide: bool, full: bool) {
         early full && self.positive(wide)
-        self.stream.put(&[prefix(wide), 0x48, 0x0f, 0x2a, 0xc0])
+        self.frame.put(&[vector.prefix(wide), 0x48, 0x0f, 0x2a, 0xc0])
     }
     fn truncate(self: &var Self, mode: u8) {
-        self.stream.put(&[0x72, 0x10, mode, 0x0f, 0x5c, 0xc1, mode, 0x48, 0x0f, 0x2c, 0xc0])
-        self.stream.put(&[0x48, 0x0f, 0xba, 0xe8, 0x3f, 0xeb, 0x05, mode, 0x48, 0x0f, 0x2c, 0xc0])
+        self.frame.put(&[0x72, 0x10, mode, 0x0f, 0x5c, 0xc1, mode, 0x48, 0x0f, 0x2c, 0xc0])
+        self.frame.put(&[0x48, 0x0f, 0xba, 0xe8, 0x3f, 0xeb, 0x05, mode, 0x48, 0x0f, 0x2c, 0xc0])
     }
     fn ordered(self: &var Self) -> bool {
-        self.stream.put(&[0x66, 0x0f, 0x2e, 0xc1])
+        self.frame.put(&[0x66, 0x0f, 0x2e, 0xc1])
         self.truncate(0xf2)
         true
     }
     fn extract(self: &var Self, wide: bool) -> bool {
-        self.stream.put(&[0x48, 0xb8])
-        self.stream.little(8, 0x43e0000000000000)
-        self.stream.put(&[0x66, 0x48, 0x0f, 0x6e, 0xc8])
+        self.frame.put(&[0x48, 0xb8])
+        self.frame.little(8, 0x43e0000000000000)
+        self.frame.put(&[0x66, 0x48, 0x0f, 0x6e, 0xc8])
         early wide && self.ordered() => true
-        self.stream.put(&[0xf2, 0x0f, 0x5a, 0xc9, 0x0f, 0x2e, 0xc1])
+        self.frame.put(&[0xf2, 0x0f, 0x5a, 0xc9, 0x0f, 0x2e, 0xc1])
         self.truncate(0xf3)
         true
     }
-    fn depart(self: &var Self, wide: bool, full: bool) -> bool {
-        const mode = prefix(wide)
-        early full && self.extract(wide) => true
-        self.stream.put(&[mode, 0x48, 0x0f, 0x2c, 0xc0])
-        true
+    fn depart(self: &var Self, wide: bool, full: bool) {
+        early full && self.extract(wide)
+        self.frame.put(&[vector.prefix(wide), 0x48, 0x0f, 0x2c, 0xc0])
     }
-    fn arrive(self: &var Self, source: u8, target: u8) -> bool {
-        self.stream.put(&[0x66, transfer(source == 21), 0x0f, 0x6e, 0xc0])
-        early target < 20 && self.depart(source == 21, target == 7 || target == 3) => true
-        self.stream.put(&[prefix(source == 21), 0x0f, 0x5a, 0xc0])
-        self.result(target == 21)
-        true
+    fn narrow(self: &var Self, item: graph.Node, source: u8, target: u8) {
+        self.stage(self.frame.word(item, 0), 0, source == 21)
+        self.depart(source == 21, target == 7 || target == 3)
+        self.frame.keep(0, item, 0)
     }
-    pub fn convert(self: &var Self, value: u64) {
-        const source = value.as<u8>()
-        const target = (value >> 8).as<u8>()
-        early source >= 20 && self.arrive(source, target)
+    fn cast(self: &var Self, item: graph.Node, source: u8, target: u8) {
+        early target < 20 => self.narrow(item, source, target)
+        const input = self.frame.word(item, 0)
+        const out = encoding.Word { owned: self.frame.home(item.outputs.start), depth: self.frame.shape().depth }
+        const lane = self.pull(input, 0, source == 21)
+        const goal = ascii.select(pool.vector(out.owned), [pool.lane(out.owned).as<u8>(), 0])
+        self.apply(vector.Lane { goal, source: lane }, 0x5a, source == 21)
+        self.store(goal, out, target == 21)
+    }
+    pub fn convert(self: &var Self, item: graph.Node) {
+        const source = item.operand.as<u8>()
+        const target = (item.operand >> 8).as<u8>()
+        early source >= 20 => self.cast(item, source, target)
+        const out = encoding.Word { owned: self.frame.home(item.outputs.start), depth: self.frame.shape().depth }
+        self.frame.read(0, item, 0)
         self.integral(target == 21, source == 7 || source == 3)
-        self.result(target == 21)
+        self.store(0, out, target == 21)
     }
 }

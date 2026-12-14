@@ -1,7 +1,7 @@
-import emit.encode
+import emit.{encode, vector}
 import machine.plan.call.plan
 import machine.plan.emit.patch
-import machine.register.transfer
+import machine.register.{pool, transfer}
 import operand
 import select.facts
 import site.text.operators
@@ -28,10 +28,10 @@ pub view Emitter {
 }
 
 fn slot(slots: u64, rank: usize) -> encode.Slot {
-    encode.Slot { base: 29, offset: 0 - (slots + rank.as<u64>() + 1) * 8 }
+    encode.Slot { base: 29, offset: 0 - ((slots & 0xffffffff) + rank.as<u64>() + 1) * 8 }
 }
 
-fn total(saved: u64) -> usize {
+pub fn total(saved: u64) -> usize {
     let count: usize = 0
     for index in 20..28 { count += ((saved >> index.as<u64>()) & 1).as<usize>() }
     count
@@ -66,7 +66,7 @@ Emitter : Self {
             count += 1
         }
         const slots = self.frame.shape().slots
-        let rank = mark.spills
+        let rank = pool.scalar(mark.spills)
         let at: usize = 0
         loop {
             early at + 1 >= count => break
@@ -78,12 +78,18 @@ Emitter : Self {
             let writer = self.frame.writer()
             writer.save(pair, place)
         }
-        early at >= count
-        const last = encode.Register { code: list[at] }
-        const place = slot(slots, rank)
-        early load && self.restore(last, place)
+        const index = operators.pick(at < count, at, 0)
+        const tail = operators.pick(at < count, list[index], 0)
+        self.tail(tail, slot(slots, rank), load)
+        let emit = self.frame.vector()
+        emit.preserve(mark.saved, (slots >> 32) + pool.narrow(mark.spills).as<u64>() * 2, load)
+    }
+    fn tail(self: &var Self, code: usize, place: encode.Slot, load: bool) {
+        early code == 0
+        const register = encode.Register { code }
+        early load && self.restore(register, place)
         let writer = self.frame.writer()
-        writer.store(last, place)
+        writer.store(register, place)
     }
     fn probe(self: &var Self, bytes: u64) -> bool {
         let writer = self.frame.writer()
@@ -107,7 +113,11 @@ Emitter : Self {
         early self.frame.plan().leaf
         self.emit(0xa9bf7bfd)
         self.emit(0x910003fd)
-        const raw = (self.frame.shape().slots + mark.spills.as<u64>() + total(mark.saved).as<u64>()) * 8
+        const slots = self.frame.shape().slots
+        const extra = pool.narrow(mark.spills) + vector.count(mark.saved)
+        const base = ((slots & 0xffffffff) + pool.scalar(mark.spills).as<u64>() + total(mark.saved).as<u64>()) * 8
+        const full = ((slots >> 32) + extra.as<u64>() * 2) * 8
+        const raw = operators.widen(extra == 0, base, full)
         self.reserve((raw + 15) & 0xfffffffffffffff0)
         self.preserve(mark, false)
     }

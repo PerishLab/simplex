@@ -1,28 +1,9 @@
 import arm.operand
 import machine.plan.machine.code
+import site.text.operators
 
 pub view Emitter {
     pub frame: &var operand.Frame
-}
-
-enum Form {
-    product
-    chain
-    plus
-    minus
-    ring
-    shuffle
-    other
-}
-
-bucket classify(raw: u64) -> Form on raw {
-    0 => Form.product
-    1 => Form.chain
-    2 => Form.plus
-    3 => Form.minus
-    4 => Form.ring
-    5 => Form.shuffle
-    _ => Form.other
 }
 
 Emitter : Self {
@@ -30,30 +11,73 @@ Emitter : Self {
         let writer = self.frame.writer()
         writer.emit(opcode)
     }
-    fn product(self: &var Self) {
-        self.emit(0x9b017c10)
-        self.emit(0x9bc17c01)
-        self.emit(0xaa1003e0)
+    fn product(self: &var Self, item: code.Code) {
+        const left = self.frame.pull(item.left, 16)
+        const right = self.frame.pull(item.right, 17)
+        const target = self.frame.goal(item.target, 16)
+        self.emit(0x9bc07c08 | (right << 16) | (left << 5))
+        self.emit(0x9b007c00 | (right << 16) | (left << 5) | target.code)
+        self.frame.keep(item.target, target)
     }
-    fn chain(self: &var Self) {
-        self.emit(0x9b017c10)
-        self.emit(0x9bc17c01)
-        self.emit(0xab020200)
-        self.emit(0x9a1f0021)
-        self.emit(0xab030000)
-        self.emit(0x9a1f0021)
+    fn both(self: &var Self, left: usize, right: usize) {
+        self.emit(0xf81f0fe8)
+        self.emit(0x9b007c08 | (right << 16) | (left << 5))
+        self.emit(0x9bc07c11 | (right << 16) | (left << 5))
+        self.emit(0xaa0803f0)
+        self.emit(0xf84107e8)
     }
-    fn plus(self: &var Self) {
-        self.emit(0xab010000)
-        self.emit(0x9a1f03e1)
-        self.emit(0xab020000)
-        self.emit(0x9a1f0021)
+    fn swap(self: &var Self, left: usize, right: usize) {
+        self.emit(0x9b007c11 | (right << 16) | (left << 5))
+        self.emit(0x9bc07c10 | (right << 16) | (left << 5))
     }
-    fn minus(self: &var Self) {
-        self.emit(0xeb010000)
-        self.emit(0x9a9f27e1)
-        self.emit(0xeb020000)
-        self.emit(0x9a812421)
+    fn plain(self: &var Self, left: usize, right: usize) {
+        self.emit(0x9b007c10 | (right << 16) | (left << 5))
+        self.emit(0x9bc07c11 | (right << 16) | (left << 5))
+    }
+    pub fn chain(self: &var Self, item: code.Code) {
+        const extra = self.frame.pull(item.extra, 16)
+        self.emit(0xab000108 | (extra << 16))
+        const left = self.frame.pull(item.left, 16)
+        const right = self.frame.pull(item.right, 17)
+        const mode = operators.pick(left == 16 && right == 17, 2, operators.pick(left == 16 && right != 17, 1, 0))
+        self.finish(item, [left, right], mode)
+    }
+    fn finish(self: &var Self, item: code.Code, pair: [usize; 2], mode: usize) {
+        const target = self.frame.goal(item.target, 16)
+        const low = operators.pick(mode == 1, 17, 16)
+        const high = operators.pick(mode == 1, 16, 17)
+        self.multiply(pair[0], pair[1], mode)
+        self.emit(0x9a1f0000 | (high << 5) | high)
+        self.emit(0xab080000 | (low << 5) | target.code)
+        self.emit(0x9a1f0008 | (high << 5))
+        self.frame.keep(item.target, target)
+    }
+    fn multiply(self: &var Self, left: usize, right: usize, mode: usize) {
+        early mode == 2 => self.both(left, right)
+        early mode == 1 => self.swap(left, right)
+        self.plain(left, right)
+    }
+    pub fn plus(self: &var Self, item: code.Code) {
+        const left = self.frame.pull(item.left, 16)
+        const right = self.frame.pull(item.right, 17)
+        self.emit(0xab000010 | (right << 16) | (left << 5))
+        self.emit(0x9a1f03e8)
+        const extra = self.frame.pull(item.extra, 17)
+        const target = self.frame.goal(item.target, 16)
+        self.emit(0xab000200 | (extra << 16) | target.code)
+        self.emit(0x9a1f0108)
+        self.frame.keep(item.target, target)
+    }
+    pub fn minus(self: &var Self, item: code.Code) {
+        const left = self.frame.pull(item.left, 16)
+        const right = self.frame.pull(item.right, 17)
+        self.emit(0xeb000010 | (right << 16) | (left << 5))
+        self.emit(0x9a9f27e8)
+        const extra = self.frame.pull(item.extra, 17)
+        const target = self.frame.goal(item.target, 16)
+        self.emit(0xeb000200 | (extra << 16) | target.code)
+        self.emit(0x9a882508)
+        self.frame.keep(item.target, target)
     }
     fn ring(self: &var Self) {
         self.emit(0x9e670000)
@@ -71,15 +95,12 @@ Emitter : Self {
         self.emit(0x9e660000)
         self.emit(0x4e183c01)
     }
+    fn wide(self: &var Self, raw: u64) {
+        early raw == 4 => self.ring()
+        early raw == 5 => self.shuffle()
+    }
     pub fn lower(self: &var Self, item: code.Code) {
-        switch classify(item.left.word) {
-            Form.product => self.product()
-            Form.chain => self.chain()
-            Form.plus => self.plus()
-            Form.minus => self.minus()
-            Form.ring => self.ring()
-            Form.shuffle => self.shuffle()
-            Form.other => {}
-        }
+        early operand.literal(item.extra) => self.product(item)
+        self.wide(item.left.word)
     }
 }
