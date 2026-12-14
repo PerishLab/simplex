@@ -1,0 +1,255 @@
+import toml.{frame, haven, path, scanner}
+
+const blank: u8 = 0
+
+pub struct Key {
+    pub section: Text
+    pub name: Text
+}
+
+Key : Copy {}
+
+pub struct Slot {
+    pub section: Text
+    pub key: Text
+    pub want: usize
+}
+
+Slot : Copy {}
+
+pub struct Value {
+    pub size: usize
+    pub found: bool
+    pub valid: bool
+}
+
+Value : Copy {}
+
+pub struct Span {
+    pub start: usize
+    pub end: usize
+    pub found: bool
+    pub valid: bool
+}
+
+Span : Copy {}
+
+pub struct Item {
+    pub size: usize
+    pub present: bool
+    pub found: bool
+    pub valid: bool
+}
+
+Item : Copy {}
+
+pub view Document {
+    pub text: &[u8]
+}
+
+Document : Copy {}
+
+enum Goal {
+    check
+    text
+    span
+    array
+}
+
+Goal : Copy {}
+
+struct Target {
+    section: Text
+    key: Text
+    goal: Goal
+    want: usize
+}
+
+Target : Copy {}
+
+struct Outcome {
+    start: usize
+    end: usize
+    size: usize
+    flags: u8
+}
+
+Outcome : Copy {}
+
+view State {
+    target: Target
+    out: &var [u8]
+    head: &var [u8]
+    result: Outcome
+    track: &var path.Track
+}
+
+fn plain(text: &[u8], start: usize, end: usize) -> bool {
+    let index = start
+    loop {
+        early index >= end => break true
+        early text[index] == 0x5c => break false
+        index += 1
+    }
+}
+
+pub fn pull(out: &var [u8], cursor: &var scanner.Cursor) -> i64 {
+    let sink = haven.Buffer { bytes: out, used: 0, mode: haven.Mode.text, long: false }
+    early !cursor.string(&var sink) => -1
+    sink.used.as<i64>()
+}
+
+fn ended(cursor: &var scanner.Cursor) -> bool {
+    cursor.at += 1
+    cursor.finish()
+}
+
+State : Self {
+    fn capture(self: &var Self, cursor: &var scanner.Cursor) -> i64 {
+        let sink = haven.Buffer { bytes: self.out, used: 0, mode: haven.Mode.text, long: false }
+        early !cursor.string(&var sink) => -1
+        early !cursor.finish() => -1
+        sink.used.as<i64>()
+    }
+    fn wanted(self: &Self, item: &[u8], long: bool) -> bool {
+        const meta = self.track.status()
+        early long || meta.long => false
+        const head = path.Chain { bytes: &self.head[..meta.used] }
+        const key = path.Chain { bytes: item }
+        early head.table(meta.array, self.target.section) && key.equals(self.target.key) => true
+        early self.target.section ~ `^$` || meta.array || meta.used != 0 => false
+        key.pair(self.target.section, self.target.key)
+    }
+    fn slice(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        early cursor.at >= cursor.text.len() => cursor.fail()
+        const quote = cursor.text[cursor.at]
+        const single = quote == 0x22 || quote == 0x27
+        early !single || cursor.triple(quote) => cursor.fail()
+        const open = cursor.at + 1
+        early !cursor.discard() => false
+        const close = cursor.at - 1
+        early !cursor.finish() => false
+        early quote == 0x22 && !plain(cursor.text, open, close) => cursor.fail()
+        self.result.start = open
+        self.result.end = close
+        self.result.flags = self.result.flags | 3
+        true
+    }
+    fn take(self: &var Self, cursor: &var scanner.Cursor, index: usize) -> bool {
+        early index != self.target.want || self.out.len() == 0 => cursor.discard()
+        const got = pull(self.out, cursor)
+        early got < 0 => false
+        self.result.size = got.as<usize>()
+        self.result.flags = self.result.flags | 2
+        true
+    }
+    fn list(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        early cursor.at >= cursor.text.len() || cursor.text[cursor.at] != 0x5b => cursor.fail()
+        cursor.at += 1
+        self.result.flags = self.result.flags | 1
+        let index: usize = 0
+        loop {
+            cursor.blank()
+            early !cursor.valid || cursor.at >= cursor.text.len() => break cursor.fail()
+            early cursor.text[cursor.at] == 0x5d => break ended(cursor)
+            early !self.take(cursor, index) => break false
+            index += 1
+            cursor.blank()
+            early !cursor.valid || cursor.at >= cursor.text.len() => break cursor.fail()
+            const byte = cursor.text[cursor.at]
+            early byte == 0x5d => break ended(cursor)
+            early byte != 0x2c => break cursor.fail()
+            cursor.at += 1
+        }
+    }
+    fn collect(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        early (self.result.flags & 1) != 0 => cursor.fail()
+        switch self.target.goal {
+            Goal.check => frame.skip(cursor) && cursor.finish()
+            Goal.text => {
+                const got = self.capture(cursor)
+                early got < 0 => false
+                self.result.size = got.as<usize>()
+                self.result.flags = self.result.flags | 3
+                true
+            }
+            Goal.span => self.slice(cursor)
+            Goal.array => self.list(cursor)
+        }
+    }
+    fn pair(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        let name: [u8; 256] = [blank; 256]
+        let writer = path.Writer { bytes: &var name }
+        const got = writer.read(cursor)
+        early !got.valid || !cursor.equals() => false
+        const slice = &writer.bytes[..got.used]
+        const full = path.Clip { left: &self.head[..self.track.status().used], right: slice }
+        early !self.track.record(cursor, full, got.long) => false
+        early self.target.goal != Goal.check && self.wanted(slice, got.long) => self.collect(cursor)
+        frame.skip(cursor) && cursor.finish()
+    }
+    fn step(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        early cursor.text[cursor.at] == 0x5b => self.track.enter(self.head, cursor)
+        self.pair(cursor)
+    }
+}
+
+fn scan(text: &[u8], target: Target, out: &var [u8]) -> Outcome {
+    const empty = Outcome { start: 0, end: 0, size: 0, flags: 0 }
+    early !haven.decode(text) => empty
+    const cap = text.len() * 3 + 256
+    const slots = text.len() * 2 + 64
+    let first = List.filled(cap, blank)
+    let spans = List.filled(slots, 0)
+    let second = List.filled(cap, blank)
+    let marks = List.filled(slots, 0)
+    let third = List.filled(cap, blank)
+    let notes = List.filled(slots, 0)
+    early first.len() != cap || spans.len() != slots => empty
+    early second.len() != cap || marks.len() != slots => empty
+    early third.len() != cap || notes.len() != slots => empty
+    let head: [u8; 256] = [blank; 256]
+    let tables = path.Ledger { bytes: &var first, spans: &var spans, used: 0, count: 0 }
+    let keys = path.Ledger { bytes: &var second, spans: &var marks, used: 0, count: 0 }
+    let values = path.Ledger { bytes: &var third, spans: &var notes, used: 0, count: 0 }
+    let track = path.Track { used: 0, array: false, long: false, tables: &var tables, keys: &var keys, values: &var values }
+    let cursor = scanner.Cursor { text, at: 0, valid: true }
+    let state = State { target, out, head: &var head, result: empty, track: &var track }
+    loop {
+        cursor.blank()
+        early !cursor.valid || cursor.at >= text.len() => break
+        early !state.step(&var cursor) => break
+    }
+    early !cursor.valid => empty
+    Outcome { flags: state.result.flags | 4, ..state.result }
+}
+
+pub fn open(text: &[u8]) -> Document {
+    Document { text }
+}
+
+Document : Self {
+    pub fn valid(self: &Self) -> bool {
+        let empty: [u8; 1] = [blank; 1]
+        const got = scan(self.text, Target { section: "", key: "", goal: Goal.check, want: 0 }, &var empty[..0])
+        (got.flags & 4) != 0
+    }
+    pub fn string(self: &Self, key: Key, out: &var [u8]) -> Value {
+        const got = scan(self.text, Target { section: key.section, key: key.name, goal: Goal.text, want: 0 }, out)
+        Value { size: got.size, found: (got.flags & 2) != 0, valid: (got.flags & 4) != 0 }
+    }
+    pub fn element(self: &Self, slot: Slot, out: &var [u8]) -> Item {
+        const got = scan(self.text, Target { section: slot.section, key: slot.key, goal: Goal.array, want: slot.want }, out)
+        Item { size: got.size, present: (got.flags & 1) != 0, found: (got.flags & 2) != 0, valid: (got.flags & 4) != 0 }
+    }
+    pub fn present(self: &Self, key: Key) -> bool {
+        let empty: [u8; 1] = [blank; 1]
+        const got = scan(self.text, Target { section: key.section, key: key.name, goal: Goal.array, want: 0 }, &var empty[..0])
+        (got.flags & 5) == 5
+    }
+    pub fn span(self: &Self, key: Key) -> Span {
+        let empty: [u8; 1] = [blank; 1]
+        const got = scan(self.text, Target { section: key.section, key: key.name, goal: Goal.span, want: 0 }, &var empty[..0])
+        Span { start: got.start, end: got.end, found: (got.flags & 2) != 0, valid: (got.flags & 4) != 0 }
+    }
+}

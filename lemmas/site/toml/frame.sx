@@ -1,5 +1,6 @@
-import record.store.values
-import record.toml.scanner
+import toml.{path, scanner}
+
+const blank: u8 = 0
 
 enum State {
     first
@@ -21,15 +22,18 @@ bucket kind(code: u8) -> State on code {
 
 view Frame {
     stack: &var [u8]
+    marks: &var [usize]
     depth: usize
     expect: bool
+    ledger: &var path.Ledger
 }
 
 Frame : Self {
     fn open(self: &var Self, cursor: &var scanner.Cursor, state: u8) -> bool {
-        early self.depth >= self.stack.len() => cursor.fail()
+        early self.depth >= self.stack.len() || self.depth >= self.marks.len() => cursor.fail()
         cursor.at += 1
         self.stack[self.depth] = state
+        self.marks[self.depth] = self.ledger.total()
         self.depth += 1
         self.expect = false
         true
@@ -37,6 +41,7 @@ Frame : Self {
     fn pop(self: &var Self, cursor: &var scanner.Cursor) -> bool {
         cursor.at += 1
         self.depth -= 1
+        self.ledger.trim(self.marks[self.depth])
         true
     }
     fn settle(self: &var Self, cursor: &var scanner.Cursor, end: u8, next: u8) -> bool {
@@ -66,7 +71,12 @@ Frame : Self {
     }
     fn bind(self: &var Self, cursor: &var scanner.Cursor) -> bool {
         cursor.space()
-        early !cursor.key() => false
+        let key: [u8; 256] = [blank; 256]
+        let writer = path.Writer { bytes: &var key }
+        const got = writer.read(cursor)
+        early !got.valid || !cursor.equals() => false
+        const mark = self.marks[self.depth - 1]
+        early !got.long && !self.ledger.push(path.Probe { start: mark, item: &writer.bytes[..got.used] }) => cursor.fail()
         self.stack[self.depth - 1] = 5
         self.expect = true
         true
@@ -109,10 +119,15 @@ pub fn skip(cursor: &var scanner.Cursor) -> bool {
     early byte == 0x22 || byte == 0x27 => cursor.discard()
     const nested = byte == 0x5b || byte == 0x7b
     early !nested => cursor.scalar()
-    const size = cursor.text.len() + 1
-    let stack = List.filled(size, values.blank)
-    early stack.len() != size => cursor.fail()
-    let frame = Frame { stack: &var stack, depth: 0, expect: true }
+    const size = cursor.text.len() - cursor.at + 1
+    let stack = List.filled(size, blank)
+    let marks = List.filled(size, 0)
+    let bytes = List.filled(size * 3 + 256, blank)
+    let spans = List.filled(size * 2 + 64, 0)
+    early stack.len() != size || marks.len() != size => cursor.fail()
+    early bytes.len() != size * 3 + 256 || spans.len() != size * 2 + 64 => cursor.fail()
+    let ledger = path.Ledger { bytes: &var bytes, spans: &var spans, used: 0, count: 0 }
+    let frame = Frame { stack: &var stack, marks: &var marks, depth: 0, expect: true, ledger: &var ledger }
     loop {
         early !frame.drive(cursor) => break false
         early !frame.expect && frame.depth == 0 => break true
