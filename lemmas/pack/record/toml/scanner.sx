@@ -1,0 +1,254 @@
+import record.store.values
+import record.toml.haven
+
+pub view Cursor {
+    pub text: &[u8]
+    pub at: usize
+    pub valid: bool
+}
+
+Cursor : Self {
+    pub fn fail(self: &var Self) -> bool {
+        self.valid = false
+        false
+    }
+    fn abort(self: &var Self) -> i64 {
+        self.valid = false
+        0 - 2
+    }
+    fn step(self: &var Self, count: usize) -> bool {
+        self.at += count
+        true
+    }
+    pub fn space(self: &var Self) {
+        loop {
+            early self.at >= self.text.len() => break
+            const byte = self.text[self.at]
+            early byte != 0x20 && byte != 0x09 => break
+            self.at += 1
+        }
+    }
+    fn comment(self: &var Self) -> bool {
+        loop {
+            early self.at >= self.text.len() || self.text[self.at] == 0x0a => break true
+            const byte = self.text[self.at]
+            const pair = byte == 0x0d && self.at + 1 < self.text.len() && self.text[self.at + 1] == 0x0a
+            early pair => break true
+            early byte == 0x0d || haven.control(byte) => break self.fail()
+            self.at += 1
+        }
+    }
+    fn line(self: &var Self) -> bool {
+        early self.at >= self.text.len() => false
+        const byte = self.text[self.at]
+        early byte == 0x0a => self.step(1)
+        early byte != 0x0d => false
+        const pair = self.at + 1 < self.text.len() && self.text[self.at + 1] == 0x0a
+        early pair => self.step(2)
+        self.fail()
+    }
+    fn idle(self: &var Self) -> bool {
+        self.space()
+        early self.at >= self.text.len() => false
+        early self.text[self.at] == 0x23 => self.comment()
+        self.line()
+    }
+    pub fn blank(self: &var Self) {
+        loop {
+            early !self.valid || !self.idle() => break
+        }
+    }
+    fn tail(self: &var Self) -> bool {
+        early !self.comment() => false
+        early self.at >= self.text.len() => true
+        self.line()
+    }
+    pub fn finish(self: &var Self) -> bool {
+        early !self.valid => false
+        self.space()
+        early self.at >= self.text.len() => true
+        const byte = self.text[self.at]
+        early byte == 0x23 => self.tail()
+        early byte == 0x0a || byte == 0x0d => self.line()
+        self.fail()
+    }
+    pub fn triple(self: &Self, quote: u8) -> bool {
+        early self.at + 2 >= self.text.len() => false
+        self.text[self.at] == quote && self.text[self.at + 1] == quote && self.text[self.at + 2] == quote
+    }
+    fn point(self: &var Self, width: usize) -> i64 {
+        self.at += 1
+        early self.at + width > self.text.len() => self.abort()
+        const code = haven.hexes(&self.text[self.at..self.at + width])
+        early code < 0 => self.abort()
+        self.at += width
+        early code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) => self.abort()
+        early code <= 0x7f => code
+        0xff
+    }
+    fn trim(self: &var Self) -> i64 {
+        self.space()
+        early !self.line() => self.abort()
+        loop {
+            self.space()
+            early !self.line() => break values.inter(self.valid, -1, -2)
+        }
+    }
+    fn escape(self: &var Self, block: bool) -> i64 {
+        self.at += 1
+        early self.at >= self.text.len() => self.abort()
+        const byte = self.text[self.at]
+        const plain = haven.simple(byte)
+        early plain >= 0 => values.inter(self.step(1), plain, -2)
+        early byte == 0x75 => self.point(4)
+        const wrap = block && haven.blank(byte)
+        early byte == 0x55 => self.point(8)
+        early wrap => self.trim()
+        self.abort()
+    }
+    fn escaped(self: &var Self, block: bool, out: &var haven.Buffer) -> bool {
+        const got = self.escape(block)
+        early got == -1 => true
+        early got < 0 => false
+        out.push(got.as<u8>())
+    }
+    fn emit(self: &var Self, active: bool, block: bool, out: &var haven.Buffer) -> bool {
+        const byte = self.text[self.at]
+        early haven.control(byte) => false
+        early active && byte == 0x5c => self.escaped(block, out)
+        self.at += 1
+        out.push(byte)
+    }
+    fn single(self: &var Self, quote: u8, active: bool, out: &var haven.Buffer) -> bool {
+        self.at += 1
+        loop {
+            early self.at >= self.text.len() => break self.fail()
+            const byte = self.text[self.at]
+            early byte == quote => break self.step(1)
+            const bad = byte == 0x0a || byte == 0x0d || !self.emit(active, false, out)
+            early bad => break self.fail()
+        }
+    }
+    fn run(self: &Self, quote: u8) -> usize {
+        let count: usize = 0
+        loop {
+            early self.at + count >= self.text.len() => break count
+            early self.text[self.at + count] != quote => break count
+            count += 1
+        }
+    }
+    fn repeat(self: &var Self, quote: u8, count: usize, out: &var haven.Buffer) -> bool {
+        let index: usize = 0
+        loop {
+            early index >= count => break true
+            early !out.push(quote) => break self.fail()
+            index += 1
+        }
+    }
+    fn closing(self: &var Self, quote: u8, count: usize, out: &var haven.Buffer) -> i64 {
+        early count >= 6 => self.abort()
+        early count < 3 => values.inter(self.repeat(quote, count, out) && self.step(count), 0, -1)
+        const extra = count - 3
+        values.inter(self.repeat(quote, extra, out) && self.step(count), 1, -1)
+    }
+    fn carry(self: &var Self, out: &var haven.Buffer) -> bool {
+        early !self.line() => false
+        out.push(0x0d) && out.push(0x0a)
+    }
+    fn chunk(self: &var Self, quote: u8, active: bool, out: &var haven.Buffer) -> i64 {
+        early !self.valid || self.at >= self.text.len() => self.abort()
+        const byte = self.text[self.at]
+        early byte == quote => self.closing(quote, self.run(quote), out)
+        early byte == 0x0d => values.inter(self.carry(out), 0, -1)
+        values.inter(self.emit(active, true, out), 0, -1)
+    }
+    fn multi(self: &var Self, quote: u8, active: bool, out: &var haven.Buffer) -> bool {
+        self.at += 3
+        self.line()
+        loop {
+            const code = self.chunk(quote, active, out)
+            early code > 0 => break true
+            early code < 0 => break self.fail()
+        }
+    }
+    pub fn string(self: &var Self, out: &var haven.Buffer) -> bool {
+        early self.at >= self.text.len() => self.fail()
+        early self.triple(0x22) => self.multi(0x22, true, out)
+        const literal = self.triple(0x27)
+        early literal => self.multi(0x27, false, out)
+        const byte = self.text[self.at]
+        early byte == 0x22 => self.single(0x22, true, out)
+        early byte == 0x27 => self.single(0x27, false, out)
+        self.fail()
+    }
+    pub fn quoted(self: &var Self, out: &var haven.Buffer) -> bool {
+        early self.at >= self.text.len() || self.triple(0x22) || self.triple(0x27) => self.fail()
+        const byte = self.text[self.at]
+        early byte == 0x22 => self.single(0x22, true, out)
+        early byte == 0x27 => self.single(0x27, false, out)
+        self.fail()
+    }
+    pub fn bare(self: &var Self, out: &var haven.Buffer) -> bool {
+        const start = self.at
+        loop {
+            early self.at >= self.text.len() || !haven.word(self.text[self.at]) => break self.at > start || self.fail()
+            early !out.push(self.text[self.at]) => break self.fail()
+            self.at += 1
+        }
+    }
+    pub fn discard(self: &var Self) -> bool {
+        let empty: [u8; 1] = [0; 1]
+        let out = haven.skip(&var empty)
+        self.string(&var out)
+    }
+    pub fn part(self: &var Self, out: &var haven.Buffer) -> bool {
+        early self.at >= self.text.len() => self.fail()
+        const byte = self.text[self.at]
+        early byte == 0x22 || byte == 0x27 => self.quoted(out)
+        self.bare(out)
+    }
+    fn atom(self: &var Self) -> bool {
+        self.space()
+        let empty: [u8; 1] = [0; 1]
+        let out = haven.skip(&var empty)
+        self.part(&var out)
+    }
+    fn chain(self: &var Self) -> bool {
+        early !self.atom() => false
+        loop {
+            self.space()
+            early self.at >= self.text.len() || self.text[self.at] != 0x2e => break true
+            self.at += 1
+            early !self.atom() => break false
+        }
+    }
+    pub fn key(self: &var Self) -> bool {
+        early !self.chain() => false
+        self.space()
+        early self.at >= self.text.len() || self.text[self.at] != 0x3d => self.fail()
+        self.at += 1
+        self.space()
+        true
+    }
+    fn span(self: &var Self) {
+        loop {
+            early self.at >= self.text.len() || haven.bound(self.text[self.at]) => break
+            self.at += 1
+        }
+    }
+    fn extend(self: &var Self, start: usize) {
+        early self.at - start != 10 || self.at + 1 >= self.text.len() || self.text[self.at] != 0x20
+        const next = self.text[self.at + 1]
+        early next < 0x30 || next > 0x39
+        early !((&self.text[start..self.at]) ~ `^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$`)
+        self.at += 1
+        self.span()
+    }
+    pub fn scalar(self: &var Self) -> bool {
+        const start = self.at
+        self.span()
+        self.extend(start)
+        early self.at == start || !haven.scalar(&self.text[start..self.at]) => self.fail()
+        true
+    }
+}

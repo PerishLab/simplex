@@ -1,0 +1,120 @@
+import record.store.values
+import record.toml.scanner
+
+enum State {
+    first
+    array
+    empty
+    more
+    table
+    other
+}
+
+bucket kind(code: u8) -> State on code {
+    1 => State.first
+    2 => State.array
+    3 => State.empty
+    4 => State.more
+    5 => State.table
+    _ => State.other
+}
+
+view Frame {
+    stack: &var [u8]
+    depth: usize
+    expect: bool
+}
+
+Frame : Self {
+    fn open(self: &var Self, cursor: &var scanner.Cursor, state: u8) -> bool {
+        early self.depth >= self.stack.len() => cursor.fail()
+        cursor.at += 1
+        self.stack[self.depth] = state
+        self.depth += 1
+        self.expect = false
+        true
+    }
+    fn pop(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        cursor.at += 1
+        self.depth -= 1
+        true
+    }
+    fn settle(self: &var Self, cursor: &var scanner.Cursor, end: u8, next: u8) -> bool {
+        early !cursor.valid || cursor.at >= cursor.text.len() => cursor.fail()
+        const byte = cursor.text[cursor.at]
+        early byte == end => self.pop(cursor)
+        early byte != 0x2c => cursor.fail()
+        cursor.at += 1
+        self.stack[self.depth - 1] = next
+        true
+    }
+    fn array(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        cursor.blank()
+        self.settle(cursor, 0x5d, 1)
+    }
+    fn table(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        cursor.space()
+        self.settle(cursor, 0x7d, 4)
+    }
+    fn first(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        cursor.blank()
+        early !cursor.valid || cursor.at >= cursor.text.len() => cursor.fail()
+        early cursor.text[cursor.at] == 0x5d => self.pop(cursor)
+        self.stack[self.depth - 1] = 2
+        self.expect = true
+        true
+    }
+    fn bind(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        cursor.space()
+        early !cursor.key() => false
+        self.stack[self.depth - 1] = 5
+        self.expect = true
+        true
+    }
+    fn empty(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        cursor.space()
+        early cursor.at >= cursor.text.len() => cursor.fail()
+        early cursor.text[cursor.at] == 0x7d => self.pop(cursor)
+        self.bind(cursor)
+    }
+    fn take(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        self.expect = false
+        const byte = cursor.text[cursor.at]
+        early byte == 0x22 || byte == 0x27 => cursor.discard()
+        cursor.scalar()
+    }
+    fn pull(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        early !cursor.valid || cursor.at >= cursor.text.len() => cursor.fail()
+        const byte = cursor.text[cursor.at]
+        early byte == 0x5b => self.open(cursor, 1)
+        early byte == 0x7b => self.open(cursor, 3)
+        self.take(cursor)
+    }
+    fn drive(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        early self.expect => self.pull(cursor)
+        switch kind(self.stack[self.depth - 1]) {
+            State.first => self.first(cursor)
+            State.array => self.array(cursor)
+            State.empty => self.empty(cursor)
+            State.more => self.bind(cursor)
+            State.table => self.table(cursor)
+            State.other => cursor.fail()
+        }
+    }
+}
+
+pub fn skip(cursor: &var scanner.Cursor) -> bool {
+    early !cursor.valid || cursor.at >= cursor.text.len() => cursor.fail()
+    const byte = cursor.text[cursor.at]
+    early byte == 0x22 || byte == 0x27 => cursor.discard()
+    const nested = byte == 0x5b || byte == 0x7b
+    early !nested => cursor.scalar()
+    const size = cursor.text.len() + 1
+    let stack = List.filled(size, values.blank)
+    early stack.len() != size => cursor.fail()
+    let frame = Frame { stack: &var stack, depth: 0, expect: true }
+    loop {
+        early !frame.drive(cursor) => break false
+        early !frame.expect && frame.depth == 0 => break true
+    }
+}
