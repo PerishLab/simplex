@@ -1,0 +1,173 @@
+import record.store.values
+import record.toml.{frame, haven, scanner}
+
+pub view Target {
+    pub version: &var [u8]
+    pub about: &var [u8]
+    pub abi: &var [u8]
+}
+
+pub struct Receipt {
+    pub version: usize
+    pub about: usize
+    pub abi: usize
+    pub valid: bool
+}
+
+Receipt : Copy {}
+
+enum Section {
+    root
+    contract
+    other
+}
+
+enum Key {
+    other
+    contract
+    version
+    surface
+    layout
+}
+
+bucket lookup(bytes: &[u8]) -> Key {
+    bytes == "contract" => Key.contract
+    bytes == "version" => Key.version
+    bytes == "surface" => Key.surface
+    bytes == "layout" => Key.layout
+    _ => Key.other
+}
+
+fn classify(bytes: &[u8], long: bool) -> Key {
+    early long => Key.other
+    lookup(bytes)
+}
+
+fn segment(cursor: &var scanner.Cursor) -> Key {
+    cursor.space()
+    let name: [u8; 16] = [0; 16]
+    let out = haven.Buffer { bytes: &var name, used: 0, mode: haven.Mode.key, long: false }
+    early !cursor.part(&var out) => Key.other
+    classify(&out.bytes[..out.used], out.long)
+}
+
+fn path(cursor: &var scanner.Cursor) -> Key {
+    const first = segment(cursor)
+    early !cursor.valid => Key.other
+    let dotted = false
+    loop {
+        cursor.space()
+        early cursor.at >= cursor.text.len() || cursor.text[cursor.at] != 0x2e => break
+        cursor.at += 1
+        dotted = true
+        segment(cursor)
+        early !cursor.valid => break
+    }
+    early dotted => Key.other
+    first
+}
+
+struct Parser {
+    section: Section
+    version: usize
+    about: usize
+    abi: usize
+    marked: u8
+}
+
+Parser : Self {
+    fn contract(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        early (self.marked & 8) != 0 => cursor.fail()
+        self.marked = self.marked | 8
+        self.section = Section.contract
+        true
+    }
+    fn enter(self: &var Self, cursor: &var scanner.Cursor, array: bool, key: Key) -> bool {
+        early !array && key == Key.contract => self.contract(cursor)
+        self.section = Section.other
+        true
+    }
+    fn header(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        cursor.at += 1
+        const array = cursor.at < cursor.text.len() && cursor.text[cursor.at] == 0x5b
+        cursor.at += values.pick(array, 1, 0)
+        const key = path(cursor)
+        early !cursor.valid => false
+        cursor.space()
+        const need = values.pick(array, 2, 1)
+        early cursor.at + need > cursor.text.len() => cursor.fail()
+        const bad = cursor.text[cursor.at] != 0x5d || (array && cursor.text[cursor.at + 1] != 0x5d)
+        early bad => cursor.fail()
+        cursor.at += need
+        early !cursor.finish() => false
+        self.enter(cursor, array, key)
+    }
+    fn capture(self: &var Self, cursor: &var scanner.Cursor, out: &var haven.Buffer, bit: u8) -> i64 {
+        early (self.marked & bit) != 0 => values.inter(cursor.fail(), 0, -1)
+        early !cursor.string(out) => -1
+        const bad = out.mode == haven.Mode.hex && out.used % 64 != 0
+        early bad => values.inter(cursor.fail(), 0, -1)
+        early !cursor.finish() => -1
+        self.marked = self.marked | bit
+        out.used.as<i64>()
+    }
+    fn field(self: &var Self, cursor: &var scanner.Cursor, key: Key, target: &var Target) -> bool {
+        switch key {
+            Key.version => {
+                let sink = haven.Buffer { bytes: target.version, used: 0, mode: haven.Mode.text, long: false }
+                const got = self.capture(cursor, &var sink, 1)
+                early got < 0 => false
+                self.version = got.as<usize>()
+                true
+            }
+            Key.surface => {
+                let sink = haven.Buffer { bytes: target.about, used: 0, mode: haven.Mode.hex, long: false }
+                const got = self.capture(cursor, &var sink, 2)
+                early got < 0 => false
+                self.about = got.as<usize>()
+                true
+            }
+            Key.layout => {
+                let sink = haven.Buffer { bytes: target.abi, used: 0, mode: haven.Mode.hex, long: false }
+                const got = self.capture(cursor, &var sink, 4)
+                early got < 0 => false
+                self.abi = got.as<usize>()
+                true
+            }
+            Key.contract | Key.other => frame.skip(cursor) && cursor.finish()
+        }
+    }
+    fn assign(self: &var Self, cursor: &var scanner.Cursor, key: Key, target: &var Target) -> bool {
+        const root = self.section == Section.root && key == Key.version
+        const body = self.section == Section.contract && (key == Key.surface || key == Key.layout)
+        early root || body => self.field(cursor, key, target)
+        frame.skip(cursor) && cursor.finish()
+    }
+    fn pair(self: &var Self, cursor: &var scanner.Cursor, target: &var Target) -> bool {
+        const key = path(cursor)
+        early !cursor.valid => false
+        cursor.space()
+        early cursor.at >= cursor.text.len() || cursor.text[cursor.at] != 0x3d => cursor.fail()
+        cursor.at += 1
+        cursor.space()
+        self.assign(cursor, key, target)
+    }
+    fn step(self: &var Self, cursor: &var scanner.Cursor, target: &var Target) -> bool {
+        early cursor.text[cursor.at] == 0x5b => self.header(cursor)
+        self.pair(cursor, target)
+    }
+}
+
+pub fn read(prior: &[u8], target: Target) -> Receipt {
+    early !haven.decode(prior) => Receipt { version: 0, about: 0, abi: 0, valid: false }
+    let out = target
+    let cursor = scanner.Cursor { text: prior, at: 0, valid: true }
+    let parser = Parser { section: Section.root, version: 0, about: 0, abi: 0, marked: 0 }
+    loop {
+        cursor.blank()
+        early !cursor.valid || cursor.at >= prior.len() => break
+        early !parser.step(&var cursor, &var out) => break
+    }
+    const ready = cursor.valid && (parser.marked & 14) == 14
+    Receipt { version: parser.version, about: parser.about, abi: parser.abi, valid: ready }
+}

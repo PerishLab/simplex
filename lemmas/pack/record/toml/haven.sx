@@ -1,0 +1,290 @@
+pub enum Mode {
+    skip
+    text
+    hex
+    key
+}
+
+pub view Buffer {
+    pub bytes: &var [u8]
+    pub used: usize
+    pub mode: Mode
+    pub long: bool
+}
+
+enum Class {
+    zero
+    small
+    upper
+    other
+}
+
+bucket hex(byte: u8) -> Class {
+    byte >= 0x30 && byte <= 0x39 => Class.zero
+    byte >= 0x61 && byte <= 0x66 => Class.small
+    byte >= 0x41 && byte <= 0x46 => Class.upper
+    _ => Class.other
+}
+
+enum Escape {
+    quote
+    slash
+    back
+    form
+    line
+    carry
+    tab
+    none
+}
+
+bucket escaped(byte: u8) -> Escape on byte {
+    0x22 => Escape.quote
+    0x5c => Escape.slash
+    0x62 => Escape.back
+    0x66 => Escape.form
+    0x6e => Escape.line
+    0x72 => Escape.carry
+    0x74 => Escape.tab
+    _ => Escape.none
+}
+
+enum Edge {
+    halt
+    keep
+    stamp
+}
+
+bucket border(byte: u8) -> Edge on byte {
+    0x20 | 0x09 | 0x23 | 0x0d | 0x0a | 0x2c | 0x5d | 0x7d => Edge.halt
+    _ => Edge.keep
+}
+
+bucket guard(byte: u8) -> Edge {
+    byte <= 0x08 => Edge.halt
+    byte == 0x0b || byte == 0x0c => Edge.halt
+    byte >= 0x0e && byte <= 0x1f => Edge.halt
+    byte == 0x7f => Edge.halt
+    _ => Edge.keep
+}
+
+bucket space(byte: u8) -> Edge on byte {
+    0x20 | 0x09 | 0x0d | 0x0a => Edge.halt
+    _ => Edge.keep
+}
+
+enum Span {
+    short
+    minor
+    major
+}
+
+bucket month(value: usize) -> Span on value {
+    2 => Span.short
+    4 | 6 | 9 | 11 => Span.minor
+    _ => Span.major
+}
+
+enum Lead {
+    one
+    two
+    three
+    low
+    high
+    four
+    base
+    top
+    other
+}
+
+bucket lead(byte: u8) -> Lead {
+    byte <= 0x7f => Lead.one
+    byte >= 0xc2 && byte <= 0xdf => Lead.two
+    byte == 0xe0 => Lead.low
+    byte == 0xed => Lead.high
+    byte >= 0xe1 && byte <= 0xef => Lead.three
+    byte == 0xf0 => Lead.base
+    byte >= 0xf1 && byte <= 0xf3 => Lead.four
+    byte == 0xf4 => Lead.top
+    _ => Lead.other
+}
+
+fn trail(byte: u8) -> bool {
+    byte >= 0x80 && byte <= 0xbf
+}
+
+fn double(rest: &[u8]) -> usize {
+    early rest.len() > 1 && trail(rest[1]) => 2
+    0
+}
+
+fn tails(slice: &[u8]) -> bool {
+    let index: usize = 0
+    loop {
+        early index >= slice.len() => break true
+        early !trail(slice[index]) => break false
+        index += 1
+    }
+}
+
+fn multi(rest: &[u8], count: usize, low: u8, high: u8) -> usize {
+    early rest.len() < count => 0
+    const mid = rest[1]
+    const ready = mid >= low && mid <= high && tails(&rest[2..count])
+    early ready => count
+    0
+}
+
+fn width(rest: &[u8]) -> usize {
+    switch lead(rest[0]) {
+        Lead.one => 1
+        Lead.two => double(rest)
+        Lead.low => multi(rest, 3, 0xa0, 0xbf)
+        Lead.high => multi(rest, 3, 0x80, 0x9f)
+        Lead.three => multi(rest, 3, 0x80, 0xbf)
+        Lead.base => multi(rest, 4, 0x90, 0xbf)
+        Lead.four => multi(rest, 4, 0x80, 0xbf)
+        Lead.top => multi(rest, 4, 0x80, 0x8f)
+        Lead.other => 0
+    }
+}
+
+pub fn decode(text: &[u8]) -> bool {
+    let at: usize = 0
+    loop {
+        early at >= text.len() => break true
+        const step = width(&text[at..])
+        early step == 0 => break false
+        at += step
+    }
+}
+
+pub fn bound(byte: u8) -> bool {
+    border(byte) == Edge.halt
+}
+
+pub fn control(byte: u8) -> bool {
+    guard(byte) == Edge.halt
+}
+
+pub fn blank(byte: u8) -> bool {
+    space(byte) == Edge.halt
+}
+
+pub fn lower(byte: u8) -> bool {
+    const mode = hex(byte)
+    mode == Class.zero || mode == Class.small
+}
+
+pub fn word(byte: u8) -> bool {
+    const number = byte >= 0x30 && byte <= 0x39
+    const upper = byte >= 0x41 && byte <= 0x5a
+    const small = byte >= 0x61 && byte <= 0x7a
+    const alpha = number || upper || small
+    const mark = byte == 0x2d || byte == 0x5f
+    alpha || mark
+}
+
+fn pair(slice: &[u8]) -> usize {
+    (slice[0] - 0x30).as<usize>() * 10 + (slice[1] - 0x30).as<usize>()
+}
+
+fn leap(epoch: usize) -> bool {
+    const four = epoch % 4 == 0 && epoch % 100 != 0
+    four || epoch % 400 == 0
+}
+
+fn short(epoch: usize) -> usize {
+    early leap(epoch) => 29
+    28
+}
+
+fn limit(epoch: usize, value: usize) -> usize {
+    switch month(value) {
+        Span.short => short(epoch)
+        Span.minor => 30
+        Span.major => 31
+    }
+}
+
+fn exact(slice: &[u8]) -> bool {
+    const epoch = pair(&slice[..2]) * 100 + pair(&slice[2..4])
+    const value = pair(&slice[5..7])
+    const ordinal = pair(&slice[8..10])
+    ordinal >= 1 && ordinal <= limit(epoch, value)
+}
+
+bucket literal(slice: &[u8]) -> Edge {
+    slice ~ `^(?:true|false|[+-]?(?:inf|nan))$` => Edge.halt
+    slice ~ `^(?:0x[0-9A-Fa-f](?:_?[0-9A-Fa-f])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*)$` => Edge.halt
+    slice ~ `^[+-]?(?:0|[1-9](?:_?[0-9])*)(?:\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[eE][+-]?[0-9](?:_?[0-9])*)?$` => Edge.halt
+    slice ~ `^(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?$` => Edge.halt
+    slice ~ `^[0-9][0-9][0-9][0-9]-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])(?:[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?)?$` => Edge.stamp
+    _ => Edge.keep
+}
+
+pub fn scalar(slice: &[u8]) -> bool {
+    const role = literal(slice)
+    early role == Edge.halt => true
+    early role == Edge.stamp => exact(slice)
+    false
+}
+
+pub fn digit(byte: u8) -> i64 {
+    switch hex(byte) {
+        Class.zero => (byte - 0x30).as<i64>()
+        Class.small => (byte - 0x61 + 10).as<i64>()
+        Class.upper => (byte - 0x41 + 10).as<i64>()
+        Class.other => -1
+    }
+}
+
+pub fn simple(byte: u8) -> i64 {
+    switch escaped(byte) {
+        Escape.quote => 0x22
+        Escape.slash => 0x5c
+        Escape.back => 0x08
+        Escape.form => 0x0c
+        Escape.line => 0x0a
+        Escape.carry => 0x0d
+        Escape.tab => 0x09
+        Escape.none => -1
+    }
+}
+
+pub fn hexes(slice: &[u8]) -> i64 {
+    let code: u64 = 0
+    let index: usize = 0
+    loop {
+        early index >= slice.len() => break code.as<i64>()
+        const value = digit(slice[index])
+        early value < 0 => break -2
+        code = code * 16 + value.as<u64>()
+        index += 1
+    }
+}
+
+pub fn skip(bytes: &var [u8]) -> Buffer {
+    Buffer { bytes, used: 0, mode: Mode.skip, long: false }
+}
+
+Buffer : Self {
+    fn store(self: &var Self, byte: u8) -> bool {
+        early self.used >= self.bytes.len() => false
+        self.bytes[self.used] = byte
+        self.used += 1
+        true
+    }
+    fn grow(self: &var Self, byte: u8) -> bool {
+        early self.used < self.bytes.len() => self.store(byte)
+        self.long = true
+        true
+    }
+    pub fn push(self: &var Self, byte: u8) -> bool {
+        switch self.mode {
+            Mode.skip => true
+            Mode.text => self.store(byte)
+            Mode.hex => lower(byte) && self.store(byte)
+            Mode.key => self.grow(byte)
+        }
+    }
+}
