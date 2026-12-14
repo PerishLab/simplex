@@ -2,6 +2,7 @@ import encoding
 import machine.frame
 import machine.plan.emit.patch
 import machine.register.pool
+import site.text.ascii
 import ssa.graph
 
 pub struct Move {
@@ -257,5 +258,55 @@ Writer : Self {
     pub fn fork(self: &var Self, target: patch.Target, opcode: u8) {
         self.stream.byte(0x0f)
         self.transfer(target, opcode)
+    }
+    pub fn half(self: &var Self, site: encoding.Memory, word: encoding.Notch) {
+        early word.opcode == 0xb7 && self.narrow(site, word.goal)
+        early site.width == 2 && self.place(site, word)
+        let emit = encoding.Writer { stream: self.stream }
+        emit.displaced(site, word)
+    }
+    pub fn stepped(self: &var Self, site: encoding.Index, word: encoding.Notch) {
+        early word.opcode == 0xb7 && self.scaled(site, word.goal)
+        const wide = site.scale == 0x40 && word.opcode != 0x8d
+        early wide && self.route(site, word)
+        let emit = encoding.Writer { stream: self.stream }
+        emit.indexed(site, word)
+    }
+    fn place(self: &var Self, site: encoding.Memory, word: encoding.Notch) -> bool {
+        self.stream.byte(0x66)
+        let emit = encoding.Writer { stream: self.stream }
+        emit.displaced(site, word)
+        true
+    }
+    fn route(self: &var Self, site: encoding.Index, word: encoding.Notch) -> bool {
+        self.stream.byte(0x66)
+        let emit = encoding.Writer { stream: self.stream }
+        emit.indexed(site, word)
+        true
+    }
+    fn relative(self: &var Self, site: encoding.Memory, goal: u8) {
+        const base = site.base & 7
+        const empty = site.offset == 0 && base != 5
+        const narrow = encoding.short(site.offset)
+        const size = ascii.select(empty, [0, ascii.select(narrow, [1, 4])])
+        const mode = ascii.select(empty, [0, ascii.select(narrow, [0x40, 0x80])])
+        const mark: [u8; 2] = [mode + ((goal & 7) << 3) + base, 0x24]
+        self.stream.put(&mark[..ascii.select(base == 4, [2, 1]).as<usize>()])
+        self.stream.little(size.as<usize>(), site.offset)
+    }
+    fn narrow(self: &var Self, site: encoding.Memory, goal: u8) -> bool {
+        self.stream.put(&[encoding.marker(goal, site.base) - 8, 0x0f, 0xb7])
+        self.relative(site, goal)
+        true
+    }
+    fn scaled(self: &var Self, site: encoding.Index, goal: u8) -> bool {
+        const base = site.base & 7
+        const lead = encoding.marker(goal, site.base) + ascii.select(site.lane >= 8, [2, 0]) - 8
+        self.stream.put(&[lead, 0x0f, 0xb7])
+        const mode = 4 + ((goal & 7) << 3) + ascii.select(base == 5, [0x40, 0])
+        self.stream.put(&[mode, site.scale + ((site.lane & 7) << 3) + base])
+        early base != 5 => true
+        self.stream.byte(0)
+        true
     }
 }
