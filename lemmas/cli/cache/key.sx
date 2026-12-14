@@ -1,7 +1,7 @@
 import cache.store
 import command.{buffer, spec, timing}
 import pack.record.store.disk
-import site.file.paths
+import site.file.{manifest, paths}
 import site.text.operators
 import syntax.graph.modules
 import syntax.words.owner
@@ -32,14 +32,14 @@ fn lemma(path: &[u8]) -> usize {
     0
 }
 
-fn manifest(folder: &[u8], name: Text, sum: &var [u8]) -> bool {
+fn digest(folder: &[u8], name: Text, sum: &var [u8]) -> bool {
     let target: [u8; 1024] = [blank; 1024]
     early folder.len() + 24 >= target.len() => false
     spec.transfer(folder, &var target)
     const end = name.write(&var target, folder.len())
     let body = List.filled(65536, blank)
     early body.len() != 65536 => false
-    const got = disk.load(&target[..end], &var body)
+    const got = manifest.inspect(manifest.Request { path: &target[..end], bytes: &var body })
     early got < 0 => false
     store.hash(&body[..got.as<usize>()], sum)
 }
@@ -66,7 +66,6 @@ fn beside(g: modules.Graph, rooted: bool, index: usize, path: &[u8]) -> bool {
 fn collect(source: &spec.Source, rooted: bool, list: &var [u8]) -> usize {
     const g = source.graph()
     let count: usize = 0
-    let root: [u8; 512] = [blank; 512]
     for i in 0..g.files.len() {
         const file = g.files[i]
         early modules.synthetic(g.data, file) => continue
@@ -76,12 +75,11 @@ fn collect(source: &spec.Source, rooted: bool, list: &var [u8]) -> usize {
         const cut = lemma(path)
         count = Cursor { bytes: list, at: count }.record(&path[..cut])
         early count > 64 => count
-        const size = owner.root(path, &var root)
+        const size = owner.span(path)
         early size == 0 => 65
         early size == path.len() => continue
-        early size >= root.len() => 65
-        root[size] = 0x2f
-        count = Cursor { bytes: list, at: count }.record(&root[..size + 1])
+        early size >= path.len() || path[size] != 0x2f => 65
+        count = Cursor { bytes: list, at: count }.record(&path[..size + 1])
         early count > 64 => count
     }
     count
@@ -93,7 +91,7 @@ pub fn workspace(sum: &var [u8]) {
     const end = "simplex.toml".write(&var name, 0)
     let body = List.filled(65536, blank)
     early body.len() != 65536
-    const got = disk.load(&name[..end], &var body)
+    const got = manifest.inspect(manifest.Request { path: &name[..end], bytes: &var body })
     early got < 0
     store.hash(&body[..got.as<usize>()], sum)
 }
@@ -128,6 +126,7 @@ pub fn build(source: &spec.Source, rooted: bool, basis: Basis, haven: &var [u8])
     }
     const begin = timing.start()
     const mid = Cursor { bytes: &var chamber, at }.root()
+    early mid == 0 => false
     const end = Cursor { bytes: &var chamber, at: mid }.manifests(&list, folders)
     timing.finish(begin, "key.manifests", folders.as<i64>())
     early end == 0 => false
@@ -156,16 +155,22 @@ Cursor : Self {
     pub fn stamp(self: &var Self, folder: &[u8], name: Text) -> usize {
         early self.at + 32 > self.bytes.len() => self.at
         let sum: [u8; 32] = [blank; 32]
-        early !manifest(folder, name, &var sum) => self.at
+        early !digest(folder, name, &var sum) => self.at
         for i in 0..32 { self.bytes[self.at + i] = sum[i] }
         self.at + 32
     }
     fn bind(self: &var Self, folder: &[u8], name: Text) -> bool {
-        early !disk.listed(&folder[..folder.len() - 1], name) => true
+        let target: [u8; 96] = [blank; 96]
+        early folder.len() + 24 >= target.len() => false
+        spec.transfer(folder, &var target)
+        const end = name.write(&var target, folder.len())
+        let body = List.filled(65536, blank)
+        early body.len() != 65536 => false
+        const got = manifest.inspect(manifest.Request { path: &target[..end], bytes: &var body })
+        early got == -2 => true
+        early got < 0 => false
         self.bytes[self.at] = 1
-        const start = self.at + 1
-        const end = Cursor { bytes: self.bytes, at: start }.stamp(folder, name)
-        end == start + 32
+        store.hash(&body[..got.as<usize>()], &var self.bytes[self.at + 1..self.at + 33])
     }
     fn manifests(self: &var Self, list: &[u8], count: usize) -> usize {
         let at = self.at
@@ -187,10 +192,11 @@ Cursor : Self {
         let name: [u8; 16] = [blank; 16]
         const end = "simplex.toml".write(&var name, 0)
         let body = List.filled(65536, blank)
-        early body.len() != 65536 => self.at
-        const got = disk.load(&name[..end], &var body)
-        early got < 0 => self.at
-        early !store.hash(&body[..got.as<usize>()], &var self.bytes[self.at..self.at + 32]) => self.at
+        early body.len() != 65536 => 0
+        const got = manifest.inspect(manifest.Request { path: &name[..end], bytes: &var body })
+        early got == -2 => self.at
+        early got < 0 => 0
+        early !store.hash(&body[..got.as<usize>()], &var self.bytes[self.at..self.at + 32]) => 0
         self.at + 32
     }
 }
