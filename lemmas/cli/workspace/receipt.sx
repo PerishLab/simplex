@@ -1,7 +1,9 @@
-import cache.{entry, key}
-import command.spec
-import site.file.{output, paths}
+import cache.{entry, key, store}
+import command.{ledger, spec, timing}
+import site.file.{output, paths, platform}
+import site.text.operators
 import syntax.graph.modules
+import syntax.words.envelope
 
 const blank: u8 = 0
 
@@ -9,31 +11,314 @@ pub struct Record {
     pub emit: bool
     pub mode: u64
     slot: entry.Slot
+    words: entry.Slot
+    binary: [u8; 32]
+    state: usize
 }
 
 Record : Copy {}
 
+pub view Frame {
+    pub graph: modules.Graph
+    pub packed: &[usize]
+    pub before: usize
+    pub flags: u64
+}
+
+Frame : Copy {}
+
+view Probe {
+    path: &[u8]
+    at: usize
+}
+
+Probe : Copy {}
+
+struct Anchor {
+    kind: usize
+    at: usize
+}
+
+Anchor : Copy {}
+
+struct Group {
+    items: List<spec.Span>
+    files: List<spec.Span>
+    count: usize
+    ready: bool
+}
+
+view Survey {
+    frame: Frame
+    rooted: bool
+}
+
+Survey : Copy {}
+
 pub fn begin(emit: bool, mode: u64) -> Record {
-    Record { emit, mode, slot: entry.Slot { ready: false, digest: [spec.blank; 32], mode: 0 } }
+    const empty = entry.empty()
+    Record { emit, mode, slot: empty, words: empty, binary: [spec.blank; 32], state: 0 }
 }
 
-pub fn compiled(record: &var Record, g: modules.Graph, packed: &[usize], path: &[u8]) -> bool {
-    early !record.emit || packed.len() == 0 || path.len() == 0 => false
-    let empty: [u8; 1] = [blank; 1]
-    const stamp = key.Stamp { target: record.mode, shared: 0, mode: 0, release: 1 }
-    const catalog = spec.Catalog { data: g.data, files: g.files }
-    const slot = entry.prepare(&catalog, true, stamp)
-    *record = Record { slot, ..*record }
-    early !record.slot.ready => false
-    let bytes = List.filled(16777216, blank)
-    early bytes.len() != 16777216 => false
-    const got = record.slot.fetch(&empty[..0], &var bytes)
-    early got <= 0 => false
-    output.keep(paths.Both { left: path, right: &bytes[..got.as<usize>()] }) == 0
+pub fn frame(graph: modules.Graph, packed: &[usize], before: usize, words: &[u64]) -> Frame {
+    const rooted = operators.widen(words[ledger.Field.rooted.raw()] != 0, 1, 0)
+    const flags = rooted | operators.widen(words[ledger.Field.mode.raw()] != 0, 2, 0)
+    Frame { graph, packed, before, flags }
 }
 
-pub fn save(record: &var Record, bytes: &[u8]) {
-    early !record.emit || !record.slot.ready
-    let empty: [u8; 1] = [blank; 1]
-    record.slot.keep(&empty[..0], bytes)
+fn missed(begin: i64) -> i64 {
+    timing.finish(begin, "build.hit", 0) - 1
+}
+
+fn deliver(path: &[u8], bytes: &[u8]) -> i64 {
+    const wrote = output.keep(paths.Both { left: path, right: bytes })
+    operators.inter(wrote < 0, 4, wrote)
+}
+
+fn polish(frame: Frame) -> i64 {
+    const prefix = modules.Graph { data: frame.graph.data, files: &frame.graph.files[..frame.before] }
+    timing.finish(timing.start(), "build.polish", envelope.batch(prefix, frame.flags & 1 != 0, frame.flags & 2 != 0))
+}
+
+fn seek(path: &[u8]) -> Anchor {
+    let at = path.len()
+    loop {
+        early at == 0 => break Anchor { kind: 0, at: 0 }
+        at -= 1
+        const kind = (Probe { path, at }).marker()
+        early kind != 0 => break Anchor { kind, at }
+    }
+}
+
+fn groups(size: usize) -> Group {
+    let seed = List.filled(size, 0)
+    let items = (&seed).map((at) { spec.Span { start: at, end: 0 } })
+    let files = (&seed).map((at) { spec.Span { start: at, end: 0 } })
+    Group { ready: items.len() == size && files.len() == size, items, files, count: 0 }
+}
+
+Probe : Self {
+    fn segment(self: &Self) -> usize {
+        let at = self.at
+        loop {
+            early at >= self.path.len() || self.path[at] == 0x2f => break at
+            at += 1
+        }
+    }
+    fn edge(self: &Self) -> bool {
+        self.at == 0 || self.path[self.at - 1] == 0x2f
+    }
+    fn marker(self: &Self) -> usize {
+        early !self.edge() => 0
+        early self.at + 7 <= self.path.len() && &self.path[self.at..self.at + 7] == "lemmas/" => 1
+        early self.at + 5 <= self.path.len() && &self.path[self.at..self.at + 5] == "apps/" => 2
+        0
+    }
+    fn package(self: &Self, data: &[u8], start: usize, table: &var entry.Table) -> usize {
+        const first = self.segment()
+        early first >= self.path.len() => self.path.len()
+        const second = (Probe { path: self.path, at: first + 1 }).segment()
+        early second < self.path.len() && table.present(data, spec.Span { start, end: start + second }) => second
+        first
+    }
+}
+
+Group : Self {
+    fn fail(self: &var Self) -> bool {
+        self.ready = false
+        false
+    }
+    fn find(self: &Self, survey: Survey, root: &[u8]) -> usize {
+        let i: usize = 0
+        loop {
+            early i >= self.count => break self.count
+            const item = self.items[i]
+            const start = survey.origin(survey.frame.graph.files[item.start])
+            early item.end == root.len() && paths.same(&survey.frame.graph.data[start..start + item.end], root) => break i
+            i += 1
+        }
+    }
+    fn attach(self: &var Self, survey: Survey, index: usize, span: spec.Span) -> bool {
+        const length = span.end - span.start
+        const slot = self.find(survey, &survey.frame.graph.data[span.start..span.end])
+        self.files[index] = spec.Span { start: slot + 1, end: length }
+        early slot < self.count => true
+        early self.count >= self.items.len() => self.fail()
+        self.items[self.count] = spec.Span { start: index, end: length }
+        self.count += 1
+        true
+    }
+}
+
+Survey : Self {
+    fn origin(self: &Self, file: modules.File) -> usize {
+        early self.rooted && file.path < file.start && self.frame.graph.data[file.path] == 0x2f => file.path + 1
+        file.path
+    }
+    fn valid(self: &Self, file: modules.File, start: usize) -> bool {
+        const limit = self.frame.graph.data.len()
+        early start >= file.start || file.start > limit => false
+        file.source <= file.end && file.end <= limit
+    }
+    fn cached(self: &Self, base: spec.Span, table: &var entry.Table) -> usize {
+        const path = &self.frame.graph.data[base.start..base.end]
+        let end = path.len()
+        loop {
+            const cut = paths.directory(&path[..end])
+            early cut <= 1 => break 0
+            const top = cut - 1
+            early table.sealed(self.frame.graph.data, spec.Span { start: base.start, end: base.start + top }) => break top
+            early !table.ready => break 0
+            end = top
+        }
+    }
+    fn directory(self: &Self, base: spec.Span, table: &var entry.Table) -> usize {
+        const path = &self.frame.graph.data[base.start..base.end]
+        let end = path.len()
+        loop {
+            const cut = paths.directory(&path[..end])
+            early cut <= 1 => break path.len()
+            const top = cut - 1
+            early table.present(self.frame.graph.data, spec.Span { start: base.start, end: base.start + top }) => break top
+            early !table.ready => break 0
+            end = top
+        }
+    }
+    fn resolve(self: &Self, base: spec.Span, table: &var entry.Table) -> usize {
+        const cache = self.cached(base, table)
+        early !table.ready => 0
+        early cache != 0 => cache
+        const path = &self.frame.graph.data[base.start..base.end]
+        const hit = seek(path)
+        early hit.kind == 1 => (Probe { path, at: hit.at + 7 }).package(self.frame.graph.data, base.start, table)
+        early hit.kind == 2 => (Probe { path, at: hit.at + 5 }).segment()
+        self.directory(base, table)
+    }
+    fn step(self: &Self, index: usize, roster: &var Group, table: &var entry.Table) -> bool {
+        const file = self.frame.graph.files[index]
+        early modules.synthetic(self.frame.graph.data, file) => true
+        const start = self.origin(file)
+        early !self.valid(file, start) => roster.fail()
+        const length = self.resolve(spec.Span { start, end: file.start }, table)
+        const width = file.start - start
+        early !table.ready || length == 0 || length > width => roster.fail()
+        roster.attach(*self, index, spec.Span { start, end: start + length })
+    }
+    fn finish(self: &Self, roster: &Group, table: &var entry.Table) -> bool {
+        for g in 0..roster.count {
+            const item = roster.items[g]
+            const first = self.frame.graph.files[item.start]
+            const start = self.origin(first)
+            early item.end >= first.start - start => continue
+            table.sealed(self.frame.graph.data, spec.Span { start, end: start + item.end })
+            early !table.ready => break
+        }
+        table.ready
+    }
+    fn write(self: &Self, roster: &Group, table: &entry.Table, chamber: &var [u8]) -> usize {
+        let at = key.Cursor { bytes: chamber, at: 152 }.series(self.frame.packed)
+        for i in 0..self.frame.before {
+            const file = self.frame.graph.files[i]
+            const owned = roster.files[i]
+            const row: [usize; 6] = [file.path, file.start, file.source, file.end, owned.start, owned.end]
+            at = key.Cursor { bytes: chamber, at }.series(&row)
+        }
+        for g in 0..roster.count {
+            const item = roster.items[g]
+            const pair: [usize; 2] = [item.start, item.end]
+            at = key.Cursor { bytes: chamber, at }.series(&pair)
+        }
+        const mid = key.Cursor { bytes: chamber, at }.rooted()
+        early mid == 0 => 0
+        let cursor = key.Cursor { bytes: chamber, at: mid }
+        table.encode(self.frame.graph.data, &var cursor)
+    }
+    fn digest(self: &Self, mode: u64, binary: &[u8], out: &var [u8]) -> bool {
+        early binary.len() != 32 || out.len() != 32 => false
+        let roster = groups(self.frame.before)
+        let table = entry.table(self.frame.before * 8 + 128)
+        early !roster.ready || !table.ready => false
+        for i in 0..self.frame.before {
+            early !self.step(i, &var roster, &var table) => break
+        }
+        early !roster.ready || !table.ready || !self.finish(&roster, &var table) => false
+        const total = 193 + self.frame.packed.len() * 4 + self.frame.before * 24 + roster.count * 8 + table.count * 77 + table.total
+        let chamber = List.filled(total, blank)
+        early chamber.len() != total => false
+        "simplex.words.verdict/v1".write(&var chamber, 0)
+        chamber[24..56].copy(binary)
+        early !store.hash(self.frame.graph.data, &var chamber[56..88]) => false
+        const header: [u64; 8] = [platform.native(), mode, self.frame.flags, self.frame.before.as<u64>(), self.frame.graph.files.len().as<u64>(), self.frame.graph.data.len().as<u64>(), self.frame.packed.len().as<u64>(), roster.count.as<u64>()]
+        key.Cursor { bytes: &var chamber, at: 88 }.header(&header)
+        const end = self.write(&roster, &table, &var chamber)
+        early end != total => false
+        store.hash(&chamber[..end], out)
+    }
+}
+
+Record : Self {
+    fn ready(self: &Self, frame: Frame) -> bool {
+        early !self.emit || self.state != 2 || self.mode != 0 => false
+        early platform.native() != 0 || frame.flags != 3 => false
+        frame.before > 0 && frame.before <= frame.graph.files.len()
+    }
+    fn prepare(self: &var Self, frame: Frame) -> bool {
+        self.state = 0
+        const direct = entry.active(&var self.binary)
+        const found = direct || store.compiler(&var self.binary)
+        early !timing.accepted(timing.start(), "key.compiler", found) => false
+        self.state = operators.pick(direct, 2, 1)
+        const stamp = key.Stamp { target: self.mode, shared: 0, mode: 0, release: 1 }
+        const catalog = spec.Catalog { data: frame.graph.data, files: frame.graph.files }
+        const slot = entry.assemble(key.Basis { stamp, binary: &self.binary }, &catalog, frame.flags & 1 != 0)
+        *self = Record { slot, ..*self }
+        self.slot.ready
+    }
+    fn verdict(self: &Self, frame: Frame) -> entry.Slot {
+        early !self.ready(frame) => entry.empty()
+        let sum: [u8; 32] = [blank; 32]
+        const survey = Survey { frame, rooted: frame.flags & 1 != 0 }
+        const found = timing.accepted(timing.start(), "key.words", survey.digest(self.mode, &self.binary, &var sum))
+        entry.verdict(sum, found)
+    }
+    fn seal(self: &Self, frame: Frame, first: entry.Slot) {
+        early !first.ready || !self.slot.ready
+        const second = self.verdict(frame)
+        early !second.ready || !paths.same(&first.digest, &second.digest)
+        let empty: [u8; 1] = [blank; 1]
+        second.seal(paths.Both { left: &empty[..0], right: &self.slot.digest })
+    }
+    pub fn warm(self: &var Self, frame: Frame, path: &[u8]) -> i64 {
+        early !self.emit || frame.packed.len() == 0 || path.len() == 0 => -1
+        early !self.prepare(frame) => missed(timing.start())
+        let empty: [u8; 1] = [blank; 1]
+        const begin = timing.start()
+        let bytes = List.filled(spec.Capacity.extent.raw(), blank)
+        early bytes.len() != spec.Capacity.extent.raw() => missed(begin)
+        const got = self.slot.fetch(&empty[..0], &var bytes)
+        early !timing.accepted(begin, "build.hit", got > 0) => -1
+        const size = got.as<usize>()
+        const first = self.verdict(frame)
+        const pair = paths.Both { left: &empty[..0], right: &self.slot.digest }
+        early first.ready && timing.accepted(timing.start(), "words.hit", first.matched(pair)) => deliver(path, &bytes[..size])
+        const code = polish(frame)
+        early code != 0 => code
+        const wrote = deliver(path, &bytes[..size])
+        early wrote != 0 => wrote
+        self.seal(frame, first)
+        0
+    }
+    pub fn cold(self: &var Self, frame: Frame, stub: bool) -> i64 {
+        *self = Record { words: entry.empty(), ..*self }
+        early stub || !self.slot.ready => polish(frame)
+        const words = self.verdict(frame)
+        *self = Record { words, ..*self }
+        polish(frame)
+    }
+    pub fn save(self: &var Self, frame: Frame, bytes: &[u8]) {
+        early !self.emit || !self.slot.ready
+        let empty: [u8; 1] = [blank; 1]
+        self.slot.keep(&empty[..0], bytes)
+        self.seal(frame, self.words)
+    }
 }
