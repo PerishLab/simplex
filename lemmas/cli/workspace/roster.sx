@@ -1,0 +1,165 @@
+import site.file.{manifest, store}
+import site.toml.{haven, path, scanner}
+
+pub enum Kind {
+    lemmas
+    apps
+    root
+}
+
+Kind : Copy {}
+
+enum Field {
+    schema
+    lemmas
+    apps
+    terms
+    other
+}
+
+Field : Copy {}
+
+pub view Sheet {
+    pub bytes: &[u8]
+    pub spans: &[usize]
+    pub count: usize
+}
+
+Sheet : Copy {}
+
+pub view Scope {
+    pub target: &[u8]
+    pub kind: Kind
+    pub bytes: &var [u8]
+    pub spans: &var [usize]
+    pub pool: store.Pool
+}
+
+pub fn listed(sheet: Sheet, item: &[u8]) -> bool {
+    let at: usize = 0
+    loop {
+        early at >= sheet.count => break false
+        const start = sheet.spans[at * 2]
+        early &sheet.bytes[start..start + sheet.spans[at * 2 + 1]] == item => break true
+        at += 1
+    }
+}
+
+fn classify(encoded: &[u8]) -> Field {
+    const key = path.Chain { bytes: encoded }
+    early key.equals("schema") => Field.schema
+    early key.equals("lemmas") => Field.lemmas
+    early key.equals("apps") => Field.apps
+    early key.equals("terms") => Field.terms
+    Field.other
+}
+
+fn bit(field: Field) -> u8 {
+    switch field {
+        Field.schema => 1
+        Field.lemmas => 2
+        Field.apps => 4
+        Field.terms => 8
+        Field.other => 0
+    }
+}
+
+fn wanted(kind: Kind) -> u8 {
+    switch kind {
+        Kind.lemmas => 2
+        Kind.apps => 4
+        Kind.root => 0
+    }
+}
+
+fn kept(kind: Kind, field: Field) -> bool {
+    early kind == Kind.lemmas => field == Field.lemmas
+    kind == Kind.apps && field == Field.apps
+}
+
+fn legal(item: &[u8]) -> bool {
+    item ~ `^[^."\r\n\\/][^"\r\n\\/]*$`
+}
+
+fn settled(marked: u8, kind: Kind) -> i64 {
+    early (marked & 1) == 0 => -1
+    early (marked & wanted(kind)) != 0 => 1
+    0
+}
+
+fn finish(cursor: &var scanner.Cursor) -> i64 {
+    cursor.at += 1
+    early !cursor.finish() => -1
+    0
+}
+
+fn schema(cursor: &var scanner.Cursor) -> i64 {
+    let value: [u8; 32] = [store.blank; 32]
+    let sink = haven.Buffer { bytes: &var value, used: 0, mode: haven.Mode.text, long: false }
+    early !cursor.string(&var sink) || !cursor.finish() => -1
+    early &sink.bytes[..sink.used] != "simplex.workspace/v1" => -1
+    0
+}
+
+Scope : Self {
+    pub fn record(self: &var Self, item: &[u8]) -> i64 {
+        manifest.prover(item, store.Table { data: self.bytes, spans: self.spans }, &var self.pool)
+        early self.pool.count == store.overflow => 8
+        0
+    }
+    fn add(self: &var Self, item: &[u8], keep: bool) -> i64 {
+        early !keep => 0
+        early listed(Sheet { bytes: &self.bytes, spans: &self.spans, count: self.pool.count }, item) => -1
+        early self.record(item) != 0 => -2
+        0
+    }
+    fn items(self: &var Self, cursor: &var scanner.Cursor, keep: bool) -> i64 {
+        early cursor.at >= cursor.text.len() || cursor.text[cursor.at] != 0x5b => -1
+        cursor.at += 1
+        let word: [u8; 512] = [store.blank; 512]
+        loop {
+            cursor.blank()
+            early !cursor.valid || cursor.at >= cursor.text.len() => break -1
+            early cursor.text[cursor.at] == 0x5d => break finish(cursor)
+            let sink = haven.Buffer { bytes: &var word, used: 0, mode: haven.Mode.text, long: false }
+            early !cursor.string(&var sink) => break -1
+            const item = &sink.bytes[..sink.used]
+            early !legal(item) => break -1
+            const code = self.add(item, keep)
+            early code != 0 => break code
+            cursor.blank()
+            early !cursor.valid || cursor.at >= cursor.text.len() => break -1
+            const byte = cursor.text[cursor.at]
+            early byte == 0x5d => break finish(cursor)
+            early byte != 0x2c => break -1
+            cursor.at += 1
+        }
+    }
+    fn entry(self: &var Self, cursor: &var scanner.Cursor, marked: &var u8) -> i64 {
+        early cursor.text[cursor.at] == 0x5b => -1
+        let name: [u8; 64] = [store.blank; 64]
+        let writer = path.Writer { bytes: &var name }
+        const got = writer.read(cursor)
+        early !got.valid || got.long => -1
+        early got.count != 1 || !cursor.equals() => -1
+        const field = classify(&writer.bytes[..got.used])
+        const flag = bit(field)
+        early flag == 0 || (*marked & flag) != 0 => -1
+        *marked = *marked | flag
+        early field == Field.schema => schema(cursor)
+        self.items(cursor, kept(self.kind, field))
+    }
+    pub fn declared(self: &var Self, text: &[u8]) -> i64 {
+        early text.len() == 0 => 0
+        early !haven.decode(text) => -1
+        let cursor = scanner.Cursor { text, at: 0, valid: true }
+        let marked: u8 = 0
+        loop {
+            cursor.blank()
+            early !cursor.valid => break -1
+            early cursor.at >= text.len() => break settled(marked, self.kind)
+            const code = self.entry(&var cursor, &var marked)
+            early code != 0 => break code
+        }
+    }
+}

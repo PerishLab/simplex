@@ -1,0 +1,262 @@
+import text.operators
+import toml.{haven, scanner}
+
+const blank: u8 = 0
+
+pub struct Key {
+    pub used: usize
+    pub count: usize
+    pub long: bool
+    pub valid: bool
+}
+
+Key : Copy {}
+
+pub struct Status {
+    pub used: usize
+    pub array: bool
+    pub long: bool
+}
+
+Status : Copy {}
+
+pub view Clip {
+    pub left: &[u8]
+    pub right: &[u8]
+}
+
+Clip : Copy {}
+
+pub view Chain {
+    pub bytes: &[u8]
+}
+
+Chain : Copy {}
+
+pub view Writer {
+    pub bytes: &var [u8]
+}
+
+pub view Probe {
+    pub start: usize
+    pub item: &[u8]
+}
+
+Probe : Copy {}
+
+pub view Ledger {
+    pub bytes: &var [u8]
+    pub spans: &var [usize]
+    pub used: usize
+    pub count: usize
+}
+
+pub view Track {
+    pub used: usize
+    pub array: bool
+    pub long: bool
+    pub tables: &var Ledger
+    pub keys: &var Ledger
+    pub values: &var Ledger
+}
+
+fn copy(target: &var [u8], source: &[u8]) {
+    for index in 0..source.len() { target[index] = source[index] }
+}
+
+fn length(encoded: &[u8], at: usize) -> usize {
+    (encoded[at].as<usize>() << 8) | encoded[at + 1].as<usize>()
+}
+
+Clip : Self {
+    pub fn prefix(self: &Self) -> bool {
+        early self.left.len() > self.right.len() => false
+        let index: usize = 0
+        loop {
+            early index >= self.left.len() => break true
+            early self.left[index] != self.right[index] => break false
+            index += 1
+        }
+    }
+    pub fn clash(self: &Self) -> bool {
+        early self.left.len() <= self.right.len() => self.prefix()
+        Clip { left: self.right, right: self.left }.prefix()
+    }
+    pub fn same(self: &Self) -> bool {
+        self.left.len() == self.right.len() && self.prefix()
+    }
+    pub fn join(self: &Self, out: &var [u8]) -> i64 {
+        early self.left.len() + self.right.len() > out.len() => -1
+        copy(&var out[..self.left.len()], self.left)
+        copy(&var out[self.left.len()..self.left.len() + self.right.len()], self.right)
+        (self.left.len() + self.right.len()).as<i64>()
+    }
+}
+
+Chain : Self {
+    pub fn equals(self: &Self, name: Text) -> bool {
+        early self.bytes.len() < 2 => false
+        const size = length(self.bytes, 0)
+        size + 2 == self.bytes.len() && &self.bytes[2..2 + size] == name
+    }
+    pub fn pair(self: &Self, first: Text, second: Text) -> bool {
+        early self.bytes.len() < 4 => false
+        const left = length(self.bytes, 0)
+        const mid = 2 + left
+        early mid + 2 > self.bytes.len() => false
+        const right = length(self.bytes, mid)
+        mid + 2 + right == self.bytes.len() && &self.bytes[2..mid] == first && &self.bytes[mid + 2..mid + 2 + right] == second
+    }
+    pub fn single(self: &Self, out: &var [u8]) -> i64 {
+        early self.bytes.len() < 2 => -1
+        const size = length(self.bytes, 0)
+        early size + 2 != self.bytes.len() || size > out.len() => -1
+        copy(&var out[..size], &self.bytes[2..2 + size])
+        size.as<i64>()
+    }
+    pub fn table(self: &Self, array: bool, name: Text) -> bool {
+        early array => false
+        early name ~ `^$` => self.bytes.len() == 0
+        self.equals(name)
+    }
+}
+
+fn mark(key: &var Key) -> bool {
+    key.long = true
+    true
+}
+
+Writer : Self {
+    fn place(self: &var Self, used: usize, part: &[u8]) -> i64 {
+        early part.len() > 65535 || used + 2 + part.len() > self.bytes.len() => -1
+        self.bytes[used] = (part.len() >> 8).as<u8>()
+        self.bytes[used + 1] = (part.len() & 255).as<u8>()
+        copy(&var self.bytes[used + 2..used + 2 + part.len()], part)
+        (used + 2 + part.len()).as<i64>()
+    }
+    fn segment(self: &var Self, cursor: &var scanner.Cursor, key: &var Key) -> bool {
+        cursor.space()
+        let word: [u8; 256] = [0; 256]
+        let out = haven.Buffer { bytes: &var word, used: 0, mode: haven.Mode.key, long: false }
+        early !cursor.part(&var out) => false
+        key.count += 1
+        early key.long || out.long => mark(key)
+        const next = self.place(key.used, &out.bytes[..out.used])
+        early next < 0 => mark(key)
+        key.used = next.as<usize>()
+        true
+    }
+    pub fn read(self: &var Self, cursor: &var scanner.Cursor) -> Key {
+        let key = Key { used: 0, count: 0, long: false, valid: false }
+        early !self.segment(cursor, &var key) => key
+        loop {
+            cursor.space()
+            early cursor.at >= cursor.text.len() || cursor.text[cursor.at] != 0x2e => break Key { valid: cursor.valid, ..key }
+            cursor.at += 1
+            early !self.segment(cursor, &var key) => break Key { valid: false, ..key }
+        }
+    }
+}
+
+Ledger : Self {
+    pub fn total(self: &Self) -> usize {
+        self.count
+    }
+    pub fn has(self: &Self, probe: Probe) -> bool {
+        let index = probe.start
+        loop {
+            early index >= self.count => break false
+            const at = self.spans[index * 2]
+            const size = self.spans[index * 2 + 1]
+            early Clip { left: &self.bytes[at..at + size], right: probe.item }.same() => break true
+            index += 1
+        }
+    }
+    pub fn conflict(self: &Self, probe: Probe) -> bool {
+        let index = probe.start
+        loop {
+            early index >= self.count => break false
+            const at = self.spans[index * 2]
+            const size = self.spans[index * 2 + 1]
+            early Clip { left: &self.bytes[at..at + size], right: probe.item }.clash() => break true
+            index += 1
+        }
+    }
+    pub fn cover(self: &Self, probe: Probe) -> bool {
+        let index = probe.start
+        loop {
+            early index >= self.count => break false
+            const at = self.spans[index * 2]
+            const size = self.spans[index * 2 + 1]
+            early Clip { left: &self.bytes[at..at + size], right: probe.item }.prefix() => break true
+            index += 1
+        }
+    }
+    fn store(self: &var Self, item: &[u8]) -> bool {
+        early self.count * 2 + 1 >= self.spans.len() || self.used + item.len() > self.bytes.len() => false
+        const at = self.used
+        copy(&var self.bytes[at..at + item.len()], item)
+        self.spans[self.count * 2] = at
+        self.spans[self.count * 2 + 1] = item.len()
+        self.used = at + item.len()
+        self.count += 1
+        true
+    }
+    pub fn push(self: &var Self, probe: Probe) -> bool {
+        early self.conflict(probe) => false
+        self.store(probe.item)
+    }
+    pub fn exact(self: &var Self, probe: Probe) -> bool {
+        early self.has(probe) => false
+        self.store(probe.item)
+    }
+    pub fn trim(self: &var Self, mark: usize) {
+        self.count = mark
+        early mark == 0 => self.clear()
+        const prior = (mark - 1) * 2
+        self.used = self.spans[prior] + self.spans[prior + 1]
+    }
+    fn clear(self: &var Self) {
+        self.used = 0
+    }
+}
+
+Track : Self {
+    pub fn status(self: &Self) -> Status {
+        Status { used: self.used, array: self.array, long: self.long }
+    }
+    pub fn enter(self: &var Self, head: &var [u8], cursor: &var scanner.Cursor) -> bool {
+        cursor.at += 1
+        const array = cursor.at < cursor.text.len() && cursor.text[cursor.at] == 0x5b
+        cursor.at += operators.pick(array, 1, 0)
+        let writer = Writer { bytes: head }
+        const key = writer.read(cursor)
+        early !key.valid => false
+        cursor.space()
+        const need = operators.pick(array, 2, 1)
+        early cursor.at + need > cursor.text.len() => cursor.fail()
+        const bad = cursor.text[cursor.at] != 0x5d || (array && cursor.text[cursor.at + 1] != 0x5d)
+        early bad => cursor.fail()
+        cursor.at += need
+        early !cursor.finish() => false
+        self.used = key.used
+        self.array = array
+        self.long = key.long
+        self.keys.trim(0)
+        early array || key.long => true
+        const probe = Probe { start: 0, item: &writer.bytes[..key.used] }
+        early self.values.cover(probe) || !self.tables.exact(probe) => cursor.fail()
+        true
+    }
+    pub fn record(self: &var Self, cursor: &var scanner.Cursor, full: Clip, long: bool) -> bool {
+        early long => true
+        early !self.keys.push(Probe { start: 0, item: full.right }) => cursor.fail()
+        early self.array || self.long => true
+        let pair = full
+        let joined: [u8; 512] = [blank; 512]
+        const total = pair.join(&var joined)
+        early total < 0 => true
+        early !self.values.push(Probe { start: 0, item: &joined[..total.as<usize>()] }) => cursor.fail()
+        true
+    }
+}

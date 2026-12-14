@@ -1,0 +1,186 @@
+import toml.{frame, haven, path, query, scanner}
+
+const blank: u8 = 0
+
+pub struct Entry {
+    pub alias: usize
+    pub start: usize
+    pub end: usize
+    pub found: bool
+    pub valid: bool
+}
+
+Entry : Copy {}
+
+pub view Section {
+    pub text: &[u8]
+    pub at: usize
+    pub active: bool
+    pub valid: bool
+}
+
+Section : Copy {}
+
+view Record {
+    key: Text
+    out: &var [u8]
+    found: bool
+    size: usize
+    ledger: &var path.Ledger
+}
+
+Record : Self {
+    fn closed(self: &Self, cursor: &var scanner.Cursor) -> query.Value {
+        cursor.at += 1
+        cursor.space()
+        query.Value { size: self.size, found: self.found, valid: cursor.at == cursor.text.len() }
+    }
+    fn take(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        const got = query.pull(self.out, cursor)
+        early got < 0 => false
+        self.size = got.as<usize>()
+        self.found = true
+        true
+    }
+    fn pair(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        cursor.space()
+        let name: [u8; 256] = [blank; 256]
+        let writer = path.Writer { bytes: &var name }
+        const got = writer.read(cursor)
+        early !got.valid || !cursor.equals() => false
+        const slice = &writer.bytes[..got.used]
+        early !got.long && !self.ledger.push(path.Probe { start: 0, item: slice }) => cursor.fail()
+        early !got.long && path.Chain { bytes: slice }.equals(self.key) => self.take(cursor)
+        frame.skip(cursor)
+    }
+}
+
+pub fn field(text: &[u8], key: Text, out: &var [u8]) -> query.Value {
+    const empty = query.Value { size: 0, found: false, valid: false }
+    early !haven.decode(text) => empty
+    let cursor = scanner.Cursor { text, at: 0, valid: true }
+    cursor.space()
+    early cursor.at >= text.len() || text[cursor.at] != 0x7b => empty
+    cursor.at += 1
+    const cap = text.len() * 3 + 256
+    const slots = text.len() * 2 + 64
+    let bytes = List.filled(cap, blank)
+    let spans = List.filled(slots, 0)
+    early bytes.len() != cap || spans.len() != slots => empty
+    let ledger = path.Ledger { bytes: &var bytes, spans: &var spans, used: 0, count: 0 }
+    let state = Record { key, out, found: false, size: 0, ledger: &var ledger }
+    cursor.space()
+    early cursor.at >= text.len() => empty
+    early text[cursor.at] == 0x7d => state.closed(&var cursor)
+    loop {
+        early !state.pair(&var cursor) => break empty
+        cursor.space()
+        early !cursor.valid || cursor.at >= text.len() => break empty
+        const byte = text[cursor.at]
+        early byte == 0x7d => break state.closed(&var cursor)
+        early byte != 0x2c => break empty
+        cursor.at += 1
+    }
+}
+
+view Search {
+    want: Text
+    head: &var [u8]
+    start: usize
+    found: bool
+    track: &var path.Track
+}
+
+Search : Self {
+    fn mark(self: &var Self, at: usize) -> bool {
+        self.start = at
+        self.found = true
+        true
+    }
+    fn header(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        early !self.track.enter(self.head, cursor) => false
+        const meta = self.track.status()
+        early !meta.long && path.Chain { bytes: &self.head[..meta.used] }.table(meta.array, self.want) => self.mark(cursor.at)
+        true
+    }
+    fn pair(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        let name: [u8; 256] = [blank; 256]
+        let writer = path.Writer { bytes: &var name }
+        const got = writer.read(cursor)
+        early !got.valid || !cursor.equals() => false
+        const full = path.Clip { left: &self.head[..self.track.status().used], right: &writer.bytes[..got.used] }
+        early !self.track.record(cursor, full, got.long) => false
+        frame.skip(cursor) && cursor.finish()
+    }
+    fn step(self: &var Self, cursor: &var scanner.Cursor) -> bool {
+        early cursor.text[cursor.at] == 0x5b => self.header(cursor)
+        self.pair(cursor)
+    }
+}
+
+pub fn open(text: &[u8], section: Text) -> Section {
+    early !haven.decode(text) => Section { text, at: 0, active: false, valid: false }
+    const cap = text.len() * 3 + 256
+    const slots = text.len() * 2 + 64
+    let first = List.filled(cap, blank)
+    let spans = List.filled(slots, 0)
+    let second = List.filled(cap, blank)
+    let marks = List.filled(slots, 0)
+    let third = List.filled(cap, blank)
+    let notes = List.filled(slots, 0)
+    early first.len() != cap || spans.len() != slots => Section { text, at: 0, active: false, valid: false }
+    early second.len() != cap || marks.len() != slots => Section { text, at: 0, active: false, valid: false }
+    early third.len() != cap || notes.len() != slots => Section { text, at: 0, active: false, valid: false }
+    let head: [u8; 256] = [blank; 256]
+    let tables = path.Ledger { bytes: &var first, spans: &var spans, used: 0, count: 0 }
+    let keys = path.Ledger { bytes: &var second, spans: &var marks, used: 0, count: 0 }
+    let values = path.Ledger { bytes: &var third, spans: &var notes, used: 0, count: 0 }
+    let track = path.Track { used: 0, array: false, long: false, tables: &var tables, keys: &var keys, values: &var values }
+    let cursor = scanner.Cursor { text, at: 0, valid: true }
+    let state = Search { want: section, head: &var head, start: 0, found: section ~ `^$`, track: &var track }
+    loop {
+        cursor.blank()
+        early !cursor.valid || cursor.at >= text.len() => break
+        early !state.step(&var cursor) => break
+    }
+    early !cursor.valid => Section { text, at: 0, active: false, valid: false }
+    Section { text, at: state.start, active: state.found, valid: true }
+}
+
+struct Step {
+    entry: Entry
+    at: usize
+}
+
+Step : Copy {}
+
+fn step(text: &[u8], at: usize, alias: &var [u8]) -> Step {
+    const failed = Step { entry: Entry { alias: 0, start: 0, end: 0, found: false, valid: false }, at }
+    let cursor = scanner.Cursor { text, at, valid: true }
+    cursor.blank()
+    early !cursor.valid => failed
+    early cursor.at >= text.len() || text[cursor.at] == 0x5b => Step { entry: Entry { alias: 0, start: 0, end: 0, found: false, valid: true }, at: cursor.at }
+    let name: [u8; 256] = [blank; 256]
+    let writer = path.Writer { bytes: &var name }
+    const got = writer.read(&var cursor)
+    early !got.valid || got.long || !cursor.equals() => failed
+    const width = path.Chain { bytes: &writer.bytes[..got.used] }.single(alias)
+    early width <= 0 => failed
+    const start = cursor.at
+    early !frame.skip(&var cursor) => failed
+    const end = cursor.at
+    early !cursor.finish() => failed
+    Step { entry: Entry { alias: width.as<usize>(), start, end, found: true, valid: true }, at: cursor.at }
+}
+
+Section : Self {
+    pub fn next(self: &var Self, alias: &var [u8]) -> Entry {
+        early !self.valid => Entry { alias: 0, start: 0, end: 0, found: false, valid: false }
+        early !self.active => Entry { alias: 0, start: 0, end: 0, found: false, valid: true }
+        const got = step(self.text, self.at, alias)
+        self.valid = got.entry.valid
+        self.active = got.entry.found
+        self.at = got.at
+        got.entry
+    }
+}

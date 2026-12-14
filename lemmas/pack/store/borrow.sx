@@ -1,6 +1,7 @@
-import record.{identity, surface}
+import record.identity
 import record.store.{disk, syntax, values}
 import site.file.{manifest, paths}
+import site.toml.{query, table}
 import store.{cache, graph, locate, seat}
 
 pub view Request {
@@ -10,6 +11,13 @@ pub view Request {
 }
 
 Request : Copy {}
+
+view Binding {
+    alias: &[u8]
+    value: &[u8]
+}
+
+Binding : Copy {}
 
 fn mark(point: graph.Point, haven: &var [u8]) -> usize {
     const q = point.coordinate()
@@ -23,8 +31,8 @@ fn mark(point: graph.Point, haven: &var [u8]) -> usize {
     1 + syntax.copy(&var haven[1..], &sum[..32])
 }
 
-fn stamp(line: &[u8], haven: &var [u8]) -> usize {
-    switch graph.parse(line) {
+fn stamp(text: &[u8], haven: &var [u8]) -> usize {
+    switch graph.lemma(text) {
         Option.none => 0
         Option.some(point) => mark(point, haven)
     }
@@ -39,18 +47,21 @@ view Source {
 Source : Copy {}
 
 Source : Self {
-    fn local(self: &Self, line: &[u8]) -> Option<graph.Point> {
+    fn local(self: &Self, item: Binding) -> Option<graph.Point> {
         let path: [u8; 512] = [values.blank; 512]
-        const end = seat.target(self.folder, line, &var path)
+        const end = seat.target(self.folder, item.alias, item.value, &var path)
         early end == 0 => Option.none
         let text: [u8; 8192] = [values.blank; 8192]
         const got = locate.kayak(&path[..end], &var text)
         early got.x != 2 => Option.none
-        graph.parse(locate.identity(&text[..got.y]))
+        graph.lemma(&text[..got.y])
     }
-    fn point(self: &Self, line: &[u8]) -> Option<graph.Point> {
-        early surface.word(line, "workspace") => self.local(line)
-        graph.parse(line)
+    fn point(self: &Self, item: Binding) -> Option<graph.Point> {
+        let probe: [u8; 64] = [values.blank; 64]
+        const got = table.field(item.value, "workspace", &var probe)
+        early !got.valid => Option.none
+        early got.found => self.local(item)
+        graph.entry(item.value)
     }
     fn name(self: &Self, point: graph.Point, haven: &var [u8]) -> usize {
         let path: [u8; 512] = [values.blank; 512]
@@ -60,8 +71,8 @@ Source : Self {
         const start = paths.directory(&path[..size])
         syntax.copy(haven, &path[start..size])
     }
-    fn alias(self: &Self, line: &[u8], haven: &var [u8]) -> usize {
-        switch self.point(line) {
+    fn alias(self: &Self, item: Binding, haven: &var [u8]) -> usize {
+        switch self.point(item) {
             Option.none => 0
             Option.some(point) => self.name(point, haven)
         }
@@ -69,29 +80,35 @@ Source : Self {
     fn own(self: &Self, alias: &[u8], haven: &var [u8]) -> usize {
         early !disk.listed(self.folder, "source.tar") => 0
         let name: [u8; 64] = [values.blank; 64]
-        const header = locate.identity(self.text)
-        const size = syntax.quail(header, "name", &var name)
-        early size == 0 || !syntax.elute(&name[..size], alias) => 0
-        stamp(header, haven)
+        const got = query.open(self.text).string(query.Key { section: "lemma", name: "name" }, &var name)
+        early !got.valid || !got.found || !syntax.elute(&name[..got.size], alias) => 0
+        stamp(self.text, haven)
     }
     fn within(self: &Self, ranch: cache.Request) -> i64 {
         let name: [u8; 64] = [values.blank; 64]
-        const size = stamp(locate.identity(self.text), &var name)
+        const size = stamp(self.text, &var name)
         early size == 0 || !syntax.elute(&name[..size], ranch.alias) => 0
         cache.within(self.folder, ranch)
     }
-    fn lookup(self: &Self, alias: &[u8]) -> usize {
-        let at = locate.section(self.text, "[dependencies]")
-        early at == 0 => 0
+    fn find(self: &Self, want: &[u8], key: values.Buffer) -> table.Entry {
+        let section = table.open(self.text, "dependencies")
+        early !section.valid || !section.active => table.Entry { alias: 0, start: 0, end: 0, found: false, valid: section.valid }
+        loop {
+            const item = section.next(key.bytes)
+            early !item.valid || !item.found => break item
+            early syntax.elute(&key.bytes[..item.alias], want) => break item
+        }
+    }
+    fn lookup(self: &Self, alias: &[u8], key: values.Buffer) -> table.Entry {
+        let section = table.open(self.text, "dependencies")
+        early !section.valid || !section.active => table.Entry { alias: 0, start: 0, end: 0, found: false, valid: section.valid }
         let name: [u8; 64] = [values.blank; 64]
         loop {
-            early at >= self.text.len() => break 0
-            const end = syntax.emend(self.text, at)
-            const line = &self.text[at..end]
-            early locate.head(line) => break 0
-            const size = self.alias(line, &var name)
-            early size != 0 && syntax.elute(&name[..size], alias) => break at + 1
-            at = end + 1
+            const item = section.next(key.bytes)
+            early !item.valid || !item.found => break item
+            const pair = Binding { alias: &key.bytes[..item.alias], value: &self.text[item.start..item.end] }
+            const size = self.alias(pair, &var name)
+            early size != 0 && syntax.elute(&name[..size], alias) => break item
         }
     }
 }
@@ -124,11 +141,12 @@ Owner : Self {
         const size = self.survey()
         early size == 0 => 0
         const text = &self.text[..size]
-        const hit = locate.foreordain(text, name)
         const source = Source { folder: &self.folder[..self.length], text, plan }
-        early hit == 0 => source.own(name, haven)
-        const end = syntax.emend(text, hit - 1)
-        source.alias(&text[hit - 1..end], haven)
+        let key: [u8; 64] = [values.blank; 64]
+        const hit = source.find(name, values.Buffer { bytes: &var key, at: 0 })
+        early !hit.valid => 0
+        early !hit.found => source.own(name, haven)
+        source.alias(Binding { alias: &key[..hit.alias], value: &text[hit.start..hit.end] }, haven)
     }
 }
 
@@ -182,11 +200,15 @@ Request : Self {
             values.Buffer { bytes: &var text[..8192], at: 0 },
         )
         early found.y == 0 => 0
-        const source = Source { folder: &folder[..found.x], text: &text[..found.y], plan: self.plan }
-        const resolved = source.lookup(ranch.alias)
-        early resolved != 0 => self.remote(ranch, source.point(&text[resolved - 1..syntax.emend(&text[..found.y], resolved - 1)]))
-        const hit = locate.foreordain(&text[..found.y], ranch.alias)
-        early hit != 0 => self.remote(ranch, source.point(&text[hit - 1..syntax.emend(&text[..found.y], hit - 1)]))
+        const body = &text[..found.y]
+        const source = Source { folder: &folder[..found.x], text: body, plan: self.plan }
+        let key: [u8; 64] = [values.blank; 64]
+        const resolved = source.lookup(ranch.alias, values.Buffer { bytes: &var key, at: 0 })
+        early !resolved.valid => -7
+        early resolved.found => self.remote(ranch, source.point(Binding { alias: &key[..resolved.alias], value: &body[resolved.start..resolved.end] }))
+        const hit = source.find(ranch.alias, values.Buffer { bytes: &var key, at: 0 })
+        early !hit.valid => -7
+        early hit.found => self.remote(ranch, source.point(Binding { alias: &key[..hit.alias], value: &body[hit.start..hit.end] }))
         source.within(ranch)
     }
 }
