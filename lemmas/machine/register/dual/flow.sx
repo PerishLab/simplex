@@ -1,0 +1,169 @@
+import plan.machine.{code, tape}
+import register.dual.{bank, depth}
+import register.{pool, reach, rule}
+import site.text.operators
+import ssa.graph
+
+const zero: u64 = 0
+
+pub struct Pools {
+    pub scalar: pool.Pool
+    pub vector: pool.Pool
+}
+
+Pools : Copy {}
+
+pub view Input {
+    pub program: &tape.Tape
+    pub routine: &graph.Routine
+    pub hints: &[u64]
+    pub kinds: &[u64]
+    pub masks: &[u64]
+}
+
+pub view Band {
+    pub homes: &var [u64]
+    pub scratch: &var [u64]
+}
+
+view Tree {
+    words: &[u64]
+    steps: usize
+    changed: u64
+}
+
+Tree : Copy {}
+
+view Plan {
+    pools: Pools
+    tree: Tree
+}
+
+Plan : Copy {}
+
+fn build(masks: &[u64], steps: usize, tree: &var [u64]) {
+    const base = steps + 1
+    for index in 0..base { tree[index] = 0 }
+    for step in 0..steps {
+        early step >= masks.len() => break
+        tree[base + step] = masks[step]
+    }
+    tree[base + steps] = 0
+    let at = base
+    loop {
+        early at <= 1 => break
+        at -= 1
+        tree[at] = tree[at * 2] | tree[at * 2 + 1]
+    }
+}
+
+fn query(tree: Tree, open: u64, stop: u64) -> u64 {
+    early stop == 0 || tree.steps == 0 => 0
+    const first = ((open + 1) / 3).as<usize>()
+    const last = ((stop - 1) / 3).as<usize>()
+    early first > last || first >= tree.steps => 0
+    const bound = operators.pick(last < tree.steps, last, tree.steps - 1)
+    const base = tree.steps + 1
+    let left = base + first
+    let right = base + bound + 1
+    let mask: u64 = 0
+    loop {
+        early left >= right => break mask
+        const low = (left & 1) != 0
+        const high = (right & 1) != 0
+        mask = mask | operators.widen(low, tree.words[left], 0)
+        mask = mask | operators.widen(high, tree.words[right - 1], 0)
+        left = (left + operators.pick(low, 1, 0)) / 2
+        right = right / 2
+    }
+}
+
+struct Mark {
+    kept: u64
+    held: u64
+    wide: bool
+}
+
+Mark : Copy {}
+
+view Cursor {
+    scalar: &var bank.State
+    vector: &var bank.State
+    homes: &var [u64]
+    ranges: &rule.Ranges
+    tree: Tree
+}
+
+Cursor : Self {
+    fn plain(self: &var Self, scan: bank.Scan, index: usize, mark: Mark) -> Mark {
+        const ranges = self.ranges
+        const open = ranges.opens[index]
+        const stop = ranges.stops[index]
+        const blocked = ranges.blocked(rule.Range { start: open.as<usize>(), stop: stop.as<usize>() })
+        const kept = self.scalar.select(scan, self.homes, bank.Seat { saved: mark.kept, value: index, open, stop, class: 0, mask: blocked })
+        Mark { kept, ..mark }
+    }
+    fn place(self: &var Self, scan: bank.Scan, index: usize, mark: Mark) -> Mark {
+        const class = bank.kind(scan.kinds, index)
+        early class == 0 => self.plain(scan, index, mark)
+        const ranges = self.ranges
+        const open = ranges.opens[index]
+        const stop = ranges.stops[index]
+        const blocked = query(self.tree, open, stop)
+        const held = self.vector.select(scan, self.homes, bank.Seat { saved: mark.held, value: index, open, stop, class, mask: blocked })
+        Mark { held, wide: mark.wide || class == 2, ..mark }
+    }
+}
+
+fn walk(scan: bank.Scan, ranges: &rule.Ranges, plan: Plan, homes: &var [u64]) -> pool.Outcome {
+    for value in 0..homes.len() { homes[value] = pool.absent }
+    let first = bank.Active { owned: [pool.absent; 32], until: [0; 32], bound: [0; 32], used: 0 }
+    let lost = bank.Spills { until: [0; 128], used: 0 }
+    let second = bank.Active { owned: [pool.absent; 32], until: [0; 32], bound: [0; 32], used: 0 }
+    let extra = bank.Spills { until: [0; 128], used: 0 }
+    let scalar = bank.State { active: &var first, spills: &var lost, kind: plan.pools.scalar, vector: false }
+    let vector = bank.State { active: &var second, spills: &var extra, kind: plan.pools.vector, vector: true }
+    let cursor = Cursor { scalar: &var scalar, vector: &var vector, homes, ranges, tree: plan.tree }
+    let mark = Mark { kept: plan.tree.changed & plan.pools.scalar.callee, held: 0, wide: false }
+    for point in 0..ranges.heads.len() {
+        let value = ranges.heads[point]
+        loop {
+            early value == pool.absent => break
+            const index = value.as<usize>()
+            mark = cursor.place(scan, index, mark)
+            value = ranges.links[index]
+        }
+    }
+    const mask = (mark.kept & 0xffffffff) | ((mark.held & 0xffffffff) << 32) | operators.widen(mark.wide, 1 << 48, 0)
+    pool.Outcome { spills: pool.pack(lost.used, extra.used), saved: mask, live: true }
+}
+
+Band : Self {
+    pub fn flow(self: &var Self, input: Input, pools: Pools) -> pool.Outcome {
+        const fail = pool.Outcome { spills: 0, saved: 0, live: false }
+        const steps = tape.count(input.program)
+        const values = self.homes.len()
+        const routine = input.routine
+        const size = rule.Size { values, steps, blocks: routine.tally.blocks }
+        early !pool.fits(pools.scalar) || !pool.fits(pools.vector) || self.scratch.len() < rule.demand(size) => fail
+        let ranges = rule.split(self.scratch, size)
+        switch ranges.flow(input.program, routine) {
+            Option.none => fail
+            Option.some(changed) => {
+                const count = reach.count(routine.tally.blocks, routine.arena.scratch)
+                let weights = List.filled(values, zero)
+                let links = List.filled(values, pool.absent)
+                let tree = List.filled((steps + 1) * 2, zero)
+                early weights.len() != values || links.len() != values || tree.len() != (steps + 1) * 2 => fail
+                const scope = depth.Scope { routine, reached: count }
+                scope.weights(input.program, &var weights)
+                depth.links(ranges.opens, input.program, &var links)
+                build(input.masks, steps, &var tree)
+                const program = input.program
+                const scan = bank.Scan { words: program.words, opens: ranges.opens, hints: input.hints, kinds: input.kinds, weights: &weights, links: &links }
+                const plan = Plan { pools, tree: Tree { words: &tree, steps, changed } }
+                walk(scan, &ranges, plan, self.homes)
+            }
+        }
+    }
+}

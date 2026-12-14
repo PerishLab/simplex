@@ -8,7 +8,8 @@ import machine.plan.call.{plan, table}
 import machine.plan.drive.{module, space, unit}
 import machine.plan.emit.{panic, patch, trap}
 import machine.plan.machine.{code, tape}
-import machine.register.{assign, pool, rule}
+import machine.register.dual.{depth, flow}
+import machine.register.{pool, rule}
 import operand
 import select.{cursor, facts, opcode, pass}
 import site.rules
@@ -116,11 +117,14 @@ Site : Self {
         const ready = output.ready
         const routine = output.routine
         early ready.origin + routine.tally.blocks > self.labels.blocks.len() => false
+        const base = routine.header.slots & 0xffffffff
+        const floor = (base + pool.scalar(ready.spills).as<u64>() + branch.total(ready.saved).as<u64>() + 1) & 0xfffffffffffffffe
+        const header = graph.Header { slots: base | (floor << 32), ..routine.header }
         let frame = operand.Frame {
             stream,
             homes: output.homes,
             inputs: routine.arena.inputs,
-            header: routine.header,
+            header,
             pact: ready.pact,
             slot: routine.tally.values,
         }
@@ -169,17 +173,22 @@ Site : Self {
         let chart = facts.split(&var pads, values)
         chart.study(routine, reached)
         let hints = List.filled(values, pool.absent)
-        early hints.len() != values => Option.none
+        let kinds = List.filled(values, word.wager)
+        let masks = List.filled(slab.shape.steps, word.wager)
+        early hints.len() != values || kinds.len() != values || masks.len() != slab.shape.steps => Option.none
+        const scope = depth.Scope { routine, reached }
+        scope.classify(&var kinds)
         let machine = unit.machine(slab.words, slab.shape, values)
         let count: [usize; 1] = [0]
         let failed: [usize; 2] = [0; 2]
-        let builder = cursor.Tape { words: machine.words, bounds: machine.bounds, hints: &var hints, count: &var count, failed: &var failed }
+        let builder = cursor.Tape { words: machine.words, bounds: machine.bounds, hints: &var hints, masks: &var masks, count: &var count, failed: &var failed }
         const source = pass.Source { routine, entries: self.state.table, meta: self.meta, pact, slot: routine.tally.values }
         let select = pass.Lower { tape: &var builder, table: &chart }
         early !select.run(source, reached) => fault(stream, &failed)
         let program = tape.Tape { words: &var machine.words[..count[0] * code.width], bounds: machine.bounds }
-        let band = assign.Band { homes: machine.homes, scratch: machine.scratch }
-        const outcome = band.flow(assign.Input { program: &program, routine, hints: &hints }, self.state.pool)
+        let band = flow.Band { homes: machine.homes, scratch: machine.scratch }
+        const pools = flow.Pools { scalar: self.state.pool, vector: pool.Pool { callee: 0x0000ff00, caller: 0xffff00fc, count: 32 } }
+        const outcome = band.flow(flow.Input { program: &program, routine, hints: &hints, kinds: &kinds, masks: &masks[..count[0]] }, pools)
         const state = self.state
         const score = state.score(routine, outcome, graph.Range { start: ordinal, count: self.cursor[0] })?
         const output = Output { routine, program: &program, table: &chart, homes: machine.homes, ready: score }

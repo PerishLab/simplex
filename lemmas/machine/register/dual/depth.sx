@@ -1,0 +1,302 @@
+import plan.machine.{code, operand, tape}
+import register.pool
+import site.text.operators
+import ssa.graph
+
+const zero: u64 = 0
+
+pub view Scope {
+    pub routine: &graph.Routine
+    pub reached: usize
+}
+
+Scope : Copy {}
+
+view Sweep {
+    scope: Scope
+    marks: &var [u64]
+}
+
+fn raise(flag: bool, out: &var [u64], target: usize) {
+    early !flag
+    out[target] = 1
+}
+
+fn hits(marks: &[u64], header: usize, target: usize) -> bool {
+    target != header && target < marks.len() && marks[target] != 0
+}
+
+Scope : Self {
+    fn rank(self: &Self, block: usize) -> u64 {
+        const routine = self.routine
+        routine.arena.scratch[routine.tally.blocks + block]
+    }
+    fn back(self: &Self, block: usize, target: usize) -> bool {
+        const routine = self.routine
+        target < routine.tally.blocks && self.rank(target) <= self.rank(block)
+    }
+    fn heads(self: &Self, out: &var [u64]) {
+        const routine = self.routine
+        for index in 0..self.reached {
+            const block = routine.arena.scratch[index].as<usize>()
+            const entry = graph.block(routine.arena.blocks, block)
+            early entry.term.raw() == 0 => continue
+            raise(self.back(block, entry.taken.target), out, entry.taken.target)
+            early entry.term.raw() < 2 => continue
+            raise(self.back(block, entry.fall.target), out, entry.fall.target)
+        }
+    }
+    pub fn levels(self: &Self, depth: &var [u64]) {
+        const routine = self.routine
+        const blocks = routine.tally.blocks
+        for block in 0..blocks { depth[block] = 0 }
+        let roots = List.filled(blocks, zero)
+        let marks = List.filled(blocks, zero)
+        early roots.len() != blocks || marks.len() != blocks
+        self.heads(&var roots)
+        let sweep = Sweep { scope: *self, marks: &var marks }
+        for block in 0..blocks {
+            early roots[block] == 0 => continue
+            sweep.grow(block, depth)
+        }
+    }
+    pub fn weights(self: &Self, program: &tape.Tape, out: &var [u64]) {
+        const routine = self.routine
+        const blocks = routine.tally.blocks
+        for index in 0..out.len() { out[index] = 0 }
+        let depth = List.filled(blocks, zero)
+        early depth.len() != blocks
+        self.levels(&var depth)
+        for step in 0..self.reached {
+            const block = routine.arena.scratch[step].as<usize>()
+            const entry = graph.block(routine.arena.blocks, block)
+            const weight = boost(depth[block])
+            for slot in 0..entry.formal.count {
+                const value = entry.formal.start + slot
+                early value >= out.len() => continue
+                out[value] += weight * 2
+            }
+            const span = tape.segment(program, block)
+            for cursor in span.start..span.stop {
+                const item = code.read(program.words, cursor)
+                add(out, item.left, weight)
+                add(out, item.right, weight)
+                add(out, item.extra, weight)
+                add(out, item.target, weight)
+            }
+        }
+    }
+    pub fn classify(self: &Self, kinds: &var [u64]) {
+        const routine = self.routine
+        const count = kinds.len()
+        for index in 0..count { kinds[index] = 0 }
+        let vector = List.filled(count, zero)
+        let other = List.filled(count, zero)
+        early vector.len() != count || other.len() != count
+        let tally = Tally { kinds, vector: &var vector, other: &var other }
+        for step in 0..self.reached {
+            const block = routine.arena.scratch[step].as<usize>()
+            const entry = graph.block(routine.arena.blocks, block)
+            for index in 0..entry.nodes.count {
+                tally.node(routine.arena.inputs, graph.node(routine.arena.nodes, entry.nodes.start + index))
+            }
+            tally.terminal(routine.arena.inputs, entry)
+        }
+        for round in 0..8 {
+            let grew = false
+            for step in 0..self.reached {
+                const block = routine.arena.scratch[step].as<usize>()
+                const entry = graph.block(routine.arena.blocks, block)
+                early entry.term.raw() == 0 => continue
+                grew = tally.relay(routine, entry.taken) || grew
+                early entry.term.raw() < 2 => continue
+                grew = tally.relay(routine, entry.fall) || grew
+            }
+            early !grew => break
+        }
+        for step in 0..self.reached {
+            const block = routine.arena.scratch[step].as<usize>()
+            const entry = graph.block(routine.arena.blocks, block)
+            early entry.term.raw() == 0 => continue
+            tally.edge(routine, entry.taken)
+            early entry.term.raw() < 2 => continue
+            tally.edge(routine, entry.fall)
+        }
+        for value in 0..count {
+            early kinds[value] != 0 || vector[value] == 0 || other[value] != 0 => continue
+            kinds[value] = 1
+        }
+    }
+}
+
+Sweep : Self {
+    fn seed(self: &var Self, header: usize) {
+        const routine = self.scope.routine
+        const limit = self.scope.rank(header)
+        for index in 0..self.marks.len() { self.marks[index] = 0 }
+        self.marks[header] = 1
+        for step in 0..self.scope.reached {
+            const block = routine.arena.scratch[step].as<usize>()
+            early self.scope.rank(block) < limit => continue
+            const entry = graph.block(routine.arena.blocks, block)
+            early entry.term.raw() == 0 => continue
+            const taken = entry.taken.target == header
+            const fall = entry.term.raw() >= 2 && entry.fall.target == header
+            early !taken && !fall => continue
+            self.marks[block] = 1
+        }
+    }
+    fn step(self: &var Self, header: usize, limit: u64) -> bool {
+        const routine = self.scope.routine
+        let changed = false
+        let cursor = self.scope.reached
+        loop {
+            early cursor == 0 => break changed
+            cursor -= 1
+            const block = routine.arena.scratch[cursor].as<usize>()
+            early self.scope.rank(block) <= limit || self.marks[block] != 0 => continue
+            const entry = graph.block(routine.arena.blocks, block)
+            early entry.term.raw() == 0 => continue
+            const first = hits(self.marks, header, entry.taken.target)
+            const second = entry.term.raw() >= 2 && hits(self.marks, header, entry.fall.target)
+            early !first && !second => continue
+            self.marks[block] = 1
+            changed = true
+        }
+    }
+    fn grow(self: &var Self, header: usize, depth: &var [u64]) {
+        self.seed(header)
+        const limit = self.scope.rank(header)
+        loop {
+            early !self.step(header, limit) => break
+        }
+        for block in 0..depth.len() { depth[block] += self.marks[block] }
+    }
+}
+
+fn add(out: &var [u64], item: operand.Operand, boost: u64) {
+    early item.kind != operand.Kind.virtual
+    const index = operand.index(item)
+    early index >= out.len()
+    out[index] += boost
+}
+
+fn boost(level: u64) -> u64 {
+    const bound = operators.widen(level > 6, 6, level)
+    1 << (bound * 4)
+}
+
+pub fn links(opens: &[u64], program: &tape.Tape, out: &var [u64]) {
+    for index in 0..out.len() { out[index] = pool.absent }
+    const steps = tape.count(program)
+    for step in 0..steps {
+        const item = code.read(program.words, step)
+        early item.opcode != 1 => continue
+        early item.target.kind != operand.Kind.virtual || item.left.kind != operand.Kind.virtual => continue
+        const target = operand.index(item.target)
+        const source = operand.index(item.left)
+        early target >= opens.len() || source >= opens.len() => continue
+        early opens[target] >= opens[source] => continue
+        out[source] = target.as<u64>()
+    }
+}
+
+view Tally {
+    kinds: &var [u64]
+    vector: &var [u64]
+    other: &var [u64]
+}
+
+fn bump(words: &var [u64], value: usize) {
+    early value >= words.len()
+    words[value] += 1
+}
+
+enum Form {
+    idle
+    floating
+    convert
+    carry
+    other
+}
+
+bucket form(opcode: u64) -> Form on opcode {
+    0 => Form.idle
+    73 => Form.floating
+    74 => Form.convert
+    76 => Form.carry
+    _ => Form.other
+}
+
+Tally : Self {
+    fn plain(self: &var Self, inputs: &[u64], range: graph.Range) {
+        for index in 0..range.count { bump(self.other, inputs[range.start + index].as<usize>()) }
+    }
+    fn floating(self: &var Self, inputs: &[u64], item: graph.Node) {
+        for index in 0..item.inputs.count { bump(self.vector, inputs[item.inputs.start + index].as<usize>()) }
+        early (item.operand & 255) < 10 || item.outputs.count == 0
+        self.kinds[item.outputs.start] = 1
+    }
+    fn tally(self: &var Self, flag: bool, value: usize) {
+        early flag => bump(self.vector, value)
+        bump(self.other, value)
+    }
+    fn convert(self: &var Self, inputs: &[u64], item: graph.Node) {
+        const source = item.operand & 255
+        const target = (item.operand >> 8) & 255
+        const input = inputs[item.inputs.start].as<usize>()
+        self.tally(source >= 20, input)
+        early target < 20 || item.outputs.count == 0
+        self.kinds[item.outputs.start] = 1
+    }
+    fn carry(self: &var Self, inputs: &[u64], item: graph.Node) {
+        early item.operand != 5 => self.plain(inputs, item.inputs)
+        for index in 0..item.inputs.count { bump(self.vector, inputs[item.inputs.start + index].as<usize>()) }
+        for index in 0..item.outputs.count { self.kinds[item.outputs.start + index] = 1 }
+    }
+    fn node(self: &var Self, inputs: &[u64], item: graph.Node) {
+        switch form(item.opcode) {
+            Form.idle => {}
+            Form.floating => self.floating(inputs, item)
+            Form.convert => self.convert(inputs, item)
+            Form.carry => self.carry(inputs, item)
+            Form.other => self.plain(inputs, item.inputs)
+        }
+    }
+    fn terminal(self: &var Self, inputs: &[u64], entry: graph.Block) {
+        switch entry.term {
+            graph.Term.leave => self.plain(inputs, entry.taken.inputs)
+            graph.Term.jump => {}
+            graph.Term.zero | graph.Term.nonzero => bump(self.other, entry.condition.as<usize>())
+            graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => {
+                const pair = graph.unpack(entry.condition)
+                bump(self.other, pair.start)
+                bump(self.other, pair.count)
+            }
+        }
+    }
+    fn relay(self: &var Self, routine: &graph.Routine, lane: graph.Branch) -> bool {
+        const formal = graph.block(routine.arena.blocks, lane.target).formal
+        let grew = false
+        for slot in 0..lane.inputs.count {
+            early slot >= formal.count => break
+            const source = routine.arena.inputs[lane.inputs.start + slot].as<usize>()
+            const target = formal.start + slot
+            early source >= self.kinds.len() || target >= self.kinds.len() => continue
+            early self.kinds[source] == 0 || self.kinds[target] != 0 => continue
+            self.kinds[target] = self.kinds[source]
+            grew = true
+        }
+        grew
+    }
+    fn edge(self: &var Self, routine: &graph.Routine, lane: graph.Branch) {
+        const formal = graph.block(routine.arena.blocks, lane.target).formal
+        for slot in 0..lane.inputs.count {
+            early slot >= formal.count => break
+            const source = routine.arena.inputs[lane.inputs.start + slot].as<usize>()
+            const target = formal.start + slot
+            early target >= self.kinds.len() => continue
+            self.tally(self.kinds[target] != 0, source)
+        }
+    }
+}

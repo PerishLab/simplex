@@ -4,13 +4,15 @@ import machine.{address, cache}
 import machine.plan.call.{plan, table}
 import machine.plan.drive.{space, unit}
 import machine.plan.machine.{code, operand, tape}
-import machine.register.{assign, pool}
+import machine.register.dual.{depth, flow}
+import machine.register.pool
 import site.text.operators
 import ssa.graph
 
 pub view Scratch {
     pub words: &var [u64]
     pub homes: &var [u64]
+    pub meta: &[u64]
 }
 
 view Matter {
@@ -23,8 +25,10 @@ Matter : Copy {}
 
 view Batch {
     pub words: &var [u64]
+    pub masks: &var [u64]
     pub inputs: &[u64]
     pub literals: &[u64]
+    pub meta: &[u64]
 }
 
 view Exit {
@@ -33,6 +37,11 @@ view Exit {
     pub inputs: &[u64]
     pub literals: &[u64]
     pub returns: bool
+}
+
+fn mark(masks: &var [u64], step: usize, value: u64) {
+    early step >= masks.len()
+    masks[step] = value
 }
 
 fn emit(words: &var [u64], step: usize, item: code.Code) -> usize {
@@ -103,8 +112,10 @@ Batch : Self {
             extra += 1
         }
         let calm = cache.immediate(matter.literals, item, matter.inputs) != pool.bridge
-        let effect = code.Effect { reads: 0, writes: 0, hazard: cache.hazard(item.opcode, calm), reuse: cache.fused(item.opcode) }
+        let reuse = cache.fused(item.opcode) || (item.opcode == 73 && (item.operand & 255) >= 10)
+        let effect = code.Effect { reads: 0, writes: 0, hazard: cache.carry(calm, item), reuse }
         let built = code.Code { opcode: item.opcode.as<u32>(), target: target(item.outputs), left: side(matter.inputs, item, 0), right: right(matter.literals, item, matter.inputs), extra: index(matter, item), effect }
+        mark(self.masks, cursor, cache.vector(self.meta, item))
         cursor = emit(self.words, cursor, built)
         let more = 1
         loop {
@@ -195,6 +206,12 @@ pub fn allocate(state: unit.State, routine: &var graph.Routine, scratch: Scratch
     cache.literals(&var words, routine)
     let inputs = routine.arena.inputs
     let limit = machine.words.len() / code.width
+    const zero: u64 = 0
+    let masks = List.filled(limit, zero)
+    let kinds = List.filled(values, zero)
+    early masks.len() != limit || kinds.len() != values => Option.none
+    const scope = depth.Scope { routine, reached }
+    scope.classify(&var kinds)
     let step: usize = 0
     let matter = Matter { literals: &words, inputs, fast }
     let program = tape.Tape { words: machine.words, bounds: machine.bounds }
@@ -215,21 +232,22 @@ pub fn allocate(state: unit.State, routine: &var graph.Routine, scratch: Scratch
         const block = routine.arena.scratch[slot].as<usize>()
         const entry = graph.block(routine.arena.blocks, block)
         const start = operators.pick(slot == 0, 0, step)
-        let batch = Batch { words: program.words, inputs, literals: &words }
+        let batch = Batch { words: program.words, masks: &var masks, inputs, literals: &words, meta: scratch.meta }
         for at in 0..entry.nodes.count {
             step = batch.forward(step, graph.node(nodes, entry.nodes.start + at), matter)
         }
         let leave = Exit { words: program.words, hints: &var hints, inputs, literals: &words, returns }
         step = leave.deliver(step, entry)
-        let tail = Batch { words: program.words, inputs, literals: &words }
+        let tail = Batch { words: program.words, masks: &var masks, inputs, literals: &words, meta: scratch.meta }
         step = tail.branches(step, entry, routine)
         early step > limit => Option.none
         tape.mark(&var program, block, tape.Segment { start, stop: step })
     }
     let selected = tape.Tape { words: &var program.words[..step * code.width], bounds: program.bounds }
     cache.prune(selected.words, &var words)
-    let band = assign.Band { homes: &var scratch.homes[..values], scratch: machine.scratch }
-    let outcome = band.flow(assign.Input { program: &selected, routine, hints: &hints }, supply(wide))
+    let band = flow.Band { homes: &var scratch.homes[..values], scratch: machine.scratch }
+    const pools = flow.Pools { scalar: supply(wide), vector: pool.Pool { callee: 0xffc0, caller: 0x003f, count: 16 } }
+    let outcome = band.flow(flow.Input { program: &selected, routine, hints: &hints, kinds: &kinds, masks: &masks[..step] }, pools)
     early !outcome.live => Option.none
     cache.arguments(band.homes, routine, fast)
     carrier.score(routine, outcome, cursor)

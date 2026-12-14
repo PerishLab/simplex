@@ -1,6 +1,7 @@
 import arm.operand
-import emit.encode
+import emit.{encode, vector}
 import machine.plan.machine.code
+import machine.register.pool
 import site.text.operators
 
 pub view Emitter {
@@ -38,17 +39,12 @@ bucket classify(code: usize) -> Kind {
 
 fn operation(code: usize) -> usize {
     switch classify(code) {
-        Kind.compare => 0x1e212000
-        Kind.plus => 0x1e212800
-        Kind.minus => 0x1e213800
-        Kind.times => 0x1e210800
-        Kind.divide => 0x1e211800
+        Kind.compare => 0x1e202000
+        Kind.plus => 0x1e202800
+        Kind.minus => 0x1e203800
+        Kind.times => 0x1e200800
+        Kind.divide => 0x1e201800
     }
-}
-
-fn result(code: usize, wide: bool) -> usize {
-    early code < 10 => condition(code)
-    send(wide)
 }
 
 Emitter : Self {
@@ -56,52 +52,89 @@ Emitter : Self {
         let writer = self.frame.writer()
         writer.emit(opcode)
     }
+    fn load(self: &var Self, lane: usize, home: encode.Home) -> usize {
+        let emit = self.frame.vector()
+        emit.quad(lane, vector.Place { base: 29, offset: vector.spill(home.slots, pool.slot(home.owned)) }, true)
+        lane
+    }
+    fn pull(self: &var Self, item: operand.Slot, scratch: usize, wide: bool) -> usize {
+        const home = self.frame.resolve(item)
+        early pool.vector(home.owned) => pool.lane(home.owned)
+        early pool.dropped(home.owned) => self.load(scratch, home)
+        const source = self.frame.pull(item, 16)
+        self.emit(receive(wide) | (source << 5) | scratch)
+        scratch
+    }
+    fn copy(self: &var Self, target: usize, lane: usize) {
+        let emit = self.frame.vector()
+        emit.copy(target, lane)
+    }
+    fn store(self: &var Self, lane: usize, home: encode.Home) {
+        let emit = self.frame.vector()
+        emit.quad(lane, vector.Place { base: 29, offset: vector.spill(home.slots, pool.slot(home.owned)) }, false)
+    }
+    fn keep(self: &var Self, item: operand.Slot, lane: usize, wide: bool) {
+        const home = self.frame.resolve(item)
+        early home.owned == pool.absent
+        early pool.vector(home.owned) => self.copy(pool.lane(home.owned), lane)
+        early pool.dropped(home.owned) => self.store(lane, home)
+        const register = self.frame.goal(item, 16)
+        self.emit(send(wide) | (lane << 5) | register.code)
+        self.frame.keep(item, register)
+    }
+    fn goal(self: &Self, item: operand.Slot) -> usize {
+        const home = self.frame.resolve(item)
+        early pool.vector(home.owned) => pool.lane(home.owned)
+        0
+    }
+    fn compare(self: &var Self, item: code.Code, kind: usize, wide: bool) {
+        const left = self.pull(item.left, 0, wide)
+        const right = self.pull(item.right, 1, wide)
+        const mode = operators.pick(wide, 0x400000, 0)
+        const target = self.frame.goal(item.target, 16)
+        self.emit(0x1e202000 | mode | (right << 16) | (left << 5))
+        self.emit(condition(kind) | target.code)
+        self.frame.keep(item.target, target)
+    }
     pub fn binary(self: &var Self, item: code.Code) {
-        const left = self.frame.pull(item.left, 16)
-        const right = self.frame.pull(item.right, 17)
         const word = item.extra.word
         const kind = (word & 255).as<usize>()
         const wide = (word >> 8) != 0
+        early kind < 10 => self.compare(item, kind, wide)
+        const left = self.pull(item.left, 0, wide)
+        const right = self.pull(item.right, 1, wide)
         const mode = operators.pick(wide, 0x400000, 0)
-        const target = self.frame.goal(item.target, 16)
-        self.emit(receive(wide) | (left << 5))
-        self.emit(receive(wide) | (right << 5) | 1)
-        self.emit(operation(kind) | mode)
-        self.emit(result(kind, wide) | target.code)
-        self.frame.keep(item.target, target)
+        const lane = self.goal(item.target)
+        self.emit(operation(kind) | mode | (right << 16) | (left << 5) | lane)
+        self.keep(item.target, lane, wide)
     }
-    fn integral(self: &var Self, item: code.Code, target: encode.Register, wide: bool) {
+    fn integral(self: &var Self, item: code.Code, wide: bool) {
         const source = self.frame.pull(item.left, 16)
         const mode = operators.pick(wide, 0x400000, 0)
         const opcode = operators.pick((item.right.word & (1 << 16)) != 0, 0x9e220000, 0x9e230000)
-        self.emit(opcode | mode | (source << 5))
-        self.emit(send(wide) | target.code)
+        const lane = self.goal(item.target)
+        self.emit(opcode | mode | (source << 5) | lane)
+        self.keep(item.target, lane, wide)
     }
-    fn truncate(self: &var Self, item: code.Code, register: encode.Register, mode: usize) -> bool {
-        const opcode = operators.pick((item.right.word & (1 << 17)) != 0, 0x9e380000, 0x9e390000)
-        self.emit(opcode | mode | register.code)
-        true
-    }
-    fn floating(self: &var Self, item: code.Code, register: encode.Register, target: usize) {
-        const source = self.frame.pull(item.left, 16)
-        const wide = (item.right.word & 255) == 21
+    fn truncate(self: &var Self, item: code.Code, lane: usize, wide: bool) {
         const mode = operators.pick(wide, 0x400000, 0)
-        self.emit(receive(wide) | (source << 5))
-        early target < 20 && self.truncate(item, register, mode)
-        self.emit(operators.pick(wide, 0x1e624000, 0x1e22c000))
-        self.emit(send(target == 21) | register.code)
-    }
-    fn realize(self: &var Self, item: code.Code, register: encode.Register, target: usize) -> bool {
-        self.floating(item, register, target)
+        const opcode = operators.pick((item.right.word & (1 << 17)) != 0, 0x9e380000, 0x9e390000)
+        const register = self.frame.goal(item.target, 16)
+        self.emit(opcode | mode | (lane << 5) | register.code)
         self.frame.keep(item.target, register)
-        true
+    }
+    fn floating(self: &var Self, item: code.Code, target: usize) {
+        const wide = (item.right.word & 255) == 21
+        const lane = self.pull(item.left, 0, wide)
+        early target < 20 => self.truncate(item, lane, wide)
+        const goal = self.goal(item.target)
+        self.emit(operators.pick(wide, 0x1e624000, 0x1e22c000) | (lane << 5) | goal)
+        self.keep(item.target, goal, target == 21)
     }
     pub fn convert(self: &var Self, item: code.Code) {
         const source = item.right.word & 255
         const target = ((item.right.word >> 8) & 255).as<usize>()
-        const register = self.frame.goal(item.target, 16)
-        early source >= 20 && self.realize(item, register, target)
-        self.integral(item, register, target == 21)
-        self.frame.keep(item.target, register)
+        early source >= 20 => self.floating(item, target)
+        self.integral(item, target == 21)
     }
 }

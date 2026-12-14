@@ -1,4 +1,5 @@
 import encoding
+import intel.vector
 import machine.plan.call.plan
 import machine.plan.drive.unit
 import machine.plan.emit.patch
@@ -34,30 +35,54 @@ fn below(words: u64) -> u64 {
 }
 
 pub fn local(depth: u64, slot: u64) -> u64 {
-    below(depth - slot)
+    below((depth & 0xffffffff) - slot)
 }
 
 pub fn spill(word: encoding.Word) -> u64 {
-    below(word.depth + pool.slot(word.owned).as<u64>() + 1)
+    early pool.broad(word.owned) => below((word.depth >> 32) + (pool.lane(word.owned).as<u64>() + 2) * 2)
+    early pool.dropped(word.owned) => below((word.depth >> 32) + (pool.lane(word.owned).as<u64>() + 1) * 2)
+    below((word.depth & 0xffffffff) + pool.slot(word.owned).as<u64>() + 1)
 }
 
 fn active(mask: u64, slot: usize) -> bool {
     (mask & (1 << slot.as<u64>())) != 0
 }
 
+fn vectors(mask: u64) -> u64 {
+    const bits = pool.vectors(mask) & 0xffc0
+    let count: u64 = 0
+    for lane in 6..16 {
+        early !active(bits, lane) => continue
+        count += 1
+    }
+    count
+}
+
+pub fn wide(mask: u64) -> bool {
+    (mask & (1 << 48)) != 0
+}
+
 pub fn layout(header: graph.Header, score: unit.Score, extra: u64) -> Layout {
-    const mask = score.saved & 0x17
+    const scalar = score.saved & 0x17
+    const lanes = pool.vectors(score.saved) & 0xffc0
+    const mask = scalar | (lanes << 32) | operators.widen(wide(score.saved), 1 << 48, 0)
     let saved: u64 = 0
     for slot in 0..5 {
-        early !active(mask, slot) => continue
+        early !active(scalar, slot) => continue
         saved += 1
     }
+    const kept = vectors(mask)
     const depth = saved + header.slots
-    const floor = depth + score.spills.as<u64>()
+    const spills = pool.scalar(score.spills).as<u64>()
+    const narrow = pool.narrow(score.spills).as<u64>()
+    const floor = depth + spills
     const tail = operators.widen(!score.pact.leaf && score.pact.mode == plan.Mode.indirect, 1, 0)
     const anchor = operators.widen(tail != 0, below(floor + 1), 0)
-    const total = (floor + tail + extra) | 1
-    Layout { depth, anchor, mask, saved, bytes: (total - saved) * 8, turn: (score.saved & 8) != 0 }
+    const base = (floor + tail) | 1
+    const high = base + kept * 2
+    const used = operators.widen(kept != 0 || narrow != 0, high + narrow * 2, floor + tail)
+    const total = (used + extra) | 1
+    Layout { depth: depth | (high << 32), anchor, mask, saved, bytes: (total - saved) * 8, turn: (score.saved & 8) != 0 }
 }
 
 Writer : Self {
@@ -95,16 +120,40 @@ Writer : Self {
         self.stream.little(4, bytes)
         true
     }
+    fn transfer(self: &var Self, lane: u8, offset: u64, load: bool) -> bool {
+        let emit = vector.Writer { stream: self.stream }
+        emit.slot(lane, offset, operators.widen(load, 1, 0).as<u8>())
+    }
+    fn save(self: &var Self, layout: Layout, load: bool) {
+        const bits = pool.vectors(layout.mask) & 0xffc0
+        early bits == 0
+        const kept = vectors(layout.mask)
+        let base = (layout.depth >> 32) - kept * 2
+        for lane in 6..16 {
+            early !active(bits, lane) => continue
+            base += 2
+            self.transfer(lane.as<u8>(), below(base), load)
+        }
+    }
+    fn clean(self: &var Self, layout: Layout) {
+        early !wide(layout.mask)
+        let emit = vector.Writer { stream: self.stream }
+        emit.upper()
+    }
+    fn allocate(self: &var Self, bytes: u64) {
+        early bytes == 0
+        early bytes >= 4096 && self.probe(bytes)
+        self.reserve(bytes)
+    }
     pub fn enter(self: &var Self, layout: Layout) -> bool {
         self.stream.put(&[0x41, 0x56, 0x55, 0x48, 0x89, 0xe5])
         for slot in 0..5 {
             early !active(layout.mask, slot) => continue
             self.stack(slot, 0x50)
         }
-        const bytes = layout.bytes
-        early bytes == 0 => true
-        early bytes >= 4096 => self.probe(bytes)
-        self.reserve(bytes)
+        self.allocate(layout.bytes)
+        self.save(layout, false)
+        true
     }
     fn plain(self: &var Self) -> bool {
         self.stream.byte(0xc9)
@@ -115,7 +164,9 @@ Writer : Self {
         self.stream.put(&[0x48, 0x8d, 0x65, below(layout.saved).as<u8>()])
     }
     fn unwind(self: &var Self, layout: Layout) {
-        early layout.mask == 0 && self.plain()
+        self.save(layout, true)
+        self.clean(layout)
+        early (layout.mask & 0x17) == 0 && self.plain()
         self.rewind(layout)
         for index in 0..5 {
             const slot = 4 - index
@@ -149,6 +200,8 @@ Writer : Self {
         true
     }
     pub fn reload(self: &var Self, layout: Layout) {
+        self.save(layout, true)
+        self.clean(layout)
         let words: u64 = 0
         for slot in 0..5 {
             early !active(layout.mask, slot) => continue

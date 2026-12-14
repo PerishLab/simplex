@@ -19,6 +19,39 @@ fn anchor(meta: &[u64], kind: u64) -> usize {
     16 + (meta[2].as<usize>() + meta[3].as<usize>()) * 8 + (kind - 9).as<usize>()
 }
 
+fn imported(meta: &[u64], ordinal: usize) -> bool {
+    early meta.len() < 16 => false
+    const start = meta[2].as<usize>()
+    const count = meta[3].as<usize>()
+    for index in 0..count {
+        const base = 16 + (start + index) * 8
+        early base >= meta.len() => false
+        early meta[base] == ordinal.as<u64>() => true
+    }
+    false
+}
+
+enum Carry {
+    product
+    chain
+    plus
+    minus
+    wide
+}
+
+bucket kind(raw: u64) -> Carry on raw {
+    0 => Carry.product
+    1 => Carry.chain
+    2 => Carry.plus
+    3 => Carry.minus
+    _ => Carry.wide
+}
+
+fn lanes(meta: &[u64], ordinal: usize) -> u64 {
+    early imported(meta, ordinal) => 0xffffffff
+    0xffff00ff
+}
+
 Emitter : Self {
     fn stage(self: &var Self, item: graph.Node, arity: usize) {
         for index in 0..arity {
@@ -38,7 +71,7 @@ Emitter : Self {
         self.collect(item, radio)
         true
     }
-    fn direct(self: &var Self, item: graph.Node, target: catalog.Entry) {
+    fn direct(self: &var Self, item: graph.Node, target: catalog.Entry, vector: u64) {
         const arity = target.header.arity.as<usize>()
         const radio = target.header.radio.as<usize>()
         self.stage(item, arity)
@@ -47,9 +80,10 @@ Emitter : Self {
             effect: code.Effect { reads: mask(arity), writes: mask(radio), hazard: opcode.hazard, reuse: false },
             ..code.plain(opcode.Code.direct.raw())
         })
+        self.tape.block(vector)
         self.collect(item, radio)
     }
-    fn forward(self: &var Self, item: graph.Node) -> bool {
+    fn forward(self: &var Self, item: graph.Node, vector: u64) -> bool {
         self.stage(item, item.inputs.count)
         self.tape.push(code.Code {
             left: operand.literal(item.operand),
@@ -57,12 +91,13 @@ Emitter : Self {
             effect: code.Effect { reads: mask(item.inputs.count), writes: 0, hazard: opcode.hazard, reuse: true },
             ..code.plain(opcode.Code.indirect.raw())
         })
+        self.tape.block(vector)
         true
     }
-    fn indirect(self: &var Self, item: graph.Node, target: catalog.Entry) {
+    fn indirect(self: &var Self, item: graph.Node, target: catalog.Entry, vector: u64) {
         const arity = target.header.arity.as<usize>()
         const radio = target.header.radio.as<usize>()
-        early (item.flags & graph.carried) != 0 && self.forward(item)
+        early (item.flags & graph.carried) != 0 && self.forward(item, vector)
         const bytes = ((radio * 8 + 15) & 0xfffffffffffffff0).as<u64>()
         self.stage(item, arity)
         self.tape.push(code.Code {
@@ -71,6 +106,7 @@ Emitter : Self {
             effect: code.Effect { reads: mask(arity), writes: 0, hazard: opcode.hazard, reuse: false },
             ..code.plain(opcode.Code.indirect.raw())
         })
+        self.tape.block(vector)
         for index in 0..radio {
             self.tape.push(code.Code {
                 target: operand.virtual(item.outputs.start + index),
@@ -83,7 +119,7 @@ Emitter : Self {
             ..code.plain(opcode.Code.drop.raw())
         })
     }
-    fn stacked(self: &var Self, item: graph.Node, target: catalog.Entry) {
+    fn stacked(self: &var Self, item: graph.Node, target: catalog.Entry, vector: u64) {
         const arity = target.header.arity.as<usize>()
         const radio = target.header.radio.as<usize>()
         self.tape.push(code.Code {
@@ -103,6 +139,7 @@ Emitter : Self {
             effect: code.Effect { reads: 0, writes: returned, hazard: opcode.hazard, reuse: false },
             ..code.plain(opcode.Code.stacked.raw())
         })
+        self.tape.block(vector)
         early radio <= 2 && self.capture(item, radio)
         for index in 0..radio {
             self.tape.push(code.Code {
@@ -116,13 +153,14 @@ Emitter : Self {
             ..code.plain(opcode.Code.drop.raw())
         })
     }
-    pub fn invoke(self: &var Self, entries: &[u64], item: graph.Node) {
+    pub fn invoke(self: &var Self, entries: &[u64], meta: &[u64], item: graph.Node) {
         const ordinal = item.operand.as<usize>()
         const target = catalog.entry(entries, ordinal)
+        const vector = lanes(meta, ordinal)
         switch table.read(entries, ordinal).mode {
-            plan.Mode.registers => self.direct(item, target)
-            plan.Mode.indirect => self.indirect(item, target)
-            plan.Mode.stack => self.stacked(item, target)
+            plan.Mode.registers => self.direct(item, target, vector)
+            plan.Mode.indirect => self.indirect(item, target, vector)
+            plan.Mode.stack => self.stacked(item, target, vector)
         }
     }
     pub fn dynamic(self: &var Self, item: graph.Node) {
@@ -144,6 +182,7 @@ Emitter : Self {
             effect: code.Effect { reads: 0, writes: mask(radio) & 3, hazard: opcode.hazard, reuse: false },
             ..code.plain(opcode.Code.dynamic.raw())
         })
+        self.tape.block(0xffffffff)
         self.collect(item, radio)
     }
     pub fn host(self: &var Self, meta: &[u64], item: graph.Node) {
@@ -154,6 +193,7 @@ Emitter : Self {
             effect: code.Effect { reads: mask(arity), writes: 1, hazard: opcode.hazard, reuse: false },
             ..code.plain(opcode.Code.runtime.raw())
         })
+        self.tape.block(0xffffffff)
         self.collect(item, 1)
     }
     pub fn allocate(self: &var Self, item: graph.Node) {
@@ -167,6 +207,7 @@ Emitter : Self {
             effect: code.Effect { reads: 1, writes: 3, hazard: opcode.hazard, reuse: false },
             ..code.plain(opcode.Code.runtime.raw())
         })
+        self.tape.block(0xffffffff)
         self.collect(item, 2)
     }
     pub fn fill(self: &var Self, item: graph.Node) {
@@ -181,6 +222,7 @@ Emitter : Self {
             effect: code.Effect { reads: 7, writes: 3, hazard: opcode.hazard, reuse: false },
             ..code.plain(opcode.Code.runtime.raw())
         })
+        self.tape.block(0xffffffff)
         self.collect(item, 2)
     }
     pub fn release(self: &var Self, item: graph.Node) {
@@ -190,8 +232,33 @@ Emitter : Self {
             effect: code.Effect { reads: 3, writes: 0, hazard: opcode.hazard, reuse: false },
             ..code.plain(opcode.Code.runtime.raw())
         })
+        self.tape.block(0xffffffff)
     }
-    pub fn carry(self: &var Self, item: graph.Node) {
+    fn triple(self: &var Self, item: graph.Node, kind: opcode.Code) {
+        self.tape.push(code.Code {
+            target: operand.virtual(item.outputs.start),
+            left: operand.virtual(cursor.input(self.inputs, item, 0)),
+            right: operand.virtual(cursor.input(self.inputs, item, 1)),
+            extra: operand.virtual(cursor.input(self.inputs, item, 2)),
+            ..code.plain(kind.raw())
+        })
+        self.tape.send(operand.virtual(item.outputs.start + 1), operand.fixed(8))
+    }
+    fn product(self: &var Self, item: graph.Node) {
+        self.tape.push(code.Code {
+            target: operand.virtual(item.outputs.start),
+            left: operand.virtual(cursor.input(self.inputs, item, 0)),
+            right: operand.virtual(cursor.input(self.inputs, item, 1)),
+            extra: operand.literal(0),
+            ..code.plain(opcode.Code.carry.raw())
+        })
+        self.tape.send(operand.virtual(item.outputs.start + 1), operand.fixed(8))
+    }
+    fn chain(self: &var Self, item: graph.Node) {
+        self.tape.send(operand.fixed(8), operand.virtual(cursor.input(self.inputs, item, 3)))
+        self.triple(item, opcode.Code.chain)
+    }
+    fn wide(self: &var Self, item: graph.Node) {
         const arity = item.inputs.count
         self.stage(item, arity)
         self.tape.push(code.Code {
@@ -199,6 +266,16 @@ Emitter : Self {
             effect: code.Effect { reads: mask(arity), writes: 3, hazard: 3, reuse: false },
             ..code.plain(opcode.Code.carry.raw())
         })
+        self.tape.block(3)
         self.collect(item, 2)
+    }
+    pub fn carry(self: &var Self, item: graph.Node) {
+        switch kind(item.operand) {
+            Carry.product => self.product(item)
+            Carry.chain => self.chain(item)
+            Carry.plus => self.triple(item, opcode.Code.plus)
+            Carry.minus => self.triple(item, opcode.Code.minus)
+            Carry.wide => self.wide(item)
+        }
     }
 }

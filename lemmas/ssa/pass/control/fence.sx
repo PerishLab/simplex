@@ -1,0 +1,230 @@
+import pass.control.{branch, dominate, loops}
+import site.text.operators
+import ssa.graph
+
+const zero: u64 = 0
+const limit: usize = 16
+
+struct Site {
+    exit: usize
+    from: usize
+    owner: u64
+    tree: graph.Range
+}
+
+Site : Copy {}
+
+view Work {
+    origin: &var [u64]
+    plain: &var [u64]
+    inside: &var [u64]
+    after: &var [u64]
+    alias: &var [u64]
+}
+
+fn touch(words: &var [u64], value: usize) {
+    early value >= words.len()
+    words[value] = 1
+}
+
+fn mark(words: &var [u64], inputs: &[u64], range: graph.Range) {
+    for step in 0..range.count { touch(words, inputs[range.start + step].as<usize>()) }
+}
+
+fn scan(words: &var [u64], routine: &graph.Routine, entry: graph.Block) {
+    for step in 0..entry.nodes.count {
+        const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+        early item.opcode == 0 => continue
+        mark(words, routine.arena.inputs, item.inputs)
+    }
+    mark(words, routine.arena.inputs, entry.taken.inputs)
+    early entry.term.raw() < 2
+    mark(words, routine.arena.inputs, entry.fall.inputs)
+    switch entry.term {
+        graph.Term.zero | graph.Term.nonzero => touch(words, entry.condition.as<usize>())
+        graph.Term.leave | graph.Term.jump => {}
+        graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => {
+            const pair = graph.unpack(entry.condition)
+            touch(words, pair.start)
+            touch(words, pair.count)
+        }
+    }
+}
+
+fn rewrite(alias: &[u64], inputs: &var [u64], range: graph.Range) {
+    for step in 0..range.count {
+        const at = range.start + step
+        const old = inputs[at].as<usize>()
+        early old >= alias.len() || alias[old] == 0 => continue
+        inputs[at] = alias[old] - 1
+    }
+}
+
+fn swap(flag: bool, exit: usize, range: graph.Range, old: graph.Branch) -> graph.Branch {
+    early flag => graph.branch(exit, range)
+    old
+}
+
+fn attach(spot: Site, routine: &var graph.Routine, range: graph.Range) {
+    const entry = graph.block(routine.arena.blocks, spot.from)
+    const taken = swap(entry.taken.target == spot.exit, spot.exit, range, entry.taken)
+    const fall = swap(entry.term.raw() >= 2 && entry.fall.target == spot.exit, spot.exit, range, entry.fall)
+    graph.store(routine.arena.blocks, spot.from, graph.Block { taken, fall, ..entry })
+}
+
+fn fits(count: usize, routine: &graph.Routine) -> bool {
+    early count == 0 || routine.tally.edges + count > routine.arena.inputs.len() => false
+    (routine.tally.values + count) * 2 + routine.tally.blocks * 4 <= routine.arena.scratch.len()
+}
+
+fn record(flag: bool, words: &var [u64], routine: &graph.Routine, entry: graph.Block) {
+    early !flag
+    scan(words, routine, entry)
+}
+
+Work : Self {
+    fn mapped(self: &Self, old: usize) -> usize {
+        early old < self.alias.len() && self.alias[old] != 0 => (self.alias[old] - 1).as<usize>()
+        old
+    }
+    fn replace(self: &Self, routine: &var graph.Routine, block: usize) {
+        const entry = graph.block(routine.arena.blocks, block)
+        for step in 0..entry.nodes.count {
+            const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+            early item.opcode == 0 => continue
+            rewrite(self.alias, routine.arena.inputs, item.inputs)
+        }
+        rewrite(self.alias, routine.arena.inputs, entry.taken.inputs)
+        early entry.term.raw() < 2
+        rewrite(self.alias, routine.arena.inputs, entry.fall.inputs)
+        const fresh = switch entry.term {
+            graph.Term.zero | graph.Term.nonzero => self.mapped(entry.condition.as<usize>()).as<u64>()
+            graph.Term.leave | graph.Term.jump => entry.condition
+            graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => {
+                const pair = graph.unpack(entry.condition)
+                graph.pack(graph.Range { start: self.mapped(pair.start), count: self.mapped(pair.count) })
+            }
+        }
+        graph.store(routine.arena.blocks, block, graph.Block { condition: fresh, ..entry })
+    }
+    fn plain(self: &var Self, item: graph.Node, block: usize) {
+        const mark = operators.widen(item.opcode == 2, 1, 0)
+        for slot in 0..item.outputs.count {
+            const value = item.outputs.start + slot
+            self.origin[value] = block.as<u64>()
+            self.plain[value] = mark
+        }
+    }
+    fn owners(self: &var Self, routine: &graph.Routine, reached: usize) {
+        for index in 0..self.origin.len() {
+            self.origin[index] = 0
+            self.plain[index] = 0
+        }
+        for step in 0..reached {
+            const block = routine.arena.scratch[step].as<usize>()
+            const entry = graph.block(routine.arena.blocks, block)
+            for slot in 0..entry.formal.count {
+                self.origin[entry.formal.start + slot] = block.as<u64>()
+            }
+            for index in 0..entry.nodes.count {
+                const item = graph.node(routine.arena.nodes, entry.nodes.start + index)
+                early item.opcode == 0 => continue
+                self.plain(item, block)
+            }
+        }
+    }
+    fn split(self: &var Self, routine: &var graph.Routine, spot: Site, forest: loops.Layout) -> bool {
+        const values = routine.tally.values
+        const blocks = routine.tally.blocks
+        for index in 0..values {
+            self.inside[index] = 0
+            self.after[index] = 0
+            self.alias[index] = 0
+        }
+        for block in 0..blocks {
+            const entry = graph.block(routine.arena.blocks, block)
+            const owned = routine.arena.scratch[forest.owners + block] == spot.owner
+            const later = dominate.covers(routine.arena.scratch, spot.tree, graph.Range { start: spot.exit, count: block })
+            record(owned, self.inside, routine, entry)
+            record(later, self.after, routine, entry)
+        }
+        let chosen: [usize; 16] = [0; 16]
+        let count: usize = 0
+        for value in 0..values {
+            early count >= limit => break
+            early self.inside[value] != 0 || self.after[value] == 0 || self.plain[value] != 0 => continue
+            const owner = self.origin[value].as<usize>()
+            early routine.arena.scratch[forest.owners + owner] == spot.owner || dominate.covers(routine.arena.scratch, spot.tree, graph.Range { start: spot.exit, count: owner }) => continue
+            chosen[count] = value
+            count += 1
+        }
+        early !fits(count, routine) => false
+        const start = routine.tally.edges
+        for step in 0..count {
+            const value = chosen[step]
+            routine.arena.inputs[start + step] = value.as<u64>()
+            self.alias[value] = (values + step + 1).as<u64>()
+        }
+        const entry = graph.block(routine.arena.blocks, spot.exit)
+        graph.store(routine.arena.blocks, spot.exit, graph.Block { formal: graph.Range { start: values, count }, ..entry })
+        attach(spot, routine, graph.Range { start, count })
+        routine.tally.values = values + count
+        routine.tally.edges = start + count
+        for block in 0..blocks {
+            early !dominate.covers(routine.arena.scratch, spot.tree, graph.Range { start: spot.exit, count: block }) => continue
+            self.replace(routine, block)
+        }
+        true
+    }
+}
+
+pub enum Pass {
+    fence
+}
+
+Pass : graph.Pass {
+    fn apply(self: &Pass, routine: &var graph.Routine) -> bool {
+        const blocks = routine.tally.blocks
+        const values = routine.tally.values
+        early blocks == 0 || values == 0 || !loops.cycles(routine.arena.blocks, blocks) => false
+        early blocks * 17 + 1 > routine.arena.scratch.len() => false
+        const reached = routine.parents(0, blocks * 3)
+        early reached != blocks => false
+        const tree = dominate.number(reached, routine, 0)
+        const forest = loops.Layout { tree, owners: blocks * 8, gates: blocks * 9, roots: blocks * 10, queue: blocks * 11, heads: blocks * 12 }
+        early !forest.find(routine, reached) => false
+        const sources = branch.Sources { span: graph.Range { start: 0, count: reached }, heads: forest.heads, edges: forest.heads + blocks + 1 }
+        sources.build(routine)
+        let words = List.filled(values * 5, zero)
+        early words.len() != values * 5 => false
+        const one = values
+        const two = values * 2
+        const three = values * 3
+        const four = values * 4
+        let work = Work {
+            origin: &var words[..one],
+            plain: &var words[one..two],
+            inside: &var words[two..three],
+            after: &var words[three..four],
+            alias: &var words[four..values * 5],
+        }
+        work.owners(routine, reached)
+        let changed = false
+        for step in 0..reached {
+            const exit = routine.arena.scratch[step].as<usize>()
+            const entry = graph.block(routine.arena.blocks, exit)
+            early entry.formal.count != 0 => continue
+            const begin = routine.arena.scratch[forest.heads + exit].as<usize>()
+            const end = routine.arena.scratch[forest.heads + exit + 1].as<usize>()
+            early end - begin != 1 => continue
+            const from = (routine.arena.scratch[forest.heads + blocks + 1 + begin] & 0xffffffff).as<usize>()
+            const owner = routine.arena.scratch[forest.owners + from]
+            early owner == 0 || routine.arena.scratch[forest.owners + exit] == owner => continue
+            const spot = Site { exit, from, owner, tree }
+            early !work.split(routine, spot, forest) => continue
+            changed = true
+            break
+        }
+        changed
+    }
+}

@@ -1,5 +1,9 @@
 import abi.select
+import encoding
+import intel.{encode, vector}
 import machine.plan.emit.patch
+import machine.register.pool
+import site.text.{ascii, operators}
 import ssa.graph
 
 pub view Emitter {
@@ -26,23 +30,40 @@ bucket classify(raw: u64) -> Form on raw {
     _ => Form.other
 }
 
+struct Source {
+    kind: u8
+    code: u8
+    offset: u64
+}
+
+Source : Copy {}
+
+struct Stage {
+    items: [Source; 3]
+    pushed: usize
+}
+
+Stage : Copy {}
+
 fn single(value: u64) -> bool {
     early value == 0 || value > 0x40000000 => false
     (value & (value - 1)) == 0
 }
 
+fn clash(code: u8) -> bool {
+    code == 0 || code == 2 || code == 11
+}
+
 Emitter : Self {
-    fn direct(self: &var Self, item: graph.Node, lanes: &[u8], code: &[u8]) {
-        self.frame.arrange(item, lanes)
-        self.frame.put(code)
-        self.frame.receive(item, &[0, 2])
-    }
     fn runtime(self: &var Self, item: graph.Node, lanes: &[u8], slot: usize) {
         self.frame.arrange(item, lanes)
         const turn = self.frame.shape().turn
+        self.call(slot, turn)
+        self.frame.receive(item, &[0, 2])
+    }
+    fn call(self: &var Self, slot: usize, turn: bool) {
         let emit = self.frame.encode()
         emit.ring(patch.Target.runtime(slot), turn)
-        self.frame.receive(item, &[0, 2])
     }
     fn shift(self: &var Self, value: u64) {
         early value == 1 => self.frame.put(&[0x31, 0xd2])
@@ -70,12 +91,212 @@ Emitter : Self {
         early single(left) => self.scale(item, 1, left)
         self.runtime(item, &[0, 1], 19)
     }
+    fn press(self: &var Self, code: u8) {
+        early code >= 8 => self.frame.put(&[0x41, 0x50 + (code & 7)])
+        self.frame.byte(0x50 + code)
+    }
+    fn register(self: &var Self, code: u8, pushed: &var usize) -> Source {
+        early !clash(code) => Source { kind: 0, code, offset: 0 }
+        self.press(code)
+        const slot = *pushed
+        *pushed = slot + 1
+        Source { kind: 2, code: 0, offset: slot.as<u64>() }
+    }
+    fn lane(self: &var Self, lane: u8, pushed: &var usize) -> Source {
+        let emit = self.frame.vector()
+        emit.stack(lane)
+        const slot = *pushed
+        *pushed = slot + 1
+        Source { kind: 2, code: 0, offset: slot.as<u64>() }
+    }
+    fn resolve(self: &var Self, word: encoding.Word, pushed: &var usize) -> Source {
+        const code = encode.placed(word.owned)
+        early code < 16 => self.register(code, pushed)
+        early pool.vector(word.owned) => self.lane(pool.lane(word.owned).as<u8>(), pushed)
+        Source { kind: 1, code: 0, offset: encode.home(word) }
+    }
+    fn stage(self: &var Self, item: graph.Node, count: usize) -> Stage {
+        let items: [Source; 3] = [Source { kind: 0, code: 0, offset: 0 }; 3]
+        let pushed: usize = 0
+        for index in 0..count {
+            items[index] = self.resolve(self.frame.word(item, index + 1), &var pushed)
+        }
+        for index in 0..count {
+            early items[index].kind != 2 => continue
+            items[index] = Source { offset: (pushed.as<u64>() - 1 - items[index].offset) * 8, ..items[index] }
+        }
+        Stage { items, pushed }
+    }
+    fn release(self: &var Self, pushed: usize) {
+        early pushed == 0
+        self.frame.put(&[0x48, 0x83, 0xc4, (pushed * 8).as<u8>()])
+    }
+    fn turn(self: &var Self, flag: bool) {
+        let emit = self.frame.encode()
+        emit.turn(flag)
+    }
+    fn jump(self: &var Self, opcode: u8) -> usize {
+        let emit = self.frame.encode()
+        emit.open(opcode)
+    }
+    fn check(self: &var Self) -> usize {
+        const mode = self.frame.shape()
+        const offset = operators.widen(mode.has(1), 0x4010, 0x2010)
+        self.turn(mode.turn)
+        self.frame.put(&[0x41, 0xf6, 0x86])
+        self.frame.little(4, offset)
+        self.frame.byte(0x04)
+        self.turn(mode.turn)
+        self.jump(0x74)
+    }
+    fn close(self: &var Self, at: usize) {
+        const target = self.frame.position()
+        let emit = self.frame.encode()
+        emit.tie(at, target)
+    }
+    fn memory(self: &var Self, opcode: u8, code: u8, offset: u64) {
+        let emit = self.frame.encode()
+        emit.access(encode.Access { opcode, code }, offset)
+    }
+    fn times(self: &var Self, source: Source) {
+        early source.kind == 0 => self.frame.put(&[encoding.marker(0, source.code), 0xf7, 0xe0 + (source.code & 7)])
+        early source.kind == 1 => self.memory(0xf7, 4, source.offset)
+        let emit = self.frame.encode()
+        emit.stack(encode.Access { opcode: 0xf7, code: 4 }, source.offset)
+    }
+    fn multiply(self: &var Self, source: u8) {
+        let emit = self.frame.vector()
+        emit.product(vector.Product { high: 11, low: 0, source })
+    }
+    fn load(self: &var Self, kind: u8, offset: u64) {
+        let emit = self.frame.encode()
+        early kind == 1 => emit.load(encoding.Register { code: 11 }, offset)
+        emit.recall(encoding.Register { code: 11 }, offset)
+    }
+    fn wide(self: &var Self, source: Source) {
+        early source.kind == 0 => self.multiply(source.code)
+        self.load(source.kind, source.offset)
+        self.multiply(11)
+    }
+    fn step(self: &var Self, goal: u8, source: Source, opcode: u8) {
+        early source.kind == 1 => self.memory(opcode + 2, goal, source.offset)
+        let emit = self.frame.encode()
+        early source.kind == 0 => emit.across(encode.Move { goal, source: source.code }, opcode)
+        emit.stack(encode.Access { opcode: opcode + 2, code: goal }, source.offset)
+    }
+    fn carry(self: &var Self, goal: u8, source: Source, second: bool) {
+        let emit = self.frame.vector()
+        early source.kind == 0 => emit.carry(vector.Lane { goal, source: source.code }, second)
+        const base: u8 = ascii.select(source.kind == 1, [5, 4])
+        emit.chain(encoding.Memory { base, offset: source.offset, width: 8 }, goal, second)
+    }
+    fn drain(self: &var Self) {
+        let emit = self.frame.vector()
+        emit.carry(vector.Lane { goal: 11, source: 2 }, false)
+        emit.carry(vector.Lane { goal: 11, source: 2 }, true)
+    }
+    fn plain(self: &var Self, item: graph.Node, right: Source) {
+        self.frame.read(0, item, 0)
+        self.times(right)
+        self.frame.put(&[0x49, 0x89, 0xd3])
+    }
+    fn product(self: &var Self, item: graph.Node) {
+        const saved = self.stage(item, 1)
+        const right = saved.items[0]
+        early !self.frame.shape().has(4) => self.end(item, saved.pushed, right)
+        const slow = self.check()
+        self.frame.read(2, item, 0)
+        self.wide(right)
+        const done = self.jump(0xeb)
+        self.close(slow)
+        self.plain(item, right)
+        self.close(done)
+        self.release(saved.pushed)
+        self.frame.receive(item, &[0, 11])
+    }
+    fn end(self: &var Self, item: graph.Node, pushed: usize, right: Source) {
+        self.plain(item, right)
+        self.release(pushed)
+        self.frame.receive(item, &[0, 11])
+    }
+    fn slow(self: &var Self, item: graph.Node, saved: Stage) {
+        self.frame.read(0, item, 0)
+        self.times(saved.items[0])
+        self.step(0, saved.items[1], 0x01)
+        self.frame.put(&[0x48, 0x83, 0xd2, 0x00])
+        self.step(0, saved.items[2], 0x01)
+        self.frame.put(&[0x48, 0x83, 0xd2, 0x00, 0x49, 0x89, 0xd3])
+    }
+    fn fallback(self: &var Self, item: graph.Node, saved: Stage) {
+        self.slow(item, saved)
+        self.release(saved.pushed)
+        self.frame.receive(item, &[0, 11])
+    }
+    fn chain(self: &var Self, item: graph.Node) {
+        const saved = self.stage(item, 3)
+        early !self.frame.shape().has(4) => self.fallback(item, saved)
+        const slow = self.check()
+        self.frame.read(2, item, 0)
+        self.wide(saved.items[0])
+        self.frame.put(&[0x31, 0xd2])
+        self.carry(0, saved.items[1], false)
+        self.carry(0, saved.items[2], true)
+        self.drain()
+        const done = self.jump(0xeb)
+        self.close(slow)
+        self.slow(item, saved)
+        self.close(done)
+        self.release(saved.pushed)
+        self.frame.receive(item, &[0, 11])
+    }
+    fn add(self: &var Self, item: graph.Node, saved: Stage) {
+        self.frame.read(0, item, 0)
+        self.frame.put(&[0x45, 0x31, 0xdb])
+        self.step(0, saved.items[0], 0x01)
+        self.frame.put(&[0x49, 0x83, 0xd3, 0x00])
+        self.step(0, saved.items[1], 0x01)
+        self.frame.put(&[0x49, 0x83, 0xd3, 0x00])
+    }
+    fn sum(self: &var Self, item: graph.Node, saved: Stage) {
+        self.add(item, saved)
+        self.release(saved.pushed)
+        self.frame.receive(item, &[0, 11])
+    }
+    fn plus(self: &var Self, item: graph.Node) {
+        const saved = self.stage(item, 2)
+        early !self.frame.shape().has(4) => self.sum(item, saved)
+        const slow = self.check()
+        self.frame.read(0, item, 0)
+        self.frame.put(&[0x45, 0x31, 0xdb, 0x31, 0xd2])
+        self.carry(0, saved.items[0], false)
+        self.carry(0, saved.items[1], true)
+        self.drain()
+        const done = self.jump(0xeb)
+        self.close(slow)
+        self.add(item, saved)
+        self.close(done)
+        self.release(saved.pushed)
+        self.frame.receive(item, &[0, 11])
+    }
+    fn minus(self: &var Self, item: graph.Node) {
+        const saved = self.stage(item, 2)
+        const first = saved.items[0]
+        const second = saved.items[1]
+        self.frame.read(0, item, 0)
+        self.frame.put(&[0x45, 0x31, 0xdb])
+        self.step(0, first, 0x29)
+        self.frame.put(&[0x49, 0x83, 0xdb, 0x00])
+        self.step(0, second, 0x29)
+        self.frame.put(&[0x49, 0x83, 0xdb, 0x00, 0x49, 0xf7, 0xdb])
+        self.release(saved.pushed)
+        self.frame.receive(item, &[0, 11])
+    }
     pub fn emit(self: &var Self, item: graph.Node) {
         switch classify(item.operand) {
-            Form.product => self.direct(item, &[0, 1], &[0x48, 0xf7, 0xe1])
-            Form.chain => self.direct(item, &[0, 1, 8, 9], &[0x48, 0xf7, 0xe1, 0x4c, 0x01, 0xc0, 0x48, 0x83, 0xd2, 0x00, 0x4c, 0x01, 0xc8, 0x48, 0x83, 0xd2, 0x00])
-            Form.plus => self.direct(item, &[0, 1, 8], &[0x31, 0xd2, 0x48, 0x01, 0xc8, 0x48, 0x83, 0xd2, 0x00, 0x4c, 0x01, 0xc0, 0x48, 0x83, 0xd2, 0x00])
-            Form.minus => self.direct(item, &[0, 1, 8], &[0x31, 0xd2, 0x48, 0x29, 0xc8, 0x48, 0x83, 0xd2, 0x00, 0x4c, 0x29, 0xc0, 0x48, 0x83, 0xd2, 0x00])
+            Form.product => self.product(item)
+            Form.chain => self.chain(item)
+            Form.plus => self.plus(item)
+            Form.minus => self.minus(item)
             Form.ring => self.ring(item)
             Form.shuffle => self.runtime(item, &[0, 1, 8, 9], 20)
             Form.other => {}

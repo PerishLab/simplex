@@ -1,0 +1,288 @@
+import plan.machine.{code, operand}
+import register.{hint, pool}
+import site.text.operators
+
+pub struct Active {
+    pub owned: [u64; 32]
+    pub until: [u64; 32]
+    pub bound: [u64; 32]
+    pub used: usize
+}
+
+pub struct Spills {
+    pub until: [u64; 128]
+    pub used: usize
+}
+
+pub struct Window {
+    pub value: usize
+    pub open: u64
+    pub stop: u64
+    pub class: u64
+}
+
+Window : Copy {}
+
+pub struct Seat {
+    pub saved: u64
+    pub value: usize
+    pub open: u64
+    pub stop: u64
+    pub class: u64
+    pub mask: u64
+}
+
+Seat : Copy {}
+
+pub view State {
+    pub active: &var Active
+    pub spills: &var Spills
+    pub kind: pool.Pool
+    pub vector: bool
+}
+
+pub view Scan {
+    pub words: &[u64]
+    pub opens: &[u64]
+    pub hints: &[u64]
+    pub kinds: &[u64]
+    pub weights: &[u64]
+    pub links: &[u64]
+}
+
+Scan : Copy {}
+
+pub fn kind(kinds: &[u64], value: usize) -> u64 {
+    early value >= kinds.len() => 0
+    kinds[value]
+}
+
+pub fn instruction(words: &[u64], point: u64) -> code.Code {
+    early point % 3 != 2 => code.plain(0)
+    code.read(words, (point / 3).as<usize>())
+}
+
+fn encoded(slot: usize, vector: bool) -> u64 {
+    operators.widen(vector, pool.bank + slot.as<u64>(), slot.as<u64>())
+}
+
+fn dropped(slot: usize, class: u64) -> u64 {
+    early class == 0 => 256 + slot.as<u64>()
+    early class == 2 => pool.wide + slot.as<u64>()
+    pool.buried + slot.as<u64>()
+}
+
+Active : Self {
+    pub fn expire(self: &var Self, start: u64) {
+        let next: usize = 0
+        for index in 0..self.used {
+            early self.until[index] < start => continue
+            self.owned[next] = self.owned[index]
+            self.until[next] = self.until[index]
+            self.bound[next] = self.bound[index]
+            next += 1
+        }
+        self.used = next
+    }
+    fn taken(self: &Self, slot: usize) -> bool {
+        let found = false
+        for index in 0..self.used {
+            early found || self.owned[index] != slot.as<u64>() => continue
+            found = true
+        }
+        found
+    }
+    pub fn search(self: &Self, mask: u64, count: usize) -> usize {
+        let found = count
+        for index in 0..count {
+            early found < count || (mask & (1 << index.as<u64>())) == 0 || self.taken(index) => continue
+            found = index
+        }
+        found
+    }
+    pub fn choose(self: &Self, kind: pool.Pool, across: bool) -> usize {
+        early across => self.search(kind.callee, kind.count)
+        const found = self.search(kind.caller, kind.count)
+        early found < kind.count => found
+        self.search(kind.callee, kind.count)
+    }
+    fn prefer(self: &Self, pick: usize, index: usize) -> usize {
+        early pick == self.used => index
+        const longer = self.until[index] > self.until[pick]
+        const tie = self.until[index] == self.until[pick] && self.bound[index] > self.bound[pick]
+        early longer || tie => index
+        pick
+    }
+    pub fn evict(self: &Self, mask: u64) -> usize {
+        let pick = self.used
+        for index in 0..self.used {
+            early (mask & (1 << self.owned[index])) == 0 => continue
+            pick = self.prefer(pick, index)
+        }
+        pick
+    }
+    pub fn replaceable(self: &Self, index: usize, stop: u64) -> bool {
+        index < self.used && self.until[index] > stop
+    }
+    pub fn insert(self: &var Self, slot: usize, stop: u64, value: usize) {
+        self.owned[self.used] = slot.as<u64>()
+        self.until[self.used] = stop
+        self.bound[self.used] = value.as<u64>()
+        self.used += 1
+    }
+    pub fn inherit(self: &var Self, item: code.Code, seat: Seat, mask: u64) -> bool {
+        early !item.effect.reuse || item.left.kind != operand.Kind.virtual => false
+        const source = operand.index(item.left).as<u64>()
+        const point = seat.open - 2
+        let found = false
+        for index in 0..self.used {
+            early found || !hint.allowed(self.owned[index], mask) => continue
+            early self.bound[index] != source || self.until[index] != point => continue
+            self.bound[index] = seat.value.as<u64>()
+            self.until[index] = seat.stop
+            found = true
+        }
+        found
+    }
+    pub fn offer(self: &Self, kind: pool.Pool, mask: u64, bias: u64) -> usize {
+        early hint.allowed(bias, mask) && !self.taken(bias.as<usize>()) => bias.as<usize>()
+        const free = self.search(mask & kind.caller, kind.count)
+        early free < kind.count => free
+        self.search(mask & kind.callee, kind.count)
+    }
+    fn lower(self: &Self, weights: &[u64], pick: usize, index: usize) -> bool {
+        early pick == self.used => true
+        const one = weights[self.bound[index].as<usize>()]
+        const two = weights[self.bound[pick].as<usize>()]
+        early one < two => true
+        early one > two => false
+        self.until[index] > self.until[pick]
+    }
+    fn spare(self: &Self, weights: &[u64], mask: u64) -> usize {
+        let pick = self.used
+        for index in 0..self.used {
+            early (mask & (1 << self.owned[index])) == 0 => continue
+            early !self.lower(weights, pick, index) => continue
+            pick = index
+        }
+        pick
+    }
+    fn above(self: &Self, weights: &[u64], pick: usize, seat: Seat) -> bool {
+        early pick >= self.used => false
+        const old = weights[self.bound[pick].as<usize>()]
+        const fresh = weights[seat.value]
+        early old < fresh => true
+        old == fresh && self.until[pick] > seat.stop
+    }
+    pub fn displace(self: &var Self, index: usize, seat: Seat) -> Window {
+        const freed = self.owned[index]
+        const prior = self.bound[index].as<usize>()
+        const stop = self.until[index]
+        self.until[index] = seat.stop
+        self.bound[index] = seat.value.as<u64>()
+        Window { value: prior, open: freed, stop, class: seat.class }
+    }
+}
+
+Spills : Self {
+    pub fn count(self: &Self) -> usize {
+        self.used
+    }
+    fn update(self: &var Self, index: usize, stop: u64) -> usize {
+        self.until[index] = stop
+        index
+    }
+    fn single(self: &var Self, window: Window) -> usize {
+        const limit = operators.pick(self.used > 128, 128, self.used)
+        let found = limit
+        for index in 0..limit {
+            early found < limit || self.until[index] >= window.open => continue
+            found = index
+        }
+        early found < limit => self.update(found, window.stop)
+        const fresh = self.used
+        self.used += 1
+        early fresh < 128 => self.update(fresh, window.stop)
+        fresh
+    }
+    fn pair(self: &var Self, index: usize, stop: u64) -> usize {
+        self.until[index] = stop
+        self.until[index + 1] = stop
+        index
+    }
+    fn double(self: &var Self, window: Window) -> usize {
+        const limit = operators.pick(self.used > 128, 128, self.used)
+        let found = limit
+        let index: usize = 0
+        loop {
+            early index + 1 >= limit => break
+            const free = self.until[index] < window.open && self.until[index + 1] < window.open
+            found = operators.pick(found == limit && free, index, found)
+            index += 2
+        }
+        early found < limit => self.pair(found, window.stop)
+        const aligned = (self.used + 1) & 0xfffffffffffffffe
+        self.used = aligned + 2
+        early aligned + 1 < 128 => self.pair(aligned, window.stop)
+        aligned
+    }
+    fn claim(self: &var Self, window: Window) -> usize {
+        early window.class == 2 => self.double(window)
+        self.single(window)
+    }
+    pub fn spill(self: &var Self, homes: &var [u64], window: Window) -> usize {
+        const slot = self.claim(window)
+        homes[window.value] = dropped(slot, window.class)
+        self.used
+    }
+}
+
+fn bias(scan: Scan, homes: &[u64], seat: Seat) -> u64 {
+    const peer = scan.links[seat.value]
+    early peer == pool.absent => operators.widen(seat.class == 0, hint.at(scan.hints, seat.value), pool.absent)
+    const target = homes[peer.as<usize>()]
+    early seat.class == 0 && pool.machine(target) => target
+    early seat.class != 0 && pool.vector(target) => pool.lane(target).as<u64>()
+    operators.widen(seat.class == 0, hint.at(scan.hints, seat.value), pool.absent)
+}
+
+pub fn relay(homes: &var [u64], item: code.Code, seat: Seat) -> u64 {
+    homes[seat.value] = homes[operand.index(item.left)]
+    seat.saved
+}
+
+State : Self {
+    fn claim(self: &var Self, homes: &var [u64], seat: Seat, slot: usize) -> u64 {
+        homes[seat.value] = encoded(slot, self.vector)
+        self.active.insert(slot, seat.stop, seat.value)
+        early (self.kind.callee & (1 << slot.as<u64>())) == 0 => seat.saved
+        seat.saved | (1 << slot.as<u64>())
+    }
+    fn reuse(self: &var Self, scan: Scan, item: code.Code, seat: Seat) -> bool {
+        early item.left.kind != operand.Kind.virtual => false
+        early kind(scan.kinds, operand.index(item.left)) != seat.class => false
+        const allowed = operators.widen(self.vector, seat.mask, seat.mask & (item.effect.hazard ^ 0xffffffffffffffff))
+        self.active.inherit(item, seat, allowed)
+    }
+    fn drop(self: &var Self, homes: &var [u64], seat: Seat) -> u64 {
+        self.spills.spill(homes, Window { value: seat.value, open: seat.open, stop: seat.stop, class: seat.class })
+        seat.saved
+    }
+    pub fn select(self: &var Self, scan: Scan, homes: &var [u64], seat: Seat) -> u64 {
+        self.active.expire(seat.open - seat.open % 3)
+        const mask = (self.kind.caller | self.kind.callee) & (seat.mask ^ 0xffffffffffffffff)
+        const item = instruction(scan.words, seat.open)
+        const given = Seat { mask, ..seat }
+        early self.reuse(scan, item, given) => relay(homes, item, seat)
+        const slot = self.active.offer(self.kind, mask, bias(scan, homes, seat))
+        early slot < self.kind.count => self.claim(homes, seat, slot)
+        const pick = self.active.spare(scan.weights, mask)
+        early !self.active.above(scan.weights, pick, seat) => self.drop(homes, seat)
+        const prior = self.active.displace(pick, seat)
+        const freed = prior.open
+        const stale = kind(scan.kinds, prior.value)
+        self.spills.spill(homes, Window { open: scan.opens[prior.value], class: stale, ..prior })
+        homes[seat.value] = encoded(freed.as<usize>(), self.vector)
+        operators.widen((self.kind.callee & (1 << freed)) != 0, seat.saved | (1 << freed), seat.saved)
+    }
+}
