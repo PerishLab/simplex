@@ -1,0 +1,310 @@
+import borrow.borrow
+import core.dispatch
+import model.frame.{arena, frame, lens, stack, table}
+import model.kind.{array, catalog, seed}
+import site.text.operators
+
+struct State {
+    kind: usize
+    next: usize
+    writable: bool
+    divided: bool
+    indirect: bool
+}
+
+State : Copy {}
+
+enum Symbol: usize {
+    parent = 7
+    returns = 10
+    backing = 14
+}
+
+enum Alias: usize {
+    target = 4
+}
+
+enum Close {
+    round
+    square
+    brace
+    angle
+}
+
+Close : Copy {}
+
+fn empty(next: usize) -> State {
+    State { kind: 0, next, writable: false, divided: false, indirect: false }
+}
+
+fn pair(kind: Close) -> u64 {
+    switch kind {
+        Close.round => 0x2928
+        Close.square => 0x5d5b
+        Close.brace => 0x7d7b
+        Close.angle => 0x3e3c
+    }
+}
+
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+Scope : Self {
+    fn spells(self: &var Self, token: usize, text: Text) -> bool {
+        frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, text)
+    }
+    fn limit(self: &var Self, stop: usize) -> usize {
+        const total = self.left.tokens().as<usize>()
+        early stop > 0 && stop < total => stop
+        total
+    }
+    fn closing(self: &var Self, bounds: lens.Bounds, kind: Close) -> usize {
+        let at = bounds.low + 1
+        let depth: usize = 1
+        loop {
+            early at >= bounds.high => break bounds.high
+            depth = self.nest(at, depth, kind)
+            early depth == 0 => break at
+            at += 1
+        }
+    }
+    fn byte(self: &var Self, token: usize) -> u64 {
+        early token >= self.left.tokens().as<usize>() => 0
+        const base = arena.tape().right.tail.header + 3 * token
+        const start = self.cells[base].as<usize>()
+        const end = self.cells[base + 1].as<usize>()
+        early end != start + 1 => 0
+        self.data[start].into<u64>()
+    }
+    fn nest(self: &var Self, at: usize, depth: usize, kind: Close) -> usize {
+        const code = pair(kind)
+        const mark = self.byte(at)
+        early mark == (code & 255) => depth + 1
+        early mark == (code >> 8) => depth - 1
+        depth
+    }
+    fn step(self: &var Self, token: usize, depth: usize) -> usize {
+        early self.spells(token, "(") || self.spells(token, "[") || self.spells(token, "{") => depth + 1
+        early depth == 0 => 0
+        early self.spells(token, ")") || self.spells(token, "]") || self.spells(token, "}") => depth - 1
+        depth
+    }
+    fn sliced(self: &var Self, bounds: lens.Bounds) -> bool {
+        let at = bounds.low
+        let depth: usize = 0
+        loop {
+            early at >= bounds.high => break false
+            early depth == 0 && self.spells(at, "..") => break true
+            depth = self.step(at, depth)
+            at += 1
+        }
+    }
+    fn indirect(self: &var Self, kind: usize) -> bool {
+        kind >= 32 && self.cells[kind - 32] == 10
+    }
+    fn base(self: &var Self, kind: usize) -> usize {
+        early self.indirect(kind) => self.cells[kind - 32 + Alias.target.raw()].as<usize>() + 32
+        kind
+    }
+    fn borrowed(self: &var Self, member: usize) -> bool {
+        early member == 0 => false
+        const at = arena.cell(self.cells, member + Symbol.returns.raw())
+        early at > 0 && self.spells(at, "&") => true
+        const owner = arena.cell(self.cells, member + Symbol.parent.raw())
+        early (seed.Words { words: lens.Words { cells: self.cells } }).divided(owner) => true
+        arena.Words { words: lens.Words { cells: self.cells } }.forbids(arena.taper(self.cells, member))
+    }
+    fn exclusive(self: &var Self, member: usize) -> bool {
+        early member == 0 => false
+        const at = arena.cell(self.cells, member + Symbol.returns.raw())
+        early at > 0 && self.spells(at, "&") => self.spells(at + 1, "var")
+        const owner = arena.cell(self.cells, member + Symbol.parent.raw())
+        early (seed.Words { words: lens.Words { cells: self.cells } }).divided(owner) => self.cells[owner + Symbol.backing.raw()] == seed.divide.as<u64>()
+        !borrow.debug(self.cells, arena.taper(self.cells, member))
+    }
+    fn returned(self: &var Self, item: usize) -> bool {
+        early item == 0 => false
+        const at = arena.cell(self.cells, item + Symbol.returns.raw())
+        at > 0 && self.spells(at, "&") && self.spells(at + 1, "var")
+    }
+    fn callable(self: &var Self, item: usize) -> bool {
+        early item == 0 => false
+        const form = arena.cell(self.cells, item)
+        early form == 2 || form == 9 => true
+        form == 16 || form == 19
+    }
+    fn item(self: &var Self, kind: usize) -> usize {
+        const direct = (array.Words { words: lens.Words { cells: self.cells } }).thank(kind)
+        (array.Words { words: lens.Words { cells: self.cells } }).eaten(operators.pick(direct > 0, direct, kind))
+    }
+    fn element(self: &var Self, kind: usize) -> usize {
+        const earth = self.item(kind)
+        early earth > 0 => earth
+        const plank = (catalog.Words { words: lens.Words { cells: self.cells } }).pivot(kind)
+        early plank > 0 => (catalog.Words { words: lens.Words { cells: self.cells } }).eaten(plank)
+        0
+    }
+    fn literal(self: &var Self, bounds: lens.Bounds) -> State {
+        const end = self.closing(bounds, Close.square)
+        early end >= bounds.high => empty(bounds.high)
+        State { kind: 4, next: end + 1, writable: true, divided: false, indirect: false }
+    }
+    fn grouped(self: &var Self, bounds: lens.Bounds) -> State {
+        const end = self.closing(bounds, Close.round)
+        early end >= bounds.high => empty(bounds.high)
+        const inner = self.scan(lens.Bounds { low: bounds.low + 1, high: end }, true)
+        early inner.next != end => empty(end + 1)
+        State { next: end + 1, ..inner }
+    }
+    fn closure(self: &var Self, bounds: lens.Bounds) -> State {
+        const at = bounds.low + operators.pick(self.spells(bounds.low, "async"), 1, 0)
+        early at >= bounds.high || !self.spells(at, "(") => empty(bounds.low)
+        const close = self.closing(lens.Bounds { low: at, high: bounds.high }, Close.round)
+        early close + 1 >= bounds.high || !self.spells(close + 1, "{") => empty(bounds.low)
+        const body = self.closing(lens.Bounds { low: close + 1, high: bounds.high }, Close.brace)
+        early body >= bounds.high => empty(bounds.high)
+        State { kind: 0, next: body + 1, writable: true, divided: false, indirect: false }
+    }
+    fn address(self: &var Self, bounds: lens.Bounds) -> State {
+        const write = self.spells(bounds.low + 1, "var")
+        const at = bounds.low + 1 + operators.pick(write, 1, 0)
+        early write && at < bounds.high && self.spells(at, "[") => self.literal(lens.Bounds { low: at, high: bounds.high })
+        const lambda = self.closure(lens.Bounds { low: at, high: bounds.high })
+        early write && lambda.writable => lambda
+        const inner = self.scan(lens.Bounds { low: at, high: bounds.high }, false)
+        early !write => State { writable: false, divided: false, indirect: true, ..inner }
+        State { divided: false, indirect: true, ..inner }
+    }
+    fn resolve(self: &var Self, bounds: lens.Bounds) -> lens.Bounds {
+        const item = (table.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).lookup(bounds.low)
+        early item == 0 => lens.Bounds { low: 0, high: bounds.low + 1 }
+        early arena.cell(self.cells, item) == 1 && bounds.low + 2 < bounds.high && self.spells(bounds.low + 1, ".") => self.imported(item, bounds.low + 2)
+        lens.Bounds { low: item, high: bounds.low + 1 }
+    }
+    fn imported(self: &var Self, item: usize, token: usize) -> lens.Bounds {
+        const found = (stack.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).resolve(arena.Domain { module: arena.load(self.cells, item + 4), parent: 0 }, token)
+        lens.Bounds { low: found, high: token + 1 }
+    }
+    fn invoke(self: &var Self, item: usize, bounds: lens.Bounds) -> State {
+        let at = bounds.low
+        early at < bounds.high && self.spells(at, "<") => self.generic(item, bounds)
+        early at >= bounds.high || !self.spells(at, "(") => empty(at)
+        const end = self.closing(bounds, Close.round)
+        early end >= bounds.high => empty(bounds.high)
+        early item == 0 => empty(end + 1)
+        State { kind: arena.taper(self.cells, item), next: end + 1, writable: self.returned(item), divided: false, indirect: false }
+    }
+    fn generic(self: &var Self, item: usize, bounds: lens.Bounds) -> State {
+        const angle = self.closing(bounds, Close.angle)
+        early angle + 1 >= bounds.high || !self.spells(angle + 1, "(") => empty(bounds.high)
+        self.invoke(item, lens.Bounds { low: angle + 1, high: bounds.high })
+    }
+    fn opened(self: &var Self, at: usize, stop: usize) -> bool {
+        early at >= stop => false
+        self.spells(at, "(") || self.spells(at, "<")
+    }
+    fn record(self: &var Self, item: usize, bounds: lens.Bounds) -> State {
+        early bounds.low < bounds.high && self.spells(bounds.low, "{") => self.build(item, bounds)
+        State { kind: item + 32, next: bounds.low, writable: false, divided: false, indirect: false }
+    }
+    fn build(self: &var Self, item: usize, bounds: lens.Bounds) -> State {
+        const end = self.closing(bounds, Close.brace)
+        early end >= bounds.high => empty(bounds.high)
+        State { kind: item + 32, next: end + 1, writable: false, divided: false, indirect: false }
+    }
+    fn named(self: &var Self, bounds: lens.Bounds) -> State {
+        const pair = self.resolve(bounds)
+        const item = pair.low
+        const after = pair.high
+        early item == 0 => empty(after)
+        early self.callable(item) && self.opened(after, bounds.high) => self.invoke(item, lens.Bounds { low: after, high: bounds.high })
+        const form = arena.cell(self.cells, item)
+        early form == 4 => self.record(item, lens.Bounds { low: after, high: bounds.high })
+        early form == 3 || form == 20 => State { kind: item + 32, next: after, writable: false, divided: false, indirect: false }
+        empty(after)
+    }
+    fn atom(self: &var Self, bounds: lens.Bounds) -> State {
+        const token = bounds.low
+        early token >= bounds.high => empty(token)
+        early self.spells(token, "(") => self.grouped(bounds)
+        early self.spells(token, "&") => self.address(bounds)
+        early (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(token) != 3 => empty(token + 1)
+        const row = (stack.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).locate(token)
+        early row > 0 => State { kind: arena.load(self.cells, row + 1), next: token + 1, writable: borrow.writable(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, row), divided: false, indirect: false }
+        self.named(bounds)
+    }
+    fn splitting(self: &var Self, state: State, name: usize) -> bool {
+        early state.divided || self.item(state.kind) == 0 => false
+        self.spells(name, "split") && self.spells(name + 1, "(")
+    }
+    fn split(self: &var Self, state: State, bounds: lens.Bounds) -> State {
+        const end = self.closing(bounds, Close.round)
+        early end >= bounds.high => empty(bounds.high)
+        State { next: end + 1, divided: true, indirect: false, ..state }
+    }
+    fn call(self: &var Self, state: State, bounds: lens.Bounds) -> State {
+        const name = bounds.low
+        const found = (dispatch.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).lookup(lens.Bounds { low: state.kind, high: name }, name)
+        early found > 0 => self.invoke(found, lens.Bounds { low: name + 1, high: bounds.high })
+        early self.splitting(state, name) => self.split(state, lens.Bounds { low: name + 1, high: bounds.high })
+        self.invoke(0, lens.Bounds { low: name + 1, high: bounds.high })
+    }
+    fn field(self: &var Self, state: State, name: usize) -> State {
+        early state.divided && (self.spells(name, "head") || self.spells(name, "tail")) => State { next: name + 1, divided: false, indirect: false, ..state }
+        early state.divided => empty(name + 1)
+        const imply = self.indirect(state.kind) || state.indirect
+        const base = self.base(state.kind)
+        const item = (table.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).variant(lens.Bounds { low: base, high: name })
+        early item == 0 || self.cells[item] != 5 => empty(name + 1)
+        const next = arena.taper(self.cells, item)
+        early self.borrowed(item) => State { kind: next, next: name + 1, writable: self.exclusive(item) && (!imply || state.writable), divided: false, indirect: false }
+        State { kind: next, next: name + 1, writable: state.writable, divided: false, indirect: false }
+    }
+    fn member(self: &var Self, state: State, stop: usize, methods: bool) -> State {
+        const name = state.next + 1
+        early name >= stop => empty(stop)
+        const invoked = self.opened(name + 1, stop)
+        early invoked && !methods => state
+        early invoked => self.call(state, lens.Bounds { low: name, high: stop })
+        self.field(state, name)
+    }
+    fn index(self: &var Self, state: State, stop: usize) -> State {
+        const end = self.closing(lens.Bounds { low: state.next, high: stop }, Close.square)
+        early end >= stop => empty(stop)
+        early self.sliced(lens.Bounds { low: state.next + 1, high: end }) => State { next: end + 1, divided: false, indirect: false, ..state }
+        const earth = self.element(state.kind)
+        early earth == 0 => empty(end + 1)
+        early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: earth, high: array.spout }) => State { kind: earth, next: end + 1, writable: false, divided: false, indirect: false }
+        State { kind: earth, next: end + 1, writable: state.writable, divided: false, indirect: false }
+    }
+    fn advance(self: &var Self, state: State, stop: usize, methods: bool) -> State {
+        early self.spells(state.next, "[") => self.index(state, stop)
+        early self.spells(state.next, ".") => self.member(state, stop, methods)
+        state
+    }
+    fn scan(self: &var Self, bounds: lens.Bounds, methods: bool) -> State {
+        let state = self.atom(bounds)
+        loop {
+            early !arena.good(self.left) || state.next >= bounds.high => break state
+            const step = self.advance(state, bounds.high, methods)
+            early step.next == state.next => break state
+            state = step
+        }
+    }
+    pub fn bounded(self: &var Self, bounds: lens.Bounds) -> bool {
+        const end = self.limit(bounds.high)
+        early bounds.low >= end => false
+        const state = self.scan(lens.Bounds { low: bounds.low, high: end }, true)
+        state.next == end && state.writable
+    }
+    pub fn writable(self: &var Self, token: usize) -> bool {
+        const end = self.left.tokens().as<usize>()
+        early token >= end => false
+        const state = self.scan(lens.Bounds { low: token, high: end }, !self.spells(token, "&"))
+        state.writable
+    }
+}

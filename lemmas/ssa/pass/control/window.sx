@@ -1,0 +1,282 @@
+import site.text.operators
+import ssa.graph
+
+pub const absent: u64 = 0xffffffff
+pub const empty: u64 = 0xffffffffffffffff
+const strict: u64 = 0x80000000
+
+pub struct Offset {
+    pub base: u64
+    pub shift: u64
+}
+
+Offset : Copy {}
+
+pub struct Guard {
+    pub left: u64
+    pub right: u64
+}
+
+Guard : Copy {}
+
+pub struct Fact {
+    pub left: u64
+    pub right: u64
+    pub tight: bool
+}
+
+Fact : Copy {}
+
+pub view Graph {
+    pub routine: &graph.Routine
+}
+
+Graph : Copy {}
+
+enum Relation {
+    equal
+    less
+    latch
+    greater
+    genus
+    other
+}
+
+bucket relation(opcode: u64) -> Relation on opcode {
+    4 => Relation.equal
+    6 => Relation.less
+    7 => Relation.latch
+    8 => Relation.greater
+    9 => Relation.genus
+    _ => Relation.other
+}
+
+pub fn encode(fact: Fact) -> u64 {
+    (fact.left & 0x7fffffff) | operators.widen(fact.tight, strict, 0) | (fact.right << 32)
+}
+
+pub fn decode(word: u64) -> Fact {
+    Fact { left: word & 0x7fffffff, right: word >> 32, tight: (word & strict) != 0 }
+}
+
+pub fn pair(index: u64, length: u64) -> u64 {
+    encode(Fact { left: index, right: length, tight: true })
+}
+
+fn extract(opcode: u64, sides: Guard, positive: bool) -> Guard {
+    const base = Fact { left: sides.left, right: sides.right, tight: false }
+    const swap = Fact { left: sides.right, right: sides.left, tight: false }
+    switch relation(opcode) {
+        Relation.equal => base.pair(positive)
+        Relation.less => base.turn(!positive)
+        Relation.latch => swap.turn(positive)
+        Relation.greater => swap.turn(!positive)
+        Relation.genus => base.turn(positive)
+        Relation.other => Guard { left: empty, right: empty }
+    }
+}
+
+struct Merge {
+    edges: usize
+    source: usize
+    other: u64
+    blocked: bool
+}
+
+Merge : Copy {}
+
+struct Site {
+    target: usize
+    slot: usize
+    origin: usize
+    truth: bool
+}
+
+Site : Copy {}
+
+Graph : Self {
+    pub fn reaches(self: &Self, word: u64, want: Offset) -> bool {
+        early word == empty => false
+        const fact = decode(word)
+        early fact.right != want.base => false
+        switch self.literal(fact.left) {
+            Option.some(value) => fact.covers(want.shift, value)
+            Option.none => false
+        }
+    }
+    pub fn literal(self: &Self, value: u64) -> Option<u64> {
+        const routine = self.routine
+        const index = value.as<usize>()
+        early index >= routine.tally.values => Option.none
+        const owner = routine.arena.scratch[index]
+        early owner == absent => Option.none
+        const item = graph.node(routine.arena.nodes, owner.as<usize>())
+        early item.opcode != 2 => Option.none
+        Option.some(item.operand)
+    }
+    fn flipped(self: &Self, value: u64, pair: Guard) -> Offset {
+        switch self.literal(pair.left) {
+            Option.some(shift) => Offset { base: pair.right, shift }
+            Option.none => Offset { base: value, shift: 0 }
+        }
+    }
+    pub fn offset(self: &Self, value: u64) -> Offset {
+        const routine = self.routine
+        const index = value.as<usize>()
+        early index >= routine.tally.values => Offset { base: value, shift: 0 }
+        const owner = routine.arena.scratch[index]
+        early owner == absent => Offset { base: value, shift: 0 }
+        const item = graph.node(routine.arena.nodes, owner.as<usize>())
+        early item.opcode != 31 || item.inputs.count != 2 => Offset { base: value, shift: 0 }
+        const left = routine.arena.inputs[item.inputs.start]
+        const right = routine.arena.inputs[item.inputs.start + 1]
+        switch self.literal(right) {
+            Option.some(shift) => Offset { base: left, shift }
+            Option.none => self.flipped(value, Guard { left, right })
+        }
+    }
+    pub fn subtracted(self: &Self, value: u64) -> Option<graph.Range> {
+        const routine = self.routine
+        const index = value.as<usize>()
+        early index >= routine.tally.values => Option.none
+        const owner = routine.arena.scratch[index]
+        early owner == absent => Option.none
+        const item = graph.node(routine.arena.nodes, owner.as<usize>())
+        early item.opcode != 30 || item.inputs.count != 2 => Option.none
+        Option.some(graph.Range {
+            start: routine.arena.inputs[item.inputs.start].as<usize>(),
+            count: routine.arena.inputs[item.inputs.start + 1].as<usize>(),
+        })
+    }
+    fn single(self: &Self, value: u64, truth: bool) -> u64 {
+        const routine = self.routine
+        let cursor = value
+        let positive = truth
+        let depth: usize = 0
+        loop {
+            early depth >= 4 => break empty
+            const index = cursor.as<usize>()
+            early index >= routine.tally.values => break empty
+            const owner = routine.arena.scratch[index]
+            early owner == absent => break empty
+            const item = graph.node(routine.arena.nodes, owner.as<usize>())
+            early item.opcode == 0 => break empty
+            const inverted = item.opcode == 32 && item.inputs.count == 1
+            early !inverted && item.inputs.count != 2 => break empty
+            early !inverted => break extract(item.opcode, Guard { left: routine.arena.inputs[item.inputs.start], right: routine.arena.inputs[item.inputs.start + 1] }, positive).left
+            cursor = routine.arena.inputs[item.inputs.start]
+            positive = !positive
+            depth += 1
+        }
+    }
+    fn pair(self: &Self, left: u64, right: u64, positive: bool) -> Guard {
+        Guard { left: self.single(left, positive), right: self.single(right, positive) }
+    }
+    fn split(self: &Self, item: graph.Node, positive: bool) -> Guard {
+        const routine = self.routine
+        const left = routine.arena.inputs[item.inputs.start]
+        const right = routine.arena.inputs[item.inputs.start + 1]
+        early item.opcode == operators.widen(positive, 10, 11) => self.pair(left, right, positive)
+        extract(item.opcode, Guard { left, right }, positive)
+    }
+    fn derive(self: &Self, value: u64, truth: bool) -> Guard {
+        const routine = self.routine
+        let cursor = value
+        let positive = truth
+        let depth: usize = 0
+        loop {
+            early depth >= 4 => break Guard { left: empty, right: empty }
+            const index = cursor.as<usize>()
+            early index >= routine.tally.values => break Guard { left: empty, right: empty }
+            const owner = routine.arena.scratch[index]
+            early owner == absent => break Guard { left: empty, right: empty }
+            const item = graph.node(routine.arena.nodes, owner.as<usize>())
+            early item.opcode == 0 => break Guard { left: empty, right: empty }
+            const inverted = item.opcode == 32 && item.inputs.count == 1
+            early !inverted && item.inputs.count != 2 => break Guard { left: empty, right: empty }
+            early !inverted => break self.split(item, positive)
+            cursor = routine.arena.inputs[item.inputs.start]
+            positive = !positive
+            depth += 1
+        }
+    }
+    fn ruled(self: &Self, value: u64, truth: bool) -> bool {
+        switch self.literal(value) {
+            Option.some(constant) => (constant != 0) != truth
+            Option.none => false
+        }
+    }
+    fn intake(self: &Self, state: Merge, origin: usize, site: Site) -> Merge {
+        const routine = self.routine
+        const item = graph.block(routine.arena.blocks, origin)
+        early item.term.raw() == 0 => state
+        const next = Site { origin, ..site }
+        const first = self.feed(state, item.taken, next)
+        early item.term.raw() < 2 => first
+        self.feed(first, item.fall, next)
+    }
+    fn feed(self: &Self, state: Merge, branch: graph.Branch, site: Site) -> Merge {
+        early branch.target != site.target || site.slot >= branch.inputs.count => state
+        const routine = self.routine
+        const value = routine.arena.inputs[branch.inputs.start + site.slot]
+        const dead = self.ruled(value, site.truth)
+        Merge {
+            edges: state.edges + 1,
+            source: operators.pick(dead, state.source, site.origin),
+            other: operators.widen(dead, state.other, value),
+            blocked: state.blocked || dead,
+        }
+    }
+    pub fn merge(self: &Self, target: usize, truth: bool, facts: usize) -> Guard {
+        const routine = self.routine
+        early routine.tally.blocks > 256 => Guard { left: empty, right: empty }
+        const block = graph.block(routine.arena.blocks, target)
+        const need = block.condition
+        early need < block.formal.start.as<u64>() => Guard { left: empty, right: empty }
+        const slot = need.as<usize>() - block.formal.start
+        early slot >= block.formal.count => Guard { left: empty, right: empty }
+        const site = Site { target, slot, origin: 0, truth }
+        let state = Merge { edges: 0, source: routine.tally.blocks, other: empty, blocked: false }
+        for origin in 0..routine.tally.blocks { state = self.intake(state, origin, site) }
+        early state.edges != 2 || !state.blocked || state.source >= routine.tally.blocks => Guard { left: empty, right: empty }
+        Guard { left: routine.arena.scratch[facts + state.source], right: self.single(state.other, truth) }
+    }
+    pub fn predicate(self: &Self, entry: graph.Block, fall: bool) -> Guard {
+        const item = graph.unpack(entry.condition)
+        const base = Fact { left: item.start.as<u64>(), right: item.count.as<u64>(), tight: false }
+        const swap = Fact { left: base.right, right: base.left, tight: false }
+        switch entry.term {
+            graph.Term.zero | graph.Term.nonzero => self.derive(entry.condition, (entry.term == graph.Term.nonzero) != fall)
+            graph.Term.equal => base.pair(!fall)
+            graph.Term.differ => base.pair(fall)
+            graph.Term.below => base.turn(fall)
+            graph.Term.above => swap.turn(fall)
+            graph.Term.leave | graph.Term.jump | graph.Term.less | graph.Term.greater => Guard { left: empty, right: empty }
+        }
+    }
+}
+
+Fact : Self {
+    fn pair(self: &Self, hold: bool) -> Guard {
+        early !hold => Guard { left: empty, right: empty }
+        Guard { left: encode(*self), right: encode(Fact { left: self.right, right: self.left, tight: false }) }
+    }
+    fn turn(self: &Self, flip: bool) -> Guard {
+        early !flip => Guard { left: encode(Fact { tight: true, ..*self }), right: empty }
+        Guard { left: encode(Fact { left: self.right, right: self.left, tight: false }), right: empty }
+    }
+    pub fn satisfies(self: &Self, word: u64) -> bool {
+        early word == empty => false
+        const fact = decode(word)
+        early fact.left != self.left || fact.right != self.right => false
+        !self.tight || fact.tight
+    }
+    pub fn fits(self: &Self, shift: u64, bound: u64) -> bool {
+        early self.tight => shift <= bound
+        shift < bound
+    }
+    pub fn covers(self: &Self, bound: u64, value: u64) -> bool {
+        early !self.tight => bound <= value
+        bound == 0 || bound - 1 <= value
+    }
+}

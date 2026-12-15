@@ -20,7 +20,7 @@ bucket allowed(opcode: u64) -> Body on opcode {
     2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 13 => Body.allowed
     16 | 17 | 18 | 28 | 30 | 31 | 32 | 36 | 37 => Body.allowed
     48 | 49 | 50 | 51 | 52 | 54 | 55 | 60 | 65 => Body.allowed
-    67 | 68 | 69 | 70 | 73 | 74 | 76 | 77 => Body.allowed
+    67 | 68 | 69 | 70 | 73 | 74 | 76 | 77 | 78 | 79 | 80 => Body.allowed
     _ => Body.denied
 }
 
@@ -34,9 +34,9 @@ bucket local(opcode: u64) -> Local on opcode {
     _ => Local.no
 }
 
-fn deny(words: &var [u64], ordinal: usize, count: usize) {
+fn deny(words: &var [u64], ordinal: usize, count: usize, external: bool) {
     early ordinal >= count
-    table.close(words, ordinal)
+    table.close(words, ordinal, external)
 }
 
 fn direct(words: &[u64], item: catalog.Entry) -> bool {
@@ -59,7 +59,7 @@ fn terminal(radio: u64, opcode: u64) -> bool {
 
 fn header(item: graph.Header) -> bool {
     early !item.shaped || item.arity > 16 => false
-    item.radio <= 4 && item.slots <= 16
+    item.radio <= 4 && item.slots <= 24
 }
 
 fn step(opcode: u64, operand: u64, head: graph.Header) -> bool {
@@ -72,7 +72,7 @@ fn simple(words: &[u64], item: catalog.Entry) -> bool {
     const head = item.header
     early !header(head) => false
     const steps = (item.end - item.begin) / 2
-    early steps < 1 || steps > 16 || !terminal(head.radio, instruction.opcode(words[item.end])) => false
+    early steps < 1 || steps > 32 || !terminal(head.radio, instruction.opcode(words[item.end])) => false
     let cursor: usize = 0
     loop {
         early cursor >= steps => break true
@@ -96,18 +96,24 @@ Input : Self {
     fn exports(self: &Self, summary: catalog.Summary, words: &var [u64]) {
         const meta = self.meta
         early meta.len() < 16
-        const total = (meta[Meta.exports.raw()] + meta[Meta.imports.raw()]).as<usize>()
-        for index in 0..total {
+        const exported = meta[Meta.exports.raw()].as<usize>()
+        const total = exported + meta[Meta.imports.raw()].as<usize>()
+        for index in 0..exported {
             const at = 16 + index * 8
             early at >= meta.len() => continue
-            deny(words, meta[at].as<usize>(), summary.routines)
+            deny(words, meta[at].as<usize>(), summary.routines, false)
+        }
+        for index in exported..total {
+            const at = 16 + index * 8
+            early at >= meta.len() => continue
+            deny(words, meta[at].as<usize>(), summary.routines, true)
         }
     }
     fn boundary(self: &Self, summary: catalog.Summary, words: &var [u64]) {
         const stream = self.words
         const count = summary.routines
         const entry = operators.widen(summary.end + 1 < stream.len(), stream[summary.end + 1], count.as<u64>()).as<usize>()
-        deny(words, entry, count)
+        deny(words, entry, count, true)
         self.exports(summary, words)
         for ordinal in 0..count {
             const item = catalog.entry(words, ordinal)
@@ -115,7 +121,7 @@ Input : Self {
             for cursor in 0..steps {
                 const at = item.begin + cursor * 2
                 early instruction.opcode(stream[at]) != 70 => continue
-                deny(words, stream[at + 1].as<usize>(), count)
+                deny(words, stream[at + 1].as<usize>(), count, true)
             }
         }
     }
@@ -131,7 +137,8 @@ Input : Self {
             const item = catalog.entry(words, ordinal)
             const radio = item.header.radio.as<usize>()
             const fallback = plan.stack(radio)
-            early table.closed(words, ordinal) && store(words, ordinal, fallback) => continue
+            const expand = !table.closed(words, ordinal, true) && simple(self.words, item)
+            early table.closed(words, ordinal, false) && store(words, ordinal, plan.Plan { expand, ..fallback }) => continue
             table.write(words, ordinal, self.contract(item, limits, fallback))
         }
     }

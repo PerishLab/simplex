@@ -1,15 +1,13 @@
-import site.text.operators
+import pass.control.window
 import ssa.graph
 
-const absent: u64 = 0xffffffff
-const empty: u64 = 0xffffffffffffffff
 const flag: u64 = 1 << 32
 
 struct Layout {
     order: usize
-    rank: usize
     parent: usize
-    guard: usize
+    head: usize
+    tail: usize
     spans: usize
     facts: usize
 }
@@ -18,10 +16,19 @@ Layout : Copy {}
 
 struct Query {
     block: usize
-    target: u64
+    offset: u64
+    length: u64
+    local: graph.Range
 }
 
 Query : Copy {}
+
+struct Probe {
+    fact: window.Fact
+    part: window.Offset
+}
+
+Probe : Copy {}
 
 enum Check {
     checked
@@ -31,66 +38,6 @@ enum Check {
 bucket classify(opcode: u64) -> Check on opcode {
     50 | 51 | 60 | 62 | 66 => Check.checked
     _ => Check.other
-}
-
-enum Relation {
-    less
-    latch
-    greater
-    genus
-    other
-}
-
-bucket relation(opcode: u64) -> Relation on opcode {
-    6 => Relation.less
-    7 => Relation.latch
-    8 => Relation.greater
-    9 => Relation.genus
-    _ => Relation.other
-}
-
-fn pair(index: u64, length: u64) -> u64 {
-    (index & 0xffffffff) | (length << 32)
-}
-
-fn extract(opcode: u64, left: u64, right: u64, positive: bool) -> u64 {
-    switch relation(opcode) {
-        Relation.less => operators.widen(positive, pair(left, right), empty)
-        Relation.genus => operators.widen(!positive, pair(left, right), empty)
-        Relation.greater => operators.widen(positive, pair(right, left), empty)
-        Relation.latch => operators.widen(!positive, pair(right, left), empty)
-        Relation.other => empty
-    }
-}
-
-fn derive(value: u64, truth: bool, routine: &graph.Routine) -> u64 {
-    let cursor = value
-    let positive = truth
-    let depth: usize = 0
-    loop {
-        early depth >= 4 => break empty
-        const index = cursor.as<usize>()
-        early index >= routine.tally.values => break empty
-        const owner = routine.arena.scratch[index]
-        early owner == absent => break empty
-        const item = graph.node(routine.arena.nodes, owner.as<usize>())
-        early item.opcode == 0 => break empty
-        const inverted = item.opcode == 32 && item.inputs.count == 1
-        early !inverted && item.inputs.count != 2 => break empty
-        early !inverted => break extract(item.opcode, routine.arena.inputs[item.inputs.start], routine.arena.inputs[item.inputs.start + 1], positive)
-        cursor = routine.arena.inputs[item.inputs.start]
-        positive = !positive
-        depth += 1
-    }
-}
-
-fn predicate(entry: graph.Block, fall: bool, routine: &graph.Routine) -> u64 {
-    early entry.term.raw() < 4 => derive(entry.condition, (entry.term == graph.Term.nonzero) != fall, routine)
-    early fall => empty
-    const item = graph.unpack(entry.condition)
-    early entry.term == graph.Term.below => graph.pack(item)
-    early entry.term == graph.Term.above => graph.pack(graph.Range { start: item.count, count: item.start })
-    empty
 }
 
 fn contains(scratch: &[u64], base: usize, span: graph.Range, target: u64) -> bool {
@@ -109,12 +56,27 @@ fn rewrite(nodes: &var [u64], index: usize, item: graph.Node, known: bool) -> bo
 }
 
 Layout : Self {
-    fn guards(self: &Self, routine: &var graph.Routine, reached: usize) {
+    fn resolve(self: &Self, routine: &var graph.Routine, block: usize, packed: u64) {
+        const parent = (packed & 0xffffffff).as<usize>()
+        const fall = (packed >> 32) != 0
+        const entry = graph.block(routine.arena.blocks, parent)
+        early entry.term.raw() < 2 || entry.taken.target == entry.fall.target
+        const found = (window.Graph { routine }).predicate(entry, fall)
+        routine.arena.scratch[self.head + block] = found.left
+        routine.arena.scratch[self.tail + block] = found.right
+        early found.left != window.empty || found.right != window.empty
+        early entry.term.raw() > 3 || routine.arena.scratch[self.spans + parent] != 2
+        const merged = (window.Graph { routine }).merge(parent, (entry.term == graph.Term.nonzero) != fall, self.head)
+        routine.arena.scratch[self.head + block] = merged.left
+        routine.arena.scratch[self.tail + block] = merged.right
+    }
+    fn collect(self: &Self, routine: &var graph.Routine, reached: usize) {
         const blocks = routine.tally.blocks
         const counts = self.spans
         const origin = self.facts
         for block in 0..blocks {
-            routine.arena.scratch[self.guard + block] = empty
+            routine.arena.scratch[self.head + block] = window.empty
+            routine.arena.scratch[self.tail + block] = window.empty
             routine.arena.scratch[counts + block] = 0
             routine.arena.scratch[origin + block] = 0
         }
@@ -130,26 +92,131 @@ Layout : Self {
             routine.arena.scratch[counts + two] += 1
             routine.arena.scratch[origin + two] = block.as<u64>() | flag
         }
-        for block in 1..blocks {
+        for cursor in 1..reached {
+            const block = routine.arena.scratch[self.order + cursor].as<usize>()
             early routine.arena.scratch[counts + block] != 1 => continue
-            const packed = routine.arena.scratch[origin + block]
-            const parent = (packed & 0xffffffff).as<usize>()
-            const fall = (packed >> 32) != 0
-            const entry = graph.block(routine.arena.blocks, parent)
-            early entry.term.raw() < 2 || entry.taken.target == entry.fall.target => continue
-            routine.arena.scratch[self.guard + block] = predicate(entry, fall, routine)
+            self.resolve(routine, block, routine.arena.scratch[origin + block])
         }
     }
-    fn covers(self: &Self, scratch: &[u64], query: Query) -> bool {
+    fn holds(self: &Self, scratch: &[u64], query: Query, want: window.Fact) -> bool {
+        const goal = want
+        const exact = window.encode(window.Fact { tight: true, ..goal })
+        early contains(scratch, self.facts, query.local, exact) => true
         let cursor = query.block
         loop {
-            early scratch[self.guard + cursor] == query.target => break true
-            early cursor != query.block && contains(scratch, self.facts, graph.unpack(scratch[self.spans + cursor]), query.target) => break true
+            early goal.satisfies(scratch[self.head + cursor]) => break true
+            early goal.satisfies(scratch[self.tail + cursor]) => break true
+            early cursor != query.block && contains(scratch, self.facts, graph.unpack(scratch[self.spans + cursor]), exact) => break true
             early cursor == 0 => break false
             const next = scratch[self.parent + cursor]
-            early next == absent => break false
+            early next == window.absent => break false
             cursor = next.as<usize>()
         }
+    }
+    fn bounded(self: &Self, routine: &graph.Routine, query: Query, need: u64) -> bool {
+        const fixed = switch (window.Graph { routine }).literal(query.length) {
+            Option.some(total) => need <= total
+            Option.none => false
+        }
+        early fixed => true
+        let cursor = query.block
+        loop {
+            const one = routine.arena.scratch[self.head + cursor]
+            early (window.Graph { routine }).reaches(one, window.Offset { base: query.length, shift: need }) => break true
+            const two = routine.arena.scratch[self.tail + cursor]
+            early (window.Graph { routine }).reaches(two, window.Offset { base: query.length, shift: need }) => break true
+            early cursor == 0 => break false
+            const next = routine.arena.scratch[self.parent + cursor]
+            early next == window.absent => break false
+            cursor = next.as<usize>()
+        }
+    }
+    fn below(self: &Self, routine: &graph.Routine, query: Query, index: u64) -> bool {
+        switch (window.Graph { routine }).literal(query.length) {
+            Option.some(total) => index < total
+            Option.none => {
+                early index == 0xffffffffffffffff => false
+                self.bounded(routine, query, index + 1)
+            }
+        }
+    }
+    fn constant(self: &Self, routine: &graph.Routine, query: Query) -> bool {
+        switch (window.Graph { routine }).literal(query.offset) {
+            Option.none => false
+            Option.some(index) => self.below(routine, query, index)
+        }
+    }
+    fn matches(self: &Self, routine: &graph.Routine, query: Query, probe: Probe) -> bool {
+        early self.spans(routine, query, probe) => true
+        early self.subtract(routine, query, probe) => true
+        early self.wrapped(routine, query, probe) => true
+        self.capped(routine, query, probe)
+    }
+    fn differs(self: &Self, routine: &graph.Routine, query: Query, probe: Probe) -> bool {
+        switch (window.Graph { routine }).subtracted(probe.fact.right) {
+            Option.none => false
+            Option.some(found) => found.start.as<u64>() == query.length && found.count.as<u64>() == probe.part.base && self.holds(routine.arena.scratch, query, window.Fact { left: probe.part.base, right: query.length, tight: false })
+        }
+    }
+    fn spans(self: &Self, routine: &graph.Routine, query: Query, probe: Probe) -> bool {
+        const fact = probe.fact
+        switch (window.Graph { routine }).literal(fact.left) {
+            Option.none => false
+            Option.some(bound) => fact.fits(probe.part.shift, bound) && self.differs(routine, query, probe)
+        }
+    }
+    fn clears(self: &Self, routine: &graph.Routine, query: Query, probe: Probe) -> bool {
+        const fact = probe.fact
+        switch (window.Graph { routine }).literal(fact.right) {
+            Option.none => false
+            Option.some(value) => fact.fits(probe.part.shift, value) && self.bounded(routine, query, value)
+        }
+    }
+    fn subtract(self: &Self, routine: &graph.Routine, query: Query, probe: Probe) -> bool {
+        early probe.fact.left != probe.part.base => false
+        switch (window.Graph { routine }).subtracted(probe.fact.right) {
+            Option.none => false
+            Option.some(found) => found.start.as<u64>() == query.length && self.clears(routine, query, Probe { fact: window.Fact { right: found.count.as<u64>(), ..probe.fact }, ..probe })
+        }
+    }
+    fn wrapped(self: &Self, routine: &graph.Routine, query: Query, probe: Probe) -> bool {
+        const fact = probe.fact
+        early fact.right != query.length => false
+        const limit = (window.Graph { routine }).offset(fact.left)
+        early limit.base != probe.part.base || !fact.fits(probe.part.shift, limit.shift) => false
+        self.holds(routine.arena.scratch, query, window.Fact { left: probe.part.base, right: fact.left, tight: false })
+    }
+    fn capped(self: &Self, routine: &graph.Routine, query: Query, probe: Probe) -> bool {
+        early probe.fact.left != probe.part.base || !probe.fact.tight => false
+        switch (window.Graph { routine }).literal(probe.fact.right) {
+            Option.none => false
+            Option.some(limit) => {
+                early limit == 0 || probe.part.shift > 0xffffffffffffffff - limit => false
+                self.bounded(routine, query, limit + probe.part.shift)
+            }
+        }
+    }
+    fn test(self: &Self, routine: &graph.Routine, query: Query, word: u64) -> bool {
+        early word == window.empty => false
+        self.matches(routine, query, Probe { fact: window.decode(word), part: (window.Graph { routine }).offset(query.offset) })
+    }
+    fn check(self: &Self, routine: &graph.Routine, query: Query) -> bool {
+        let cursor = query.block
+        loop {
+            const one = routine.arena.scratch[self.head + cursor]
+            early self.test(routine, query, one) => break true
+            const two = routine.arena.scratch[self.tail + cursor]
+            early self.test(routine, query, two) => break true
+            early cursor == 0 => break false
+            const next = routine.arena.scratch[self.parent + cursor]
+            early next == window.absent => break false
+            cursor = next.as<usize>()
+        }
+    }
+    fn proved(self: &Self, routine: &graph.Routine, query: Query) -> bool {
+        early self.constant(routine, query) => true
+        early self.holds(routine.arena.scratch, query, window.Fact { left: query.offset, right: query.length, tight: true }) => true
+        self.check(routine, query)
     }
     fn scan(self: &Self, routine: &var graph.Routine, reached: usize) -> bool {
         let filled: usize = 0
@@ -167,8 +234,9 @@ Layout : Self {
                 early classify(item.opcode) != Check.checked || item.inputs.count < 3 => continue
                 const length = routine.arena.inputs[item.inputs.start + 1]
                 const offset = routine.arena.inputs[item.inputs.start + 2]
-                const fact = pair(offset, length)
-                const known = contains(routine.arena.scratch, self.facts, graph.Range { start, count: added }, fact) || self.covers(routine.arena.scratch, Query { block, target: fact })
+                const fact = window.pair(offset, length)
+                const query = Query { block, offset, length, local: graph.Range { start, count: added } }
+                const known = self.proved(routine, query)
                 changed = rewrite(routine.arena.nodes, index, item, known) || changed
                 early known || filled >= routine.tally.nodes => continue
                 routine.arena.scratch[self.facts + filled] = fact
@@ -191,25 +259,25 @@ Pass : graph.Pass {
         const blocks = routine.tally.blocks
         const nodes = routine.tally.nodes
         early blocks == 0 || nodes == 0 => false
-        const tail = values + blocks * 5
+        const tail = values + blocks * 6
         const need = tail + nodes + blocks * 2
         early need > routine.arena.scratch.len() => false
         const layout = Layout {
             order: values,
-            rank: values + blocks,
             parent: values + blocks * 3,
-            guard: values + blocks * 2,
+            head: values + blocks * 2,
+            tail: values + blocks * 5,
             spans: values + blocks * 4,
             facts: tail,
         }
-        for value in 0..values { routine.arena.scratch[value] = absent }
+        for value in 0..values { routine.arena.scratch[value] = window.absent }
         for index in 0..nodes {
             const item = graph.node(routine.arena.nodes, index)
             early item.opcode == 0 => continue
             for offset in 0..item.outputs.count { routine.arena.scratch[item.outputs.start + offset] = index.as<u64>() }
         }
         const reached = routine.parents(layout.order, layout.parent)
-        layout.guards(routine, reached)
+        layout.collect(routine, reached)
         layout.scan(routine, reached)
     }
 }

@@ -1,0 +1,265 @@
+import arm.operand
+import emit.encode
+import machine.plan.machine.code
+
+enum Grain {
+    byte
+    pair
+    word
+    wide
+}
+
+bucket grain(mode: u64) -> Grain {
+    mode == 1 => Grain.byte
+    mode == 2 => Grain.pair
+    mode == 3 => Grain.word
+    _ => Grain.wide
+}
+
+enum Kind {
+    copy
+    fill
+    equal
+    compare
+}
+
+bucket kind(mode: u64) -> Kind {
+    mode == 0 => Kind.copy
+    mode <= 4 => Kind.fill
+    mode == 5 => Kind.equal
+    _ => Kind.compare
+}
+
+pub view Emitter {
+    pub frame: &var operand.Frame
+}
+
+Emitter : Self {
+    fn emit(self: &var Self, opcode: usize) {
+        let writer = self.frame.writer()
+        writer.emit(opcode)
+    }
+    fn open(self: &var Self) -> usize {
+        const at = self.frame.position()
+        self.emit(0)
+        at
+    }
+    fn bind(self: &var Self, at: usize, base: usize) {
+        const target = self.frame.position()
+        const delta = ((target - at) / 4) & 0x7ffff
+        self.frame.patch(at, 4, (base | (delta << 5)).as<u64>())
+    }
+    fn jump(self: &var Self, at: usize) {
+        const target = self.frame.position()
+        const delta = ((target - at) / 4) & 0x3ffffff
+        self.frame.patch(at, 4, (0x14000000 | delta).as<u64>())
+    }
+    fn back(self: &var Self, target: usize, base: usize) {
+        const at = self.frame.position()
+        const delta = ((target - at) / 4) & 0x7ffff
+        self.emit(base | (delta << 5))
+    }
+    fn repeat(self: &var Self, target: usize) {
+        const at = self.frame.position()
+        const delta = ((target - at) / 4) & 0x3ffffff
+        self.emit(0x14000000 | delta)
+    }
+    fn copy(self: &var Self) {
+        const empty = self.open()
+        self.emit(0xeb01001f)
+        const same = self.open()
+        const reverse = self.open()
+        const wide = self.frame.position()
+        self.emit(0xf100405f)
+        const octet = self.open()
+        self.emit(0xa8c12c2a)
+        self.emit(0xa8812c0a)
+        self.emit(0xd1004042)
+        self.repeat(wide)
+        self.bind(octet, 0x54000003)
+        self.emit(0xf100205f)
+        const tail = self.open()
+        self.emit(0xf840842a)
+        self.emit(0xf800840a)
+        self.emit(0xd1002042)
+        self.bind(tail, 0x54000003)
+        const clean = self.open()
+        const byte = self.frame.position()
+        self.emit(0x3840142a)
+        self.emit(0x3800140a)
+        self.emit(0xd1000442)
+        self.back(byte, 0xb5000002)
+        const finish = self.open()
+        self.bind(reverse, 0x54000008)
+        self.emit(0x8b020000)
+        self.emit(0x8b020021)
+        const reverse = self.frame.position()
+        self.emit(0xf100205f)
+        const small = self.open()
+        self.emit(0xf85f8c2a)
+        self.emit(0xf81f8c0a)
+        self.emit(0xd1002042)
+        self.repeat(reverse)
+        self.bind(small, 0x54000003)
+        const over = self.open()
+        const single = self.frame.position()
+        self.emit(0x385ffc2a)
+        self.emit(0x381ffc0a)
+        self.emit(0xd1000442)
+        self.back(single, 0xb5000002)
+        self.bind(empty, 0xb4000002)
+        self.bind(same, 0x54000000)
+        self.bind(clean, 0xb4000002)
+        self.jump(finish)
+        self.bind(over, 0xb4000002)
+    }
+    fn pack(self: &var Self) {
+        self.emit(0x53001c4a)
+        let writer = self.frame.writer()
+        writer.immediate(encode.Register { code: 11 }, 0x0101010101010101)
+        writer.emit(0x9b0b7d4a)
+    }
+    fn double(self: &var Self) {
+        self.emit(0x53003c4a)
+        let writer = self.frame.writer()
+        writer.immediate(encode.Register { code: 11 }, 0x0001000100010001)
+        writer.emit(0x9b0b7d4a)
+        writer.emit(0xd37ff821)
+    }
+    fn scale(self: &var Self) {
+        self.emit(0x2a0203ea)
+        self.emit(0xaa0a814a)
+        self.emit(0xd37ef421)
+    }
+    fn widen(self: &var Self) {
+        self.emit(0xaa0203ea)
+        self.emit(0xd37df021)
+    }
+    fn spread(self: &var Self, mode: u64) {
+        switch grain(mode) {
+            Grain.byte => self.pack()
+            Grain.pair => self.double()
+            Grain.word => self.scale()
+            Grain.wide => self.widen()
+        }
+    }
+    fn fill(self: &var Self, mode: u64) {
+        const empty = self.open()
+        self.spread(mode)
+        const wide = self.frame.position()
+        self.emit(0xf100403f)
+        const octet = self.open()
+        self.emit(0xa881280a)
+        self.emit(0xd1004021)
+        self.repeat(wide)
+        self.bind(octet, 0x54000003)
+        self.emit(0xf100203f)
+        const quad = self.open()
+        self.emit(0xf800840a)
+        self.emit(0xd1002021)
+        self.bind(quad, 0x54000003)
+        self.emit(0xf100103f)
+        const half = self.open()
+        self.emit(0xb800440a)
+        self.emit(0xd1001021)
+        self.bind(half, 0x54000003)
+        self.emit(0xf100083f)
+        const single = self.open()
+        self.emit(0x7800240a)
+        self.emit(0xd1000821)
+        self.bind(single, 0x54000003)
+        const done = self.open()
+        self.emit(0x3800140a)
+        self.bind(empty, 0xb4000001)
+        self.bind(done, 0xb4000001)
+    }
+    fn match(self: &var Self) {
+        const wide = self.frame.position()
+        self.emit(0xf100405f)
+        const octet = self.open()
+        self.emit(0xa8c12c0a)
+        self.emit(0xa8c1342c)
+        self.emit(0xca0c014a)
+        self.emit(0xca0d016b)
+        self.emit(0xaa0b014a)
+        const fail = self.open()
+        self.emit(0xd1004042)
+        self.repeat(wide)
+        self.bind(octet, 0x54000003)
+        self.emit(0xf100205f)
+        const tail = self.open()
+        self.emit(0xf840840a)
+        self.emit(0xf840842b)
+        self.emit(0xca0b014a)
+        const second = self.open()
+        self.emit(0xd1002042)
+        self.bind(tail, 0x54000003)
+        const hit = self.open()
+        const byte = self.frame.position()
+        self.emit(0x3840140a)
+        self.emit(0x3840142b)
+        self.emit(0x6b0b015f)
+        const third = self.open()
+        self.emit(0xd1000442)
+        self.back(byte, 0xb5000002)
+        self.bind(hit, 0xb4000002)
+        self.emit(0xd2800020)
+        const done = self.open()
+        self.bind(fail, 0xb500000a)
+        self.bind(second, 0xb500000a)
+        self.bind(third, 0x54000001)
+        self.emit(0xd2800000)
+        self.jump(done)
+    }
+    fn compare(self: &var Self) {
+        self.emit(0xeb03003f)
+        self.emit(0x9a833024)
+        const wide = self.frame.position()
+        self.emit(0xf100209f)
+        const tail = self.open()
+        self.emit(0xf840840a)
+        self.emit(0xf840844b)
+        self.emit(0xeb0b015f)
+        const differ = self.open()
+        self.emit(0xd1002084)
+        self.repeat(wide)
+        self.bind(tail, 0x54000003)
+        const same = self.open()
+        const byte = self.frame.position()
+        self.emit(0x3840140a)
+        self.emit(0x3840144b)
+        self.emit(0x6b0b015f)
+        const unequal = self.open()
+        self.emit(0xd1000484)
+        self.back(byte, 0xb5000004)
+        self.bind(same, 0xb4000004)
+        self.emit(0xd2800000)
+        self.emit(0xeb03003f)
+        const zero = self.open()
+        const shorter = self.open()
+        self.emit(0xd2800020)
+        const first = self.open()
+        self.bind(differ, 0x54000001)
+        self.emit(0xdac00d4a)
+        self.emit(0xdac00d6b)
+        self.emit(0xeb0b015f)
+        self.bind(unequal, 0x54000001)
+        const less = self.open()
+        self.emit(0xd2800020)
+        const second = self.open()
+        self.bind(shorter, 0x54000003)
+        self.bind(less, 0x54000003)
+        self.emit(0x92800000)
+        self.bind(zero, 0x54000000)
+        self.jump(first)
+        self.jump(second)
+    }
+    pub fn lower(self: &var Self, item: code.Code) {
+        switch kind(item.left.word) {
+            Kind.copy => self.copy()
+            Kind.fill => self.fill(item.left.word)
+            Kind.equal => self.match()
+            Kind.compare => self.compare()
+        }
+    }
+}

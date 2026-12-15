@@ -1,0 +1,221 @@
+import abi.select
+import encoding
+import intel.encode
+import machine.register.pool
+import site.text.{ascii, operators}
+import ssa.graph
+
+pub view Emitter {
+    pub frame: &var select.Frame
+}
+
+struct Turn {
+    code: u8
+    width: u64
+    base: u8
+    count: u8
+    fixed: bool
+}
+
+Turn : Copy {}
+
+enum Width {
+    byte
+    pair
+    word
+    wide
+}
+
+bucket size(width: u64) -> Width {
+    width == 8 => Width.byte
+    width == 16 => Width.pair
+    width == 32 => Width.word
+    _ => Width.wide
+}
+
+enum Mode {
+    leading
+    trailing
+    ones
+    reverse
+    swap
+}
+
+bucket pick(mode: u64) -> Mode {
+    mode == 0 => Mode.leading
+    mode == 1 => Mode.trailing
+    mode == 2 => Mode.ones
+    mode == 3 => Mode.reverse
+    _ => Mode.swap
+}
+
+Emitter : Self {
+    fn zero(self: &var Self, code: u8, width: u64) {
+        const low = code & 7
+        const pair = 0xc0 | (low << 3) | low
+        const prefix = 0x40 | ascii.select(code >= 8, [5, 0])
+        const none: [u8; 1] = [0]
+        switch size(width) {
+            Width.byte => self.frame.put(&[prefix, 0x0f, 0xb6, pair])
+            Width.pair => self.frame.put(&[prefix, 0x0f, 0xb7, pair])
+            Width.word => self.frame.put(&[prefix, 0x89, pair])
+            Width.wide => self.frame.put(&none[..0])
+        }
+    }
+    fn tail(self: &var Self, count: u8, fixed: bool) {
+        early !fixed
+        self.frame.byte(count)
+    }
+    fn turn(self: &var Self, form: Turn) {
+        const low = form.code & 7
+        const prefix = ascii.select(form.code >= 8, [0x41, 0x40])
+        const wide = operators.pick(form.fixed, 0xc1, 0xd3).as<u8>()
+        const byte = operators.pick(form.fixed, 0xc0, 0xd2).as<u8>()
+        switch size(form.width) {
+            Width.byte => self.frame.put(&[prefix, byte, form.base + low])
+            Width.pair => self.frame.put(&[0x66, prefix, wide, form.base + low])
+            Width.word => self.frame.put(&[prefix, wide, form.base + low])
+            Width.wide => self.frame.put(&[prefix | 8, wide, form.base + low])
+        }
+    }
+    fn emit(self: &var Self, form: Turn) {
+        self.turn(form)
+        self.tail(form.count, form.fixed)
+    }
+    fn mask(self: &var Self, value: u64) {
+        let writer = self.frame.encode()
+        writer.immediate(encoding.Register { code: 2 }, value)
+    }
+    fn narrow(self: &var Self, width: u64) {
+        const none: [u8; 1] = [0]
+        switch size(width) {
+            Width.byte => self.frame.put(&[0x0f, 0xb6, 0xc0])
+            Width.pair => self.frame.put(&[0x0f, 0xb7, 0xc0])
+            Width.word => self.frame.put(&[0x89, 0xc0])
+            Width.wide => self.frame.put(&none[..0])
+        }
+    }
+    fn fold(self: &var Self, value: u64, shift: u8) {
+        self.mask(value)
+        self.frame.put(&[0x48, 0x89, 0xc1, 0x48, 0xc1, 0xe9, shift, 0x48, 0x21, 0xd1, 0x48, 0x21, 0xd0, 0x48, 0xc1, 0xe0, shift, 0x48, 0x09, 0xc8])
+    }
+    fn clip(self: &var Self, code: u8, width: u64) {
+        early width >= 32
+        self.zero(code, width)
+    }
+    fn detour(self: &var Self, item: graph.Node, width: u64, base: u8) -> bool {
+        self.frame.put(&[0x53])
+        self.frame.arrange(item, &[3, 1])
+        self.emit(Turn { code: 3, width, base, count: 0, fixed: false })
+        self.clip(3, width)
+        let writer = self.frame.encode()
+        writer.copy(encode.Move { goal: 1, source: 3 })
+        self.frame.put(&[0x5b])
+        self.frame.flush(encoding.Register { code: 1 }, item, 0)
+        true
+    }
+    fn cleared(self: &var Self, item: graph.Node, want: u8, width: u64) -> bool {
+        self.zero(want, width)
+        self.frame.flush(encoding.Register { code: want }, item, 0)
+        true
+    }
+    fn constant(self: &var Self, item: graph.Node, form: Turn) -> bool {
+        const want = self.frame.goal(encoding.Register { code: 11 }, item, 0)
+        self.frame.read(want, item, 0)
+        early form.count == 0 => self.cleared(item, want, form.width)
+        self.emit(Turn { code: want, ..form })
+        self.clip(want, form.width)
+        self.frame.flush(encoding.Register { code: want }, item, 0)
+        true
+    }
+    pub fn rotate(self: &var Self, item: graph.Node) {
+        const width = item.operand & 255
+        const base: u8 = ascii.select((item.operand >> 8) != 0, [0xc8, 0xc0])
+        const value = self.frame.literal(self.frame.input(item.inputs.start + 1).as<usize>())
+        const count = (value & (width - 1)).as<u8>()
+        early value != pool.bridge && self.constant(item, Turn { code: 0, width, base, count, fixed: true })
+        const want = self.frame.goal(encoding.Register { code: 11 }, item, 0)
+        early want == 1 && self.detour(item, width, base)
+        self.frame.arrange(item, &[want, 1])
+        self.emit(Turn { code: want, width, base, count: 0, fixed: false })
+        self.clip(want, width)
+        self.frame.flush(encoding.Register { code: want }, item, 0)
+    }
+    fn finish(self: &var Self, item: graph.Node, want: u8) -> bool {
+        self.frame.flush(encoding.Register { code: want }, item, 0)
+        true
+    }
+    fn flip(self: &var Self, want: u8, width: u64) {
+        const low = want & 7
+        const prefix = ascii.select(want >= 8, [0x41, 0x40])
+        early width == 64 => self.frame.put(&[prefix | 8, 0x0f, 0xc8 + low])
+        early width == 32 => self.frame.put(&[prefix, 0x0f, 0xc8 + low])
+        self.emit(Turn { code: want, width: 16, base: 0xc0, count: 8, fixed: true })
+        self.zero(want, 16)
+    }
+    fn swap(self: &var Self, item: graph.Node, width: u64) {
+        const want = self.frame.goal(encoding.Register { code: 11 }, item, 0)
+        self.frame.read(want, item, 0)
+        self.flip(want, width)
+        self.finish(item, want)
+    }
+    fn scan(self: &var Self, item: graph.Node, width: u64) {
+        self.frame.read(0, item, 0)
+        self.narrow(width)
+        early width == 64 => self.frame.put(&[0x4c, 0x0f, 0xbd, 0xd8, 0xb8, 0x7f, 0x00, 0x00, 0x00, 0x4c, 0x0f, 0x44, 0xd8, 0x49, 0x83, 0xf3, 0x3f])
+        const empty = (width * 2 - 1).as<u8>()
+        const limit = (width - 1).as<u8>()
+        self.frame.put(&[0x44, 0x0f, 0xbd, 0xd8, 0xb8, empty, 0x00, 0x00, 0x00, 0x44, 0x0f, 0x44, 0xd8, 0x41, 0x83, 0xf3, limit])
+    }
+    fn seek(self: &var Self, item: graph.Node, width: u64) {
+        self.frame.read(0, item, 0)
+        self.narrow(width)
+        early width == 64 => self.frame.put(&[0x4c, 0x0f, 0xbc, 0xd8, 0xb8, 0x40, 0x00, 0x00, 0x00, 0x4c, 0x0f, 0x44, 0xd8])
+        self.frame.put(&[0x44, 0x0f, 0xbc, 0xd8, 0xb8, width.as<u8>(), 0x00, 0x00, 0x00, 0x44, 0x0f, 0x44, 0xd8])
+    }
+    fn count(self: &var Self, item: graph.Node, width: u64) {
+        self.frame.read(0, item, 0)
+        self.narrow(width)
+        self.frame.put(&[0x48, 0x89, 0xc1, 0x48, 0xd1, 0xe9])
+        self.mask(0x5555555555555555)
+        self.frame.put(&[0x48, 0x21, 0xd1, 0x48, 0x29, 0xc8])
+        self.mask(0x3333333333333333)
+        self.frame.put(&[0x48, 0x89, 0xc1, 0x48, 0x21, 0xd0, 0x48, 0xc1, 0xe9, 0x02, 0x48, 0x21, 0xd1, 0x48, 0x01, 0xc8])
+        self.frame.put(&[0x48, 0x89, 0xc1, 0x48, 0xc1, 0xe9, 0x04, 0x48, 0x01, 0xc8])
+        self.mask(0x0f0f0f0f0f0f0f0f)
+        self.frame.put(&[0x48, 0x21, 0xd0])
+        self.mask(0x0101010101010101)
+        self.frame.put(&[0x48, 0x0f, 0xaf, 0xc2, 0x48, 0xc1, 0xe8, 0x38])
+        self.frame.keep(0, item, 0)
+    }
+    fn reverse(self: &var Self, item: graph.Node, width: u64) {
+        self.frame.read(0, item, 0)
+        self.narrow(width)
+        self.frame.put(&[0x48, 0x0f, 0xc8])
+        self.fold(0x0f0f0f0f0f0f0f0f, 4)
+        self.fold(0x3333333333333333, 2)
+        self.fold(0x5555555555555555, 1)
+        early width == 64 => self.frame.keep(0, item, 0)
+        self.frame.put(&[0x48, 0xc1, 0xe8, (64 - width).as<u8>()])
+        self.frame.keep(0, item, 0)
+    }
+    fn lead(self: &var Self, item: graph.Node, width: u64) {
+        self.scan(item, width)
+        self.frame.keep(11, item, 0)
+    }
+    fn trail(self: &var Self, item: graph.Node, width: u64) {
+        self.seek(item, width)
+        self.frame.keep(11, item, 0)
+    }
+    pub fn apply(self: &var Self, item: graph.Node) {
+        const mode = item.operand >> 8
+        const width = item.operand & 255
+        switch pick(mode) {
+            Mode.leading => self.lead(item, width)
+            Mode.trailing => self.trail(item, width)
+            Mode.ones => self.count(item, width)
+            Mode.reverse => self.reverse(item, width)
+            Mode.swap => self.swap(item, width)
+        }
+    }
+}

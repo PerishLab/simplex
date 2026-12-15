@@ -1,0 +1,214 @@
+import arm.operand
+import emit.encode
+import machine.plan.machine.code
+import site.text.operators
+
+pub view Emitter {
+    pub frame: &var operand.Frame
+}
+
+struct Spin {
+    left: usize
+    right: usize
+    target: encode.Register
+    width: u64
+    shift: usize
+    reverse: bool
+}
+
+Spin : Copy {}
+
+enum Width {
+    byte
+    pair
+    word
+    wide
+}
+
+bucket size(width: u64) -> Width {
+    width == 8 => Width.byte
+    width == 16 => Width.pair
+    width == 32 => Width.word
+    _ => Width.wide
+}
+
+enum Mode {
+    leading
+    trailing
+    ones
+    reverse
+    swap
+}
+
+bucket pick(mode: u64) -> Mode {
+    mode == 0 => Mode.leading
+    mode == 1 => Mode.trailing
+    mode == 2 => Mode.ones
+    mode == 3 => Mode.reverse
+    _ => Mode.swap
+}
+
+Emitter : Self {
+    fn emit(self: &var Self, opcode: usize) {
+        let writer = self.frame.writer()
+        writer.emit(opcode)
+    }
+    fn narrow(self: &var Self, source: usize, width: u64) {
+        switch size(width) {
+            Width.byte => self.emit(0x53001c10 | (source << 5))
+            Width.pair => self.emit(0x53003c10 | (source << 5))
+            Width.word => self.emit(0x2a0003f0 | (source << 16))
+            Width.wide => self.emit(0xaa0003f0 | (source << 16))
+        }
+    }
+    fn drive(self: &var Self, item: code.Code, spin: Spin) {
+        early spin.width == 64 && spin.shift == 0 => self.relay(item, spin.left, spin.target)
+        early spin.width == 64 => self.finish(item, spin.target, 0x93c00000 | (spin.left << 16) | (spin.shift << 10) | (spin.left << 5) | spin.target.code)
+        early spin.shift == 0 => self.finish(item, spin.target, 0x2a0003e0 | (spin.left << 16) | spin.target.code)
+        self.finish(item, spin.target, 0x13800000 | (spin.left << 16) | (spin.shift << 10) | (spin.left << 5) | spin.target.code)
+    }
+    fn fix(self: &var Self, item: code.Code, width: u64, right: bool) {
+        const left = self.frame.pull(item.left, 16)
+        const target = self.frame.goal(item.target, 16)
+        const mask = width - 1
+        const count = item.right.word & mask
+        const shift = operators.widen(right, count, (width - count) & mask).as<usize>()
+        const spin = Spin { left, right: 0, target, width, shift, reverse: right }
+        early width >= 32 => self.drive(item, spin)
+        self.shrink(item, spin)
+    }
+    fn relay(self: &var Self, item: code.Code, left: usize, target: encode.Register) {
+        let writer = self.frame.writer()
+        writer.move(target, encode.Register { code: left })
+        self.frame.keep(item.target, target)
+    }
+    fn shrink(self: &var Self, item: code.Code, spin: Spin) {
+        self.narrow(spin.left, spin.width)
+        const clone = operators.pick(spin.width == 16, 0x2a104210, 0x2a102210)
+        self.emit(clone)
+        self.emit(0x53007e10 | (spin.shift << 16))
+        const trim = operators.pick(spin.width == 16, 0x53003e00, 0x53001e00)
+        self.emit(trim | spin.target.code)
+        self.frame.keep(item.target, spin.target)
+    }
+    fn shift(self: &var Self, item: code.Code, width: u64, right: bool) {
+        const left = self.frame.pull(item.left, 16)
+        const count = self.frame.pull(item.right, 17)
+        const target = self.frame.goal(item.target, 16)
+        const spin = Spin { left, right: count, target, width, shift: 0, reverse: right }
+        early width == 64 => self.widen(item, spin)
+        early width == 32 => self.spin(item, spin)
+        self.pack(item, spin)
+    }
+    fn widen(self: &var Self, item: code.Code, spin: Spin) {
+        early !spin.reverse => self.negate(item, spin, true)
+        self.finish(item, spin.target, 0x9ac02c00 | (spin.right << 16) | (spin.left << 5) | spin.target.code)
+    }
+    fn spin(self: &var Self, item: code.Code, spin: Spin) {
+        early !spin.reverse => self.negate(item, spin, false)
+        self.finish(item, spin.target, 0x1ac02c00 | (spin.right << 16) | (spin.left << 5) | spin.target.code)
+    }
+    fn negate(self: &var Self, item: code.Code, spin: Spin, full: bool) {
+        const flip = operators.pick(full, 0xcb0003f1, 0x4b0003f1)
+        const turn = operators.pick(full, 0x9ac02c00, 0x1ac02c00)
+        self.pair(item, spin.target, [flip | (spin.right << 16), turn | (17 << 16) | (spin.left << 5) | spin.target.code])
+    }
+    fn pack(self: &var Self, item: code.Code, spin: Spin) {
+        self.narrow(spin.left, spin.width)
+        const clone = operators.pick(spin.width == 16, 0x2a104210, 0x2a102210)
+        self.emit(clone)
+        early !spin.reverse => self.turn(item, spin)
+        const cut = operators.pick(spin.width == 16, 0x12000c11, 0x12000811)
+        self.emit(cut | (spin.right << 5))
+        self.emit(0x1ad12610)
+        const trim = operators.pick(spin.width == 16, 0x53003e00, 0x53001e00)
+        self.emit(trim | spin.target.code)
+        self.frame.keep(item.target, spin.target)
+    }
+    fn turn(self: &var Self, item: code.Code, spin: Spin) {
+        self.emit(0x4b0003f1 | (spin.right << 16))
+        const cut = operators.pick(spin.width == 16, 0x12000e31, 0x12000a31)
+        self.emit(cut)
+        self.emit(0x1ad12610)
+        const trim = operators.pick(spin.width == 16, 0x53003e00, 0x53001e00)
+        self.emit(trim | spin.target.code)
+        self.frame.keep(item.target, spin.target)
+    }
+    pub fn rotate(self: &var Self, item: code.Code) {
+        const width = item.extra.word & 255
+        const right = (item.extra.word >> 8) != 0
+        early operand.literal(item.right) => self.fix(item, width, right)
+        self.shift(item, width, right)
+    }
+    fn lead(self: &var Self, item: code.Code, width: u64) {
+        const source = self.frame.pull(item.left, 16)
+        const target = self.frame.goal(item.target, 16)
+        early width == 64 => self.finish(item, target, 0xdac01000 | (source << 5) | target.code)
+        early width == 32 => self.finish(item, target, 0x5ac01000 | (source << 5) | target.code)
+        self.narrow(source, width)
+        self.emit(0x5ac01210)
+        const bias = operators.pick(width == 16, 0x51004200, 0x51006200)
+        self.emit(bias | target.code)
+        self.frame.keep(item.target, target)
+    }
+    fn trail(self: &var Self, item: code.Code, width: u64) {
+        const source = self.frame.pull(item.left, 16)
+        const target = self.frame.goal(item.target, 16)
+        early width == 64 => self.pair(item, target, [0xdac00010 | (source << 5), 0xdac01200 | target.code])
+        early width == 32 => self.pair(item, target, [0x5ac00010 | (source << 5), 0x5ac01200 | target.code])
+        self.narrow(source, width)
+        self.emit(0x5ac00210)
+        self.emit(0x5ac01210)
+        const test = operators.pick(width == 16, 0x7100421f, 0x7100221f)
+        const cap = operators.pick(width == 16, 0x52800211, 0x52800111)
+        self.emit(test)
+        self.emit(cap)
+        self.emit(0x1a913200 | target.code)
+        self.frame.keep(item.target, target)
+    }
+    fn count(self: &var Self, item: code.Code, width: u64) {
+        const source = self.frame.pull(item.left, 16)
+        const target = self.frame.goal(item.target, 16)
+        self.narrow(source, width)
+        self.emit(0x9e670200)
+        self.emit(0x0e205800)
+        self.emit(0x0e31b800)
+        self.emit(0x0e013c00 | target.code)
+        self.frame.keep(item.target, target)
+    }
+    fn reverse(self: &var Self, item: code.Code, width: u64) {
+        const source = self.frame.pull(item.left, 16)
+        const target = self.frame.goal(item.target, 16)
+        early width == 64 => self.finish(item, target, 0xdac00000 | (source << 5) | target.code)
+        early width == 32 => self.finish(item, target, 0x5ac00000 | (source << 5) | target.code)
+        const shift = operators.pick(width == 16, 0x53107e00, 0x53187e00)
+        self.pair(item, target, [0x5ac00010 | (source << 5), shift | target.code])
+    }
+    fn swap(self: &var Self, item: code.Code, width: u64) {
+        const source = self.frame.pull(item.left, 16)
+        const target = self.frame.goal(item.target, 16)
+        early width == 64 => self.finish(item, target, 0xdac00c00 | (source << 5) | target.code)
+        early width == 32 => self.finish(item, target, 0x5ac00800 | (source << 5) | target.code)
+        self.pair(item, target, [0x5ac00410 | (source << 5), 0x53003e00 | target.code])
+    }
+    fn finish(self: &var Self, item: code.Code, target: encode.Register, opcode: usize) {
+        self.emit(opcode)
+        self.frame.keep(item.target, target)
+    }
+    fn pair(self: &var Self, item: code.Code, target: encode.Register, opcodes: [usize; 2]) {
+        self.emit(opcodes[0])
+        self.emit(opcodes[1])
+        self.frame.keep(item.target, target)
+    }
+    pub fn apply(self: &var Self, item: code.Code) {
+        const mode = item.right.word >> 8
+        const width = item.right.word & 255
+        switch pick(mode) {
+            Mode.leading => self.lead(item, width)
+            Mode.trailing => self.trail(item, width)
+            Mode.ones => self.count(item, width)
+            Mode.reverse => self.reverse(item, width)
+            Mode.swap => self.swap(item, width)
+        }
+    }
+}
