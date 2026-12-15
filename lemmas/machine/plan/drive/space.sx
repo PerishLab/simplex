@@ -5,7 +5,7 @@ import plan.machine.tape
 import register.rule
 import site.text.operators
 import ssa.{catalog, graph, pipeline}
-import ssa.lift.join
+import ssa.lift.{join, unroll}
 
 pub const floor: usize = 65536
 
@@ -52,25 +52,31 @@ Survey : Self {
     fn relay(self: &Self, index: usize, graft: bool) -> Bounds {
         const plain = Bounds { blocks: 0, patches: 1, steps: 0, slots: 0 }
         early index >= self.entries.len() / catalog.stride => plain
-        early table.read(self.entries, index).expand => Bounds { blocks: 0, patches: 16, steps: 0, slots: 0 }
+        early table.read(self.entries, index).expand => Bounds { blocks: 4, patches: 32, steps: 32, slots: 24 }
         early !graft => plain
         const target = catalog.entry(self.entries, index)
         const count = (target.end - target.begin) / 2 + 1
         const arity = target.header.arity.as<usize>()
         const slots = target.header.slots.as<usize>()
-        early count > join.budget || target.header.radio > 4 || arity > 4 => plain
+        early count > join.budget || target.header.radio > 4 => plain
+        early arity > 8 || slots > 24 => plain
         let blocks: usize = 0
         let patches: usize = 1
-        let leaf = true
+        let calls: usize = 0
         for step in 0..count {
             const at = target.begin + step * 2
             const kind = classify(instruction.opcode(self.words[at]))
             blocks += operators.pick(kind == Kind.branch, 2, 0)
             patches += operators.pick(kind == Kind.patch, 1, 0)
-            leaf = leaf && kind != Kind.call
+            calls += operators.pick(kind == Kind.call, 1, 0)
         }
-        early !leaf || blocks == 0 || blocks > join.arms * 2 => plain
-        Bounds { blocks: blocks + 4, patches, steps: count + arity, slots: slots + arity }
+        early calls > 4 || blocks > join.arms * 2 => plain
+        Bounds {
+            blocks: blocks + 6 + calls * 18,
+            patches: patches + 4 + calls * 32,
+            steps: count + arity + calls * (join.budget + 8),
+            slots: slots + arity + calls * 32,
+        }
     }
     fn extra(self: &Self, at: usize, graft: bool) -> Bounds {
         switch classify(instruction.opcode(self.words[at])) {
@@ -108,8 +114,12 @@ pub fn measure(words: &[u64], meta: &[u64], table: &var [u64], limits: plan.Limi
             length += delta.steps
             locals += delta.slots
         }
+        const looped = blocks > before + 2 && steps <= unroll.cap
+        blocks += operators.pick(looped, 64, 0)
+        patches += operators.pick(looped, 128, 0)
+        length += operators.pick(looped, unroll.cap, 0)
         cloned += operators.pick(grade.mask(words, survey.entries, ordinal) != 0, blocks - before, 0)
-        const top = operators.pick(length > join.cap, join.cap, length)
+        const top = operators.pick(length > unroll.cap, unroll.cap, length)
         peak = operators.pick(top > peak, top, peak)
         slots = operators.pick(locals > slots, locals, slots)
     }
@@ -148,8 +158,11 @@ pub fn span(words: &[u64], table: &[u64], range: graph.Range) -> Bounds {
             steps += delta.steps
             slots += delta.slots
         }
+        const looped = blocks > before + 2 && count <= unroll.cap
+        blocks += operators.pick(looped, 64, 0)
+        patches += operators.pick(looped, 128, 0)
         cloned += operators.pick(grade.mask(words, survey.entries, ordinal) != 0, blocks - before, 0)
-        steps += count
+        steps += count + operators.pick(looped, unroll.cap, 0)
     }
     const total = blocks + cloned
     Bounds { blocks: total, patches: patches + total * 2, steps, slots }

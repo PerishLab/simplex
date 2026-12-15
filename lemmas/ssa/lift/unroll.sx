@@ -1,0 +1,278 @@
+import ir.instruction
+import lift.join
+import ssa.{catalog, graph}
+
+pub const cap: usize = 1024
+const trips: usize = 24
+const budget: usize = 512
+
+struct Loop {
+    begin: usize
+    latch: usize
+    back: usize
+    start: u64
+    count: usize
+    slot: u64
+}
+
+Loop : Copy {}
+
+pub view Input {
+    pub words: &[u64]
+    pub sites: &[u64]
+    pub entry: catalog.Entry
+}
+
+Input : Copy {}
+
+view Tape {
+    image: &var [u64]
+    sites: &var [u64]
+    cursor: usize
+}
+
+struct Mark {
+    base: usize
+    exit: usize
+    step: usize
+}
+
+Mark : Copy {}
+
+fn branches(opcode: u64) -> bool {
+    opcode == 20 || opcode == 21 || opcode == 22
+}
+
+fn route(target: usize, item: Loop, mark: Mark) -> usize {
+    early target == item.back + 1 => mark.exit
+    early target == item.latch => mark.step
+    mark.base + (target - (item.begin + 10)) * 2
+}
+
+fn resolve(raw: u64, found: u64, item: Loop, mark: Mark) -> u64 {
+    early !branches(instruction.opcode(raw)) => found
+    route(found.as<usize>(), item, mark).as<u64>()
+}
+
+Input : Self {
+    fn length(self: &Self) -> usize {
+        (self.entry.end - self.entry.begin) / 2 + 1
+    }
+    fn word(self: &Self, step: usize) -> usize {
+        self.entry.begin + step * 2
+    }
+    fn aimed(self: &Self, operand: u64) -> Option<usize> {
+        early operand < self.entry.begin.as<u64>() => Option.none
+        const step = (operand.as<usize>() - self.entry.begin) / 2
+        early step >= self.length() => Option.none
+        Option.some(step)
+    }
+    fn code(self: &Self, step: usize) -> u64 {
+        instruction.opcode(self.words[self.word(step)])
+    }
+    fn value(self: &Self, step: usize) -> u64 {
+        self.words[self.word(step) + 1]
+    }
+    fn bumped(self: &Self, start: usize, cursor: u64) -> bool {
+        early self.code(start) != 17 || self.value(start) != cursor => false
+        self.code(start + 1) == 2 && self.value(start + 1) == 1 && self.code(start + 2) == 31
+    }
+    fn latch(self: &Self, back: usize, cursor: u64) -> Option<usize> {
+        early back < 5 => Option.none
+        early self.code(back - 1) != 16 || self.value(back - 1) != cursor => Option.none
+        early self.bumped(back - 4, cursor) => Option.some(back - 4)
+        early back < 6 => Option.none
+        const clip = self.code(back - 2) == 49 || self.code(back - 2) == 69
+        early clip && self.bumped(back - 5, cursor) => Option.some(back - 5)
+        Option.none
+    }
+    fn touches(self: &Self, step: usize, target: u64) -> bool {
+        const opcode = self.code(step)
+        const operand = self.value(step)
+        early opcode == 16 || opcode == 17 || opcode == 18 => operand == target
+        early opcode != 63 => false
+        const low = operand & 0xffffffff
+        const width = operand >> 32
+        target >= low && target < low + width
+    }
+    fn inside(self: &Self, operand: u64, item: Loop) -> bool {
+        switch self.aimed(operand) {
+            Option.some(target) => (target >= item.begin + 10 && target <= item.latch) || target == item.back + 1
+            Option.none => false
+        }
+    }
+    fn outside(self: &Self, operand: u64, item: Loop) -> bool {
+        switch self.aimed(operand) {
+            Option.some(target) => !(target > item.begin && target <= item.back)
+            Option.none => false
+        }
+    }
+    fn clean(self: &Self, item: Loop, slots: [u64; 2]) -> bool {
+        let step = item.begin + 10
+        loop {
+            early step >= item.latch => break true
+            early self.touches(step, slots[0]) || self.touches(step, slots[1]) => break false
+            const opcode = self.code(step)
+            const current = step
+            step += 1
+            early !branches(opcode) => continue
+            early !self.inside(self.value(current), item) => break false
+        }
+    }
+    fn isolated(self: &Self, item: Loop) -> bool {
+        const total = self.length()
+        let step: usize = 0
+        loop {
+            early step >= total => break true
+            const current = step
+            step += 1
+            early current >= item.begin && current <= item.back => continue
+            early !branches(self.code(current)) => continue
+            early !self.outside(self.value(current), item) => break false
+        }
+    }
+    fn detect(self: &Self, back: usize) -> Option<Loop> {
+        const head = self.aimed(self.value(back))?
+        early head < 4 || head + 7 >= back => Option.none
+        const begin = head - 4
+        const leave = back + 1
+        early leave >= self.length() => Option.none
+        early self.code(begin) != 2 || self.code(begin + 1) != 2 => Option.none
+        early self.code(begin + 2) != 16 || self.code(begin + 3) != 16 => Option.none
+        const start = self.value(begin)
+        const stop = self.value(begin + 1)
+        early start >= stop || stop >= 0x80000000 => Option.none
+        const count = (stop - start).as<usize>()
+        early count == 0 || count > trips => Option.none
+        const end = self.value(begin + 2)
+        const cursor = self.value(begin + 3)
+        early cursor == end => Option.none
+        early self.code(head) != 17 || self.value(head) != cursor => Option.none
+        early self.code(head + 1) != 17 || self.value(head + 1) != end => Option.none
+        early self.code(head + 2) != 9 || self.code(head + 3) != 22 => Option.none
+        const exit = self.aimed(self.value(head + 3))?
+        early exit != leave => Option.none
+        early self.code(head + 4) != 17 || self.value(head + 4) != cursor => Option.none
+        early self.code(head + 5) != 16 => Option.none
+        const slot = self.value(head + 5)
+        early slot == cursor || slot == end => Option.none
+        const latch = self.latch(back, cursor)?
+        early latch <= head + 6 => Option.none
+        const width = latch - (head + 6)
+        early count * width > budget => Option.none
+        const total = self.length() - (leave - begin) + count * (width + 2)
+        early total > cap => Option.none
+        const found = Loop { begin, latch, back, start, count, slot }
+        early !self.clean(found, [cursor, end]) || !self.isolated(found) => Option.none
+        Option.some(found)
+    }
+    fn map(self: &Self, raw: [u64; 2], table: &[usize]) -> Option<u64> {
+        early !branches(instruction.opcode(raw[0])) => Option.some(raw[1])
+        const target = self.aimed(raw[1])?
+        Option.some(table[target].as<u64>())
+    }
+    fn shift(self: &Self, raw: [u64; 2]) -> Option<u64> {
+        early !branches(instruction.opcode(raw[0])) => Option.some(raw[1])
+        const target = self.aimed(raw[1])?
+        Option.some(target.as<u64>())
+    }
+    fn find(self: &Self) -> Option<Loop> {
+        const total = self.length()
+        let step: usize = 0
+        loop {
+            early step >= total => break Option.none
+            const current = step
+            step += 1
+            early self.code(current) != 21 => continue
+            switch self.detect(current) {
+                Option.some(found) => break Option.some(found)
+                Option.none => continue
+            }
+        }
+    }
+}
+
+Tape : Self {
+    fn emit(self: &var Self, out: usize, raw: [u64; 2], origin: usize) -> bool {
+        early out + 1 >= self.image.len() || out / 2 >= self.sites.len() => false
+        self.image[out] = raw[0]
+        self.image[out + 1] = raw[1]
+        self.sites[out / 2] = origin.as<u64>()
+        true
+    }
+    fn copy(self: &var Self, input: &Input, table: &[usize], span: graph.Range) -> bool {
+        let step = span.start
+        loop {
+            early step >= span.count => break true
+            const at = input.word(step)
+            const raw = input.words[at]
+            const origin = join.site(input.sites, at)
+            step += 1
+            const operand = switch input.map([raw, input.words[at + 1]], table) {
+                Option.some(value) => value
+                Option.none => break false
+            }
+            early !self.emit(self.cursor, [raw, operand], origin) => break false
+            self.cursor += 2
+        }
+    }
+    fn unroll(self: &var Self, input: &Input, item: Loop, mark: Mark) -> bool {
+        let step = item.begin + 10
+        loop {
+            early step >= item.latch => break true
+            const at = input.word(step)
+            const raw = input.words[at]
+            const origin = join.site(input.sites, at)
+            step += 1
+            const next = input.words[at + 1]
+            const found = switch input.shift([raw, next]) {
+                Option.some(value) => value
+                Option.none => break false
+            }
+            const operand = resolve(raw, found, item, mark)
+            early !self.emit(self.cursor, [raw, operand], origin) => break false
+            self.cursor += 2
+        }
+    }
+    fn expand(self: &var Self, input: &Input, item: Loop, exit: usize) -> bool {
+        const width = item.latch - (item.begin + 10)
+        const first = join.site(input.sites, input.word(item.begin))
+        const bind = join.site(input.sites, input.word(item.begin + 9))
+        let round: usize = 0
+        loop {
+            early round >= item.count => break true
+            const base = self.cursor + 4
+            const step = base + width * 2
+            const mark = Mark { base, exit, step }
+            early !self.emit(self.cursor, [instruction.Code.literal.raw(), item.start + round.as<u64>()], first) => break false
+            early !self.emit(self.cursor + 2, [instruction.Code.store.raw(), item.slot], bind) => break false
+            self.cursor = base
+            early !self.unroll(input, item, mark) => break false
+            round += 1
+        }
+    }
+}
+
+pub fn open(image: &var [u64], sites: &var [u64], input: Input) -> Option<catalog.Entry> {
+    const work = input
+    const entry = work.entry
+    const total = work.length()
+    early total < 12 || total > cap => Option.none
+    const item = work.find()?
+    const leave = item.back + 1
+    const width = item.latch - (item.begin + 10)
+    const inserted = item.count * (width + 2)
+    const exit = (item.begin + inserted) * 2
+    const words = (total - (leave - item.begin) + inserted) * 2
+    early words > image.len() || words / 2 > sites.len() => Option.none
+    let map: [usize; 1024] = [0; 1024]
+    for step in 0..item.begin { map[step] = step * 2 }
+    map[item.begin] = item.begin * 2
+    for step in leave..total { map[step] = exit + (step - leave) * 2 }
+    let tape = Tape { image, sites, cursor: 0 }
+    early !tape.copy(&work, &map, graph.Range { start: 0, count: item.begin }) => Option.none
+    early !tape.expand(&work, item, exit) => Option.none
+    early !tape.copy(&work, &map, graph.Range { start: leave, count: total }) => Option.none
+    early tape.cursor != words => Option.none
+    Option.some(catalog.Entry { begin: 0, end: words - 2, ..entry })
+}

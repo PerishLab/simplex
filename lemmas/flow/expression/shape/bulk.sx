@@ -1,0 +1,311 @@
+import check.borrow.borrow
+import expression.coerce
+import expression.shape.spans
+import expression.walk.driver
+import ir.instruction
+import model.frame.{arena, frame, lens, stack, table}
+import model.kind.{array, seed}
+import site.text.operators
+
+struct Scan {
+    limit: usize
+    cursor: usize
+    shift: u64
+}
+
+Scan : Copy {}
+
+enum Action {
+    fill
+    equal
+    compare
+    other
+}
+
+bucket classify(word: &[u8]) -> Action {
+    word == "fill" => Action.fill
+    word == "equal" => Action.equal
+    word == "compare" => Action.compare
+    _ => Action.other
+}
+
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+fn mode(grain: u64) -> u64 {
+    early grain == 1 => 1
+    early grain == 2 => 2
+    grain / 4 + 2
+}
+
+Scope : Self {
+    fn slab(self: &var Self) -> lens.Slab {
+        lens.Slab { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn ranged(self: &var Self, kind: usize) -> bool {
+        early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: array.alter }) => true
+        early (array.Words { words: lens.Words { cells: self.cells } }).thank(kind) > 0 => true
+        (coerce.Layout { cells: self.cells }).rows(kind)
+    }
+    fn action(self: &var Self) -> Action {
+        const token = self.left.position().as<usize>()
+        early token >= self.left.tokens().as<usize>() => Action.other
+        const mark = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token)
+        classify(&self.data[mark.start..mark.end])
+    }
+    pub fn ready(self: &var Self, kind: usize) -> bool {
+        self.ranged(kind) && self.action() != Action.other
+    }
+    pub fn apply(self: &var Self, eager: &var driver.Eager, pair: lens.Bounds) -> usize {
+        const choice = self.action()
+        arena.Cursor { left: self.left }.position(self.left.position() + 1)
+        switch choice {
+            Action.fill => self.fill(eager, pair.low.as<u64>() | (pair.high.as<u64>() << 32))
+            Action.equal => self.equal(eager, pair.low)
+            Action.compare => self.compare(eager, pair.low)
+            Action.other => 0
+        }
+    }
+    fn emit(self: &var Self, code: u64, value: u64) {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(code, value)
+    }
+    fn jump(self: &var Self, code: u64) -> usize {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(code, 0)
+    }
+    fn patch(self: &var Self, at: usize) {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.patch(at, self.left.used().as<usize>())
+    }
+    fn slot(self: &var Self, kind: usize) -> usize {
+        (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: 0, high: kind })
+    }
+    fn get(self: &var Self, slot: usize) {
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: slot, high: 3 })
+    }
+    fn set(self: &var Self, slot: usize) {
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: slot, high: 3 })
+    }
+    fn branch(self: &var Self, pair: lens.Bounds, code: u64) -> usize {
+        self.get(pair.low)
+        self.get(pair.high)
+        self.emit(code, 0)
+        self.jump(instruction.Code.nonzero.raw())
+    }
+    fn load(self: &var Self, pair: lens.Bounds, index: usize, unit: u64) {
+        self.get(pair.low)
+        self.get(pair.high)
+        self.get(index)
+        self.emit(instruction.Code.read.raw(), unit)
+    }
+    fn zero(self: &var Self) -> usize {
+        const slot = self.slot(3)
+        self.emit(instruction.Code.literal.raw(), 0)
+        self.set(slot)
+        slot
+    }
+    fn shift(self: &var Self, slot: usize, count: u64, code: u64) {
+        self.get(slot)
+        self.emit(instruction.Code.literal.raw(), count)
+        self.emit(code, 0)
+    }
+    fn sign(self: &var Self) {
+        self.emit(instruction.Code.less.raw(), 0)
+        self.emit(instruction.Code.literal.raw(), 0xffffffffffffffff)
+        self.emit(instruction.Code.literal.raw(), 1)
+        self.emit(instruction.Code.select.raw(), 0)
+    }
+    fn scale(self: &var Self, stride: u64) {
+        early stride == 1
+        self.emit(instruction.Code.literal.raw(), stride)
+        self.emit(instruction.Code.multiply.raw(), 0)
+    }
+    fn write(self: &var Self, target: spans.Span, item: usize, words: usize) {
+        const cursor = self.zero()
+        const head = self.left.used().as<usize>()
+        const leave = self.branch(lens.Bounds { low: cursor, high: target.source + 1 }, instruction.Code.genus.raw())
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: target.source, high: 8 })
+        self.get(cursor)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: item, high: target.earth })
+        self.emit(instruction.Code.row.raw(), words.as<u64>())
+        spans.Frame { cells: self.cells, left: self.left, edge: self.edge }.advance(lens.Bounds { low: cursor, high: head })
+        self.patch(leave)
+    }
+    fn populate(self: &var Self, target: spans.Span) {
+        const words = stack.width(self.cells, target.earth)
+        const item = self.slot(target.earth)
+        early words > 1 => self.store(target, item, words)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.clip(target.earth)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: item, high: target.earth })
+        self.get(target.source)
+        self.get(target.source + 1)
+        self.get(item)
+        self.emit(instruction.Code.bulk.raw(), mode(arena.grain(target.earth)))
+    }
+    fn store(self: &var Self, target: spans.Span, item: usize, words: usize) {
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: item, high: target.earth })
+        self.write(target, item, words)
+    }
+    pub fn fill(self: &var Self, eager: &var driver.Eager, packed: u64) -> usize {
+        const kind = (packed & 4294967295).as<usize>()
+        const start = (packed >> 32).as<usize>()
+        const stop = self.left.position().as<usize>() - 2
+        const direct = lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: array.alter })
+        early direct || !(spans.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).writable(lens.Bounds { low: start, high: stop }) => (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).explain(lens.Bounds { low: start, high: 0 }, lens.Proof { reason: lens.Reason.mutable, want: 0, actual: 0 })
+        const level = self.left.names().as<usize>()
+        const target = (spans.Frame { cells: self.cells, left: self.left, edge: self.edge }).unpack(kind)
+        table.need(self.data, self.slab(), "(")
+        const prior = self.left.hint()
+        arena.Cursor { left: self.left }.hint(target.earth.as<u64>())
+        const got = eager.value(self.slab())
+        arena.Cursor { left: self.left }.hint(prior)
+        table.need(self.data, self.slab(), ")")
+        early !target.good || got == 0 || !arena.compatible(got, target.earth) => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).fail()
+        early !borrow.debug(self.cells, target.earth) => (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).report(lens.Bounds { low: start, high: 56 }, frame.nominal(target.earth), lens.Proof { reason: lens.Reason.replica, want: 0, actual: 0 })
+        self.populate(target)
+        spans.Frame { cells: self.cells, left: self.left, edge: self.edge }.finish(target, kind)
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        0
+    }
+    fn match(self: &var Self, left: spans.Span, right: spans.Span) {
+        const short = self.branch(lens.Bounds { low: left.source + 1, high: right.source + 1 }, instruction.Code.unequal.raw())
+        self.get(left.source)
+        self.get(right.source)
+        self.get(left.source + 1)
+        self.scale(arena.grain(left.earth))
+        self.emit(instruction.Code.bulk.raw(), 5)
+        const done = self.jump(instruction.Code.jump.raw())
+        self.patch(short)
+        self.emit(instruction.Code.literal.raw(), 0)
+        self.patch(done)
+    }
+    fn scan(self: &var Self, left: spans.Span, right: spans.Span) {
+        const cursor = self.zero()
+        const short = self.branch(lens.Bounds { low: left.source + 1, high: right.source + 1 }, instruction.Code.unequal.raw())
+        const head = self.left.used().as<usize>()
+        const matched = self.branch(lens.Bounds { low: cursor, high: left.source + 1 }, instruction.Code.genus.raw())
+        const unit = arena.grain(left.earth)
+        self.load(lens.Bounds { low: left.source, high: left.source + 1 }, cursor, unit)
+        self.load(lens.Bounds { low: right.source, high: right.source + 1 }, cursor, unit)
+        self.emit(instruction.Code.unequal.raw(), 0)
+        const differed = self.jump(instruction.Code.nonzero.raw())
+        spans.Frame { cells: self.cells, left: self.left, edge: self.edge }.advance(lens.Bounds { low: cursor, high: head })
+        self.patch(matched)
+        self.emit(instruction.Code.literal.raw(), 1)
+        const done = self.jump(instruction.Code.jump.raw())
+        self.patch(short)
+        self.patch(differed)
+        self.emit(instruction.Code.literal.raw(), 0)
+        self.patch(done)
+    }
+    pub fn equal(self: &var Self, eager: &var driver.Eager, kind: usize) -> usize {
+        self.binary(eager, kind, false)
+    }
+    pub fn compare(self: &var Self, eager: &var driver.Eager, kind: usize) -> usize {
+        self.binary(eager, kind, true)
+    }
+    fn accepts(self: &var Self, left: spans.Span, right: spans.Span, ordered: bool) -> bool {
+        early !left.good || !right.good || left.earth != right.earth => false
+        early ordered => arena.wheel(left.earth)
+        stack.width(self.cells, left.earth) == 1 && (array.Words { words: lens.Words { cells: self.cells } }).carom(left.earth) > 0
+    }
+    fn binary(self: &var Self, eager: &var driver.Eager, kind: usize, ordered: bool) -> usize {
+        const level = self.left.names().as<usize>()
+        const left = (spans.Frame { cells: self.cells, left: self.left, edge: self.edge }).unpack(kind)
+        table.need(self.data, self.slab(), "(")
+        const other = eager.value(self.slab())
+        const right = (spans.Frame { cells: self.cells, left: self.left, edge: self.edge }).unpack(other)
+        table.need(self.data, self.slab(), ")")
+        early !self.accepts(left, right, ordered) => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).fail()
+        self.dispatch(left, right, ordered)
+        spans.Frame { cells: self.cells, left: self.left, edge: self.edge }.finish(right, other)
+        spans.Frame { cells: self.cells, left: self.left, edge: self.edge }.finish(left, kind)
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        operators.pick(ordered, 11, 1)
+    }
+    fn dispatch(self: &var Self, left: spans.Span, right: spans.Span, ordered: bool) {
+        early ordered => self.order(left, right)
+        early arena.floating(left.earth) => self.scan(left, right)
+        self.match(left, right)
+    }
+    fn bias(self: &var Self, signed: bool) {
+        early !signed
+        self.emit(instruction.Code.literal.raw(), 0x8000000000000000)
+        self.emit(instruction.Code.xor.raw(), 0)
+    }
+    fn order(self: &var Self, left: spans.Span, right: spans.Span) {
+        early left.earth == 2 => self.probe(left, right)
+        self.rank(left, right)
+    }
+    fn probe(self: &var Self, left: spans.Span, right: spans.Span) {
+        self.get(left.source)
+        self.get(left.source + 1)
+        self.get(right.source)
+        self.get(right.source + 1)
+        self.emit(instruction.Code.bulk.raw(), 6)
+    }
+    fn skip(self: &var Self, left: spans.Span, right: spans.Span, scan: Scan) {
+        early scan.shift == 0
+        const wide = self.slot(3)
+        self.shift(scan.limit, scan.shift, instruction.Code.right.raw())
+        self.set(wide)
+        const word = self.zero()
+        const head = self.left.used().as<usize>()
+        const done = self.branch(lens.Bounds { low: word, high: wide }, instruction.Code.genus.raw())
+        self.load(lens.Bounds { low: left.source, high: wide }, word, 8)
+        self.load(lens.Bounds { low: right.source, high: wide }, word, 8)
+        self.emit(instruction.Code.unequal.raw(), 0)
+        const stop = self.jump(instruction.Code.nonzero.raw())
+        spans.Frame { cells: self.cells, left: self.left, edge: self.edge }.advance(lens.Bounds { low: word, high: head })
+        self.patch(done)
+        self.patch(stop)
+        self.shift(word, scan.shift, instruction.Code.left.raw())
+        self.set(scan.cursor)
+    }
+    fn rank(self: &var Self, left: spans.Span, right: spans.Span) {
+        const limit = self.slot(3)
+        const first = self.slot(3)
+        const second = self.slot(3)
+        self.get(left.source + 1)
+        self.get(right.source + 1)
+        self.emit(instruction.Code.less.raw(), 0)
+        self.get(left.source + 1)
+        self.get(right.source + 1)
+        self.emit(instruction.Code.select.raw(), 0)
+        self.set(limit)
+        const cursor = self.zero()
+        const unit = arena.grain(left.earth)
+        const shift = operators.widen(unit == 1, 3, operators.widen(unit == 2, 2, operators.widen(unit == 4, 1, 0)))
+        self.skip(left, right, Scan { limit, cursor, shift })
+        const head = self.left.used().as<usize>()
+        const same = self.branch(lens.Bounds { low: cursor, high: limit }, instruction.Code.genus.raw())
+        self.load(lens.Bounds { low: left.source, high: limit }, cursor, unit)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.clip(left.earth)
+        self.set(first)
+        self.load(lens.Bounds { low: right.source, high: limit }, cursor, unit)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.clip(right.earth)
+        self.set(second)
+        const differ = self.branch(lens.Bounds { low: first, high: second }, instruction.Code.unequal.raw())
+        spans.Frame { cells: self.cells, left: self.left, edge: self.edge }.advance(lens.Bounds { low: cursor, high: head })
+        self.patch(differ)
+        const signed = seed.signed(left.earth)
+        self.get(first)
+        self.bias(signed)
+        self.get(second)
+        self.bias(signed)
+        self.sign()
+        const done = self.jump(instruction.Code.jump.raw())
+        self.patch(same)
+        const zero = self.branch(lens.Bounds { low: left.source + 1, high: right.source + 1 }, instruction.Code.equal.raw())
+        self.get(left.source + 1)
+        self.get(right.source + 1)
+        self.sign()
+        const finish = self.jump(instruction.Code.jump.raw())
+        self.patch(zero)
+        self.emit(instruction.Code.literal.raw(), 0)
+        self.patch(done)
+        self.patch(finish)
+    }
+}

@@ -1,0 +1,232 @@
+import abi.select
+import encoding
+import ssa.graph
+
+enum Grain {
+    byte
+    pair
+    word
+    wide
+}
+
+bucket grain(mode: u64) -> Grain {
+    mode == 1 => Grain.byte
+    mode == 2 => Grain.pair
+    mode == 3 => Grain.word
+    _ => Grain.wide
+}
+
+enum Kind {
+    copy
+    fill
+    equal
+    compare
+}
+
+bucket kind(mode: u64) -> Kind {
+    mode == 0 => Kind.copy
+    mode <= 4 => Kind.fill
+    mode == 5 => Kind.equal
+    _ => Kind.compare
+}
+
+pub view Emitter {
+    pub frame: &var select.Frame
+}
+
+Emitter : Self {
+    fn open(self: &var Self, opcode: u8) -> usize {
+        self.frame.put(&[0x0f, opcode])
+        const at = self.frame.position()
+        self.frame.little(4, 0)
+        at
+    }
+    fn skip(self: &var Self) -> usize {
+        self.frame.byte(0xe9)
+        const at = self.frame.position()
+        self.frame.little(4, 0)
+        at
+    }
+    fn tie(self: &var Self, at: usize) {
+        const target = self.frame.position()
+        let stream = self.frame.channel()
+        stream.patch(at, 4, (target - at - 4).as<u64>())
+    }
+    fn back(self: &var Self, opcode: u8, target: usize) {
+        const spot = self.frame.position()
+        self.frame.put(&[opcode, (target - (spot + 2)).as<u8>()])
+    }
+    fn mask(self: &var Self, value: u64) {
+        let emit = self.frame.encode()
+        emit.immediate(encoding.Register { code: 2 }, value)
+    }
+    fn copy(self: &var Self, item: graph.Node) {
+        self.frame.arrange(item, &[7, 6, 1])
+        self.frame.put(&[0x48, 0x85, 0xc9])
+        const empty = self.open(0x84)
+        self.frame.put(&[0x48, 0x39, 0xf7])
+        const same = self.open(0x84)
+        const reverse = self.open(0x87)
+        const wide = self.frame.position()
+        self.frame.put(&[0x48, 0x83, 0xf9, 0x10])
+        const octet = self.open(0x82)
+        self.frame.put(&[0xf3, 0x0f, 0x6f, 0x06, 0xf3, 0x0f, 0x7f, 0x07, 0x48, 0x83, 0xc6, 0x10, 0x48, 0x83, 0xc7, 0x10, 0x48, 0x83, 0xe9, 0x10])
+        self.back(0xeb, wide)
+        self.tie(octet)
+        self.frame.put(&[0x48, 0x83, 0xf9, 0x08])
+        const tail = self.open(0x82)
+        self.frame.put(&[0x48, 0x8b, 0x06, 0x48, 0x89, 0x07, 0x48, 0x83, 0xc6, 0x08, 0x48, 0x83, 0xc7, 0x08, 0x48, 0x83, 0xe9, 0x08])
+        self.tie(tail)
+        self.frame.put(&[0x48, 0x85, 0xc9])
+        const clean = self.open(0x84)
+        const byte = self.frame.position()
+        self.frame.put(&[0x8a, 0x06, 0x88, 0x07, 0x48, 0xff, 0xc6, 0x48, 0xff, 0xc7, 0x48, 0xff, 0xc9])
+        self.back(0x75, byte)
+        const finish = self.skip()
+        self.tie(reverse)
+        self.frame.put(&[0x48, 0x01, 0xce, 0x48, 0x01, 0xcf])
+        const reverse = self.frame.position()
+        self.frame.put(&[0x48, 0x83, 0xf9, 0x08])
+        const small = self.open(0x82)
+        self.frame.put(&[0x48, 0x83, 0xee, 0x08, 0x48, 0x83, 0xef, 0x08, 0x48, 0x83, 0xe9, 0x08, 0x48, 0x8b, 0x06, 0x48, 0x89, 0x07])
+        self.back(0xeb, reverse)
+        self.tie(small)
+        self.frame.put(&[0x48, 0x85, 0xc9])
+        const over = self.open(0x84)
+        const single = self.frame.position()
+        self.frame.put(&[0x48, 0xff, 0xce, 0x48, 0xff, 0xcf, 0x8a, 0x06, 0x88, 0x07, 0x48, 0xff, 0xc9])
+        self.back(0x75, single)
+        self.tie(empty)
+        self.tie(same)
+        self.tie(clean)
+        self.tie(finish)
+        self.tie(over)
+    }
+    fn pack(self: &var Self) {
+        self.frame.put(&[0x0f, 0xb6, 0xc0])
+        self.mask(0x0101010101010101)
+        self.frame.put(&[0x48, 0x0f, 0xaf, 0xc2])
+    }
+    fn double(self: &var Self) {
+        self.frame.put(&[0x0f, 0xb7, 0xc0])
+        self.mask(0x0001000100010001)
+        self.frame.put(&[0x48, 0x0f, 0xaf, 0xc2, 0x48, 0xd1, 0xe1])
+    }
+    fn spread(self: &var Self, mode: u64) {
+        switch grain(mode) {
+            Grain.byte => self.pack()
+            Grain.pair => self.double()
+            Grain.word => self.frame.put(&[0x89, 0xc0, 0x48, 0x89, 0xc2, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0x48, 0xc1, 0xe1, 0x02])
+            Grain.wide => self.frame.put(&[0x48, 0xc1, 0xe1, 0x03])
+        }
+    }
+    fn fill(self: &var Self, item: graph.Node, mode: u64) {
+        self.frame.arrange(item, &[7, 1, 0])
+        self.frame.put(&[0x48, 0x85, 0xc9])
+        const empty = self.open(0x84)
+        self.spread(mode)
+        self.frame.put(&[0x66, 0x48, 0x0f, 0x6e, 0xc0, 0x66, 0x0f, 0x6c, 0xc0])
+        const wide = self.frame.position()
+        self.frame.put(&[0x48, 0x83, 0xf9, 0x10])
+        const octet = self.open(0x82)
+        self.frame.put(&[0xf3, 0x0f, 0x7f, 0x07, 0x48, 0x83, 0xc7, 0x10, 0x48, 0x83, 0xe9, 0x10])
+        self.back(0xeb, wide)
+        self.tie(octet)
+        self.frame.put(&[0x48, 0x83, 0xf9, 0x08])
+        const quad = self.open(0x82)
+        self.frame.put(&[0x48, 0x89, 0x07, 0x48, 0x83, 0xc7, 0x08, 0x48, 0x83, 0xe9, 0x08])
+        self.tie(quad)
+        self.frame.put(&[0x48, 0x83, 0xf9, 0x04])
+        const half = self.open(0x82)
+        self.frame.put(&[0x89, 0x07, 0x48, 0x83, 0xc7, 0x04, 0x48, 0x83, 0xe9, 0x04])
+        self.tie(half)
+        self.frame.put(&[0x48, 0x83, 0xf9, 0x02])
+        const single = self.open(0x82)
+        self.frame.put(&[0x66, 0x89, 0x07, 0x48, 0x83, 0xc7, 0x02, 0x48, 0x83, 0xe9, 0x02])
+        self.tie(single)
+        self.frame.put(&[0x48, 0x85, 0xc9])
+        const done = self.open(0x84)
+        self.frame.put(&[0x88, 0x07])
+        self.tie(empty)
+        self.tie(done)
+    }
+    fn match(self: &var Self, item: graph.Node) {
+        self.frame.arrange(item, &[7, 6, 1])
+        const wide = self.frame.position()
+        self.frame.put(&[0x48, 0x83, 0xf9, 0x10])
+        const octet = self.open(0x82)
+        self.frame.put(&[0xf3, 0x0f, 0x6f, 0x07, 0xf3, 0x0f, 0x6f, 0x0e, 0x66, 0x0f, 0x74, 0xc1, 0x66, 0x0f, 0xd7, 0xc0, 0x3d, 0xff, 0xff, 0x00, 0x00])
+        const fail = self.open(0x85)
+        self.frame.put(&[0x48, 0x83, 0xc7, 0x10, 0x48, 0x83, 0xc6, 0x10, 0x48, 0x83, 0xe9, 0x10])
+        self.back(0xeb, wide)
+        self.tie(octet)
+        self.frame.put(&[0x48, 0x83, 0xf9, 0x08])
+        const tail = self.open(0x82)
+        self.frame.put(&[0x48, 0x8b, 0x07, 0x48, 0x33, 0x06])
+        const second = self.open(0x85)
+        self.frame.put(&[0x48, 0x83, 0xc7, 0x08, 0x48, 0x83, 0xc6, 0x08, 0x48, 0x83, 0xe9, 0x08])
+        self.tie(tail)
+        self.frame.put(&[0x48, 0x85, 0xc9])
+        const hit = self.open(0x84)
+        const byte = self.frame.position()
+        self.frame.put(&[0x8a, 0x07, 0x3a, 0x06])
+        const third = self.open(0x85)
+        self.frame.put(&[0x48, 0xff, 0xc7, 0x48, 0xff, 0xc6, 0x48, 0xff, 0xc9])
+        self.back(0x75, byte)
+        self.tie(hit)
+        self.frame.put(&[0xb8, 0x01, 0x00, 0x00, 0x00])
+        const done = self.skip()
+        self.tie(fail)
+        self.tie(second)
+        self.tie(third)
+        self.frame.put(&[0x31, 0xc0])
+        self.tie(done)
+        self.frame.keep(0, item, 0)
+    }
+    fn compare(self: &var Self, item: graph.Node) {
+        self.frame.arrange(item, &[7, 8, 6, 9])
+        self.frame.put(&[0x4c, 0x89, 0xc1, 0x4d, 0x39, 0xc8, 0x49, 0x0f, 0x47, 0xc9])
+        const wide = self.frame.position()
+        self.frame.put(&[0x48, 0x83, 0xf9, 0x08])
+        const tail = self.open(0x82)
+        self.frame.put(&[0x48, 0x8b, 0x07, 0x48, 0x8b, 0x16, 0x48, 0x39, 0xd0])
+        const differ = self.open(0x85)
+        self.frame.put(&[0x48, 0x83, 0xc7, 0x08, 0x48, 0x83, 0xc6, 0x08, 0x48, 0x83, 0xe9, 0x08])
+        self.back(0xeb, wide)
+        self.tie(tail)
+        self.frame.put(&[0x48, 0x85, 0xc9])
+        const same = self.open(0x84)
+        const byte = self.frame.position()
+        self.frame.put(&[0x0f, 0xb6, 0x07, 0x0f, 0xb6, 0x16, 0x39, 0xd0])
+        const unequal = self.open(0x85)
+        self.frame.put(&[0x48, 0xff, 0xc7, 0x48, 0xff, 0xc6, 0x48, 0xff, 0xc9])
+        self.back(0x75, byte)
+        self.tie(same)
+        self.frame.put(&[0x31, 0xc0, 0x4d, 0x39, 0xc8])
+        const zero = self.open(0x84)
+        const shorter = self.open(0x82)
+        self.frame.put(&[0xb8, 0x01, 0x00, 0x00, 0x00])
+        const first = self.skip()
+        self.tie(differ)
+        self.frame.put(&[0x48, 0x0f, 0xc8, 0x48, 0x0f, 0xca, 0x48, 0x39, 0xd0])
+        self.tie(unequal)
+        const less = self.open(0x82)
+        self.frame.put(&[0xb8, 0x01, 0x00, 0x00, 0x00])
+        const second = self.skip()
+        self.tie(shorter)
+        self.tie(less)
+        self.frame.put(&[0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff])
+        self.tie(zero)
+        self.tie(first)
+        self.tie(second)
+        self.frame.keep(0, item, 0)
+    }
+    pub fn emit(self: &var Self, item: graph.Node) {
+        switch kind(item.operand) {
+            Kind.copy => self.copy(item)
+            Kind.fill => self.fill(item, item.operand)
+            Kind.equal => self.match(item)
+            Kind.compare => self.compare(item)
+        }
+    }
+}

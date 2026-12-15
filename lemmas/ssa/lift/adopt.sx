@@ -1,5 +1,6 @@
-import lift.{build, frame, join}
-import ssa.graph
+import lift.{build, frame, join, unroll}
+import site.text.operators
+import ssa.{catalog, graph}
 
 pub struct Prepared {
     pub tally: graph.Tally
@@ -11,6 +12,54 @@ Prepared : Copy {}
 pub view Plan {
     pub source: frame.Source
     pub room: usize
+}
+
+struct Stage {
+    entry: catalog.Entry
+    bank: usize
+}
+
+Stage : Copy {}
+
+view Buffers {
+    code: &var [u64]
+    spare: &var [u64]
+    marks: &var [u64]
+    reserve: &var [u64]
+}
+
+Buffers : Self {
+    fn again(self: &var Self, source: frame.Source, entry: catalog.Entry, room: usize) -> Stage {
+        const next = frame.Source { entry, ..source }
+        switch join.open(self.spare, self.reserve, join.Input { caller: self.code, sites: self.marks, source: next }, room) {
+            Option.some(more) => Stage { entry: more, bank: 2 }
+            Option.none => Stage { entry, bank: 1 }
+        }
+    }
+    fn pick(self: &var Self, source: frame.Source, stage: Stage) -> Option<catalog.Entry> {
+        const none: [u64; 1] = [0]
+        early stage.bank == 0 => unroll.open(self.code, self.marks, unroll.Input { words: source.words, sites: &none[..0], entry: stage.entry })
+        early stage.bank == 1 => unroll.open(self.spare, self.reserve, unroll.Input { words: self.code, sites: self.marks, entry: stage.entry })
+        unroll.open(self.code, self.marks, unroll.Input { words: self.spare, sites: self.reserve, entry: stage.entry })
+    }
+    fn step(self: &var Self, source: frame.Source, stage: Stage) -> Option<Stage> {
+        switch self.pick(source, stage) {
+            Option.some(entry) => Option.some(Stage { entry, bank: operators.pick(stage.bank == 1, 2, 1) })
+            Option.none => Option.none
+        }
+    }
+    fn settle(self: &var Self, source: frame.Source, start: Stage) -> Stage {
+        let stage = start
+        let round: usize = 0
+        loop {
+            early round >= 4 => break stage
+            round += 1
+            stage = switch self.step(source, stage) {
+                Option.some(next) => next
+                Option.none => break stage
+            }
+        }
+    }
 }
 
 Plan : Self {
@@ -25,13 +74,24 @@ Plan : Self {
             Option.none => self.fallback(arena)
         }
     }
-    pub fn prepare(self: &Self, arena: &var graph.Arena) -> Option<Prepared> {
+    fn drive(self: &Self, code: &var [u64], marks: &var [u64], arena: &var graph.Arena) -> Option<Prepared> {
         const source = self.source
-        let image: [u64; 512] = [0; 512]
-        let sites: [u64; 256] = [0; 256]
-        switch join.open(&var image, &var sites, source, self.room) {
-            Option.none => self.fallback(arena)
-            Option.some(entry) => self.graft(frame.Source { words: &image, entry, ..source }, &sites, arena)
+        let spare: [u64; 2048] = [0; 2048]
+        let reserve: [u64; 1024] = [0; 1024]
+        const none: [u64; 1] = [0]
+        let buffers = Buffers { code, spare: &var spare, marks, reserve: &var reserve }
+        const joined = switch join.open(buffers.code, buffers.marks, join.Input { caller: source.words, sites: &none[..0], source }, self.room) {
+            Option.some(entry) => buffers.again(source, entry, self.room)
+            Option.none => Stage { entry: source.entry, bank: 0 }
         }
+        const stage = buffers.settle(source, joined)
+        early stage.bank == 0 => self.fallback(arena)
+        early stage.bank == 1 => self.graft(frame.Source { words: buffers.code, entry: stage.entry, ..source }, buffers.marks, arena)
+        self.graft(frame.Source { words: buffers.spare, entry: stage.entry, ..source }, buffers.reserve, arena)
+    }
+    pub fn prepare(self: &Self, arena: &var graph.Arena) -> Option<Prepared> {
+        let code: [u64; 2048] = [0; 2048]
+        let marks: [u64; 1024] = [0; 1024]
+        self.drive(&var code, &var marks, arena)
     }
 }
