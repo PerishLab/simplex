@@ -1,0 +1,312 @@
+import abi.lanes.{bytes, integer, wide}
+import abi.select
+import encoding
+import intel.{encode, vector}
+import machine.register.pool
+import site.text.{ascii, operators}
+import ssa.graph
+
+pub view Emitter {
+    pub frame: &var select.Frame
+}
+
+enum Stage {
+    scatter
+    store
+    access
+    sum
+    mask
+    any
+    other
+}
+
+bucket stage(code: u8) -> Stage on code {
+    1 => Stage.scatter
+    4 => Stage.store
+    5 | 6 => Stage.access
+    23 => Stage.sum
+    26 | 28 => Stage.mask
+    27 => Stage.any
+    _ => Stage.other
+}
+
+enum Build {
+    pack
+    fill
+    load
+    other
+}
+
+bucket build(code: u8) -> Build on code {
+    0 => Build.pack
+    2 => Build.fill
+    3 => Build.load
+    _ => Build.other
+}
+
+struct Shape {
+    lane: usize
+    broad: bool
+    double: bool
+    modern: bool
+}
+
+Shape : Copy {}
+
+view Step {
+    frame: &var select.Frame
+    item: graph.Node
+    shape: Shape
+    index: usize
+}
+
+Step : Self {
+    fn writer(self: &var Self) -> integer.Writer {
+        integer.Writer { frame: self.frame, lane: self.shape.lane, broad: self.shape.broad, modern: self.shape.modern }
+    }
+    fn bytes(self: &var Self) -> bytes.Writer {
+        bytes.Writer { frame: self.frame, lane: self.shape.lane, broad: self.shape.broad, modern: self.shape.modern }
+    }
+    fn half(self: &Self, word: encoding.Word) -> encoding.Word {
+        encoding.Word { owned: pool.half(word.owned, self.index), ..word }
+    }
+    fn pull(self: &var Self, goal: u8, input: usize) {
+        const word = self.half(self.frame.word(self.item, input))
+        const source = pool.lane(word.owned).as<u8>()
+        early self.shape.broad => self.large(goal, word, true)
+        let emit = self.frame.vector()
+        early pool.vector(word.owned) => emit.copy(vector.Lane { goal, source })
+        early emit.slot(goal, encode.home(word), 1)
+    }
+    fn large(self: &var Self, lane: u8, word: encoding.Word, load: bool) {
+        let stream = self.frame.channel()
+        let emit = wide.Writer { stream: &var stream }
+        const peer = pool.lane(word.owned).as<u8>()
+        early pool.broad(word.owned) => emit.slot(lane, encode.home(word), load)
+        early load => emit.copy(lane, peer)
+        emit.copy(peer, lane)
+    }
+    fn finish(self: &var Self) {
+        const home = self.frame.home(self.item.outputs.start)
+        early home == pool.absent
+        const word = self.half(encoding.Word { owned: home, depth: self.frame.shape().depth })
+        early self.shape.broad => self.large(0, word, false)
+        let emit = self.frame.vector()
+        early pool.vector(word.owned) => emit.copy(vector.Lane { goal: pool.lane(word.owned).as<u8>(), source: 0 })
+        early emit.slot(0, encode.home(word), 0)
+    }
+    fn read(self: &var Self, goal: u8, index: usize, full: bool) {
+        self.frame.read(11, self.item, index)
+        let emit = self.frame.vector()
+        emit.insert(vector.Lane { goal, source: 11 }, full)
+    }
+    fn save(self: &var Self, lane: u8, index: usize, full: bool) {
+        let emit = self.frame.vector()
+        emit.extract(vector.Lane { goal: 11, source: lane }, full)
+        self.frame.keep(11, self.item, index)
+    }
+    fn pack(self: &var Self, base: usize, lane: u8) {
+        self.read(lane, base, true)
+        self.read(2, base + 1, true)
+        self.frame.put(&[0x66, 0x0f, 0x6c, 0xc2 | (lane << 3)])
+    }
+    fn assemble(self: &var Self) {
+        self.pack(self.index * 2, 0)
+        early !self.shape.broad
+        self.pack(2, 1)
+        self.merge()
+    }
+    fn merge(self: &var Self) {
+        early !self.shape.broad
+        self.frame.put(&[0xc4, 0xe3, 0x7d, 0x38, 0xc1, 1])
+    }
+    fn split(self: &var Self) {
+        early !self.shape.broad
+        self.frame.put(&[0xc4, 0xe3, 0x7d, 0x39, 0xc1, 1])
+    }
+    fn unpack(self: &var Self, base: usize, lane: u8) {
+        self.save(lane, base, true)
+        self.frame.put(&[0x66, 0x0f, 0x73, 0xd8 | lane, 8])
+        self.save(lane, base + 1, true)
+    }
+    fn scatter(self: &var Self) {
+        self.pull(0, 0)
+        self.split()
+        self.unpack(self.index * 2, 0)
+        early !self.shape.broad
+        self.unpack(2, 1)
+    }
+    fn memory(self: &var Self, load: bool) {
+        self.frame.read(11, self.item, operators.pick(load, 0, 1))
+        const code = ascii.select(load, [0x6f, 0x7f])
+        early self.shape.broad => self.frame.put(&[0xc4, 0xc1, 0x7e, code, 0x03])
+        self.frame.put(&[0xf3, 0x41, 0x0f, code, 0x43, self.index.as<u8>() * 16])
+    }
+    fn size(self: &Self) -> usize {
+        const sizes: [usize; 3] = [1, 4, 8]
+        sizes[self.shape.lane]
+    }
+    fn extract(self: &var Self, lane: u8, offset: u8) {
+        self.frame.put(&[0x66, 0x0f, 0x73, 0xd8 | lane, offset])
+        let emit = self.frame.vector()
+        emit.extract(vector.Lane { goal: 11, source: lane }, self.shape.lane == 2)
+        self.clip(self.shape.lane == 0)
+        self.frame.keep(11, self.item, 0)
+    }
+    fn clip(self: &var Self, flag: bool) {
+        early !flag
+        self.frame.put(&[0x41, 0x81, 0xe3, 0xff, 0x00, 0x00, 0x00])
+    }
+    fn change(self: &var Self, lane: u8, offset: u8) {
+        self.frame.read(11, self.item, 1)
+        self.clip(self.shape.lane == 0)
+        let emit = self.frame.vector()
+        emit.insert(vector.Lane { goal: 2, source: 11 }, self.shape.lane == 2)
+        const width = self.size().as<u8>()
+        self.frame.put(&[0x66, 0x0f, 0x76, 0xdb, 0x66, 0x0f, 0x73, 0xdb, 16 - width])
+        self.frame.put(&[0x66, 0x0f, 0x73, 0xfb, offset, 0x66, 0x0f, 0x73, 0xfa, offset])
+        self.frame.put(&[0x66, 0x0f, 0xdf, 0xd8 | lane, 0x66, 0x0f, 0xeb, 0xda, 0x66, 0x0f, 0x6f, 0xc3 | (lane << 3)])
+    }
+    fn access(self: &var Self, read: bool) {
+        const at = (self.item.operand >> 16).as<usize>() * self.size()
+        const chosen = self.shape.broad || self.index == at / 16
+        early read && !chosen
+        self.pull(0, 0)
+        self.split()
+        const lane = ascii.select(self.shape.broad && at >= 16, [1, 0])
+        early read => self.extract(lane, (at % 16).as<u8>())
+        early !chosen => self.finish()
+        self.change(lane, (at % 16).as<u8>())
+        self.merge()
+        self.finish()
+    }
+    fn mask(self: &var Self, check: bool) {
+        self.pull(0, 0)
+        self.bytes().bits()
+        early self.shape.double && self.index == 0 => self.frame.put(&[0x41, 0x89, 0xc3])
+        self.join()
+        self.all(check)
+        self.frame.keep(0, self.item, 0)
+    }
+    fn join(self: &var Self) {
+        early !self.shape.double
+        const shift: [u8; 3] = [16, 4, 2]
+        self.frame.put(&[0xc1, 0xe0, shift[self.shape.lane], 0x44, 0x09, 0xd8])
+    }
+    fn all(self: &var Self, check: bool) {
+        early !check
+        const width: [u64; 3] = [16, 4, 2]
+        const total = width[self.shape.lane] * operators.widen(self.shape.broad || self.shape.double, 2, 1)
+        const full = (1 << total) - 1
+        self.frame.byte(0x3d)
+        self.frame.little(4, full)
+        self.frame.put(&[0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0])
+    }
+    fn any(self: &var Self) {
+        early self.index != 0
+        self.pull(0, 0)
+        self.combine()
+        self.bytes().probe()
+        self.frame.keep(0, self.item, 0)
+    }
+    fn combine(self: &var Self) {
+        early !self.shape.double
+        self.index = 1
+        self.pull(1, 0)
+        self.frame.put(&[0x66, 0x0f, 0xeb, 0xc1])
+        self.index = 0
+    }
+    fn sum(self: &var Self) {
+        early self.index != 0
+        self.pull(0, 0)
+        self.split()
+        self.upper()
+        let emit = self.bytes()
+        emit.sum(self.shape.broad || self.shape.double)
+        self.save(0, 0, true)
+    }
+    fn upper(self: &var Self) {
+        early !self.shape.double
+        self.index = 1
+        self.pull(1, 0)
+        self.index = 0
+    }
+    fn shift(self: &var Self, code: u8) {
+        self.fetch(code < 54)
+        let emit = self.bytes()
+        emit.rotate(code, self.item.operand)
+    }
+    fn fetch(self: &var Self, dynamic: bool) {
+        early !dynamic
+        self.frame.read(11, self.item, 1)
+    }
+    fn compute(self: &var Self, code: u8) {
+        switch build(code) {
+            Build.pack => self.assemble()
+            Build.fill => self.fill()
+            Build.load => self.memory(true)
+            Build.other => self.operate(code)
+        }
+    }
+    fn operate(self: &var Self, code: u8) {
+        self.pull(0, 0)
+        early code >= 50 => self.shift(code)
+        early code == 7 => self.apply(code)
+        self.pull(1, 1)
+        early code == 16 => self.ternary()
+        self.apply(code)
+    }
+    fn fill(self: &var Self) {
+        self.frame.read(11, self.item, 0)
+        let emit = self.writer()
+        emit.fill()
+    }
+    fn ternary(self: &var Self) {
+        self.pull(2, 2)
+        let emit = self.writer()
+        emit.apply(16)
+    }
+    fn apply(self: &var Self, code: u8) {
+        early code == 43 => self.bytes().shuffle()
+        early code == 46 || code == 47 => self.bytes().part(code == 46)
+        self.other(code)
+    }
+    fn other(self: &var Self, code: u8) {
+        early code == 48 => self.bytes().dot()
+        let emit = self.writer()
+        emit.apply(code)
+    }
+    fn store(self: &var Self) {
+        self.pull(0, 0)
+        self.memory(false)
+    }
+    fn run(self: &var Self, code: u8) {
+        switch stage(code) {
+            Stage.scatter => self.scatter()
+            Stage.store => self.store()
+            Stage.access => self.access(code == 5)
+            Stage.sum => self.sum()
+            Stage.mask => self.mask(code == 28)
+            Stage.any => self.any()
+            Stage.other => {
+                self.compute(code)
+                self.finish()
+            }
+        }
+    }
+}
+
+Emitter : Self {
+    pub fn lower(self: &var Self, item: graph.Node) {
+        const large = (item.operand & 256) != 0
+        const modern = self.frame.shape().has(0x40)
+        const broad = large && modern
+        const double = large && !broad
+        const lane = ((item.operand >> 9) & 3).as<usize>()
+        const shape = Shape { lane, broad, double, modern }
+        for index in 0..operators.pick(double, 2, 1) {
+            let step = Step { frame: self.frame, item, shape, index }
+            step.run(item.operand.as<u8>())
+        }
+    }
+}
