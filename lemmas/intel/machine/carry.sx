@@ -2,6 +2,7 @@ import abi.select
 import encoding
 import intel.{encode, vector}
 import machine.plan.emit.patch
+import machine.plan.grade
 import machine.register.pool
 import site.text.{ascii, operators}
 import ssa.graph
@@ -50,20 +51,23 @@ fn single(value: u64) -> bool {
     (value & (value - 1)) == 0
 }
 
-fn clash(code: u8) -> bool {
-    code == 0 || code == 2 || code == 11
-}
-
 Emitter : Self {
-    fn runtime(self: &var Self, item: graph.Node, lanes: &[u8], slot: usize) {
+    fn graft(self: &var Self, item: graph.Node, lanes: &[u8], which: usize) -> bool {
         self.frame.arrange(item, lanes)
-        const turn = self.frame.shape().turn
-        self.call(slot, turn)
+        let stream = self.frame.channel()
+        grade.raw(&var stream, which)
         self.frame.receive(item, &[0, 2])
+        true
     }
-    fn call(self: &var Self, slot: usize, turn: bool) {
+    fn runtime(self: &var Self, item: graph.Node, lanes: &[u8], slot: usize) {
+        const mode = self.frame.shape()
+        const base: usize = operators.pick(slot == 20, 2, 0)
+        early mode.has(0x20) && self.graft(item, lanes, base + 1)
+        early mode.has(0x40) && self.graft(item, lanes, base)
+        self.frame.arrange(item, lanes)
         let emit = self.frame.encode()
-        emit.ring(patch.Target.runtime(slot), turn)
+        emit.ring(patch.Target.runtime(slot), mode.turn)
+        self.frame.receive(item, &[0, 2])
     }
     fn shift(self: &var Self, value: u64) {
         early value == 1 => self.frame.put(&[0x31, 0xd2])
@@ -96,7 +100,7 @@ Emitter : Self {
         self.frame.byte(0x50 + code)
     }
     fn register(self: &var Self, code: u8, pushed: &var usize) -> Source {
-        early !clash(code) => Source { kind: 0, code, offset: 0 }
+        early code != 0 && code != 2 && code != 11 => Source { kind: 0, code, offset: 0 }
         self.press(code)
         const slot = *pushed
         *pushed = slot + 1
@@ -118,9 +122,7 @@ Emitter : Self {
     fn stage(self: &var Self, item: graph.Node, count: usize) -> Stage {
         let items: [Source; 3] = [Source { kind: 0, code: 0, offset: 0 }; 3]
         let pushed: usize = 0
-        for index in 0..count {
-            items[index] = self.resolve(self.frame.word(item, index + 1), &var pushed)
-        }
+        for index in 0..count { items[index] = self.resolve(self.frame.word(item, index + 1), &var pushed) }
         for index in 0..count {
             early items[index].kind != 2 => continue
             items[index] = Source { offset: (pushed.as<u64>() - 1 - items[index].offset) * 8, ..items[index] }
@@ -131,25 +133,24 @@ Emitter : Self {
         early pushed == 0
         self.frame.put(&[0x48, 0x83, 0xc4, (pushed * 8).as<u8>()])
     }
-    fn turn(self: &var Self, flag: bool) {
-        let emit = self.frame.encode()
-        emit.turn(flag)
-    }
     fn jump(self: &var Self, opcode: u8) -> usize {
         let emit = self.frame.encode()
         emit.open(opcode)
     }
     fn check(self: &var Self) -> usize {
         const mode = self.frame.shape()
-        const offset = operators.widen(mode.has(1), 0x4010, 0x2010)
-        self.turn(mode.turn)
+        early mode.has(0x40) => 0
+        let head = self.frame.encode()
+        head.turn(mode.turn)
         self.frame.put(&[0x41, 0xf6, 0x86])
-        self.frame.little(4, offset)
+        self.frame.little(4, operators.widen(mode.has(1), 0x4010, 0x2010))
         self.frame.byte(0x04)
-        self.turn(mode.turn)
-        self.jump(0x74)
+        let tail = self.frame.encode()
+        tail.turn(mode.turn)
+        tail.open(0x74)
     }
     fn close(self: &var Self, at: usize) {
+        early at == 0
         const target = self.frame.position()
         let emit = self.frame.encode()
         emit.tie(at, target)
@@ -195,46 +196,41 @@ Emitter : Self {
         emit.carry(vector.Lane { goal: 11, source: 2 }, false)
         emit.carry(vector.Lane { goal: 11, source: 2 }, true)
     }
-    fn plain(self: &var Self, item: graph.Node, right: Source) {
-        self.frame.read(0, item, 0)
-        self.times(right)
-        self.frame.put(&[0x49, 0x89, 0xd3])
-    }
-    fn product(self: &var Self, item: graph.Node) {
-        const saved = self.stage(item, 1)
-        const right = saved.items[0]
-        early !self.frame.shape().has(4) => self.end(item, saved.pushed, right)
-        const slow = self.check()
-        self.frame.read(2, item, 0)
-        self.wide(right)
-        const done = self.jump(0xeb)
-        self.close(slow)
-        self.plain(item, right)
-        self.close(done)
-        self.release(saved.pushed)
-        self.frame.receive(item, &[0, 11])
-    }
-    fn end(self: &var Self, item: graph.Node, pushed: usize, right: Source) {
-        self.plain(item, right)
+    fn complete(self: &var Self, item: graph.Node, pushed: usize) {
         self.release(pushed)
         self.frame.receive(item, &[0, 11])
     }
-    fn slow(self: &var Self, item: graph.Node, saved: Stage) {
+    fn plain(self: &var Self, item: graph.Node, saved: Stage, done: usize) {
+        self.frame.read(0, item, 0)
+        self.times(saved.items[0])
+        self.frame.put(&[0x49, 0x89, 0xd3])
+        self.close(done)
+        self.complete(item, saved.pushed)
+    }
+    fn product(self: &var Self, item: graph.Node) {
+        const saved = self.stage(item, 1)
+        early self.frame.shape().has(0x20) || !self.frame.shape().has(4) => self.plain(item, saved, 0)
+        const slow = self.check()
+        self.frame.read(2, item, 0)
+        self.wide(saved.items[0])
+        early slow == 0 => self.complete(item, saved.pushed)
+        const done = self.jump(0xeb)
+        self.close(slow)
+        self.plain(item, saved, done)
+    }
+    fn slow(self: &var Self, item: graph.Node, saved: Stage, done: usize) {
         self.frame.read(0, item, 0)
         self.times(saved.items[0])
         self.step(0, saved.items[1], 0x01)
         self.frame.put(&[0x48, 0x83, 0xd2, 0x00])
         self.step(0, saved.items[2], 0x01)
         self.frame.put(&[0x48, 0x83, 0xd2, 0x00, 0x49, 0x89, 0xd3])
-    }
-    fn fallback(self: &var Self, item: graph.Node, saved: Stage) {
-        self.slow(item, saved)
-        self.release(saved.pushed)
-        self.frame.receive(item, &[0, 11])
+        self.close(done)
+        self.complete(item, saved.pushed)
     }
     fn chain(self: &var Self, item: graph.Node) {
         const saved = self.stage(item, 3)
-        early !self.frame.shape().has(4) => self.fallback(item, saved)
+        early self.frame.shape().has(0x20) || !self.frame.shape().has(4) => self.slow(item, saved, 0)
         const slow = self.check()
         self.frame.read(2, item, 0)
         self.wide(saved.items[0])
@@ -242,54 +238,44 @@ Emitter : Self {
         self.carry(0, saved.items[1], false)
         self.carry(0, saved.items[2], true)
         self.drain()
+        early slow == 0 => self.complete(item, saved.pushed)
         const done = self.jump(0xeb)
         self.close(slow)
-        self.slow(item, saved)
-        self.close(done)
-        self.release(saved.pushed)
-        self.frame.receive(item, &[0, 11])
+        self.slow(item, saved, done)
     }
-    fn add(self: &var Self, item: graph.Node, saved: Stage) {
+    fn add(self: &var Self, item: graph.Node, saved: Stage, done: usize) {
         self.frame.read(0, item, 0)
         self.frame.put(&[0x45, 0x31, 0xdb])
         self.step(0, saved.items[0], 0x01)
         self.frame.put(&[0x49, 0x83, 0xd3, 0x00])
         self.step(0, saved.items[1], 0x01)
         self.frame.put(&[0x49, 0x83, 0xd3, 0x00])
-    }
-    fn sum(self: &var Self, item: graph.Node, saved: Stage) {
-        self.add(item, saved)
-        self.release(saved.pushed)
-        self.frame.receive(item, &[0, 11])
+        self.close(done)
+        self.complete(item, saved.pushed)
     }
     fn plus(self: &var Self, item: graph.Node) {
         const saved = self.stage(item, 2)
-        early !self.frame.shape().has(4) => self.sum(item, saved)
+        early self.frame.shape().has(0x20) || !self.frame.shape().has(4) => self.add(item, saved, 0)
         const slow = self.check()
         self.frame.read(0, item, 0)
         self.frame.put(&[0x45, 0x31, 0xdb, 0x31, 0xd2])
         self.carry(0, saved.items[0], false)
         self.carry(0, saved.items[1], true)
         self.drain()
+        early slow == 0 => self.complete(item, saved.pushed)
         const done = self.jump(0xeb)
         self.close(slow)
-        self.add(item, saved)
-        self.close(done)
-        self.release(saved.pushed)
-        self.frame.receive(item, &[0, 11])
+        self.add(item, saved, done)
     }
     fn minus(self: &var Self, item: graph.Node) {
         const saved = self.stage(item, 2)
-        const first = saved.items[0]
-        const second = saved.items[1]
         self.frame.read(0, item, 0)
         self.frame.put(&[0x45, 0x31, 0xdb])
-        self.step(0, first, 0x29)
+        self.step(0, saved.items[0], 0x29)
         self.frame.put(&[0x49, 0x83, 0xdb, 0x00])
-        self.step(0, second, 0x29)
+        self.step(0, saved.items[1], 0x29)
         self.frame.put(&[0x49, 0x83, 0xdb, 0x00, 0x49, 0xf7, 0xdb])
-        self.release(saved.pushed)
-        self.frame.receive(item, &[0, 11])
+        self.complete(item, saved.pushed)
     }
     pub fn emit(self: &var Self, item: graph.Node) {
         switch classify(item.operand) {
