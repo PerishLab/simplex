@@ -1,0 +1,262 @@
+import expression.shape.lanes
+import expression.walk.driver
+import ir.instruction
+import model.frame.{arena, frame, lens, table}
+import site.text.operators
+
+enum Action: u64 {
+    other = 0
+    substitute = 58
+    columns = 59
+    round = 60
+    final = 61
+    invert = 62
+    reverse = 63
+    carry = 64
+    schedule = 65
+    narrow = 66
+    second = 67
+    wide = 68
+    pair = 69
+    extend = 70
+    digest = 71
+}
+
+bucket classify(word: &[u8]) -> Action {
+    word == "aessub" => Action.substitute
+    word == "aesimc" => Action.columns
+    word == "aesround" => Action.round
+    word == "aeslast" => Action.final
+    word == "aesinv" => Action.invert
+    word == "aesinvlast" => Action.reverse
+    word == "clmul" => Action.carry
+    word == "sha512s0" => Action.schedule
+    word == "sha256h" => Action.narrow
+    word == "sha256h2" => Action.second
+    word == "sha512h" => Action.wide
+    word == "sha512h2" => Action.pair
+    word == "sha512s1" => Action.extend
+    word == "sha256su" => Action.digest
+    _ => Action.other
+}
+
+struct Constant {
+    value: u64
+    valid: bool
+}
+
+Constant : Copy {}
+
+view Stack {
+    values: &var [u64; 16]
+    top: usize
+}
+
+Stack : Self {
+    fn push(self: &var Self, value: u64) -> bool {
+        early self.top >= 16 => false
+        self.values[self.top] = value
+        self.top += 1
+        true
+    }
+    fn mask(self: &var Self, data: u64) -> bool {
+        early self.top == 0 => false
+        self.values[self.top - 1] = self.values[self.top - 1] & data
+        true
+    }
+    fn extend(self: &var Self, data: u64) -> bool {
+        early self.top == 0 => false
+        self.values[self.top - 1] = sign(self.values[self.top - 1], data)
+        true
+    }
+    fn combine(self: &var Self, code: u64) -> bool {
+        early self.top < 2 => false
+        self.values[self.top - 2] = apply(code, self.values[self.top - 2], self.values[self.top - 1])
+        self.top -= 1
+        true
+    }
+}
+
+enum Step {
+    literal
+    load
+    mask
+    extend
+    binary
+    other
+}
+
+bucket step(code: u64) -> Step on code {
+    2 => Step.literal
+    17 => Step.load
+    49 => Step.mask
+    69 => Step.extend
+    10 | 11 | 30 | 31 | 48 | 54 | 55 | 67 => Step.binary
+    _ => Step.other
+}
+
+fn apply(code: u64, left: u64, right: u64) -> u64 {
+    early code == instruction.Code.and.raw() => left & right
+    early code == instruction.Code.or.raw() => left | right
+    early code == instruction.Code.xor.raw() => left ^ right
+    early code == instruction.Code.add.raw() => left + right
+    early code == instruction.Code.subtract.raw() => left - right
+    early code == instruction.Code.multiply.raw() => left * right
+    early code == instruction.Code.left.raw() => left << (right & 63)
+    left >> (right & 63)
+}
+
+fn sign(value: u64, width: u64) -> u64 {
+    early width == 0 || width >= 64 => value
+    const amount: u64 = 64 - width
+    const high = (value << amount).as<i64>()
+    (high >> amount.as<i64>()).as<u64>()
+}
+
+fn allowed(code: u64, kind: usize) -> bool {
+    early code >= 58 && code <= 63 => kind == 23 || kind == 30
+    early code == 64 => kind == 29 || kind == 32
+    early code == 66 || code == 67 || code == 71 => kind == 28
+    kind == 29
+}
+
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+Scope : Self {
+    fn slab(self: &var Self) -> lens.Slab {
+        lens.Slab { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn frame(self: &var Self) -> lanes.Frame {
+        lanes.Frame { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn need(self: &var Self, word: Text) {
+        table.need(self.data, self.slab(), word)
+    }
+    fn fail(self: &var Self) -> usize {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(self.left.position().as<usize>() - 1, 79)
+    }
+    fn read(self: &var Self, eager: &var driver.Eager, want: usize) -> usize {
+        const prior = self.left.hint()
+        arena.Cursor { left: self.left }.hint(want.as<u64>())
+        const got = eager.value(self.slab())
+        arena.Cursor { left: self.left }.hint(prior)
+        got
+    }
+    fn argument(self: &var Self, eager: &var driver.Eager, kind: usize) -> bool {
+        early self.read(eager, kind) != kind => false
+        self.frame().emit(0, kind)
+        true
+    }
+    fn more(self: &var Self, eager: &var driver.Eager, kind: usize, count: usize) -> bool {
+        for index in 0..count {
+            early index > 0 && !table.take(self.data, self.slab(), ",") => false
+            early !self.argument(eager, kind) => false
+        }
+        true
+    }
+    fn binding(self: &Self, slot: usize) -> usize {
+        const total = lens.wagon(lens.Words { cells: self.cells })
+        let row = total - self.left.names().as<usize>() * arena.tape().right.tail.binding
+        loop {
+            early row >= total => break 0
+            early self.cells[row + lens.Slot.token.raw()].as<usize>() == slot => break row
+            row += arena.tape().right.tail.binding
+        }
+    }
+    fn fixed(self: &var Self, slot: usize) -> bool {
+        early slot >= arena.tape().right.tail.argument => false
+        const row = self.binding(slot)
+        early row == 0 => false
+        const token = arena.cell(self.cells, row)
+        token > 0 && frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token - 1, "const")
+    }
+    fn locate(self: &Self, slot: u64, origin: usize, stop: usize) -> usize {
+        let cursor = stop
+        loop {
+            early cursor < origin + 2 => break 0
+            cursor -= 2
+            const code = instruction.opcode(self.cells[cursor])
+            early code == instruction.Code.store.raw() && self.cells[cursor + 1] == slot => break cursor
+        }
+    }
+    fn start(self: &Self, origin: usize, stop: usize) -> usize {
+        let cursor = stop
+        let need: usize = 1
+        loop {
+            early need == 0 => break cursor
+            early cursor < origin + 2 => break 0
+            cursor -= 2
+            const kind = step(instruction.opcode(self.cells[cursor]))
+            early kind == Step.other => break 0
+            const leaf = kind == Step.literal || kind == Step.load
+            need = operators.pick(leaf, need - 1, operators.pick(kind == Step.binary, need + 1, need))
+        }
+    }
+    fn resolve(self: &var Self, slot: u64, stop: usize, depth: usize) -> Constant {
+        early depth >= 8 || !self.fixed(slot.as<usize>()) => Constant { value: 0, valid: false }
+        const origin = self.left.origin().as<usize>()
+        const site = self.locate(slot, origin, stop)
+        early site == 0 => Constant { value: 0, valid: false }
+        const begin = self.start(origin, site)
+        early begin == 0 => Constant { value: 0, valid: false }
+        self.fold(lens.Bounds { low: begin, high: site }, depth + 1)
+    }
+    fn loaded(self: &var Self, state: &var Stack, data: u64, bounds: lens.Bounds) -> bool {
+        const got = self.resolve(data, bounds.low, bounds.high)
+        early !got.valid => false
+        state.push(got.value)
+    }
+    fn advance(self: &var Self, state: &var Stack, at: usize, bounds: lens.Bounds) -> bool {
+        const code = instruction.opcode(self.cells[at])
+        const data = self.cells[at + 1]
+        switch step(code) {
+            Step.literal => state.push(data)
+            Step.load => self.loaded(state, data, bounds)
+            Step.mask => state.mask(data)
+            Step.extend => state.extend(data)
+            Step.binary => state.combine(code)
+            Step.other => false
+        }
+    }
+    fn fold(self: &var Self, span: lens.Bounds, depth: usize) -> Constant {
+        let values: [u64; 16] = [0; 16]
+        let state = Stack { values: &var values, top: 0 }
+        let at = span.low
+        loop {
+            early at >= span.high => break Constant { value: state.values[0], valid: state.top == 1 }
+            early !self.advance(&var state, at, lens.Bounds { low: span.low, high: depth }) => break Constant { value: 0, valid: false }
+            at += 2
+        }
+    }
+    fn carry(self: &var Self, eager: &var driver.Eager, kind: usize) -> usize {
+        early !self.argument(eager, kind) => self.fail()
+        self.need(",")
+        const mark = self.left.used().as<usize>()
+        const got = self.read(eager, 2)
+        early got == 0 || !arena.numeric(got) => self.fail()
+        const end = self.left.used().as<usize>()
+        early self.left.fault() != 0 || end <= mark => self.fail()
+        const origin = self.left.origin().as<usize>()
+        const item = self.fold(lens.Bounds { low: origin + mark, high: origin + end }, 0)
+        early !item.valid || (item.value & 0xffffffffffffffee) != 0 => self.fail()
+        arena.Cursor { left: self.left }.used(mark.as<u64>())
+        self.need(")")
+        self.frame().finish(64 | (item.value << 16), kind)
+    }
+    pub fn offer(self: &var Self, eager: &var driver.Eager, kind: usize, word: &[u8]) -> usize {
+        const action = classify(word)
+        const code = action.raw()
+        early action == Action.other || !allowed(code, kind) => self.fail()
+        self.frame().emit(0, kind)
+        early action == Action.carry => self.carry(eager, kind)
+        const extra: usize = pick(code <= 59, 0, pick(code <= 65, 1, pick(code == 71, 3, 2)))
+        early extra > 0 && !self.more(eager, kind, extra) => self.fail()
+        self.need(")")
+        self.frame().finish(code, kind)
+    }
+}

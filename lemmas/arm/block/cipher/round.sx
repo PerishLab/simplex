@@ -1,0 +1,149 @@
+import arm.emit.{encode, vector}
+import arm.operand
+import machine.plan.machine.code
+import machine.register.pool
+import site.text.operators
+
+pub view Emitter {
+    pub frame: &var operand.Frame
+}
+
+view Step {
+    frame: &var operand.Frame
+    item: code.Code
+    index: usize
+    extra: usize
+    fused: bool
+    defer: bool
+}
+
+Step : Self {
+    fn emit(self: &var Self, word: usize) {
+        let writer = self.frame.writer()
+        writer.emit(word)
+    }
+    fn transfer(self: &var Self, home: encode.Home, register: usize, load: bool) {
+        const owned = pool.half(home.owned, self.index)
+        early owned == pool.absent
+        let emit = self.frame.vector()
+        early pool.dropped(owned) => emit.quad(register, vector.Place { base: 29, offset: vector.spill(home.slots, pool.slot(owned)) }, load)
+        early load => emit.copy(register, pool.lane(owned))
+        emit.copy(pool.lane(owned), register)
+    }
+    fn pull(self: &var Self, slot: operand.Slot, lane: usize) {
+        self.transfer(self.frame.resolve(slot), lane, true)
+    }
+    fn keep(self: &var Self, slot: operand.Slot) {
+        self.transfer(self.frame.resolve(slot), 0, false)
+    }
+    fn substitute(self: &var Self) {
+        self.pull(self.item.left, 0)
+        let writer = self.frame.writer()
+        writer.immediate(encode.Register { code: 16 }, 0x0b0e0104070a0d00)
+        writer.emit(0x9e670201)
+        writer.immediate(encode.Register { code: 16 }, 0x0306090c0f020508)
+        writer.emit(0x4e181e01)
+        writer.emit(0x4e010000)
+        writer.emit(0x4f000401)
+        writer.emit(0x4e284820)
+        self.keep(self.item.target)
+    }
+    fn columns(self: &var Self) {
+        self.pull(self.item.left, 0)
+        self.emit(0x4e287800)
+        self.keep(self.item.target)
+    }
+    fn key(self: &var Self) {
+        early self.fused => self.pull(self.item.right, 1)
+        self.emit(0x4f000401)
+    }
+    fn tail(self: &var Self) {
+        early self.defer
+        early self.fused => self.pull(self.item.extra, 2)
+        self.pull(self.item.right, 2)
+    }
+    fn finish(self: &var Self) {
+        early self.defer
+        self.emit(0x6e221c00)
+    }
+    fn cipher(self: &var Self, code: usize) {
+        self.pull(self.item.left, 0)
+        self.key()
+        self.tail()
+        const back = code == 62 || code == 63
+        self.emit(operators.pick(back, 0x4e285820, 0x4e284820))
+        self.mix(code)
+        self.finish()
+        self.keep(self.item.target)
+    }
+    fn mix(self: &var Self, code: usize) {
+        early code == 60 => self.emit(0x4e286800)
+        early code == 62 => self.emit(0x4e287800)
+    }
+    fn upper(self: &var Self) {
+        self.emit(0x4ee1e000)
+        self.keep(self.item.target)
+    }
+    fn carry(self: &var Self) {
+        self.pull(self.item.left, 0)
+        self.pull(self.item.right, 1)
+        const mask = self.extra
+        early mask == 17 => self.upper()
+        self.slide(mask)
+        self.emit(0x0ee1e000)
+        self.keep(self.item.target)
+    }
+    fn slide(self: &var Self, mask: usize) {
+        early mask == 1 => self.emit(0x6e004000)
+        early mask == 16 => self.emit(0x6e014021)
+    }
+    fn first(self: &var Self) {
+        self.pull(self.item.left, 0)
+        self.pull(self.item.right, 1)
+    }
+    fn schedule(self: &var Self) {
+        early self.index == 0 => self.first()
+        self.pull(self.item.left, 2)
+        self.pull(self.item.right, 3)
+        self.emit(0x5e282820)
+        self.emit(0x5e036040)
+        self.keep(self.item.target)
+    }
+    fn short(self: &var Self) {
+        self.emit(0xcec08020)
+        self.keep(self.item.target)
+    }
+    fn digest(self: &var Self, code: usize) {
+        self.pull(self.item.left, 0)
+        self.pull(self.item.right, 1)
+        early code == 65 => self.short()
+        self.pull(self.item.extra, 2)
+        const map: [usize; 5] = [0x5e024020, 0x5e025020, 0xce628020, 0xce628420, 0xce628820]
+        self.emit(map[code - 66])
+        self.keep(self.item.target)
+    }
+    fn run(self: &var Self, code: usize) {
+        early code == 58 => self.substitute()
+        early code == 59 => self.columns()
+        early code <= 63 => self.cipher(code)
+        early code == 64 => self.carry()
+        early code == 71 => self.schedule()
+        self.digest(code)
+    }
+}
+
+Emitter : Self {
+    pub fn lower(self: &var Self, item: code.Code) {
+        const bits = item.opcode.as<usize>()
+        const code = (bits >> 8) & 255
+        const both = (bits & 0x10000) != 0
+        const fused = (bits & 0x100000) != 0
+        const defer = (bits & 0x200000) != 0
+        let step = Step { frame: self.frame, item, index: bits & 1, extra: bits >> 24, fused, defer }
+        early code == 71 => step.schedule()
+        for index in 0..operators.pick(both, 2, 1) {
+            step.index = index
+            step.run(code)
+        }
+    }
+}

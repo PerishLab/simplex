@@ -1,10 +1,27 @@
 import machine.plan.machine.{code, operand}
-import select.cursor
+import select.{cursor, facts}
+import site.text.operators
 import ssa.graph
 
 pub view Emitter {
     pub tape: &var cursor.Tape
     pub inputs: &[u64]
+    pub nodes: &[u64]
+    pub table: &facts.Table
+    pub entry: graph.Block
+}
+
+fn cipher(item: graph.Node) -> bool {
+    const code = item.operand & 255
+    item.opcode == 77 && code >= 60 && code <= 63
+}
+
+fn exclusive(item: graph.Node) -> bool {
+    item.opcode == 77 && (item.operand & 255) == 32 && (item.operand & 2048) != 0
+}
+
+fn shape(item: graph.Node) -> u64 {
+    item.operand & 0xf00
 }
 
 Emitter : Self {
@@ -18,9 +35,57 @@ Emitter : Self {
             self.tape.push(code.Code { target: operand.virtual(item.outputs.start + index), left, ..code.plain(symbol | index.as<u32>()) })
         }
     }
+    fn consumer(self: &Self, item: graph.Node) -> bool {
+        early item.outputs.count != 1 => false
+        const out = item.outputs.start
+        early !self.table.single(out) => false
+        const want = shape(item)
+        for step in 0..self.entry.nodes.count {
+            const other = graph.node(self.nodes, self.entry.nodes.start + step)
+            early !cipher(other) || shape(other) != want => continue
+            const left = cursor.input(self.inputs, other, 0)
+            const right = cursor.input(self.inputs, other, 1)
+            early left == out && right != out => true
+        }
+        false
+    }
+    fn producer(self: &Self, value: usize, want: u64) -> usize {
+        for step in 0..self.entry.nodes.count {
+            const site = self.entry.nodes.start + step
+            const other = graph.node(self.nodes, site)
+            early other.outputs.count != 1 || other.outputs.start != value => continue
+            early shape(other) != want => continue
+            early exclusive(other) => site
+            early cipher(other) && self.consumer(other) => site
+        }
+        0xffffffff
+    }
+    fn round(self: &var Self, item: graph.Node) {
+        const left = cursor.input(self.inputs, item, 0)
+        const key = cursor.input(self.inputs, item, 1)
+        const target = operand.virtual(item.outputs.start)
+        const defer = self.consumer(item)
+        const from = operators.pick(left == key, 0xffffffff, self.producer(left, shape(item)))
+        const fused = from != 0xffffffff
+        const flags = operators.widen(fused, 0x1000, 0) | operators.widen(defer, 0x2000, 0)
+        const symbol = ((item.operand | flags).as<u32>() << 8) | 128
+        early !fused => self.tape.push(code.Code { target, left: operand.virtual(left), right: pick(defer, operand.none(), operand.virtual(key)), ..code.plain(symbol) })
+        const source = graph.node(self.nodes, from)
+        const first = pick(exclusive(source), self.side(source, 0), operand.virtual(left))
+        const second = self.side(source, 1)
+        const extra = pick(defer, operand.none(), operand.virtual(key))
+        self.tape.push(code.Code { target, left: first, right: second, extra, ..code.plain(symbol) })
+    }
+    fn schedule(self: &var Self, item: graph.Node, symbol: u32) {
+        self.tape.push(code.Code { left: self.side(item, 0), right: self.side(item, 1), ..code.plain(symbol) })
+        self.tape.push(code.Code { target: operand.virtual(item.outputs.start), left: self.side(item, 2), right: self.side(item, 3), ..code.plain(symbol | 1) })
+    }
     pub fn step(self: &var Self, item: graph.Node) {
+        early exclusive(item) && self.consumer(item)
+        early cipher(item) => self.round(item)
         const symbol = (item.operand.as<u32>() << 8) | 128
         early (item.operand & 255) == 1 => self.unpack(item, symbol)
+        early (item.operand & 255) == 71 => self.schedule(item, symbol)
         const target = pick(item.outputs.count == 0, operand.none(), operand.virtual(item.outputs.start))
         const extra = pick(item.inputs.count == 4, operand.none(), self.side(item, 2))
         self.tape.push(code.Code { target, left: self.side(item, 0), right: self.side(item, 1), extra, ..code.plain(symbol) })
