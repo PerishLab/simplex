@@ -1,0 +1,103 @@
+import intel.abi.lanes.cipher.{carry, core, digest, double, round, slice}
+import intel.abi.lanes.wide
+import intel.abi.select
+import intel.{encode, encoding, vector}
+import machine.register.pool
+import site.text.operators
+import ssa.graph
+
+pub view Emitter {
+    pub frame: &var select.Frame
+}
+
+struct Shape {
+    broad: bool
+    double: bool
+    modern: bool
+}
+
+Shape : Copy {}
+
+view Step {
+    frame: &var select.Frame
+    item: graph.Node
+    shape: Shape
+    index: usize
+}
+
+Step : Self {
+    fn half(self: &Self, word: encoding.Word) -> encoding.Word {
+        encoding.Word { owned: pool.half(word.owned, self.index), ..word }
+    }
+    fn large(self: &var Self, lane: u8, word: encoding.Word, load: bool) {
+        let stream = self.frame.channel()
+        let emit = wide.Writer { stream: &var stream }
+        const peer = pool.lane(word.owned).as<u8>()
+        early pool.broad(word.owned) => emit.slot(lane, encode.home(word), load)
+        early load => emit.copy(lane, peer)
+        emit.copy(peer, lane)
+    }
+    fn pull(self: &var Self, goal: u8, input: usize) {
+        const word = self.half(self.frame.word(self.item, input))
+        const source = pool.lane(word.owned).as<u8>()
+        early self.shape.broad => self.large(goal, word, true)
+        let emit = self.frame.vector()
+        early pool.vector(word.owned) => emit.copy(vector.Lane { goal, source })
+        early emit.slot(goal, encode.home(word), 1)
+    }
+    fn finish(self: &var Self) {
+        const home = self.frame.home(self.item.outputs.start)
+        early home == pool.absent
+        const word = self.half(encoding.Word { owned: home, depth: self.frame.shape().depth })
+        early self.shape.broad => self.large(0, word, false)
+        let emit = self.frame.vector()
+        early pool.vector(word.owned) => emit.copy(vector.Lane { goal: pool.lane(word.owned).as<u8>(), source: 0 })
+        early emit.slot(0, encode.home(word), 0)
+    }
+    fn fast(self: &var Self, code: u8) {
+        early code <= 63 => (round.Writer { frame: self.frame, broad: false }).apply(code)
+        (carry.Writer { frame: self.frame, broad: false, modern: true }).apply((self.item.operand >> 16).as<u8>())
+    }
+    fn slow(self: &var Self, code: u8) {
+        early code <= 63 => (slice.Writer { frame: self.frame }).apply(code)
+        (carry.Writer { frame: self.frame, broad: false, modern: false }).apply((self.item.operand >> 16).as<u8>())
+    }
+    fn dual(self: &var Self, code: u8) {
+        const miss = (core.Branch { frame: self.frame }).require(operators.pick(code == 64, 0x01, 0x42).as<u8>())
+        self.fast(code)
+        const done = (core.Branch { frame: self.frame }).skip()
+        core.Branch { frame: self.frame }.seal(miss)
+        self.slow(code)
+        core.Branch { frame: self.frame }.seal(done)
+    }
+    fn dispatch(self: &var Self, code: u8) {
+        const pair = self.shape.double && self.frame.shape().has(0x20)
+        early pair && code <= 64 => self.dual(code)
+        early code <= 63 && self.shape.modern => (round.Writer { frame: self.frame, broad: self.shape.broad }).apply(code)
+        early code <= 63 => (slice.Writer { frame: self.frame }).apply(code)
+        early code == 64 => (carry.Writer { frame: self.frame, broad: self.shape.broad, modern: self.shape.modern }).apply((self.item.operand >> 16).as<u8>())
+        early code == 66 || code == 67 || code == 71 => (digest.Writer { frame: self.frame, modern: self.shape.modern }).apply(code)
+        (double.Writer { frame: self.frame }).apply(code)
+    }
+    fn run(self: &var Self, code: u8) {
+        for input in 0..self.item.inputs.count {
+            self.pull(input.as<u8>(), input)
+        }
+        self.dispatch(code)
+        self.finish()
+    }
+}
+
+Emitter : Self {
+    pub fn lower(self: &var Self, item: graph.Node) {
+        const large = (item.operand & 256) != 0
+        const modern = self.frame.shape().has(0x40)
+        const wide = large && modern
+        const double = large && !wide
+        const shape = Shape { broad: wide, double, modern }
+        for index in 0..operators.pick(double, 2, 1) {
+            let step = Step { frame: self.frame, item, shape, index }
+            step.run(item.operand.as<u8>())
+        }
+    }
+}
