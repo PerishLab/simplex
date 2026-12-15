@@ -1,4 +1,4 @@
-import abi.select
+import abi.{scalar, select}
 import encoding
 import intel.{encode, vector}
 import machine.register.pool
@@ -15,6 +15,14 @@ fn operation(code: u8) -> u8 {
 
 fn predicate(code: u8) -> u8 {
     ascii.select(code == 4, [0, ascii.select(code == 5, [4, ascii.select(code == 6 || code == 8, [1, 2])])])
+}
+
+fn spare(mask: u64, first: u8) -> u8 {
+    let lane = first
+    loop {
+        early (mask & (1 << lane.as<u64>())) == 0 => break lane
+        lane += 1
+    }
 }
 
 Emitter : Self {
@@ -132,9 +140,42 @@ Emitter : Self {
         self.apply(vector.Lane { goal, source: other }, operation(code), wide)
         self.store(goal, out, wide)
     }
+    fn prepare(self: &var Self, item: graph.Node, wide: bool) {
+        early item.inputs.count == 1 => self.stage(self.frame.word(item, 0), 0, wide)
+        let mask: u64 = 0
+        for index in 0..item.inputs.count {
+            const home = self.frame.word(item, index).owned
+            early !pool.vector(home) => continue
+            mask = mask | (1 << pool.lane(home).as<u64>())
+        }
+        let lanes: [u8; 3] = [0, 0, 0]
+        let lane: u8 = 0
+        for index in 0..item.inputs.count {
+            lane = spare(mask, lane)
+            lanes[index] = lane
+            self.stage(self.frame.word(item, index), lane, wide)
+            lane += 1
+        }
+        for index in 0..item.inputs.count { self.move(index.as<u8>(), lanes[index]) }
+    }
+    fn clean(self: &var Self, wide: bool) {
+        early wide
+        self.frame.put(&[0x66, 0x0f, 0x73, 0xf0, 32, 0x66, 0x0f, 0x73, 0xd0, 32])
+    }
+    fn method(self: &var Self, item: graph.Node, code: u8, wide: bool) {
+        self.prepare(item, wide)
+        const fast = self.frame.shape().has(0x40)
+        let stream = self.frame.channel()
+        scalar.Emitter { stream: &var stream, wide, fast }.emit(code)
+        early code < 10 => self.frame.keep(0, item, 0)
+        self.clean(wide)
+        const out = encoding.Word { owned: self.frame.home(item.outputs.start), depth: self.frame.shape().depth }
+        self.store(0, out, wide)
+    }
     pub fn binary(self: &var Self, item: graph.Node) {
         const wide = (item.operand >> 8) != 0
         const code = item.operand.as<u8>()
+        early code < 4 || (code >= 12 && code <= 28) => self.method(item, code, wide)
         early code < 10 => self.compare(item, code, wide)
         self.compute(item, code, wide)
     }

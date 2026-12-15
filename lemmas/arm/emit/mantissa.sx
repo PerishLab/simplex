@@ -1,5 +1,6 @@
 import arm.operand
 import emit.{encode, vector}
+import machine.plan.curve
 import machine.plan.machine.code
 import machine.register.pool
 import site.text.operators
@@ -45,6 +46,24 @@ fn operation(code: usize) -> usize {
         Kind.times => 0x1e200800
         Kind.divide => 0x1e201800
     }
+}
+
+fn spare(mask: u64) -> usize {
+    let lane: usize = 0
+    loop {
+        early (mask & (1 << lane.as<u64>())) == 0 => break lane
+        lane += 1
+    }
+}
+
+enum Method {
+    special
+    direct
+}
+
+bucket method(flag: bool) -> Method {
+    flag => Method.special
+    _ => Method.direct
 }
 
 Emitter : Self {
@@ -96,10 +115,68 @@ Emitter : Self {
         self.emit(condition(kind) | target.code)
         self.frame.keep(item.target, target)
     }
+    fn occupied(self: &Self, item: operand.Slot) -> u64 {
+        const home = self.frame.resolve(item)
+        early !pool.vector(home.owned) => 0
+        1 << pool.lane(home.owned).as<u64>()
+    }
+    pub fn fused(self: &var Self, item: code.Code, wide: bool) {
+        let mask = self.occupied(item.left) | self.occupied(item.right) | self.occupied(item.extra)
+        const left = self.pull(item.left, spare(mask), wide)
+        mask = mask | (1 << left.as<u64>())
+        const right = self.pull(item.right, spare(mask), wide)
+        mask = mask | (1 << right.as<u64>())
+        const add = self.pull(item.extra, spare(mask), wide)
+        const lane = self.goal(item.target)
+        self.emit(operators.pick(wide, 0x1f400000, 0x1f000000) | (right << 16) | (add << 10) | (left << 5) | lane)
+        self.keep(item.target, lane, wide)
+    }
+    fn sign(self: &var Self, item: code.Code, wide: bool) {
+        const left = self.pull(item.left, spare(self.occupied(item.right)), wide)
+        const right = self.pull(item.right, spare(1 << left.as<u64>()), wide)
+        self.emit(send(wide) | (left << 5) | 17)
+        self.emit(send(wide) | (right << 5) | 16)
+        self.emit(operators.pick(wide, 0xb340fa30, 0x33007a30))
+        self.emit(receive(wide) | (16 << 5))
+        self.keep(item.target, 0, wide)
+    }
+    fn predicate(self: &var Self, item: code.Code, kind: usize, wide: bool) {
+        const lane = self.pull(item.left, 0, wide)
+        const target = self.frame.goal(item.target, 16)
+        switch method(kind == 1) {
+            Method.special => {
+                self.emit(operators.pick(wide, 0x1e602000, 0x1e202000) | (lane << 16) | (lane << 5))
+                self.emit(0x1a9f77e0 | target.code)
+            }
+            Method.direct => {
+                self.emit(send(wide) | (lane << 5) | 16)
+                self.emit(operators.pick(wide, 0xd374fa10, 0x53177a10))
+                self.emit(operators.pick(wide, 0xf11ffe1f, 0x7103fe1f))
+                self.emit(0x1a9f07e0 | target.code)
+            }
+        }
+        self.frame.keep(item.target, target)
+    }
+    fn unary(self: &var Self, item: code.Code, kind: usize, wide: bool) {
+        const lane = self.pull(item.left, 0, wide)
+        const opcodes: [usize; 8] = [0x1e21c000, 0x1e20c000, 0, 0, 0x1e244000, 0x1e254000, 0x1e24c000, 0x1e25c000]
+        switch method(kind >= 25) {
+            Method.special => {
+                self.copy(0, lane)
+                let stream = self.frame.channel()
+                curve.emit(kind.as<u8>(), &var stream, wide, true)
+            }
+            Method.direct => self.emit(opcodes[kind - 16] | operators.pick(wide, 0x400000, 0) | (lane << 5))
+        }
+        self.keep(item.target, 0, wide)
+    }
     pub fn binary(self: &var Self, item: code.Code) {
         const word = item.extra.word
         const kind = (word & 255).as<usize>()
         const wide = (word >> 8) != 0
+        early kind < 4 => self.predicate(item, kind, wide)
+        early kind == 12 => self.sign(item, wide)
+        early kind >= 16 && kind <= 28 => self.unary(item, kind, wide)
         early kind < 10 => self.compare(item, kind, wide)
         const left = self.pull(item.left, 0, wide)
         const right = self.pull(item.right, 1, wide)
