@@ -1,0 +1,121 @@
+import abi.lanes.wide
+import encoding
+import intel.encode
+import machine.plan.emit.patch
+import machine.register.pool
+
+pub view Writer {
+    pub stream: &var patch.Stream
+    pub work: &var [u64]
+    pub count: usize
+    pub depth: u64
+}
+
+fn exchange(home: u64, from: u64, into: u64) -> u64 {
+    early home == from => into
+    early home == into => from
+    home
+}
+
+Writer : Self {
+    fn goal(self: &Self, index: usize) -> u64 {
+        self.work[self.count + index]
+    }
+    fn done(self: &Self, index: usize) -> bool {
+        self.work[self.count * 2 + index] != 0
+    }
+    fn finish(self: &var Self, index: usize) {
+        self.work[self.count * 2 + index] = 1
+    }
+    fn blocked(self: &Self, index: usize) -> bool {
+        const goal = self.goal(index)
+        for other in 0..self.count {
+            early other == index || self.done(other) => continue
+            early pool.clash(self.work[other], goal) => true
+        }
+        false
+    }
+    fn mixed(self: &Self, index: usize) -> usize {
+        const source = self.work[index]
+        const goal = self.goal(index)
+        for other in 0..self.count {
+            early self.done(other) => continue
+            const home = self.work[other]
+            early home == source || home == goal => continue
+            early !pool.clash(home, source) && !pool.clash(home, goal) => continue
+            early pool.broad(home) || home >> 32 == 5 => other
+            early true => index
+        }
+        self.count
+    }
+    fn advance(self: &var Self) -> bool {
+        let moved = false
+        for index in 0..self.count {
+            early self.done(index) || self.blocked(index) => continue
+            const goal = self.goal(index)
+            const source = self.work[index]
+            let emit = encode.Writer { stream: self.stream }
+            emit.glide(encoding.Word { owned: goal, depth: self.depth }, encoding.Word { owned: source, depth: self.depth })
+            self.work[index] = goal
+            self.finish(index)
+            moved = true
+        }
+        moved
+    }
+    fn stash(self: &var Self, index: usize, head: usize) -> usize {
+        const source = self.work[index]
+        let emit = wide.Writer { stream: self.stream }
+        emit.stack(source, encode.home(encoding.Word { owned: source, depth: self.depth }), false)
+        self.work[index] = head.as<u64>()
+        self.finish(index)
+        index
+    }
+    fn restore(self: &var Self, head: usize) -> bool {
+        let index = head
+        loop {
+            early index == self.count => break true
+            const next = self.work[index].as<usize>()
+            const goal = self.goal(index)
+            let emit = wide.Writer { stream: self.stream }
+            emit.stack(goal, encode.home(encoding.Word { owned: goal, depth: self.depth }), true)
+            self.work[index] = goal
+            index = next
+        }
+    }
+    fn cycle(self: &var Self, index: usize, head: usize) -> usize {
+        const save = self.mixed(index)
+        early save < self.count => self.stash(save, head)
+        const source = self.work[index]
+        const goal = self.goal(index)
+        let emit = encode.Writer { stream: self.stream }
+        emit.swap(source, goal, self.depth)
+        for other in 0..self.count {
+            early self.done(other) => continue
+            self.work[other] = exchange(self.work[other], source, goal)
+        }
+        self.finish(index)
+        head
+    }
+    fn first(self: &var Self) -> usize {
+        for index in 0..self.count {
+            early self.done(index) => continue
+            const goal = self.goal(index)
+            early self.work[index] != goal && goal != pool.absent => continue
+            self.finish(index)
+        }
+        for index in 0..self.count {
+            early !self.done(index) => index
+        }
+        self.count
+    }
+    pub fn run(self: &var Self) -> bool {
+        for index in 0..self.count { self.work[self.count * 2 + index] = 0 }
+        let head = self.count
+        loop {
+            const index = self.first()
+            early index == self.count => break self.restore(head)
+            early self.advance() => continue
+            head = self.cycle(index, head)
+        }
+    }
+}

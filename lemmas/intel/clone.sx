@@ -50,17 +50,16 @@ pub view Runner {
 
 Emitter : Self {
     fn copies(self: &var Self, lane: graph.Branch, formal: usize) {
-        let count = lane.inputs.count
-        early count == 0 || self.work.len() < count * 3
+        const count = lane.inputs.count
+        const stride = count * 2
+        early count == 0 || self.work.len() < stride * 3
         let used: usize = 0
         for index in 0..count {
             const source = self.inputs[lane.inputs.start + index].as<usize>()
             early self.literals[source] != pool.bridge => continue
-            self.work[used] = self.homes[source]
-            self.work[count + used] = self.homes[formal + index]
-            used += 1
+            used = pool.split(self.work, stride, used, [self.homes[source], self.homes[formal + index]])
         }
-        for index in 0..used { self.work[used + index] = self.work[count + index] }
+        for index in 0..used { self.work[used + index] = self.work[stride + index] }
         let emit = slab.Writer { stream: self.stream }
         emit.parallel(self.work, used, self.layout.depth)
         for index in 0..count {
@@ -192,48 +191,38 @@ Runner : Self {
         let emit = Emitter { stream: self.stream, homes: current.homes, inputs: routine.arena.inputs, work: self.work, literals: &words, layout }
         emit.blocks(site, unit.Unit { routine, homes: current.homes, score: ready }, code)
     }
-    fn single(self: &var Self, site: &var runtime.Site, pass: Pass) -> bool {
-        const current = pass.current
-        site.offsets[current.score.ordinal] = self.stream.position()
-        self.once(site, pass)
-    }
-    fn draw(self: &var Self, site: &var runtime.Site, current: unit.Unit) -> bool {
-        const ready = current.score
-        const routine = current.routine
-        early ready.ordinal >= site.offsets.len() => false
-        const state = site.state
-        const bits = grade.mask(state.words, state.table, ready.ordinal)
-        const shared = site.meta.len() > 1 && site.meta[1] == 1
-        early bits == 0 || shared => self.single(site, Pass { current: &current, extra: 0 })
-        early self.slots.len() == 0 || self.slots[0] >= 240 => self.single(site, Pass { current: &current, extra: 0 })
-        const native = site.meta.len() > 0 && site.meta[0] == 1
-        const slot = operators.widen(native, 0x4020, 0x2020) + (self.slots[0] * 8).as<u64>()
-        self.slots[0] += 1
-        site.offsets[ready.ordinal] = self.stream.position()
-        const mark = grade.open(self.stream, slot, bits)
-        early !self.once(site, Pass { current: &current, extra: 0x20 }) => false
-        grade.seal(self.stream, mark, self.stream.position())
-        const blocks = routine.tally.blocks
-        const shifted = unit.Unit { score: unit.Score { origin: ready.origin + blocks, ..ready }, ..current }
-        early !self.once(site, Pass { current: &shifted, extra: 0x40 }) => false
-        site.base[Base.blocks.raw()] += blocks
-        true
-    }
-    fn place(self: &var Self, site: &var runtime.Site, routine: &var graph.Routine, scratch: execute.Scratch) -> bool {
-        const state = site.state
-        const report = state.inspect(routine, site.base[Base.ordinal.raw()])
-        early !report.live => self.invalid(report.origin(routine))
+    fn draw(self: &var Self, site: &var runtime.Site, routine: &var graph.Routine, scratch: execute.Scratch) -> bool {
         const cursor = graph.Range { start: site.base[Base.ordinal.raw()], count: site.base[Base.blocks.raw()] }
-        const score = switch execute.allocate(state, routine, scratch, cursor) {
+        const score = switch execute.allocate(site.state, routine, scratch, cursor) {
             Option.none => unit.Score { ordinal: 0, origin: 0, reached: 0, spills: 0, saved: 0, pact: plan.stack(0) }
             Option.some(ready) => ready
         }
         early score.reached == 0 => false
         const tally = routine.tally
         const current = unit.Unit { routine, homes: &scratch.homes[..tally.values], score }
-        early !self.draw(site, current) => false
+        const extra = scratch.extra
+        early !self.once(site, Pass { current: &current, extra }) => false
         site.base[Base.blocks.raw()] += tally.blocks
         true
+    }
+    fn place(self: &var Self, site: &var runtime.Site, routine: &var graph.Routine, scratch: execute.Scratch) -> bool {
+        const state = site.state
+        const ordinal = site.base[Base.ordinal.raw()]
+        const report = state.inspect(routine, ordinal)
+        early !report.live => self.invalid(report.origin(routine))
+        early ordinal >= site.offsets.len() => false
+        site.offsets[ordinal] = self.stream.position()
+        const bits = grade.mask(state.words, state.table, ordinal)
+        const shared = site.meta.len() > 1 && site.meta[1] == 1
+        const full = self.slots.len() == 0 || self.slots[0] >= 240
+        early bits == 0 || shared || full => self.draw(site, routine, scratch)
+        const native = site.meta.len() > 0 && site.meta[0] == 1
+        const slot = operators.widen(native, 0x4020, 0x2020) + (self.slots[0] * 8).as<u64>()
+        self.slots[0] += 1
+        const mark = grade.open(self.stream, slot, bits)
+        early !self.draw(site, routine, execute.Scratch { words: scratch.words, homes: scratch.homes, meta: scratch.meta, extra: 0x20 }) => false
+        grade.seal(self.stream, mark, self.stream.position())
+        self.draw(site, routine, execute.Scratch { extra: 0x40, ..scratch })
     }
     fn invalid(self: &var Self, at: usize) -> bool {
         self.stream.fault(rules.Code.verify.raw(), at)
@@ -251,11 +240,11 @@ Runner : Self {
             Option.some(built) => {
                 let routine = graph.Routine { header: graph.Header { slots: built.slots, ..entry.header }, tally: built.tally, arena: stock.arena }
                 const need = unit.demand(routine.tally)
-                early need <= pads.len() => self.place(site, &var routine, execute.Scratch { words: stock.words, homes: pads, meta: site.meta })
+                early need <= pads.len() => self.place(site, &var routine, execute.Scratch { extra: 0, words: stock.words, homes: pads, meta: site.meta })
                 const zero: u64 = 0
                 let fresh = List.filled(need, zero)
                 early fresh.len() != need => false
-                self.place(site, &var routine, execute.Scratch { words: stock.words, homes: &var fresh, meta: site.meta })
+                self.place(site, &var routine, execute.Scratch { extra: 0, words: stock.words, homes: &var fresh, meta: site.meta })
             }
         }
     }

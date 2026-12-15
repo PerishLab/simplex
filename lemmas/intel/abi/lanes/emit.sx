@@ -1,0 +1,212 @@
+import abi.lanes.{arithmetic, wide}
+import abi.{scalar, select}
+import encoding
+import intel.{encode, vector}
+import machine.register.pool
+import site.text.{ascii, operators}
+import ssa.graph
+
+pub view Emitter {
+    pub frame: &var select.Frame
+}
+
+view Step {
+    frame: &var select.Frame
+    item: graph.Node
+    full: bool
+    broad: bool
+    double: bool
+    index: usize
+}
+
+Step : Self {
+    fn writer(self: &var Self) -> arithmetic.Writer {
+        arithmetic.Writer { frame: self.frame, wide: self.full, broad: self.broad }
+    }
+    fn half(self: &Self, word: encoding.Word) -> encoding.Word {
+        encoding.Word { owned: pool.half(word.owned, self.index), ..word }
+    }
+    fn pull(self: &var Self, goal: u8, input: usize) {
+        const word = self.half(self.frame.word(self.item, input))
+        const source = pool.lane(word.owned).as<u8>()
+        early self.broad => self.large(goal, word, true)
+        let emit = self.frame.vector()
+        early pool.vector(word.owned) => emit.copy(vector.Lane { goal, source })
+        early emit.slot(goal, encode.home(word), 1)
+    }
+    fn large(self: &var Self, lane: u8, word: encoding.Word, load: bool) {
+        let stream = self.frame.channel()
+        let emit = wide.Writer { stream: &var stream }
+        const peer = pool.lane(word.owned).as<u8>()
+        early pool.broad(word.owned) => emit.slot(lane, encode.home(word), load)
+        early load => emit.copy(lane, peer)
+        emit.copy(peer, lane)
+    }
+    fn finish(self: &var Self) {
+        const home = self.frame.home(self.item.outputs.start)
+        early home == pool.absent
+        const word = self.half(encoding.Word { owned: home, depth: self.frame.shape().depth })
+        early self.broad => self.large(0, word, false)
+        let emit = self.frame.vector()
+        early pool.vector(word.owned) => emit.copy(vector.Lane { goal: pool.lane(word.owned).as<u8>(), source: 0 })
+        early emit.slot(0, encode.home(word), 0)
+    }
+    fn read(self: &var Self, goal: u8, index: usize, full: bool) {
+        self.frame.read(11, self.item, index)
+        let emit = self.frame.vector()
+        emit.insert(vector.Lane { goal, source: 11 }, full)
+    }
+    fn save(self: &var Self, lane: u8, index: usize, full: bool) {
+        let emit = self.frame.vector()
+        emit.extract(vector.Lane { goal: 11, source: lane }, full)
+        self.frame.keep(11, self.item, index)
+    }
+    fn pack(self: &var Self, base: usize, lane: u8) {
+        self.read(lane, base, true)
+        self.read(2, base + 1, true)
+        self.frame.put(&[0x66, 0x0f, 0x6c, 0xc2 | (lane << 3)])
+    }
+    fn assemble(self: &var Self) {
+        self.pack(self.index * 2, 0)
+        early !self.broad
+        self.pack(2, 1)
+        self.merge()
+    }
+    fn merge(self: &var Self) {
+        early !self.broad
+        self.frame.put(&[0xc4, 0xe3, 0x7d, 0x18, 0xc1, 1])
+    }
+    fn split(self: &var Self) {
+        early !self.broad
+        self.frame.put(&[0xc4, 0xe3, 0x7d, 0x19, 0xc1, 1])
+    }
+    fn unpack(self: &var Self, base: usize, lane: u8) {
+        self.save(lane, base, true)
+        self.frame.put(&[0x66, 0x0f, 0x73, 0xd8 | lane, 8])
+        self.save(lane, base + 1, true)
+    }
+    fn scatter(self: &var Self) {
+        self.pull(0, 0)
+        self.split()
+        self.unpack(self.index * 2, 0)
+        early !self.broad
+        self.unpack(2, 1)
+    }
+    fn fill(self: &var Self) {
+        self.read(0, 0, self.full)
+        self.frame.put(&[0x0f, 0xc6, 0xc0, ascii.select(self.full, [0x44, 0])])
+        let emit = self.writer()
+        emit.join(0)
+    }
+    fn memory(self: &var Self, load: bool) {
+        const index = operators.pick(load, 0, 1)
+        self.frame.read(11, self.item, index)
+        const code = ascii.select(load, [0x10, 0x11])
+        early self.broad => self.frame.put(&[0xc4, 0xc1, 0x7c, code, 0x03])
+        self.frame.put(&[0x41, 0x0f, code, 0x43, self.index.as<u8>() * 16])
+    }
+    fn portable(self: &var Self) {
+        const size = operators.pick(self.full, 8, 4)
+        self.frame.put(&[0x66, 0x0f, 0xef, 0xed])
+        for index in 0..(16 / size) {
+            for lane in 0..3 {
+                self.pull(lane.as<u8>(), lane)
+                self.frame.put(&[0x66, 0x0f, 0x73, 0xd8 | lane.as<u8>(), (index * size).as<u8>()])
+            }
+            self.scalar()
+            self.frame.put(&[0x66, 0x0f, 0x73, 0xf8, (16 - size).as<u8>()])
+            self.frame.put(&[0x66, 0x0f, 0x73, 0xd8, (16 - size - index * size).as<u8>()])
+            self.frame.put(&[0x66, 0x0f, 0xeb, 0xe8])
+        }
+        self.frame.put(&[0x0f, 0x28, 0xc5])
+    }
+    fn scalar(self: &var Self) {
+        let stream = self.frame.channel()
+        scalar.Emitter { stream: &var stream, wide: self.full, fast: false }.emit(24)
+    }
+    fn extract(self: &var Self, lane: u8, offset: u8) {
+        self.frame.put(&[0x66, 0x0f, 0x73, 0xd8 | lane, offset])
+        self.save(lane, 0, self.full)
+    }
+    fn change(self: &var Self, lane: u8, offset: u8) {
+        self.read(2, 1, self.full)
+        const width = ascii.select(self.full, [8, 4])
+        self.frame.put(&[0x66, 0x0f, 0x76, 0xdb, 0x66, 0x0f, 0x73, 0xdb, 16 - width])
+        self.frame.put(&[0x66, 0x0f, 0x73, 0xfb, offset, 0x66, 0x0f, 0x73, 0xfa, offset])
+        self.frame.put(&[0x0f, 0x55, 0xd8 | lane, 0x0f, 0x56, 0xda, 0x0f, 0x28, 0xc3 | (lane << 3)])
+    }
+    fn access(self: &var Self, read: bool) {
+        const at = (self.item.operand >> 16).as<usize>() * operators.pick(self.full, 8, 4)
+        const chosen = self.broad || self.index == at / 16
+        early read && !chosen
+        self.pull(0, 0)
+        self.split()
+        const lane = ascii.select(self.broad && at >= 16, [1, 0])
+        early read => self.extract(lane, (at % 16).as<u8>())
+        early !chosen => self.finish()
+        self.change(lane, (at % 16).as<u8>())
+        self.merge()
+        self.finish()
+    }
+    fn join(self: &var Self) {
+        early !self.double
+        self.frame.put(&[0xc1, 0xe0, ascii.select(self.full, [2, 4]), 0x44, 0x09, 0xd8])
+    }
+    fn upper(self: &var Self) {
+        early !self.double
+        self.index = 1
+        self.pull(1, 0)
+    }
+    fn compare(self: &var Self, code: u8) {
+        self.pull(0, 0)
+        self.pull(1, 1)
+        let emit = self.writer()
+        emit.mask(code)
+        early self.double && self.index == 0 => self.frame.put(&[0x41, 0x89, 0xc3])
+        self.join()
+        self.frame.keep(0, self.item, 0)
+    }
+    fn reduce(self: &var Self, code: u8) {
+        early self.index != 0
+        self.pull(0, 0)
+        self.split()
+        self.upper()
+        let emit = arithmetic.Writer { frame: self.frame, wide: self.full, broad: false }
+        emit.fold(ascii.select(code == 23, [10, code - 10]), self.broad || self.double)
+        self.save(0, 0, self.full)
+    }
+    fn compute(self: &var Self, code: u8) {
+        early code == 0 => self.assemble()
+        early code == 2 => self.fill()
+        early code == 3 => self.memory(true)
+        early code == 16 && !self.frame.shape().has(0x40) => self.portable()
+        for index in 0..self.item.inputs.count { self.pull(index.as<u8>(), index) }
+        let emit = self.writer()
+        emit.apply(code)
+    }
+    fn run(self: &var Self, code: u8) {
+        early code == 1 => self.scatter()
+        early code == 4 => self.store()
+        early code == 5 || code == 6 => self.access(code == 5)
+        early code >= 23 => self.reduce(code)
+        early code >= 17 => self.compare(code)
+        self.compute(code)
+        self.finish()
+    }
+    fn store(self: &var Self) {
+        self.pull(0, 0)
+        self.memory(false)
+    }
+}
+
+Emitter : Self {
+    pub fn lower(self: &var Self, item: graph.Node) {
+        const large = (item.operand & 256) != 0
+        const broad = large && self.frame.shape().has(0x40)
+        const double = large && !broad
+        for index in 0..operators.pick(double, 2, 1) {
+            let step = Step { frame: self.frame, item, broad, double, index, full: (item.operand & 512) != 0 }
+            step.run(item.operand.as<u8>())
+        }
+    }
+}
