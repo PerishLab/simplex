@@ -1,0 +1,179 @@
+import arm.operand
+import site.text.operators
+
+enum Kind {
+    least
+    most
+    unequal
+    dot
+    direct
+}
+
+bucket kind(code: usize) -> Kind on code {
+    14 => Kind.least
+    15 => Kind.most
+    42 => Kind.unequal
+    48 => Kind.dot
+    _ => Kind.direct
+}
+
+fn direct(code: usize, scale: usize) -> usize {
+    const base: [usize; 48] = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x4e218400,
+        0x6e218400,
+        0x4ea19c00,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x4e211c00,
+        0x4ea11c00,
+        0x6e211c00,
+        0x4e611c00,
+        0x6e210c00,
+        0x6e212c00,
+        0x6e218c00,
+        0x6e213400,
+        0x6e203420,
+        0x6e213c00,
+        0x6e203c20,
+        0x4e213400,
+        0,
+        0x4e010000,
+        0x4e013800,
+        0x4e017800,
+        0x4e011800,
+        0x4e015800,
+    ]
+    const plain = code == 10 || code == 11
+    const compare = code >= 36 && code <= 41
+    const order = code >= 44 && code <= 47
+    const scaled = plain || compare || order
+    base[code] | operators.pick(scaled, scale, 0)
+}
+
+struct Spin {
+    width: usize
+    broadcast: usize
+    slide: usize
+}
+
+Spin : Copy {}
+
+pub view Writer {
+    pub frame: &var operand.Frame
+    pub lane: usize
+    pub extra: usize
+}
+
+Writer : Self {
+    fn emit(self: &var Self, word: usize) {
+        let writer = self.frame.writer()
+        writer.emit(word)
+    }
+    fn size(self: &Self) -> usize {
+        const map: [usize; 3] = [0, 0x800000, 0xc00000]
+        map[self.lane]
+    }
+    fn extreme(self: &var Self, minimum: bool) {
+        early self.lane != 2 => self.emit(operators.pick(minimum, 0x6e216c00, 0x6e216400) | self.size())
+        self.emit(0x6ee13402)
+        self.emit(operators.pick(minimum, 0x6e601c22, 0x6e611c02))
+        self.emit(0x4ea21c40)
+    }
+    fn dot(self: &var Self) {
+        self.emit(0x2e21c002)
+        self.emit(0x6e21c003)
+        self.emit(0x6e602842)
+        self.emit(0x6e602863)
+        self.emit(0x4ea3bc40)
+    }
+    pub fn shift(self: &var Self, code: usize, source: usize) {
+        const width = operators.pick(self.lane == 1, 32, 64)
+        early code >= 54 => self.constant(code, width)
+        self.emit(operators.pick(self.lane == 1, 0x92401010, 0x92401410) | (source << 5))
+        const broadcast = operators.pick(self.lane == 1, 0x4e040c00, 0x4e080c00)
+        const slide = 0x6e204400 | self.size()
+        const form = Spin { width, broadcast, slide }
+        early code == 50 => self.left(form)
+        early code == 51 => self.right(form)
+        self.rotate(code == 52, form)
+    }
+    fn left(self: &var Self, form: Spin) {
+        self.emit(form.broadcast | (16 << 5) | 1)
+        self.emit(form.slide | (1 << 16))
+    }
+    fn right(self: &var Self, form: Spin) {
+        self.emit(0xcb1003f1)
+        self.emit(form.broadcast | (17 << 5) | 1)
+        self.emit(form.slide | (1 << 16))
+    }
+    fn rotate(self: &var Self, forward: bool, form: Spin) {
+        early forward => self.spin(form)
+        self.emit(0xcb1003f1)
+        self.emit(form.broadcast | (17 << 5) | 1)
+        self.emit(0xd2800011 | (form.width << 5))
+        self.emit(0xcb100230)
+        self.emit(form.broadcast | (16 << 5) | 2)
+        self.emit(form.slide | (1 << 16) | 3)
+        self.emit(form.slide | (2 << 16))
+        self.emit(0x4ea31c00)
+    }
+    fn spin(self: &var Self, form: Spin) {
+        self.emit(form.broadcast | (16 << 5) | 1)
+        self.emit(0xd1000211 | (form.width << 10))
+        self.emit(form.broadcast | (17 << 5) | 2)
+        self.emit(form.slide | (1 << 16) | 3)
+        self.emit(form.slide | (2 << 16))
+        self.emit(0x4ea31c00)
+    }
+    fn constant(self: &var Self, code: usize, width: usize) {
+        const amount = self.extra & (width - 1)
+        early amount == 0
+        self.fixed(code, width, amount)
+    }
+    fn fixed(self: &var Self, code: usize, width: usize, amount: usize) {
+        early code == 54 => self.emit(0x4f005400 | ((width + amount) << 16))
+        early code == 55 => self.emit(0x6f000400 | ((width * 2 - amount) << 16))
+        self.emit(operators.pick(code == 56, 0x4f005401 | ((width + amount) << 16), 0x6f000401 | ((width * 2 - amount) << 16)))
+        self.emit(operators.pick(code == 56, 0x6f000400 | ((width * 2 - (width - amount)) << 16), 0x4f005400 | ((width + (width - amount)) << 16)))
+        self.emit(0x4ea11c00)
+    }
+    pub fn apply(self: &var Self, code: usize) {
+        const scale = self.size()
+        switch kind(code) {
+            Kind.least => self.extreme(true)
+            Kind.most => self.extreme(false)
+            Kind.unequal => self.differ(scale)
+            Kind.dot => self.dot()
+            Kind.direct => self.emit(direct(code, scale))
+        }
+    }
+    fn differ(self: &var Self, scale: usize) {
+        self.emit(0x6e218c00 | scale)
+        self.emit(0x6e205800)
+    }
+}
