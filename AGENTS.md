@@ -42,7 +42,11 @@ Simplex（正式封域 / Standing Bailiwick，`Project #13 · Simplex · Native`
 
 ## Verification
 
-日常验证与交付门禁（本地自举或使用 Wharf 当前稳定版 `simplex`）：
+分层验证纪律（Linux `x86_64` Wharf 稳定版基准；日常按改动面走内环快验，禁每次微调盲跑三代自举与 48 项远端 specs）：
+
+- **内环静态快验（约 `29.4s`）**：前端语法/类型/所有权及 `ectropy` 词表改动，跑 `simplex format --check`、`simplex build --verify` 与 `ectropy .`。
+- **内环单代探针（首次约 `47.1s`，发射 `< 0.1s`）**：`intel`/`arm`/`object` 机器码、ABI 或产物头改动，在仓外 `$TMPDIR` 构建一次 `simplex build lemmas/cli/process.sx -o "$TMP/sxc"`，复用 `"$TMP/sxc" build "$TMP/probe.sx" --target <linux-x86_64|darwin-aarch64|windows-x86_64> -o "$TMP/probe"` 反汇编或真机证伪，禁仓内落盘临时制品。
+- **定稿单次终局门禁（约 `314.0s`，单代 `6.7x` / 静态 `10.7x`）**：内环仅用于局部试错；定稿提审及合入已同步 `main` 前，须在冻结代码树单次通过三代自举（`G0 -> sxc -> G1 == G2` 逐字节一致）及下述全量门禁（`plumb guard` 拉取 48 项远端基线 specs 并写 `Plumb-Guard-Proof`）；异源复核在 `.sx` 树哈希与输入未变时复用已证 `G2` 与暂存证明做对抗探针，零重复三代重编；真实宿主黑盒由 Seatrial 执行。
 
 ```sh
 simplex format --check
@@ -51,8 +55,6 @@ plumb doctor .
 ectropy .
 plumb guard
 ```
-
-并行分支合入前须对已同步的 `main` 跑通 `simplex build --verify`；交付通过 `plumb guard` 统一拉取远端稳定基线 specs、执行门禁并写入 `Plumb-Guard-Proof`；真实运行环境的公开接口验证由 Seatrial 执行。
 
 ## Exit
 
