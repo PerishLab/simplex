@@ -1,0 +1,107 @@
+import check.borrow.{borrow, origin, ownership}
+import check.core.dispatch
+import check.pool.cleanup
+import expression.{coerce, rules}
+import expression.walk.{driver, invoke}
+import ir.instruction
+import model.frame.{arena, frame, lens, stack, table}
+import model.mold.projection
+
+pub struct Origin {
+    pub slot: usize
+    pub base: usize
+    pub offset: usize
+    pub kind: usize
+    pub row: usize
+    pub indirect: bool
+}
+
+Origin : Copy {}
+
+view Frame {
+    cells: &var [u64]
+    left: &var lens.Left
+    edge: &var lens.Edge
+}
+
+Frame : Self {
+    fn tender(self: &var Self, group: lens.Group) -> usize {
+        ownership.State { cells: self.cells, left: self.left, edge: self.edge }.unsex(lens.Bounds { low: group.low, high: self.left.position().as<usize>() - 1 }, true)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: group.high, high: group.last })
+        cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }.zebus(lens.Bounds { low: group.high, high: group.last })
+        group.last
+    }
+    fn spill(self: &var Self, f: Origin) -> usize {
+        let saved = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: 0, high: f.kind })
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: f.slot + f.offset, high: f.kind })
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: saved, high: f.kind })
+        coerce.Frame { cells: self.cells, left: self.left, edge: self.edge }.residing(lens.Bounds { low: saved, high: f.kind })
+    }
+    fn fetch(self: &var Self, f: Origin) -> usize {
+        let size = stack.width(self.cells, f.base)
+        let words = stack.width(self.cells, f.kind)
+        for lane in 0..words {
+            stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: f.slot, high: 3 })
+            frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), size.as<u64>())
+            frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), (f.offset + lane).as<u64>())
+            frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.read.raw(), 8)
+        }
+        f.kind
+    }
+    fn reach(self: &var Self, f: Origin, pointer: bool) -> usize {
+        let record = lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: f.kind, high: 4 }) || lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: f.kind, high: 3 })
+        early pointer && record && f.indirect => (projection.Scope { cells: self.cells, left: self.left, edge: self.edge }).address(lens.Bounds { low: f.base, high: f.slot }, projection.Field { member: 1, offset: f.offset, kind: f.kind })
+        early pointer && record && f.slot < arena.tape().right.tail.argument => (coerce.Frame { cells: self.cells, left: self.left, edge: self.edge }).residing(lens.Bounds { low: f.slot + f.offset, high: f.kind })
+        early pointer && record => self.spill(f)
+        early f.indirect => self.fetch(f)
+        early !pointer && (cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }).needs(f.kind) => self.tender(lens.Group { low: f.row, high: f.slot + f.offset, last: f.kind })
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: f.slot + f.offset, high: f.kind })
+        f.kind
+    }
+}
+
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+Scope : Self {
+    fn write(self: &var Self, f: Origin, item: usize) -> bool {
+        const alias = (origin.Search { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).immure(item)
+        early !alias => borrow.writable(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, f.row)
+        early !(origin.Search { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).inhale(item) => false
+        early !f.indirect => true
+        borrow.writable(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, f.row)
+    }
+    fn linked(self: &var Self, kind: usize) -> bool {
+        lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 10 }) || lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 15 })
+    }
+    fn allow(self: &var Self, f: Origin, item: usize, alias: bool) -> bool {
+        early alias => self.write(f, item)
+        borrow.writable(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, f.row)
+    }
+    pub fn callee(self: &var Self, parry: projection.Field, at: usize) -> usize {
+        early parry.member == 0 || parry.kind < 32 || !stack.reads(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".") || !frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, at + 2, "(") => 0
+        dispatch.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.lookup(lens.Bounds { low: parry.kind, high: at + 1 }, at + 1)
+    }
+    pub fn route(self: &var Self, eager: &var driver.Eager, f: Origin, group: lens.Group) -> usize {
+        let end = self.left.position().as<usize>() - 1
+        let formal = arena.taper(self.cells, group.last + arena.tape().right.scale.stride)
+        let pointer = formal >= 32 && self.cells[formal - 32] == 10
+        let name = arena.cell(self.cells, group.last + arena.tape().right.scale.stride + 2)
+        let write = frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, name + 2, "&") && frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, name + 3, "var")
+        let alias = self.linked(f.kind)
+        early write && !self.allow(f, group.low, alias) => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).paired(lens.Bounds { low: end, high: 46 }, arena.cell(self.cells, f.row), lens.Proof { reason: lens.Reason.mutable, want: 0, actual: 0 })
+        borrow.access(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: f.row, high: group.high }, write && !alias)
+        let level = self.left.names().as<usize>()
+        let actual = (Frame { cells: self.cells, left: self.left, edge: self.edge }).reach(f, pointer)
+        rules.Frame { cells: self.cells, left: self.left, edge: self.edge }.require(arena.compatible(actual, formal))
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.next()
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.next()
+        let out = (invoke.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).arguments(eager, lens.Bounds { low: group.last, high: stack.width(self.cells, formal) })
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        out
+    }
+}
