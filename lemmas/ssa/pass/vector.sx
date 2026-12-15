@@ -1,0 +1,196 @@
+import ssa.graph
+
+struct Span {
+    start: usize
+    count: usize
+    reverse: bool
+    write: bool
+}
+
+Span : Copy {}
+
+fn lower(left: usize, right: usize) -> usize {
+    early left < right => left
+    right
+}
+
+fn position(span: Span, index: usize) -> usize {
+    early span.reverse => span.start + span.count - 1 - index
+    span.start + index
+}
+
+view Groups {
+    source: &var [u64]
+    aliases: &var [u64]
+    used: &var [u64]
+}
+
+fn packed(item: graph.Node, code: u64) -> bool {
+    item.opcode == 77 && (item.operand & 255) == code
+}
+
+Groups : Self {
+    fn avoid(self: &var Self, routine: &graph.Routine, inputs: graph.Range) {
+        for index in 0..inputs.count {
+            const value = routine.arena.inputs[inputs.start + index].as<usize>()
+            self.used[value] = 1
+        }
+    }
+    fn observe(self: &var Self, routine: &graph.Routine, entry: graph.Block) {
+        for step in 0..entry.nodes.count {
+            const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+            early item.opcode == 0 || packed(item, 0) => continue
+            self.avoid(routine, item.inputs)
+            early !packed(item, 1) => continue
+            self.source[item.outputs.start] = graph.pack(graph.Range { start: routine.arena.inputs[item.inputs.start].as<usize>() + 1, count: item.outputs.count })
+        }
+        self.avoid(routine, entry.taken.inputs)
+        early entry.term.raw() < 2
+        self.avoid(routine, entry.fall.inputs)
+        early entry.term.raw() <= 3 => self.mark(entry.condition.as<usize>())
+        const pair = graph.unpack(entry.condition)
+        self.mark(pair.start)
+        self.mark(pair.count)
+    }
+    fn mark(self: &var Self, value: usize) {
+        self.used[value] = 1
+    }
+    fn origin(self: &Self, routine: &graph.Routine, span: Span) -> u64 {
+        const first = routine.arena.inputs[position(span, 0)].as<usize>()
+        const source = graph.unpack(self.source[first])
+        early source.count != span.count => 0
+        const reverse = self.used[first] == 2
+        for index in 1..span.count {
+            const value = routine.arena.inputs[position(span, index)].as<usize>()
+            early reverse && value + index != first => 0
+            early !reverse && value != first + index => 0
+        }
+        source.start.as<u64>()
+    }
+    fn edge(self: &var Self, routine: &var graph.Routine, lane: graph.Branch, span: Span) -> bool {
+        early span.start + span.count > lane.inputs.count => false
+        const range = Span { start: lane.inputs.start + span.start, ..span }
+        const source = self.origin(routine, range)
+        early source == 0 => false
+        early !span.write => true
+        routine.arena.inputs[position(range, 0)] = source - 1
+        true
+    }
+    fn link(self: &var Self, routine: &var graph.Routine, block: usize, span: Span) -> bool {
+        let found = false
+        for index in 0..routine.tally.blocks {
+            const entry = graph.block(routine.arena.blocks, index)
+            early entry.term.raw() == 0 => continue
+            const taken = entry.taken.target == block
+            const fall = entry.term.raw() >= 2 && entry.fall.target == block
+            early taken && !self.edge(routine, entry.taken, span) => false
+            early fall && !self.edge(routine, entry.fall, span) => false
+            found = found || taken || fall
+        }
+        found
+    }
+    fn join(self: &var Self, routine: &var graph.Routine, inputs: graph.Range) -> u64 {
+        const first = routine.arena.inputs[inputs.start].as<usize>()
+        const last = routine.arena.inputs[inputs.start + inputs.count - 1].as<usize>()
+        const base = lower(first, last)
+        const order = Span { start: base, count: inputs.count, reverse: first > last, write: false }
+        for index in 0..inputs.count {
+            const value = routine.arena.inputs[inputs.start + index].as<usize>()
+            early self.used[value] != 0 || value != position(order, index) => 0
+        }
+        for block in 0..routine.tally.blocks {
+            const formal = graph.block(routine.arena.blocks, block).formal
+            early base < formal.start || base + inputs.count > formal.start + formal.count => continue
+            const span = Span { start: base - formal.start, ..order }
+            early !self.link(routine, block, span) => 0
+            self.link(routine, block, Span { write: true, ..span })
+            self.source[first] = graph.pack(graph.Range { start: first + 1, count: inputs.count })
+            self.used[first] = 1
+            early order.reverse => self.reverse(first)
+            early true => first.as<u64>() + 1
+        }
+        0
+    }
+    fn reverse(self: &var Self, first: usize) -> u64 {
+        self.used[first] = 2
+        first.as<u64>() + 1
+    }
+    fn cancel(self: &var Self, routine: &var graph.Routine, item: graph.Node) -> bool {
+        const value = self.resolve(self.origin(routine, Span { start: item.inputs.start, count: item.inputs.count, reverse: false, write: false }), routine, item.inputs)
+        early value == 0 => false
+        self.aliases[item.outputs.start] = value
+        true
+    }
+    fn resolve(self: &var Self, value: u64, routine: &var graph.Routine, inputs: graph.Range) -> u64 {
+        early value != 0 => value
+        self.join(routine, inputs)
+    }
+    fn follow(self: &Self, value: u64) -> u64 {
+        let next = value
+        for index in 0..self.aliases.len() {
+            const alias = self.aliases[next.as<usize>()]
+            early alias == 0 => break
+            next = alias - 1
+        }
+        next
+    }
+    fn rewrite(self: &Self, routine: &var graph.Routine, inputs: graph.Range) {
+        for index in 0..inputs.count {
+            const at = inputs.start + index
+            routine.arena.inputs[at] = self.follow(routine.arena.inputs[at])
+        }
+    }
+    fn apply(self: &var Self, routine: &var graph.Routine) -> bool {
+        for block in 0..routine.tally.blocks {
+            const entry = graph.block(routine.arena.blocks, block)
+            self.observe(routine, entry)
+        }
+        let changed = false
+        for block in 0..routine.tally.blocks {
+            const entry = graph.block(routine.arena.blocks, block)
+            for step in 0..entry.nodes.count {
+                const index = entry.nodes.start + step
+                const item = graph.node(routine.arena.nodes, index)
+                early !packed(item, 0) || !self.cancel(routine, item) => continue
+                graph.write(routine.arena.nodes, index, graph.Node { opcode: 0, ..item })
+                changed = true
+            }
+        }
+        early !changed => false
+        for block in 0..routine.tally.blocks {
+            const entry = graph.block(routine.arena.blocks, block)
+            for step in 0..entry.nodes.count {
+                const item = graph.node(routine.arena.nodes, entry.nodes.start + step)
+                early item.opcode == 0 => continue
+                self.rewrite(routine, item.inputs)
+            }
+            self.rewrite(routine, entry.taken.inputs)
+            early entry.term.raw() < 2 => continue
+            self.rewrite(routine, entry.fall.inputs)
+        }
+        true
+    }
+}
+
+pub enum Pass {
+    vector
+}
+
+Pass : graph.Pass {
+    fn apply(self: &Pass, routine: &var graph.Routine) -> bool {
+        let found = false
+        for index in 0..routine.tally.nodes {
+            early !packed(graph.node(routine.arena.nodes, index), 0) => continue
+            found = true
+            break
+        }
+        early !found => false
+        const count = routine.tally.values
+        const zero: u64 = 0
+        let source = List.filled(count, zero)
+        let aliases = List.filled(count, zero)
+        let used = List.filled(count, zero)
+        early source.len() != count || aliases.len() != count || used.len() != count => false
+        Groups { source: &var source, aliases: &var aliases, used: &var used }.apply(routine)
+    }
+}

@@ -1,0 +1,207 @@
+import arm.operand
+import emit.{encode, vector}
+import machine.plan.machine.code
+import machine.register.pool
+import site.text.operators
+
+pub view Emitter {
+    pub frame: &var operand.Frame
+}
+
+view Step {
+    frame: &var operand.Frame
+    item: code.Code
+    index: usize
+    wide: bool
+    both: bool
+    lane: usize
+}
+
+fn opcode(kind: usize) -> usize {
+    const codes: [usize; 23] = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x6ea0f800,
+        0x4ea0f800,
+        0x6ea1f800,
+        0x4e20d400,
+        0x4ea0d400,
+        0x6e20dc00,
+        0x6e20fc00,
+        0x4ea0f400,
+        0x4e20f400,
+        0,
+        0x4e21e400,
+        0x4e21e400,
+        0x6ea0e420,
+        0x6e20e420,
+        0x6ea1e400,
+        0x6e21e400,
+    ]
+    codes[kind]
+}
+
+Step : Self {
+    fn emit(self: &var Self, opcode: usize) {
+        let writer = self.frame.writer()
+        writer.emit(opcode)
+    }
+    fn mode(self: &Self) -> usize {
+        operators.pick(self.wide, 0x400000, 0)
+    }
+    fn transfer(self: &var Self, home: encode.Home, register: usize, load: bool) {
+        const owned = pool.half(home.owned, self.index)
+        early owned == pool.absent
+        let emit = self.frame.vector()
+        early pool.dropped(owned) => emit.quad(register, vector.Place { base: 29, offset: vector.spill(home.slots, pool.slot(owned)) }, load)
+        early load => emit.copy(register, pool.lane(owned))
+        emit.copy(pool.lane(owned), register)
+    }
+    fn pull(self: &var Self, slot: operand.Slot, lane: usize) {
+        self.transfer(self.frame.resolve(slot), lane, true)
+    }
+    fn keep(self: &var Self, slot: operand.Slot) {
+        self.transfer(self.frame.resolve(slot), 0, false)
+    }
+    fn save(self: &var Self, source: usize) {
+        self.frame.keep(self.item.target, encode.Register { code: source })
+    }
+    fn pack(self: &var Self) {
+        const first = self.frame.pull(self.item.left, 16)
+        self.emit(0x9e670000 | (first << 5))
+        const second = self.frame.pull(self.item.right, 16)
+        self.emit(0x4e181c00 | (second << 5))
+        early self.index == 1 => self.keep(self.item.extra)
+        self.keep(self.item.target)
+    }
+    fn unpack(self: &var Self) {
+        self.pull(self.item.left, 0)
+        self.emit(0x4e083c10 | ((self.item.opcode.as<usize>() & 1) << 20))
+        self.save(16)
+    }
+    fn memory(self: &var Self, slot: operand.Slot, load: bool) {
+        const source = self.frame.pull(slot, 16)
+        let writer = self.frame.vector()
+        writer.quad(0, vector.Place { base: source, offset: (self.index * 16).as<u64>() }, load)
+    }
+    fn fill(self: &var Self) {
+        const value = self.frame.pull(self.item.left, 16)
+        self.emit(operators.pick(self.wide, 0x4e080c00, 0x4e040c00) | (value << 5))
+    }
+    fn access(self: &var Self, read: bool) {
+        const count = operators.pick(self.wide, 2, 4)
+        const chosen = self.index == self.lane / count
+        early read && !chosen
+        self.pull(self.item.left, 0)
+        const field = ((self.lane % count) * 2 + 1) << operators.pick(self.wide, 19, 18)
+        early read => self.extract(field)
+        early !chosen => self.keep(self.item.target)
+        const source = self.frame.pull(self.item.right, 16)
+        self.emit(0x4e001c00 | field | (source << 5))
+        self.keep(self.item.target)
+    }
+    fn extract(self: &var Self, field: usize) {
+        self.emit(operators.pick(self.wide, 0x4e003c10, 0x0e003c10) | field)
+        self.save(16)
+    }
+    fn operate(self: &var Self, kind: usize) {
+        self.emit(opcode(kind) | self.mode() | 0x10000)
+    }
+    fn combine(self: &var Self, action: usize) {
+        early !self.both
+        self.index = 1
+        self.pull(self.item.left, 1)
+        self.operate(action)
+    }
+    fn narrow(self: &var Self, action: usize) {
+        early self.wide
+        self.emit(0x6e004001)
+        self.operate(action)
+    }
+    fn fold(self: &var Self, kind: usize) {
+        early self.index != 0
+        self.pull(self.item.left, 0)
+        const action = operators.pick(kind == 23, 10, kind - 10)
+        self.combine(action)
+        self.narrow(action)
+        self.emit(operators.pick(self.wide, 0x6e004001, 0x6e002001))
+        self.operate(action)
+        let emit = self.frame.vector()
+        emit.extract(16, 0, self.wide)
+        self.save(16)
+    }
+    fn weight(self: &var Self, index: usize, value: u64) {
+        let writer = self.frame.writer()
+        writer.immediate(encode.Register { code: 16 }, value)
+        writer.emit(0x4e081e01 | (index << 20))
+    }
+    fn invert(self: &var Self, kind: usize) {
+        early kind != 18
+        self.emit(0x6e205800)
+    }
+    fn join(self: &var Self) {
+        early !self.both
+        self.emit(0x2a100230 | (operators.pick(self.wide, 2, 4) << 10))
+    }
+    fn mask(self: &var Self, kind: usize) {
+        self.pull(self.item.left, 0)
+        self.pull(self.item.right, 1)
+        self.emit(opcode(kind) | self.mode())
+        self.invert(kind)
+        self.weight(0, operators.widen(self.wide, 1, 0x200000001))
+        self.weight(1, operators.widen(self.wide, 2, 0x800000004))
+        self.emit(0x4e211c00)
+        self.emit(operators.pick(self.wide, 0x5ef1b800, 0x4eb1b800))
+        self.emit(0x1e260010)
+        early self.both && self.index == 0 => self.emit(0x2a1003f1)
+        self.join()
+        self.save(16)
+    }
+    fn fused(self: &var Self) {
+        self.pull(self.item.extra, 2)
+        self.emit(0x4e21cc02 | self.mode())
+        self.emit(0x4ea21c40)
+    }
+    fn compute(self: &var Self, kind: usize) {
+        early kind == 2 => self.fill()
+        early kind == 3 => self.memory(self.item.left, true)
+        self.pull(self.item.left, 0)
+        early kind == 4 => self.memory(self.item.right, false)
+        early kind < 10 => self.unary(kind)
+        self.pull(self.item.right, 1)
+        early kind == 16 => self.fused()
+        self.operate(kind)
+    }
+    fn unary(self: &var Self, kind: usize) {
+        self.emit(opcode(kind) | self.mode())
+    }
+    fn run(self: &var Self, kind: usize) {
+        early kind == 5 || kind == 6 => self.access(kind == 5)
+        early kind >= 23 => self.fold(kind)
+        early kind >= 17 => self.mask(kind)
+        self.compute(kind)
+        early kind == 4
+        self.keep(self.item.target)
+    }
+}
+
+Emitter : Self {
+    pub fn lower(self: &var Self, item: code.Code) {
+        const bits = item.opcode.as<usize>()
+        const kind = (bits >> 8) & 255
+        const both = (bits & 0x10000) != 0
+        let step = Step { frame: self.frame, item, wide: (bits & 0x20000) != 0, both, index: bits & 1, lane: bits >> 24 }
+        early kind == 0 => step.pack()
+        step.index = (bits & 3) / 2
+        early kind == 1 => step.unpack()
+        for index in 0..operators.pick(both, 2, 1) {
+            step.index = index
+            step.run(kind)
+        }
+    }
+}

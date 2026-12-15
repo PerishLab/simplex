@@ -1,0 +1,268 @@
+import expression.place.member
+import expression.walk.driver
+import ir.instruction
+import model.frame.{arena, frame, lens, stack, table}
+import model.kind.array
+import site.text.operators
+
+fn element(kind: usize) -> usize {
+    operators.pick(kind < 26, 20, 21)
+}
+
+fn count(kind: usize) -> usize {
+    operators.pick(kind < 26, 4, 2) << (kind & 1)
+}
+
+pub view Frame {
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+fn arithmetic(code: u64) -> u64 {
+    early code == 4 || code == 5 => 17
+    lens.lookup(code.as<usize>(), [31, 10, 30, 11, 48, 12, operators.widen(code == 56, 13, 0)])
+}
+
+Frame : Self {
+    fn emit(self: &var Self, code: u64, kind: usize) {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.vector.raw(), code | ((kind - 24).as<u64>() << 8))
+    }
+    fn finish(self: &var Self, code: u64, kind: usize) -> usize {
+        self.emit(code, kind)
+        early code >= 23 => element(kind)
+        early code >= 17 => 13
+        self.emit(1, kind)
+        kind
+    }
+    fn keep(self: &var Self, kind: usize) -> usize {
+        const slot = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: 0, high: kind })
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: slot, high: kind })
+        slot
+    }
+    pub fn negate(self: &var Self, kind: usize) -> usize {
+        self.emit(0, kind)
+        self.finish(7, kind)
+    }
+    pub fn combine(self: &var Self, pair: lens.Bounds, code: u64) -> usize {
+        const kind = pair.low
+        const action = arithmetic(code)
+        early kind != pair.high || action == 0 => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).diagnose(self.left.position().as<usize>() - 1, 79)
+        const level = self.left.names().as<usize>()
+        const right = self.keep(kind)
+        self.emit(0, kind)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: right, high: kind })
+        self.emit(0, kind)
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        early action != 17 => self.finish(action, kind)
+        self.emit(17, kind)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), (1 << count(kind).as<u64>()) - 1)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(code, 0)
+        1
+    }
+    pub fn change(self: &var Self, bounds: lens.Bounds, code: u64) {
+        const level = self.left.names().as<usize>()
+        const right = self.keep(bounds.high)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(bounds)
+        self.emit(0, bounds.high)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: right, high: bounds.high })
+        self.emit(0, bounds.high)
+        self.finish(arithmetic(code), bounds.high)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(bounds)
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+    }
+}
+
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+Scope : Self {
+    pub fn kind(self: &var Self, token: usize) -> usize {
+        const reader = lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }
+        early frame.spells(reader, token, "f32x4") => 24
+        early frame.spells(reader, token, "f32x8") => 25
+        early frame.spells(reader, token, "f64x2") => 26
+        early frame.spells(reader, token, "f64x4") => 27
+        0
+    }
+    fn slab(self: &var Self) -> lens.Slab {
+        lens.Slab { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn need(self: &var Self, word: Text) {
+        table.need(self.data, self.slab(), word)
+    }
+    fn fail(self: &var Self) -> usize {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(self.left.position().as<usize>() - 1, 79)
+    }
+    fn read(self: &var Self, eager: &var driver.Eager, want: usize) -> usize {
+        const prior = self.left.hint()
+        arena.Cursor { left: self.left }.hint(want.as<u64>())
+        const got = eager.value(self.slab())
+        arena.Cursor { left: self.left }.hint(prior)
+        got
+    }
+    fn fixed(self: &var Self, kind: usize) -> usize {
+        array.Scope { cells: self.cells, left: self.left, edge: self.edge }.make(lens.Bounds { low: element(kind), high: count(kind) })
+    }
+    fn emit(self: &var Self, code: u64, kind: usize) {
+        Frame { cells: self.cells, left: self.left, edge: self.edge }.emit(code, kind)
+    }
+    fn word(self: &var Self, code: u64, value: u64) {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(code, value)
+    }
+    fn finish(self: &var Self, code: u64, kind: usize) -> usize {
+        self.need(")")
+        Frame { cells: self.cells, left: self.left, edge: self.edge }.finish(code, kind)
+    }
+    pub fn size(self: &var Self) -> usize {
+        self.need("(")
+        const kind = self.kind(self.left.position().as<usize>())
+        early kind == 0 => self.fail()
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.next()
+        self.need(")")
+        self.word(instruction.Code.literal.raw(), stack.width(self.cells, kind).as<u64>() * 8)
+        3
+    }
+    fn memory(self: &var Self, eager: &var driver.Eager, kind: usize, write: bool) -> usize {
+        early write && !(member.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).mutable() => self.fail()
+        const want = (array.Scope { cells: self.cells, left: self.left, edge: self.edge }).scour(element(kind))
+        early self.read(eager, want) != want => self.fail()
+        const level = self.left.names().as<usize>()
+        const slot = (Frame { cells: self.cells, left: self.left, edge: self.edge }).keep(3)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: slot, high: 3 })
+        self.word(instruction.Code.literal.raw(), count(kind).as<u64>() - 1)
+        self.word(instruction.Code.subtract.raw(), 0)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: slot, high: 3 })
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        self.word(instruction.Code.literal.raw(), count(kind).as<u64>())
+        self.word(instruction.Code.genus.raw(), 0)
+        self.word(instruction.Code.multiply.raw(), 0)
+        self.need(",")
+        early !arena.compatible(3, self.read(eager, 3)) => self.fail()
+        self.need(")")
+        self.word(instruction.Code.address.raw(), arena.grain(element(kind)))
+        early !write => (Frame { cells: self.cells, left: self.left, edge: self.edge }).finish(3, kind)
+        self.emit(4, kind)
+        0
+    }
+    pub fn make(self: &var Self, eager: &var driver.Eager, kind: usize) -> usize {
+        self.need(".")
+        const token = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).next()
+        const mark = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token)
+        self.need("(")
+        early &self.data[mark.start..mark.end] == "load" => self.memory(eager, kind, false)
+        early &self.data[mark.start..mark.end] == "from" => self.pack(eager, kind)
+        early &self.data[mark.start..mark.end] != "splat" || self.read(eager, element(kind)) != element(kind) => self.fail()
+        self.finish(2, kind)
+    }
+    fn pack(self: &var Self, eager: &var driver.Eager, kind: usize) -> usize {
+        const want = self.fixed(kind)
+        const got = self.read(eager, want)
+        self.need(")")
+        early got == want => kind
+        early (array.Words { words: lens.Words { cells: self.cells } }).thank(got) != want => self.fail()
+        Frame { cells: self.cells, left: self.left, edge: self.edge }.finish(3, kind)
+    }
+    fn argument(self: &var Self, eager: &var driver.Eager, kind: usize) -> bool {
+        early self.read(eager, kind) != kind => false
+        early !arena.lanes(kind) => true
+        self.emit(0, kind)
+        true
+    }
+    pub fn offer(self: &var Self, eager: &var driver.Eager, kind: usize) -> usize {
+        const token = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).next()
+        const mark = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token)
+        const code = method(&self.data[mark.start..mark.end]).raw()
+        self.need("(")
+        early code == 0 => self.fail()
+        early code == 1 => self.array(kind)
+        early code == 5 || code == 6 => self.index(eager, kind, code)
+        self.emit(0, kind)
+        early code == 4 => self.memory(eager, kind, true)
+        early (code == 14 || code == 15) && stack.reads(self.data, self.slab(), ")") => self.finish(code + 10, kind)
+        early code >= 14 && code <= 22 && !self.argument(eager, kind) => self.fail()
+        early code == 16 && !self.last(eager, kind) => self.fail()
+        self.finish(code, kind)
+    }
+    fn last(self: &var Self, eager: &var driver.Eager, kind: usize) -> bool {
+        self.need(",")
+        self.argument(eager, kind)
+    }
+    fn array(self: &var Self, kind: usize) -> usize {
+        self.need(")")
+        self.fixed(kind)
+    }
+    fn index(self: &var Self, eager: &var driver.Eager, kind: usize, code: u64) -> usize {
+        const token = self.left.position().as<usize>()
+        const mark = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token)
+        const digit = self.data[mark.start] - 0x30
+        const exact = mark.end == mark.start + 1 && digit.as<usize>() < count(kind)
+        early exact && (frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token + 1, ")") || frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token + 1, ",")) => self.immediate(eager, kind, code | (digit.as<u64>() << 16))
+        const level = self.left.names().as<usize>()
+        const slot = (Frame { cells: self.cells, left: self.left, edge: self.edge }).keep(kind)
+        self.word(63, slot.as<u64>() | (stack.width(self.cells, kind).as<u64>() << 32))
+        self.word(2, count(kind).as<u64>())
+        early !arena.compatible(self.read(eager, 3), 3) => self.fail()
+        early code == 6 && !self.last(eager, element(kind)) => self.fail()
+        self.need(")")
+        self.word(operators.widen(code == 5, 50, 51), arena.grain(element(kind)))
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        early code == 5 => element(kind)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: slot, high: kind })
+        kind
+    }
+    fn immediate(self: &var Self, eager: &var driver.Eager, kind: usize, code: u64) -> usize {
+        self.emit(0, kind)
+        arena.Cursor { left: self.left }.position(self.left.position() + 1)
+        early (code & 255) == 6 && !self.last(eager, element(kind)) => self.fail()
+        self.need(")")
+        self.emit(code, kind)
+        early (code & 255) == 5 => element(kind)
+        self.emit(1, kind)
+        kind
+    }
+}
+
+enum Method: u64 {
+    other = 0
+    array = 1
+    store = 4
+    lane = 5
+    replace = 6
+    absolute = 8
+    root = 9
+    minimum = 14
+    maximum = 15
+    fused = 16
+    equal = 17
+    unequal = 18
+    less = 19
+    below = 20
+    greater = 21
+    above = 22
+    sum = 23
+}
+
+bucket method(word: &[u8]) -> Method {
+    word == "array" => Method.array
+    word == "store" => Method.store
+    word == "lane" => Method.lane
+    word == "replace" => Method.replace
+    word == "abs" => Method.absolute
+    word == "sqrt" => Method.root
+    word == "min" => Method.minimum
+    word == "max" => Method.maximum
+    word == "fma" => Method.fused
+    word == "equal" => Method.equal
+    word == "unequal" => Method.unequal
+    word == "less" => Method.less
+    word == "below" => Method.below
+    word == "greater" => Method.greater
+    word == "above" => Method.above
+    word == "sum" => Method.sum
+    _ => Method.other
+}
