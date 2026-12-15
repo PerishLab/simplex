@@ -1,0 +1,168 @@
+import plan.emit.patch
+import site.text.operators
+
+pub enum Platform {
+    arm
+    intel
+}
+
+pub bucket platform(arm: bool) -> Platform {
+    arm => Platform.arm
+    _ => Platform.intel
+}
+
+pub view Writer {
+    pub stream: &var patch.Stream
+    pub arm: bool
+}
+
+Writer : Self {
+    pub fn word(self: &var Self, value: usize) {
+        self.stream.little(4, value.as<u64>())
+    }
+    pub fn transfer(self: &var Self, target: usize, source: usize) {
+        early self.arm => self.word(0x1e604000 | (source << 5) | target)
+        self.stream.put(&[0x66, 0x0f, 0x28, (0xc0 | (target << 3) | source).as<u8>()])
+    }
+    fn immediate(self: &var Self, lane: usize, value: u64) {
+        self.word(0xd2800010 | ((value & 65535).as<usize>() << 5))
+        for index in 1..4 {
+            const digit = ((value >> (index * 16).as<u64>()) & 65535).as<usize>()
+            early digit == 0 => continue
+            self.word(0xf2800010 | (index << 21) | (digit << 5))
+        }
+        self.word(0x9e670200 | lane)
+    }
+    pub fn literal(self: &var Self, lane: usize, value: u64) {
+        early self.arm => self.immediate(lane, value)
+        self.stream.put(&[0x48, 0xb8])
+        self.stream.little(8, value)
+        self.stream.put(&[0x66, 0x48, 0x0f, 0x6e, (0xc0 | (lane << 3)).as<u8>()])
+    }
+    pub fn number(self: &var Self, lane: usize, value: f64) {
+        self.literal(lane, value.bits<u64>())
+    }
+    fn apply(self: &var Self, target: usize, source: usize, code: usize) {
+        const intel: [u8; 4] = [0x58, 0x5c, 0x59, 0x5e]
+        const base: [usize; 4] = [0x1e602800, 0x1e603800, 0x1e600800, 0x1e601800]
+        early self.arm => self.word(base[code] | (source << 16) | (target << 5) | target)
+        self.stream.put(&[0xf2, 0x0f, intel[code], (0xc0 | (target << 3) | source).as<u8>()])
+    }
+    pub fn add(self: &var Self, target: usize, source: usize) {
+        self.apply(target, source, 0)
+    }
+    pub fn sub(self: &var Self, target: usize, source: usize) {
+        self.apply(target, source, 1)
+    }
+    pub fn product(self: &var Self, target: usize, source: usize) {
+        self.apply(target, source, 2)
+    }
+    pub fn divide(self: &var Self, target: usize, source: usize) {
+        self.apply(target, source, 3)
+    }
+    pub fn compare(self: &var Self, left: usize, right: usize) {
+        early self.arm => self.word(0x1e602000 | (right << 16) | (left << 5))
+        self.stream.put(&[0x66, 0x0f, 0x2e, (0xc0 | (left << 3) | right).as<u8>()])
+    }
+    pub fn branch(self: &var Self, condition: usize) -> usize {
+        const arm: [u8; 8] = [0, 1, 4, 9, 12, 10, 6, 14]
+        const intel: [u8; 8] = [4, 5, 2, 6, 7, 3, 10, 0]
+        const mark = self.stream.position()
+        switch platform(self.arm) {
+            Platform.arm => self.word(0x54000000 | arm[condition].as<usize>())
+            Platform.intel => self.jump(intel[condition])
+        }
+        (mark << 4) | arm[condition].as<usize>()
+    }
+    fn jump(self: &var Self, flag: u8) {
+        early flag == 0 => self.stream.put(&[0xe9, 0, 0, 0, 0])
+        self.stream.put(&[0x0f, 0x80 | flag])
+        self.stream.little(4, 0)
+    }
+    pub fn bind(self: &var Self, label: usize) {
+        const mark = label >> 4
+        const flag = label & 15
+        early self.stream.overflow() || mark >= self.stream.capacity()
+        const delta = self.stream.position() - mark
+        switch platform(self.arm) {
+            Platform.arm => {
+                const code = 0x54000000 | flag | (delta << 3)
+                self.stream.patch(mark, 4, code.as<u64>())
+            }
+            Platform.intel => {
+                const size = operators.pick(flag == 14, 5, 6)
+                self.stream.patch(mark + size - 4, 4, (delta - size).as<u64>())
+            }
+        }
+    }
+    pub fn limit(self: &var Self, value: f64, condition: usize) -> usize {
+        self.number(5, value)
+        self.compare(0, 5)
+        self.branch(condition)
+    }
+    pub fn horner(self: &var Self, terms: &[u64], variable: usize, scratch: usize) {
+        self.literal(5, terms[0])
+        for index in 1..terms.len() {
+            self.product(5, variable)
+            self.literal(scratch, terms[index])
+            self.add(5, scratch)
+        }
+    }
+    pub fn power(self: &var Self, lane: usize) {
+        switch platform(self.arm) {
+            Platform.arm => {
+                self.word(0x9e780010 | (lane << 5))
+                self.word(0x910ffe10)
+                self.word(0xd34c2e10)
+                self.word(0x9e670200 | lane)
+            }
+            Platform.intel => {
+                self.stream.put(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | lane.as<u8>()])
+                self.stream.put(&[0x48, 0x05, 0xff, 3, 0, 0, 0x48, 0xc1, 0xe0, 52])
+                self.stream.put(&[0x66, 0x48, 0x0f, 0x6e, (0xc0 | (lane << 3)).as<u8>()])
+            }
+        }
+    }
+    pub fn decompose(self: &var Self) {
+        self.literal(5, 0x3fe6a09e667f3bcd)
+        switch platform(self.arm) {
+            Platform.arm => {
+                self.word(0x9e660010)
+                self.word(0x9e6600b1)
+                self.word(0xcb110210)
+                self.word(0x9374fe11)
+                self.word(0x9e620221)
+                self.word(0x9e660010)
+                self.word(0xcb11d210)
+                self.word(0x9e670200)
+            }
+            Platform.intel => {
+                self.stream.put(&[0x66, 0x48, 0x0f, 0x7e, 0xe9, 0x66, 0x48, 0x0f, 0x7e, 0xc0])
+                self.stream.put(&[0x48, 0x29, 0xc8, 0x48, 0x89, 0xc1, 0x48, 0xc1, 0xf9, 52])
+                self.stream.put(&[0xf2, 0x48, 0x0f, 0x2a, 0xc9, 0x48, 0xc1, 0xe1, 52])
+                self.stream.put(&[0x66, 0x48, 0x0f, 0x7e, 0xc0, 0x48, 0x29, 0xc8, 0x66, 0x48, 0x0f, 0x6e, 0xc0])
+            }
+        }
+    }
+    pub fn stash(self: &var Self) {
+        switch platform(self.arm) {
+            Platform.arm => self.word(0x9e660051)
+            Platform.intel => self.stream.put(&[0x66, 0x48, 0x0f, 0x7e, 0xd1])
+        }
+    }
+    pub fn retrieve(self: &var Self) {
+        switch platform(self.arm) {
+            Platform.arm => self.word(0x9e670222)
+            Platform.intel => self.stream.put(&[0x66, 0x48, 0x0f, 0x6e, 0xd1])
+        }
+    }
+    pub fn promote(self: &var Self, wide: bool) {
+        early wide
+        early self.arm => self.word(0x1e22c000)
+        self.stream.put(&[0xf3, 0x0f, 0x5a, 0xc0])
+    }
+    pub fn narrow(self: &var Self) {
+        early self.arm => self.word(0x1e624000)
+        self.stream.put(&[0xf2, 0x0f, 0x5a, 0xc0])
+    }
+}

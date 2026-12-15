@@ -1,0 +1,79 @@
+import expression.walk.driver
+import ir.instruction
+import model.frame.{arena, frame, lens, table}
+import site.text.operators
+
+enum Method: u64 {
+    other = 0
+    missing = 1
+    bounded = 2
+    sign = 12
+    root = 16
+    absolute = 17
+    nearest = 20
+    floor = 21
+    ceiling = 22
+    truncate = 23
+    fused = 24
+    exponent = 25
+    log = 26
+    rise = 27
+    shifted = 28
+}
+
+bucket method(word: &[u8]) -> Method {
+    word == "nan" => Method.missing
+    word == "finite" => Method.bounded
+    word == "copysign" => Method.sign
+    word == "sqrt" => Method.root
+    word == "abs" => Method.absolute
+    word == "round" => Method.nearest
+    word == "floor" => Method.floor
+    word == "ceil" => Method.ceiling
+    word == "trunc" => Method.truncate
+    word == "fma" => Method.fused
+    word == "exp" => Method.exponent
+    word == "ln" => Method.log
+    word == "expm1" => Method.rise
+    word == "ln1p" => Method.shifted
+    _ => Method.other
+}
+
+pub view Scope {
+    pub data: &[u8]
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+Scope : Self {
+    fn slab(self: &var Self) -> lens.Slab {
+        lens.Slab { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn argument(self: &var Self, eager: &var driver.Eager, kind: usize) -> bool {
+        const prior = self.left.hint()
+        arena.Cursor { left: self.left }.hint(kind.as<u64>())
+        const value = eager.value(self.slab())
+        arena.Cursor { left: self.left }.hint(prior)
+        early value == kind => true
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(self.left.position().as<usize>() - 1, 63)
+        false
+    }
+    fn second(self: &var Self, eager: &var driver.Eager, kind: usize) -> bool {
+        table.need(self.data, self.slab(), ",")
+        self.argument(eager, kind)
+    }
+    pub fn offer(self: &var Self, eager: &var driver.Eager, kind: usize) -> usize {
+        const token = self.left.position().as<usize>()
+        const mark = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token)
+        const code = method(&self.data[mark.start..mark.end]).raw()
+        early code == 0 => 0
+        arena.Cursor { left: self.left }.position((token + 1).as<u64>())
+        table.need(self.data, self.slab(), "(")
+        early (code == 12 || code == 24) && !self.argument(eager, kind) => 0
+        early code == 24 && !self.second(eager, kind) => 0
+        table.need(self.data, self.slab(), ")")
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.floating.raw(), code | ((kind.as<u64>() - 20) << 8))
+        operators.pick(code < 10, 1, kind)
+    }
+}
