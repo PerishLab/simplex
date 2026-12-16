@@ -1,82 +1,287 @@
 import env
-import record.store.{syntax, values}
+import record.store.syntax
+import site.file.manifest
 import site.host
+import store.{cascade, layers}
 
-pub fn lookup(name: Text, d: &var [u8]) -> i64 {
-    let key: [u8; 32] = [values.blank; 32]
+const blank: u8 = 0
+const dash: u8 = 0x2d
+const limit: usize = 4096
+
+pub view Anchor {
+    pub home: &[u8]
+    pub timed: bool
+    pub jobs: usize
+}
+
+Anchor : Copy {}
+
+pub struct Resolved {
+    pub code: i64
+    pub size: usize
+    pub timed: bool
+    pub jobs: usize
+}
+
+Resolved : Copy {}
+
+struct Flags {
+    code: i64
+    home: usize
+    present: bool
+    jobs: usize
+}
+
+Flags : Copy {}
+
+Flags : Self {
+    fn variable(self: Self, haven: &var [u8]) -> i64 {
+        early self.present => -1
+        find("SIMPLEX_HOME", haven)
+    }
+}
+
+view Capture {
+    home: &var [u8]
+    jobs: &var [u8]
+}
+
+view Writer {
+    haven: &var [u8]
+    at: usize
+}
+
+Writer : Self {
+    fn text(self: &var Self, spelling: Text) {
+        early self.at >= self.haven.len()
+        self.at = spelling.write(self.haven, self.at)
+    }
+    fn bytes(self: &var Self, inflow: &[u8]) {
+        for index in 0..inflow.len() {
+            early self.at >= self.haven.len() => break
+            self.haven[self.at] = inflow[index]
+            self.at += 1
+        }
+    }
+}
+
+fn find(name: Text, haven: &var [u8]) -> i64 {
+    let key: [u8; 32] = [blank; 32]
     const n = name.write(&var key, 0)
-    early n == 0 || n >= key.len() || d.len() == 0 => 0
-    switch env.find(&key[..n], d) {
+    early n == 0 || n >= key.len() || haven.len() == 0 => -1
+    switch env.find(&key[..n], haven) {
         Result.ok(found) => switch found {
             Option.some(size) => size.as<i64>()
-            Option.none => 0
+            Option.none => -1
         }
-        Result.err(fault) => 0
+        Result.err(fault) => -2
     }
 }
 
-fn normalize(haven: &var [u8]) -> usize {
-    for index in 0..haven.len() {
-        early haven[index] != 0x5c => continue
-        haven[index] = 0x2f
+fn reject(path: &[u8], reason: cascade.Reason) -> i64 {
+    let line = List.filled(limit + 256, blank)
+    early line.len() != limit + 256 => 7
+    let writer = Writer { haven: &var line, at: 0 }
+    writer.text("error[cli.home]: dangerous data-home directory rejected (")
+    writer.bytes(path)
+    early path.len() == 0 => finish(&var writer, "<empty>): ", reason)
+    finish(&var writer, "): ", reason)
+}
+
+fn finish(writer: &var Writer, middle: Text, reason: cascade.Reason) -> i64 {
+    writer.text(middle)
+    writer.text(cascade.explain(reason))
+    writer.text("\nhint: run `simplex cookbook cli.home` for recovery guidance.\n")
+    host.write(2, &writer.haven[..writer.at])
+    7
+}
+
+fn failed(code: i64) -> Resolved {
+    Resolved { code, size: 0, timed: false, jobs: 0 }
+}
+
+enum Flag {
+    home
+    jobs
+    paired
+    other
+}
+
+bucket classify(word: &[u8]) -> Flag {
+    word == "--home" => Flag.home
+    word == "--jobs" => Flag.jobs
+    word == "-o" => Flag.paired
+    word == "--output" => Flag.paired
+    word == "--target" => Flag.paired
+    word == "--baseline" => Flag.paired
+    word == "--source" => Flag.paired
+    _ => Flag.other
+}
+
+fn dashed(bytes: &[u8]) -> bool {
+    bytes.len() > 0 && bytes[0] == dash
+}
+
+fn inspect(index: i64, token: &var [u8]) -> Flag {
+    const span = host.span(index)
+    early span <= 0 || span > token.len().as<i64>() => Flag.other
+    const got = host.argument(index.as<usize>(), token)
+    early got <= 0 => Flag.other
+    classify(&token[..got.as<usize>()])
+}
+
+Capture : Self {
+    fn home(self: &var Self, index: i64, state: Flags) -> Flags {
+        early state.present => Flags { code: 2, ..state }
+        const next = index + 1
+        early next >= host.count() => Flags { code: 2, ..state }
+        const span = host.span(next)
+        early span < 0 => Flags { code: 2, ..state }
+        early span >= self.home.len().as<i64>() => Flags { code: reject(&self.home[..0], cascade.Reason.overflow), ..state }
+        early span == 0 => Flags { code: 0, home: 0, present: true, jobs: state.jobs }
+        const got = host.argument(next.as<usize>(), self.home)
+        early got < 0 => Flags { code: 2, ..state }
+        const size = got.as<usize>()
+        early dashed(&self.home[..size]) => Flags { code: 2, ..state }
+        Flags { code: 0, home: size, present: true, jobs: state.jobs }
     }
-    let end = haven.len()
-    loop {
-        early end <= 1 || haven[end - 1] != 0x2f => break end
-        early end == 3 && haven[1] == 0x3a => break end
-        end -= 1
+    fn jobs(self: &var Self, index: i64, state: Flags) -> Flags {
+        const next = index + 1
+        early next >= host.count() => state
+        const span = host.span(next)
+        early span <= 0 || span >= self.jobs.len().as<i64>() => state
+        const got = host.argument(next.as<usize>(), self.jobs)
+        early got <= 0 || dashed(&self.jobs[..got.as<usize>()]) => state
+        Flags { jobs: got.as<usize>(), ..state }
+    }
+    fn advance(self: &var Self, index: i64, state: &var Flags, token: &var [u8]) -> i64 {
+        switch inspect(index, token) {
+            Flag.home => {
+                *state = self.home(index, *state)
+                2
+            }
+            Flag.jobs => {
+                *state = self.jobs(index, *state)
+                2
+            }
+            Flag.paired => 2
+            Flag.other => 1
+        }
+    }
+    fn scan(self: &var Self, accept: bool) -> Flags {
+        let state = Flags { code: 0, home: 0, present: false, jobs: 0 }
+        early !accept => state
+        let token: [u8; 32] = [blank; 32]
+        const total = host.count()
+        let index: i64 = 2
+        loop {
+            early state.code != 0 || index >= total => break state
+            index += self.advance(index, &var state, &var token)
+        }
     }
 }
 
-fn suffix(haven: &var [u8], start: usize) -> i64 {
-    const width: usize = 9
-    early haven.len() - start < width => 0
-    "/.simplex".write(haven, start).as<i64>()
+fn scan(accept: bool, home: &var [u8], jobs: &var [u8]) -> Flags {
+    let capture = Capture { home, jobs }
+    capture.scan(accept)
 }
 
-fn fallback(name: Text, haven: &var [u8]) -> i64 {
-    const got = lookup(name, haven)
+fn clean(name: Text, haven: &var [u8]) -> usize {
+    let raw = List.filled(limit, blank)
+    early raw.len() != limit => 0
+    const got = find(name, &var raw)
     early got <= 0 => 0
-    const end = normalize(&var haven[..got.as<usize>()])
-    early haven[end - 1] == 0x2f => suffix(haven, end - 1)
-    suffix(haven, end)
+    cascade.normalize(&raw[..got.as<usize>()], haven)
 }
 
-pub fn pull(d: &var [u8]) -> i64 {
-    const got = lookup("SIMPLEX_HOME", d)
-    early got > 0 => normalize(&var d[..got.as<usize>()]).as<i64>()
-    const home = fallback("HOME", d)
-    early home > 0 => home
-    fallback("USERPROFILE", d)
+fn document(home: &[u8], haven: &var [u8]) -> usize {
+    let path = List.filled(limit + 32, blank)
+    early path.len() != limit + 32 || home.len() + 16 >= path.len() => 0
+    let writer = Writer { haven: &var path, at: 0 }
+    writer.bytes(home)
+    writer.text("/config.toml")
+    const got = manifest.load(&writer.haven[..writer.at], haven)
+    early got <= 0 => 0
+    got.as<usize>()
 }
 
-pub fn supplied(haven: &var [u8]) -> i64 {
-    let flag = List.filled(16, values.blank)
-    let total = host.count()
-    let index: i64 = 2
-    loop {
-        early index >= total => break pull(haven)
-        let size = host.argument(index.as<usize>(), &var flag[..16])
-        early size == 6 && syntax.beg(&flag[..6], 0, "--home") => break host.argument((index + 1).as<usize>(), haven)
-        index += 1
-    }
+fn workspace(current: &[u8]) -> usize {
+    let name: [u8; 16] = [blank; 16]
+    const end = "simplex.toml".write(&var name, 0)
+    early current.len() > 0 && manifest.exists(&name[..end]) => current.len()
+    0
 }
 
-pub fn install(home: &[u8], haven: &var [u8]) -> i64 {
-    early home.len() == 0 => supplied(haven)
+pub fn anchor(accept: bool, timed: bool, haven: &var [u8]) -> Resolved {
+    early haven.len() < limit => failed(8)
+    let direct = List.filled(limit, blank)
+    let shell = List.filled(limit, blank)
+    let home = List.filled(limit, blank)
+    let account = List.filled(limit, blank)
+    let current = List.filled(limit, blank)
+    let jobs: [u8; 32] = [blank; 32]
+    early direct.len() != limit || shell.len() != limit || home.len() != limit => failed(8)
+    early account.len() != limit || current.len() != limit => failed(8)
+    const flags = scan(accept, &var direct, &var jobs)
+    early flags.code != 0 => failed(flags.code)
+    const found = flags.variable(&var shell)
+    early found == -2 => failed(reject(&shell[..0], cascade.Reason.overflow))
+    const user = clean("HOME", &var home)
+    const profile = clean("USERPROFILE", &var account)
+    const working = clean("PWD", &var current)
+    const present = cascade.Presence { flag: flags.present, variable: found >= 0 }
+    const explicit = pick(found > 0, found, 0).as<usize>()
+    const input = cascade.Input { flag: &direct[..flags.home], variable: &shell[..explicit], home: &home[..user], profile: &account[..profile] }
+    const resolved = cascade.resolve(input, present, haven)
+    early resolved.reason != cascade.Reason.valid => failed(reject(&haven[..0], resolved.reason))
+    const candidate = &haven[..resolved.size]
+    const base = cascade.Guard { home: &home[..user], profile: &account[..profile], workspace: &current[..0], manifest: false }
+    const first = cascade.validate(candidate, base)
+    early first != cascade.Reason.valid => failed(reject(candidate, first))
+    const folder = workspace(&current[..working])
+    const second = cascade.validate(candidate, cascade.Guard { workspace: &current[..folder], manifest: manifest.spend(candidate), ..base })
+    early second != cascade.Reason.valid => failed(reject(candidate, second))
+    let text = List.filled(16384, blank)
+    let meter: [u8; 32] = [blank; 32]
+    let worker: [u8; 32] = [blank; 32]
+    early text.len() != 16384 => failed(8)
+    const loaded = document(candidate, &var text)
+    const clocked = find("SIMPLEX_TIMINGS", &var meter)
+    const counted = find("SIMPLEX_JOBS", &var worker)
+    const span = pick(clocked > 0, clocked, 0).as<usize>()
+    const parallel = pick(counted > 0, counted, 0).as<usize>()
+    const choice = layers.options(layers.Layers { document: &text[..loaded], timed: &meter[..span], jobs: &worker[..parallel], flag: &jobs[..flags.jobs] })
+    Resolved { code: 0, size: resolved.size, timed: timed && choice.timed, jobs: choice.jobs }
+}
+
+fn check(home: &[u8], base: &[u8]) -> i64 {
+    early base.len() > 0 && cascade.Scope { left: home, right: base }.inside() => reject(home, cascade.Reason.workspace)
+    0
+}
+
+pub fn guard(home: &[u8], target: &[u8]) -> i64 {
+    early home.len() == 0 || target.len() == 0 => 0
+    let probe = List.filled(limit, blank)
+    let joined = List.filled(limit, blank)
+    let current = List.filled(limit, blank)
+    early probe.len() != limit || joined.len() != limit || current.len() != limit => 8
+    const width = cascade.normalize(target, &var probe)
+    early width == 0 => 0
+    const drive = width >= 3 && probe[1] == 0x3a && probe[2] == 0x2f
+    const root = pick(probe[0] == 0x2f || drive, width, 0)
+    early root > 0 => check(home, &probe[..root])
+    const working = clean("PWD", &var current)
+    early working == 0 => 0
+    early width == 1 && probe[0] == 0x2e => check(home, &current[..working])
+    let writer = Writer { haven: &var joined, at: 0 }
+    writer.bytes(&current[..working])
+    writer.text("/")
+    writer.bytes(&probe[..width])
+    const final = cascade.normalize(&writer.haven[..writer.at], &var probe)
+    check(home, &probe[..final])
+}
+
+pub fn place(home: &[u8], haven: &var [u8]) -> i64 {
+    early home.len() == 0 || home.len() >= haven.len() => 0
     syntax.copy(haven, home).as<i64>()
-}
-
-fn flag(index: i64, haven: &var [u8]) -> bool {
-    let size = host.argument(index.as<usize>(), haven)
-    let length = host.span(index + 1)
-    early size != 6 || !syntax.beg(&haven[..6], 0, "--home") => false
-    length > 0 && length < 4096
-}
-
-pub fn checked() -> i64 {
-    let word = List.filled(16, values.blank)
-    early flag(2, &var word[..16]) => 4
-    early flag(3, &var word[..16]) => 2
-    0 - 1
 }

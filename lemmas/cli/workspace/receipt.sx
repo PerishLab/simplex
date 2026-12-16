@@ -23,6 +23,8 @@ pub view Frame {
     pub packed: &[usize]
     pub before: usize
     pub flags: u64
+    pub home: &[u8]
+    pub timed: bool
 }
 
 Frame : Copy {}
@@ -63,7 +65,7 @@ pub fn begin(emit: bool, mode: u64) -> Record {
 pub fn frame(graph: modules.Graph, packed: &[usize], before: usize, words: &[u64]) -> Frame {
     const rooted = operators.widen(words[ledger.Field.rooted.raw()] != 0, 1, 0)
     const flags = rooted | operators.widen(words[ledger.Field.mode.raw()] != 0, 2, 0)
-    Frame { graph, packed, before, flags }
+    Frame { graph, packed, before, flags, home: &graph.data[..0], timed: false }
 }
 
 fn missed(begin: i64) -> i64 {
@@ -77,7 +79,7 @@ fn deliver(path: &[u8], bytes: &[u8]) -> i64 {
 
 fn polish(frame: Frame) -> i64 {
     const prefix = modules.Graph { data: frame.graph.data, files: &frame.graph.files[..frame.before] }
-    timing.finish(timing.start(), "build.polish", envelope.batch(prefix, frame.flags & 1 != 0, frame.flags & 2 != 0))
+    timing.finish(timing.start(frame.timed), "build.polish", envelope.batch(prefix, frame.flags & 1 != 0, frame.flags & 2 != 0))
 }
 
 fn seek(path: &[u8]) -> Anchor {
@@ -266,9 +268,9 @@ Record : Self {
         self.state = 0
         const direct = entry.active(&var self.binary)
         const found = direct || store.compiler(&var self.binary)
-        early !timing.accepted(timing.start(), "key.compiler", found) => false
+        early !timing.accepted(timing.start(frame.timed), "key.compiler", found) => false
         self.state = operators.pick(direct, 2, 1)
-        const stamp = key.Stamp { target: self.mode, shared: 0, mode: 0, release: 1 }
+        const stamp = key.Stamp { target: self.mode, shared: 0, mode: 0, release: 1, timed: frame.timed }
         const catalog = spec.Catalog { data: frame.graph.data, files: frame.graph.files }
         const slot = entry.assemble(key.Basis { stamp, binary: &self.binary }, &catalog, frame.flags & 1 != 0)
         *self = Record { slot, ..*self }
@@ -278,29 +280,27 @@ Record : Self {
         early !self.ready(frame) => entry.empty()
         let sum: [u8; 32] = [blank; 32]
         const survey = Survey { frame, rooted: frame.flags & 1 != 0 }
-        const found = timing.accepted(timing.start(), "key.words", survey.digest(self.mode, &self.binary, &var sum))
+        const found = timing.accepted(timing.start(frame.timed), "key.words", survey.digest(self.mode, &self.binary, &var sum))
         entry.verdict(sum, found)
     }
     fn seal(self: &Self, frame: Frame, first: entry.Slot) {
         early !first.ready || !self.slot.ready
         const second = self.verdict(frame)
         early !second.ready || !paths.same(&first.digest, &second.digest)
-        let empty: [u8; 1] = [blank; 1]
-        second.seal(paths.Both { left: &empty[..0], right: &self.slot.digest })
+        second.seal(paths.Both { left: frame.home, right: &self.slot.digest })
     }
     pub fn warm(self: &var Self, frame: Frame, path: &[u8]) -> i64 {
         early !self.emit || frame.packed.len() == 0 || path.len() == 0 => -1
-        early !self.prepare(frame) => missed(timing.start())
-        let empty: [u8; 1] = [blank; 1]
-        const begin = timing.start()
+        early !self.prepare(frame) => missed(timing.start(frame.timed))
+        const begin = timing.start(frame.timed)
         let bytes = List.filled(spec.Capacity.extent.raw(), blank)
         early bytes.len() != spec.Capacity.extent.raw() => missed(begin)
-        const got = self.slot.fetch(&empty[..0], &var bytes)
+        const got = self.slot.fetch(frame.home, &var bytes)
         early !timing.accepted(begin, "build.hit", got > 0) => -1
         const size = got.as<usize>()
         const first = self.verdict(frame)
-        const pair = paths.Both { left: &empty[..0], right: &self.slot.digest }
-        early first.ready && timing.accepted(timing.start(), "words.hit", first.matched(pair)) => deliver(path, &bytes[..size])
+        const pair = paths.Both { left: frame.home, right: &self.slot.digest }
+        early first.ready && timing.accepted(timing.start(frame.timed), "words.hit", first.matched(pair)) => deliver(path, &bytes[..size])
         const code = polish(frame)
         early code != 0 => code
         const wrote = deliver(path, &bytes[..size])
@@ -317,8 +317,7 @@ Record : Self {
     }
     pub fn save(self: &var Self, frame: Frame, bytes: &[u8]) {
         early !self.emit || !self.slot.ready
-        let empty: [u8; 1] = [blank; 1]
-        self.slot.keep(&empty[..0], bytes)
+        self.slot.keep(frame.home, bytes)
         self.seal(frame, self.words)
     }
 }

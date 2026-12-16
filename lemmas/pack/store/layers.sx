@@ -1,0 +1,131 @@
+import site.toml.query
+
+const blank: u8 = 0
+const space: u8 = 0x20
+const tab: u8 = 0x09
+const newline: u8 = 0x0a
+const hash: u8 = 0x23
+const equals: u8 = 0x3d
+
+pub struct Options {
+    pub timed: bool
+    pub jobs: usize
+}
+
+Options : Copy {}
+
+pub view Layers {
+    pub document: &[u8]
+    pub timed: &[u8]
+    pub jobs: &[u8]
+    pub flag: &[u8]
+}
+
+Layers : Copy {}
+
+view Cursor {
+    bytes: &[u8]
+}
+
+Cursor : Copy {}
+
+fn toggle(raw: &[u8], fallback: bool) -> bool {
+    early raw.len() == 0 => fallback
+    early raw == "1" || raw == "true" => true
+    early raw == "0" || raw == "false" => false
+    fallback
+}
+
+fn digits(raw: &[u8], fallback: usize) -> usize {
+    early raw.len() == 0 => fallback
+    let value: usize = 0
+    for index in 0..raw.len() {
+        const byte = raw[index]
+        early byte < 0x30 || byte > 0x39 => fallback
+        value = value * 10 + (byte - 0x30).as<usize>()
+        early value > 8 => fallback
+    }
+    early value == 0 => fallback
+    value
+}
+
+fn padding(byte: u8) -> bool {
+    byte == space || byte == tab || byte == 0x0d
+}
+
+fn copy(source: &[u8], haven: &var [u8]) -> usize {
+    early source.len() == 0 || source.len() > haven.len() => 0
+    for index in 0..source.len() {
+        haven[index] = source[index]
+    }
+    source.len()
+}
+
+Cursor : Self {
+    fn skip(self: Self, at: usize) -> usize {
+        let index = at
+        loop {
+            early index >= self.bytes.len() || !padding(self.bytes[index]) => break index
+            index += 1
+        }
+    }
+    fn scan(self: Self, at: usize, whole: bool) -> usize {
+        let index = at
+        loop {
+            early index >= self.bytes.len() || self.bytes[index] == newline => break index
+            early !whole && (self.bytes[index] == hash || padding(self.bytes[index])) => break index
+            index += 1
+        }
+    }
+    fn probe(self: Self, key: &[u8]) -> usize {
+        const start = self.skip(0)
+        early start + key.len() >= self.bytes.len() => 0
+        early &self.bytes[start..start + key.len()] != key => 0
+        const mid = self.skip(start + key.len())
+        early mid >= self.bytes.len() || self.bytes[mid] != equals => 0
+        self.skip(mid + 1)
+    }
+}
+
+Layers : Self {
+    fn bare(self: Self, key: Text, haven: &var [u8]) -> usize {
+        let name: [u8; 32] = [blank; 32]
+        const width = key.write(&var name, 0)
+        early width == 0 || width >= name.len() => 0
+        const whole = Cursor { bytes: self.document }
+        let at: usize = 0
+        loop {
+            early at >= self.document.len() => break 0
+            const end = whole.scan(at, true)
+            const lead = whole.skip(at)
+            early lead < end && self.document[lead] == 0x5b => break 0
+            const line = Cursor { bytes: &self.document[at..end] }
+            const value = line.probe(&name[..width])
+            early value > 0 => break copy(&self.document[at + value..at + line.scan(value, false)], haven)
+            at = end + 1
+        }
+    }
+    fn read(self: Self, key: Text, haven: &var [u8]) -> usize {
+        early self.document.len() == 0 => 0
+        const parsed = query.open(self.document)
+        early !parsed.valid() => 0
+        const entry = query.Key { section: "", name: key }
+        const text = parsed.string(entry, haven)
+        early text.valid && text.found => text.size
+        self.bare(key, haven)
+    }
+}
+
+pub fn options(layer: Layers) -> Options {
+    let raw: [u8; 32] = [blank; 32]
+    let timed = false
+    let jobs: usize = 0
+    const first = layer.read("timings", &var raw)
+    timed = toggle(&raw[..first], timed)
+    const second = layer.read("jobs", &var raw)
+    jobs = digits(&raw[..second], jobs)
+    timed = toggle(layer.timed, timed)
+    jobs = digits(layer.jobs, jobs)
+    jobs = digits(layer.flag, jobs)
+    Options { timed, jobs }
+}
