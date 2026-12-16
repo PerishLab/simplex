@@ -19,6 +19,13 @@ pub struct Guard {
 
 Guard : Copy {}
 
+pub struct Link {
+    pub fact: u64
+    pub source: usize
+}
+
+Link : Copy {}
+
 pub struct Fact {
     pub left: u64
     pub right: u64
@@ -95,6 +102,12 @@ struct Site {
 Site : Copy {}
 
 Graph : Self {
+    fn owner(self: &Self, value: u64) -> u64 {
+        const routine = self.routine
+        const index = value.as<usize>()
+        early index >= routine.tally.values => absent
+        routine.arena.scratch[index]
+    }
     pub fn reaches(self: &Self, word: u64, want: Offset) -> bool {
         early word == empty => false
         const fact = decode(word)
@@ -106,9 +119,7 @@ Graph : Self {
     }
     pub fn literal(self: &Self, value: u64) -> Option<u64> {
         const routine = self.routine
-        const index = value.as<usize>()
-        early index >= routine.tally.values => Option.none
-        const owner = routine.arena.scratch[index]
+        const owner = self.owner(value)
         early owner == absent => Option.none
         const item = graph.node(routine.arena.nodes, owner.as<usize>())
         early item.opcode != 2 => Option.none
@@ -120,11 +131,9 @@ Graph : Self {
             Option.none => Offset { base: value, shift: 0 }
         }
     }
-    pub fn offset(self: &Self, value: u64) -> Offset {
+    fn add(self: &Self, value: u64) -> Offset {
         const routine = self.routine
-        const index = value.as<usize>()
-        early index >= routine.tally.values => Offset { base: value, shift: 0 }
-        const owner = routine.arena.scratch[index]
+        const owner = self.owner(value)
         early owner == absent => Offset { base: value, shift: 0 }
         const item = graph.node(routine.arena.nodes, owner.as<usize>())
         early item.opcode != 31 || item.inputs.count != 2 => Offset { base: value, shift: 0 }
@@ -135,11 +144,16 @@ Graph : Self {
             Option.none => self.flipped(value, Guard { left, right })
         }
     }
+    pub fn offset(self: &Self, value: u64) -> Offset {
+        const first = self.add(value)
+        early first.base == value => first
+        const second = self.add(first.base)
+        early second.base == first.base || first.shift > 0xffffffffffffffff - second.shift => first
+        Offset { base: second.base, shift: first.shift + second.shift }
+    }
     pub fn subtracted(self: &Self, value: u64) -> Option<graph.Range> {
         const routine = self.routine
-        const index = value.as<usize>()
-        early index >= routine.tally.values => Option.none
-        const owner = routine.arena.scratch[index]
+        const owner = self.owner(value)
         early owner == absent => Option.none
         const item = graph.node(routine.arena.nodes, owner.as<usize>())
         early item.opcode != 30 || item.inputs.count != 2 => Option.none
@@ -155,9 +169,7 @@ Graph : Self {
         let depth: usize = 0
         loop {
             early depth >= 4 => break empty
-            const index = cursor.as<usize>()
-            early index >= routine.tally.values => break empty
-            const owner = routine.arena.scratch[index]
+            const owner = self.owner(cursor)
             early owner == absent => break empty
             const item = graph.node(routine.arena.nodes, owner.as<usize>())
             early item.opcode == 0 => break empty
@@ -186,9 +198,7 @@ Graph : Self {
         let depth: usize = 0
         loop {
             early depth >= 4 => break Guard { left: empty, right: empty }
-            const index = cursor.as<usize>()
-            early index >= routine.tally.values => break Guard { left: empty, right: empty }
-            const owner = routine.arena.scratch[index]
+            const owner = self.owner(cursor)
             early owner == absent => break Guard { left: empty, right: empty }
             const item = graph.node(routine.arena.nodes, owner.as<usize>())
             early item.opcode == 0 => break Guard { left: empty, right: empty }
@@ -227,19 +237,26 @@ Graph : Self {
             blocked: state.blocked || dead,
         }
     }
-    pub fn merge(self: &Self, target: usize, truth: bool, facts: usize) -> Guard {
+    pub fn chain(self: &Self, target: usize, truth: bool) -> Link {
         const routine = self.routine
-        early routine.tally.blocks > 256 => Guard { left: empty, right: empty }
+        const blocks = routine.tally.blocks
+        early blocks > 256 => Link { fact: empty, source: blocks }
         const block = graph.block(routine.arena.blocks, target)
         const need = block.condition
-        early need < block.formal.start.as<u64>() => Guard { left: empty, right: empty }
+        early need < block.formal.start.as<u64>() => Link { fact: empty, source: blocks }
         const slot = need.as<usize>() - block.formal.start
-        early slot >= block.formal.count => Guard { left: empty, right: empty }
+        early slot >= block.formal.count => Link { fact: empty, source: blocks }
         const site = Site { target, slot, origin: 0, truth }
-        let state = Merge { edges: 0, source: routine.tally.blocks, other: empty, blocked: false }
-        for origin in 0..routine.tally.blocks { state = self.intake(state, origin, site) }
-        early state.edges != 2 || !state.blocked || state.source >= routine.tally.blocks => Guard { left: empty, right: empty }
-        Guard { left: routine.arena.scratch[facts + state.source], right: self.single(state.other, truth) }
+        let state = Merge { edges: 0, source: blocks, other: empty, blocked: false }
+        for origin in 0..blocks { state = self.intake(state, origin, site) }
+        early state.edges != 2 || !state.blocked || state.source >= blocks => Link { fact: empty, source: blocks }
+        Link { fact: self.single(state.other, truth), source: state.source }
+    }
+    pub fn merge(self: &Self, target: usize, truth: bool, facts: usize) -> Guard {
+        const routine = self.routine
+        const link = self.chain(target, truth)
+        early link.source >= routine.tally.blocks => Guard { left: empty, right: empty }
+        Guard { left: routine.arena.scratch[facts + link.source], right: link.fact }
     }
     pub fn predicate(self: &Self, entry: graph.Block, fall: bool) -> Guard {
         const item = graph.unpack(entry.condition)

@@ -1,3 +1,4 @@
+import abi.lanes.{integer, wide}
 import abi.select
 import site.text.ascii
 
@@ -12,76 +13,126 @@ Writer : Self {
         early !wide
         self.frame.byte(0x66)
     }
-    fn step(self: &var Self, code: u8, pair: u8, flag: bool) {
-        early !self.frame.shape().has(0x40) => self.short(code, pair, flag)
-        const source = ascii.select(code == 0x51 || code == 0x28, [0, pair & 0x38])
-        self.frame.put(&[0xc5, (ascii.select(self.broad, [0xfc, 0xf8]) ^ source) | ascii.select(flag, [1, 0]), code, pair])
+    fn mark(self: &var Self, left: u8, right: u8) {
+        const bits = ascii.select(left >= 8, [4, 0]) | ascii.select(right >= 8, [1, 0])
+        early bits == 0
+        self.frame.byte(0x40 | bits)
     }
-    fn short(self: &var Self, code: u8, pair: u8, flag: bool) {
+    fn encode(self: &var Self, form: integer.Form, flag: bool) {
+        const pair = 0xc0 | ((form.goal & 7) << 3) | (form.right & 7)
+        const second = ((form.left ^ 15) << 3) | ascii.select(self.broad, [4, 0]) | ascii.select(flag, [1, 0])
+        early form.right < 8 => self.frame.put(&[0xc5, ascii.select(form.goal < 8, [0x80, 0]) | second, form.code, pair])
+        const first = 0x41 | ascii.select(form.goal < 8, [0x80, 0])
+        self.frame.put(&[0xc4, first, second, form.code, pair])
+    }
+    fn short(self: &var Self, form: integer.Form, flag: bool) {
         self.prefix(flag)
-        self.frame.put(&[0x0f, code, pair])
+        self.mark(form.goal, form.right)
+        self.frame.put(&[0x0f, form.code, 0xc0 | ((form.goal & 7) << 3) | (form.right & 7)])
     }
-    fn operate(self: &var Self, code: u8, pair: u8) {
-        self.step(code, pair, self.wide)
+    pub fn copy(self: &var Self, goal: u8, source: u8) {
+        early goal == source
+        const form = integer.Form { code: 0x28, goal, left: 0, right: source }
+        early self.frame.shape().has(0x40) => self.encode(form, false)
+        self.short(form, false)
     }
-    fn compare(self: &var Self, code: u8, pair: u8) {
-        self.operate(0xc2, pair)
+    fn guarded(self: &var Self, form: integer.Form, flag: bool) {
+        const hold = wide.spare(form.goal, form.left)
+        self.copy(hold, form.right)
+        self.copy(form.goal, form.left)
+        self.short(integer.Form { right: hold, ..form }, flag)
+    }
+    fn step(self: &var Self, form: integer.Form, flag: bool) {
+        early self.frame.shape().has(0x40) => self.encode(form, flag)
+        early form.goal == form.right && form.goal != form.left => self.guarded(form, flag)
+        self.copy(form.goal, form.left)
+        self.short(form, flag)
+    }
+    fn unary(self: &var Self, form: integer.Form, flag: bool) {
+        early self.frame.shape().has(0x40) => self.encode(form, flag)
+        self.short(form, flag)
+    }
+    fn operate(self: &var Self, form: integer.Form) {
+        self.step(form, self.wide)
+    }
+    fn compare(self: &var Self, code: u8, form: integer.Form) {
+        self.operate(integer.Form { code: 0xc2, ..form })
         self.frame.byte(code)
     }
-    fn extreme(self: &var Self, minimum: bool) {
+    fn extreme(self: &var Self, form: integer.Form, minimum: bool) {
+        const used = wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right)
+        const a = wide.pick(used)
+        const b = wide.pick(used | wide.bit(a))
+        const c = wide.pick(used | wide.bit(a) | wide.bit(b))
         const opcode = ascii.select(minimum, [0x5d, 0x5f])
-        self.step(0x28, 0xd0, false)
-        self.step(0x28, 0xd9, false)
-        self.operate(opcode, 0xd1)
-        self.operate(opcode, 0xd8)
-        self.operate(ascii.select(minimum, [0x56, 0x54]), 0xd3)
-        self.step(0x28, 0xe0, false)
-        self.compare(3, 0xe1)
-        self.operate(0x58, 0xc1)
-        self.operate(0x54, 0xc4)
-        self.operate(0x55, 0xe2)
-        self.operate(0x56, 0xc4)
+        self.operate(integer.Form { code: opcode, goal: a, ..form })
+        self.operate(integer.Form { code: opcode, goal: b, left: form.right, right: form.left })
+        self.operate(integer.Form { code: ascii.select(minimum, [0x56, 0x54]), goal: a, left: a, right: b })
+        self.compare(3, integer.Form { code: 0, goal: c, ..form })
+        self.operate(integer.Form { code: 0x58, goal: b, ..form })
+        self.operate(integer.Form { code: 0x54, goal: b, left: b, right: c })
+        self.operate(integer.Form { code: 0x55, goal: c, left: c, right: a })
+        self.operate(integer.Form { code: 0x56, goal: form.goal, left: b, right: c })
     }
-    fn pattern(self: &var Self, shift: u8, pair: u8, amount: u8) {
-        early self.frame.shape().has(0x40) => self.frame.put(&[0xc5, 0xf1, 0x76, 0xc9, 0xc5, 0xf1, shift, pair, amount])
-        self.frame.put(&[0x66, 0x0f, 0x76, 0xc9, 0x66, 0x0f, shift, pair, amount])
-    }
-    fn sign(self: &var Self, absolute: bool) {
+    fn pattern(self: &var Self, lane: u8, absolute: bool) {
         const shift = ascii.select(self.wide, [0x73, 0x72])
         const amount = ascii.select(absolute, [1, ascii.select(self.wide, [63, 31])])
-        const pair = ascii.select(absolute, [0xd1, 0xf1])
-        self.pattern(shift, pair, amount)
-        self.join(1)
-        self.operate(ascii.select(absolute, [0x54, 0x57]), 0xc1)
+        const sub = ascii.select(absolute, [2, 6])
+        const pair = 0xc0 | (lane << 3) | lane
+        const turn = 0xc0 | (sub << 3) | lane
+        const lead = 0x81 | ((lane ^ 15) << 3)
+        early self.frame.shape().has(0x40) => self.frame.put(&[0xc5, lead, 0x76, pair, 0xc5, lead, shift, turn, amount])
+        self.frame.put(&[0x66, 0x0f, 0x76, pair, 0x66, 0x0f, shift, turn, amount])
+    }
+    fn sign(self: &var Self, goal: u8, source: u8, absolute: bool) {
+        const hold = wide.spare(goal, source)
+        self.pattern(hold, absolute)
+        self.join(hold)
+        self.operate(integer.Form { code: ascii.select(absolute, [0x54, 0x57]), goal, left: source, right: hold })
     }
     pub fn join(self: &var Self, lane: u8) {
         early !self.broad
-        self.frame.put(&[0xc4, 0xe3, 0x7d ^ (lane << 3), 0x18, 0xc0 | (lane << 3) | lane, 1])
+        const first = 0x43 | ascii.select(lane < 8, [0xa0, 0])
+        const second = 0x05 | ((lane ^ 15) << 3)
+        const low = lane & 7
+        self.frame.put(&[0xc4, first, second, 0x18, 0xc0 | (low << 3) | low, 1])
     }
-    pub fn apply(self: &var Self, code: u8) {
+    fn multiply(self: &var Self, form: integer.Form) {
+        const first = 0x42 | ascii.select(form.goal < 8, [0x80, 0]) | ascii.select(form.right < 8, [0x20, 0])
+        const second = ascii.select(self.wide, [0x81, 0x01]) | ascii.select(self.broad, [4, 0]) | ((form.left ^ 15) << 3)
+        self.frame.put(&[0xc4, first, second, form.code, 0xc0 | ((form.goal & 7) << 3) | (form.right & 7)])
+    }
+    pub fn fused(self: &var Self, form: integer.Form, third: u8) {
+        early form.goal == third => self.multiply(integer.Form { code: 0xb8, ..form })
+        early form.goal == form.left => self.multiply(integer.Form { code: 0xa8, goal: form.goal, left: form.right, right: third })
+        early form.goal == form.right => self.multiply(integer.Form { code: 0xa8, right: third, ..form })
+        self.copy(form.goal, form.left)
+        self.multiply(integer.Form { code: 0xa8, goal: form.goal, left: form.right, right: third })
+    }
+    pub fn apply(self: &var Self, form: integer.Form) {
         const codes: [u8; 4] = [0x58, 0x5c, 0x59, 0x5e]
-        early code == 7 || code == 8 => self.sign(code == 8)
-        early code == 9 => self.operate(0x51, 0xc0)
-        early code >= 10 && code <= 13 => self.operate(codes[(code - 10).as<usize>()], 0xc1)
-        early code == 14 || code == 15 => self.extreme(code == 14)
-        const mode = ascii.select(self.wide, [0xf1, 0x71]) | ascii.select(self.broad, [4, 0])
-        self.frame.put(&[0xc4, 0xe2, mode, 0xa8, 0xc2])
+        early form.code == 7 || form.code == 8 => self.sign(form.goal, form.left, form.code == 8)
+        early form.code == 9 => self.unary(integer.Form { code: 0x51, goal: form.goal, left: 0, right: form.left }, self.wide)
+        early form.code >= 10 && form.code <= 13 => self.operate(integer.Form { code: codes[(form.code - 10).as<usize>()], ..form })
+        self.extreme(form, form.code == 14)
     }
-    pub fn mask(self: &var Self, code: u8) {
+    pub fn mask(self: &var Self, code: u8, left: u8, right: u8) {
         const predicates: [u8; 6] = [0, 4, 1, 2, 1, 2]
         const flip = code > 20
-        self.compare(predicates[(code - 17).as<usize>()], ascii.select(flip, [0xc8, 0xc1]))
-        const lane = ascii.select(flip, [1, 0])
-        self.operate(0x50, 0xc0 | lane)
+        const first = ascii.select(flip, [right, left])
+        const second = ascii.select(flip, [left, right])
+        const hold = wide.spare(first, second)
+        self.compare(predicates[(code - 17).as<usize>()], integer.Form { code: 0, goal: hold, left: first, right: second })
+        self.unary(integer.Form { code: 0x50, goal: 0, left: 0, right: hold }, self.wide)
     }
     fn combine(self: &var Self, code: u8, both: bool) {
         early !both
-        self.apply(code)
+        self.apply(integer.Form { code, goal: 0, left: 0, right: 1 })
     }
     fn narrow(self: &var Self, code: u8) {
         early self.wide
-        self.step(0x12, 0xc8, false)
-        self.apply(code)
+        self.step(integer.Form { code: 0x12, goal: 1, left: 1, right: 0 }, false)
+        self.apply(integer.Form { code, goal: 0, left: 0, right: 1 })
     }
     fn align(self: &var Self, amount: u8) {
         early self.frame.shape().has(0x40) => self.frame.put(&[0xc5, 0xf1, 0x73, 0xd8, amount])
@@ -91,6 +142,6 @@ Writer : Self {
         self.combine(code, both)
         self.narrow(code)
         self.align(ascii.select(self.wide, [8, 4]))
-        self.apply(code)
+        self.apply(integer.Form { code, goal: 0, left: 0, right: 1 })
     }
 }

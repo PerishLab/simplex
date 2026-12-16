@@ -1,5 +1,7 @@
 import intel.abi.lanes.cipher.core
+import intel.abi.lanes.{integer, wide}
 import intel.abi.select
+import site.text.ascii
 
 pub view Writer {
     pub frame: &var select.Frame
@@ -8,22 +10,59 @@ pub view Writer {
 }
 
 Writer : Self {
-    fn wide(self: &var Self, mask: u8) {
+    fn base(self: &var Self, broad: bool, modern: bool) -> integer.Writer {
+        integer.Writer { frame: self.frame, lane: 2, broad, modern }
+    }
+    fn extract(self: &var Self, goal: u8, source: u8) {
+        const first = 0x43 | ascii.select(source < 8, [0x80, 0]) | ascii.select(goal < 8, [0x20, 0])
+        self.frame.put(&[0xc4, first, 0x7d, 0x39, 0xc0 | ((source & 7) << 3) | (goal & 7), 1])
+    }
+    fn insert(self: &var Self, goal: u8, left: u8, right: u8) {
+        const first = 0x43 | ascii.select(goal < 8, [0x80, 0]) | ascii.select(right < 8, [0x20, 0])
+        const second = 0x05 | ((left ^ 15) << 3)
+        self.frame.put(&[0xc4, first, second, 0x38, 0xc0 | ((goal & 7) << 3) | (right & 7), 1])
+    }
+    fn wide(self: &var Self, form: integer.Form, mask: u8) {
         const miss = core.probe(self.frame, 0x40)
-        self.frame.put(&[0xc4, 0xe3, 0x7d, 0x44, 0xc1, mask])
+        self.base(true, true).triple(integer.Form { code: 0x44, ..form }, mask)
         let skip = self.frame.encode()
         const done = skip.open(0xeb)
         core.close(self.frame, miss)
-        self.frame.put(&[0xc4, 0xe3, 0x7d, 0x39, 0xc2, 0x01, 0xc4, 0xe3, 0x7d, 0x39, 0xcb, 0x01])
-        self.frame.put(&[0xc4, 0xe3, 0x79, 0x44, 0xc1, mask, 0xc4, 0xe3, 0x69, 0x44, 0xd3, mask])
-        self.frame.put(&[0xc4, 0xe3, 0x7d, 0x38, 0xc2, 0x01])
+        const used = wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right)
+        const first = wide.pick(used)
+        const second = wide.pick(used | wide.bit(first))
+        self.extract(first, form.left)
+        self.extract(second, form.right)
+        let half = self.base(false, true)
+        half.triple(integer.Form { code: 0x44, ..form }, mask)
+        half.triple(integer.Form { code: 0x44, goal: first, left: first, right: second }, mask)
+        self.insert(form.goal, form.goal, first)
         core.close(self.frame, done)
     }
     fn shift(self: &var Self, lane: u8, high: bool) {
         early !high
         self.frame.put(&[0x66, 0x0f, 0x73, 0xd8 | lane, 8])
     }
-    fn portable(self: &var Self, mask: u8) {
+    fn swap(self: &var Self) {
+        let emit = self.base(false, false)
+        emit.copy(2, 0)
+        emit.copy(0, 1)
+        emit.copy(1, 2)
+    }
+    fn reverse(self: &var Self, left: u8) {
+        let emit = self.base(false, false)
+        emit.copy(1, 0)
+        emit.copy(0, left)
+    }
+    fn stage(self: &var Self, form: integer.Form) {
+        early form.left == 1 && form.right == 0 => self.swap()
+        early form.right == 0 => self.reverse(form.left)
+        let emit = self.base(false, false)
+        emit.copy(0, form.left)
+        emit.copy(1, form.right)
+    }
+    fn portable(self: &var Self, form: integer.Form, mask: u8) {
+        self.stage(form)
         self.shift(0, (mask & 1) != 0)
         self.shift(1, (mask & 16) != 0)
         self.frame.put(&[0x66, 0x48, 0x0f, 0x7e, 0xc0, 0x66, 0x48, 0x0f, 0x7e, 0xc9])
@@ -32,11 +71,12 @@ Writer : Self {
         self.frame.put(&[0x49, 0x31, 0xc0, 0x4c, 0x89, 0xd8, 0x48, 0x21, 0xf0, 0x49, 0x31, 0xc1, 0x4d, 0x0f, 0xa4, 0xd3])
         self.frame.put(&[0x01, 0x49, 0xd1, 0xe2, 0x48, 0xd1, 0xe9, 0xff, 0xcf, 0x75, 0xd6])
         self.frame.put(&[0x66, 0x49, 0x0f, 0x6e, 0xc0, 0x66, 0x49, 0x0f, 0x6e, 0xc9, 0x66, 0x0f, 0x6c, 0xc1])
+        let emit = self.base(false, false)
+        emit.copy(form.goal, 0)
     }
-    pub fn apply(self: &var Self, mask: u8) {
-        early !self.modern => self.portable(mask)
-        early self.broad => self.wide(mask)
-        early self.frame.shape().has(0x40) => self.frame.put(&[0xc4, 0xe3, 0x79, 0x44, 0xc1, mask])
-        self.frame.put(&[0x66, 0x0f, 0x3a, 0x44, 0xc1, mask])
+    pub fn apply(self: &var Self, form: integer.Form, mask: u8) {
+        early !self.modern => self.portable(form, mask)
+        early self.broad => self.wide(form, mask)
+        self.base(false, self.frame.shape().has(0x40)).triple(integer.Form { code: 0x44, ..form }, mask)
     }
 }

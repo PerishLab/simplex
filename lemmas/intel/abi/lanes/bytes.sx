@@ -1,6 +1,6 @@
-import abi.lanes.integer
+import abi.lanes.{integer, wide}
 import abi.select
-import site.text.ascii
+import site.text.{ascii, operators}
 
 pub view Writer {
     pub frame: &var select.Frame
@@ -13,87 +13,158 @@ Writer : Self {
     fn base(self: &var Self) -> integer.Writer {
         integer.Writer { frame: self.frame, lane: self.lane, broad: self.broad, modern: self.modern }
     }
-    pub fn shuffle(self: &var Self) {
-        early !self.modern => self.portable()
-        self.frame.put(&[0x41, 0xbb, 0x70, 0x70, 0x70, 0x70, 0xc4, 0xc1, 0x79, 0x6e, 0xd3])
-        self.frame.put(&[0xc4, 0xe2, ascii.select(self.broad, [0x7d, 0x79]), 0x58, 0xd2])
+    fn mark(self: &var Self, left: u8, right: u8) {
+        const bits = ascii.select(left >= 8, [4, 0]) | ascii.select(right >= 8, [1, 0])
+        early bits == 0
+        self.frame.byte(0x40 | bits)
+    }
+    fn swap(self: &var Self) {
         let emit = self.base()
-        emit.binary(integer.Form { code: 0xdc, goal: 1, left: 1, right: 2 })
-        emit.prefix(integer.Form { code: 0x00, goal: 0, left: 0, right: 1 })
+        emit.copy(2, 0)
+        emit.copy(0, 1)
+        emit.copy(1, 2)
+    }
+    fn reverse(self: &var Self, left: u8) {
+        let emit = self.base()
+        emit.copy(1, 0)
+        emit.copy(0, left)
+    }
+    fn stage(self: &var Self, form: integer.Form) {
+        early form.left == 1 && form.right == 0 => self.swap()
+        early form.right == 0 => self.reverse(form.left)
+        let emit = self.base()
+        emit.copy(0, form.left)
+        emit.copy(1, form.right)
+    }
+    fn fallback(self: &var Self, form: integer.Form) {
+        self.stage(form)
+        self.portable()
+        let emit = self.base()
+        emit.copy(form.goal, 0)
+    }
+    pub fn shuffle(self: &var Self, form: integer.Form) {
+        early !self.modern => self.fallback(form)
+        const used = wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right)
+        const first = wide.pick(used)
+        const second = wide.pick(used | wide.bit(first))
+        self.frame.put(&[0x41, 0xbb, 0x70, 0x70, 0x70, 0x70, 0xc4, 0xc1, 0x79, 0x6e, 0xc3 | (second << 3)])
+        self.frame.put(&[0xc4, 0xe2, ascii.select(self.broad, [0x7d, 0x79]), 0x58, 0xc0 | (second << 3) | second])
+        let emit = self.base()
+        emit.binary(integer.Form { code: 0xdc, goal: first, left: form.right, right: second })
+        emit.prefix(integer.Form { code: 0x00, right: first, ..form })
     }
     fn portable(self: &var Self) {
         self.frame.put(&[0x48, 0x83, 0xec, 0x30, 0xf3, 0x0f, 0x7f, 0x04, 0x24, 0xf3, 0x0f, 0x7f, 0x4c, 0x24, 0x10, 0x31, 0xc9])
         self.frame.put(&[0x0f, 0xb6, 0x44, 0x0c, 0x10, 0x31, 0xd2, 0x83, 0xf8, 0x10, 0x73, 0x03, 0x8a, 0x14, 0x04, 0x88, 0x54, 0x0c, 0x20])
         self.frame.put(&[0x48, 0xff, 0xc1, 0x48, 0x83, 0xf9, 0x10, 0x72, 0xe4, 0xf3, 0x0f, 0x6f, 0x44, 0x24, 0x20, 0x48, 0x83, 0xc4, 0x30])
     }
-    pub fn part(self: &var Self, even: bool) {
-        early self.lane == 2 => self.base().binary(integer.Form { code: ascii.select(even, [0x6c, 0x6d]), goal: 0, left: 0, right: 1 })
-        early self.lane == 1 => self.words(even)
-        self.unzip(even)
+    pub fn part(self: &var Self, form: integer.Form, even: bool) {
+        early self.lane == 2 => self.base().binary(integer.Form { code: ascii.select(even, [0x6c, 0x6d]), ..form })
+        early self.lane == 1 => self.words(form, even)
+        self.unzip(form, even)
     }
-    fn words(self: &var Self, even: bool) {
+    fn mix(self: &var Self, goal: u8, right: u8, mask: u8) {
+        self.mark(goal, right)
+        self.frame.put(&[0x0f, 0xc6, 0xc0 | ((goal & 7) << 3) | (right & 7), mask])
+    }
+    fn wide(self: &var Self, form: integer.Form, mask: u8) {
+        const pair = 0xc0 | ((form.goal & 7) << 3) | (form.right & 7)
+        const second = ((form.left ^ 15) << 3) | ascii.select(self.broad, [4, 0])
+        early form.right < 8 => self.frame.put(&[0xc5, ascii.select(form.goal < 8, [0x80, 0]) | second, 0xc6, pair, mask])
+        self.frame.put(&[0xc4, 0x41 | ascii.select(form.goal < 8, [0x80, 0]), second, 0xc6, pair, mask])
+    }
+    fn guarded(self: &var Self, form: integer.Form, mask: u8) {
+        const hold = wide.spare(form.goal, form.left)
+        let emit = self.base()
+        emit.copy(hold, form.right)
+        emit.copy(form.goal, form.left)
+        self.mix(form.goal, hold, mask)
+    }
+    fn words(self: &var Self, form: integer.Form, even: bool) {
         const mask = ascii.select(even, [0x88, 0xdd])
-        early self.modern => self.frame.put(&[0xc5, ascii.select(self.broad, [0xfc, 0xf8]), 0xc6, 0xc1, mask])
-        self.frame.put(&[0x0f, 0xc6, 0xc1, mask])
-    }
-    fn unzip(self: &var Self, even: bool) {
-        self.even(even)
+        early self.modern => self.wide(form, mask)
+        early form.goal == form.right && form.goal != form.left => self.guarded(form, mask)
         let emit = self.base()
-        emit.shift(integer.Form { code: 0x71, goal: 0, left: 2, right: 0 }, 8)
-        emit.shift(integer.Form { code: 0x71, goal: 1, left: 2, right: 1 }, 8)
-        emit.binary(integer.Form { code: 0x67, goal: 0, left: 0, right: 1 })
+        emit.copy(form.goal, form.left)
+        self.mix(form.goal, form.right, mask)
     }
-    fn even(self: &var Self, flag: bool) {
-        early !flag
+    fn lead(self: &var Self, form: integer.Form, first: u8, second: u8) {
         let emit = self.base()
-        emit.shift(integer.Form { code: 0x71, goal: 0, left: 6, right: 0 }, 8)
-        emit.shift(integer.Form { code: 0x71, goal: 1, left: 6, right: 1 }, 8)
+        emit.shift(integer.Form { code: 0x71, goal: first, left: 6, right: form.left }, 8)
+        emit.shift(integer.Form { code: 0x71, goal: second, left: 6, right: form.right }, 8)
+        emit.shift(integer.Form { code: 0x71, goal: first, left: 2, right: first }, 8)
+        emit.shift(integer.Form { code: 0x71, goal: second, left: 2, right: second }, 8)
+        emit.binary(integer.Form { code: 0x67, goal: form.goal, left: first, right: second })
     }
-    pub fn dot(self: &var Self) {
+    fn unzip(self: &var Self, form: integer.Form, even: bool) {
+        const used = wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right)
+        const first = wide.pick(used)
+        const second = wide.pick(used | wide.bit(first))
+        early even => self.lead(form, first, second)
         let emit = self.base()
-        emit.ones(4)
-        emit.shift(integer.Form { code: 0x71, goal: 4, left: 2, right: 4 }, 8)
-        emit.binary(integer.Form { code: 0xdb, goal: 2, left: 0, right: 4 })
-        emit.binary(integer.Form { code: 0xdb, goal: 3, left: 1, right: 4 })
-        emit.shift(integer.Form { code: 0x71, goal: 0, left: 2, right: 0 }, 8)
-        emit.shift(integer.Form { code: 0x71, goal: 1, left: 2, right: 1 }, 8)
-        emit.binary(integer.Form { code: 0xf5, goal: 2, left: 2, right: 3 })
-        emit.binary(integer.Form { code: 0xf5, goal: 0, left: 0, right: 1 })
-        emit.binary(integer.Form { code: 0xfe, goal: 0, left: 0, right: 2 })
+        emit.shift(integer.Form { code: 0x71, goal: first, left: 2, right: form.left }, 8)
+        emit.shift(integer.Form { code: 0x71, goal: second, left: 2, right: form.right }, 8)
+        emit.binary(integer.Form { code: 0x67, goal: form.goal, left: first, right: second })
     }
-    fn count(self: &var Self, pair: u8) {
+    pub fn dot(self: &var Self, form: integer.Form) {
+        const used = wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right)
+        const mask = wide.pick(used)
+        const first = wide.pick(used | wide.bit(mask))
+        const second = wide.pick(used | wide.bit(mask) | wide.bit(first))
+        let emit = self.base()
+        emit.ones(mask)
+        emit.shift(integer.Form { code: 0x71, goal: mask, left: 2, right: mask }, 8)
+        emit.binary(integer.Form { code: 0xdb, goal: first, left: form.left, right: mask })
+        emit.binary(integer.Form { code: 0xdb, goal: second, left: form.right, right: mask })
+        emit.binary(integer.Form { code: 0xf5, goal: first, left: first, right: second })
+        emit.shift(integer.Form { code: 0x71, goal: second, left: 2, right: form.left }, 8)
+        emit.shift(integer.Form { code: 0x71, goal: mask, left: 2, right: form.right }, 8)
+        emit.binary(integer.Form { code: 0xf5, goal: second, left: second, right: mask })
+        emit.binary(integer.Form { code: 0xfe, goal: form.goal, left: first, right: second })
+    }
+    fn count(self: &var Self, lane: u8) {
+        const pair = 0xc3 | (lane << 3)
         early self.modern => self.frame.put(&[0xc4, 0xc1, 0xf9, 0x6e, pair])
         self.frame.put(&[0x66, 0x49, 0x0f, 0x6e, pair])
     }
-    pub fn rotate(self: &var Self, code: u8, operand: u64) {
+    pub fn rotate(self: &var Self, form: integer.Form, operand: u64) {
         const width = ascii.select(self.lane == 1, [32, 64])
-        early code >= 54 => self.constant(code, width, operand)
+        early form.code >= 54 => self.constant(form, width, operand)
+        const used = wide.bit(form.goal) | wide.bit(form.left)
+        const first = wide.pick(used)
+        const second = wide.pick(used | wide.bit(first))
+        const hold = wide.pick(used | wide.bit(first) | wide.bit(second))
         self.frame.put(&[0x41, 0x83, 0xe3, width - 1])
-        self.count(0xcb)
+        self.count(first)
         const left = ascii.select(self.lane == 1, [0xf2, 0xf3])
         const right = ascii.select(self.lane == 1, [0xd2, 0xd3])
-        early code == 50 => self.base().binary(integer.Form { code: left, goal: 0, left: 0, right: 1 })
-        early code == 51 => self.base().binary(integer.Form { code: right, goal: 0, left: 0, right: 1 })
+        early form.code == 50 => self.base().binary(integer.Form { code: left, right: first, ..form })
+        early form.code == 51 => self.base().binary(integer.Form { code: right, right: first, ..form })
         self.frame.put(&[0x49, 0xf7, 0xdb, 0x49, 0x83, 0xc3, width])
-        self.count(0xd3)
+        self.count(second)
         let emit = self.base()
-        emit.binary(integer.Form { code: ascii.select(code == 52, [left, right]), goal: 3, left: 0, right: 1 })
-        emit.binary(integer.Form { code: ascii.select(code == 52, [right, left]), goal: 4, left: 0, right: 2 })
-        emit.binary(integer.Form { code: 0xeb, goal: 0, left: 3, right: 4 })
+        emit.binary(integer.Form { code: ascii.select(form.code == 52, [left, right]), goal: hold, right: first, ..form })
+        emit.binary(integer.Form { code: ascii.select(form.code == 52, [right, left]), right: second, ..form })
+        emit.binary(integer.Form { code: 0xeb, goal: form.goal, left: form.goal, right: hold })
     }
-    fn constant(self: &var Self, code: u8, width: u8, operand: u64) {
+    fn keep(self: &var Self, form: integer.Form) {
+        let emit = self.base()
+        emit.copy(form.goal, form.left)
+    }
+    fn constant(self: &var Self, form: integer.Form, width: u8, operand: u64) {
         const amount = ((operand >> 16).as<u8>()) & (width - 1)
-        early amount == 0
-        self.fixed(code, width, amount)
+        early amount == 0 => self.keep(form)
+        self.fixed(form, width, amount)
     }
-    fn fixed(self: &var Self, code: u8, width: u8, amount: u8) {
+    fn fixed(self: &var Self, form: integer.Form, width: u8, amount: u8) {
         const opcode = ascii.select(self.lane == 1, [0x72, 0x73])
         let emit = self.base()
-        early code == 54 => emit.shift(integer.Form { code: opcode, goal: 0, left: 6, right: 0 }, amount)
-        early code == 55 => emit.shift(integer.Form { code: opcode, goal: 0, left: 2, right: 0 }, amount)
-        emit.shift(integer.Form { code: opcode, goal: 1, left: ascii.select(code == 56, [6, 2]), right: 0 }, amount)
-        emit.shift(integer.Form { code: opcode, goal: 0, left: ascii.select(code == 56, [2, 6]), right: 0 }, width - amount)
-        emit.binary(integer.Form { code: 0xeb, goal: 0, left: 0, right: 1 })
+        early form.code == 54 => emit.shift(integer.Form { code: opcode, goal: form.goal, left: 6, right: form.left }, amount)
+        early form.code == 55 => emit.shift(integer.Form { code: opcode, goal: form.goal, left: 2, right: form.left }, amount)
+        const hold = wide.spare(form.goal, form.left)
+        emit.shift(integer.Form { code: opcode, goal: hold, left: ascii.select(form.code == 56, [6, 2]), right: form.left }, amount)
+        emit.shift(integer.Form { code: opcode, goal: form.goal, left: ascii.select(form.code == 56, [2, 6]), right: form.left }, width - amount)
+        emit.binary(integer.Form { code: 0xeb, goal: form.goal, left: form.goal, right: hold })
     }
     pub fn sum(self: &var Self, both: bool) {
         early self.lane == 0 => self.bytes(both)
@@ -147,22 +218,52 @@ Writer : Self {
         early !both
         self.add()
     }
-    pub fn bits(self: &var Self) {
-        const code: [u8; 3] = [0xd7, 0x50, 0x50]
-        const lead: [u8; 3] = [0xfd, 0xfc, 0xfd]
-        early self.modern => self.frame.put(&[0xc5, lead[self.lane] ^ ascii.select(self.broad, [0, 4]), code[self.lane], 0xc0])
-        early self.lane == 1 => self.frame.put(&[0x0f, 0x50, 0xc0])
-        self.frame.put(&[0x66, 0x0f, code[self.lane], 0xc0])
+    fn single(self: &var Self, source: u8) {
+        self.mark(0, source)
+        self.frame.put(&[0x0f, 0x50, 0xc0 | (source & 7)])
     }
-    pub fn probe(self: &var Self) {
-        self.base().zero(1)
-        self.base().binary(integer.Form { code: 0x74, goal: 0, left: 0, right: 1 })
-        self.check()
+    pub fn bits(self: &var Self, source: u8) {
+        const code: [u8; 3] = [0xd7, 0x50, 0x50]
+        const lead: [u8; 3] = [0x7d, 0x7c, 0x7d]
+        const mode = lead[self.lane] ^ ascii.select(self.broad, [0, 4])
+        const low = source & 7
+        early self.modern && source < 8 => self.frame.put(&[0xc5, 0x80 | mode, code[self.lane], 0xc0 | low])
+        early self.modern => self.frame.put(&[0xc4, 0xc1, mode, code[self.lane], 0xc0 | low])
+        early self.lane == 1 => self.single(source)
+        self.frame.byte(0x66)
+        self.mark(0, source)
+        self.frame.put(&[0x0f, code[self.lane], 0xc0 | low])
+    }
+    pub fn probe(self: &var Self, source: u8) {
+        const hold = wide.spare(source, 255)
+        self.base().zero(hold)
+        self.base().binary(integer.Form { code: 0x74, goal: hold, left: hold, right: source })
+        self.check(hold)
         self.frame.put(&[0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0])
     }
-    fn check(self: &var Self) {
-        early self.broad => self.frame.put(&[0xc5, 0xfd, 0xd7, 0xc0, 0x83, 0xf8, 0xff])
-        early self.modern => self.frame.put(&[0xc5, 0xf9, 0xd7, 0xc0, 0x3d, 0xff, 0xff, 0x00, 0x00])
-        self.frame.put(&[0x66, 0x0f, 0xd7, 0xc0, 0x3d, 0xff, 0xff, 0x00, 0x00])
+    pub fn join(self: &var Self, double: bool) {
+        early !double
+        const shift: [u8; 3] = [16, 4, 2]
+        self.frame.put(&[0xc1, 0xe0, shift[self.lane], 0x44, 0x09, 0xd8])
+    }
+    pub fn verify(self: &var Self, double: bool, check: bool) {
+        early !check
+        const width: [u64; 3] = [16, 4, 2]
+        const total = width[self.lane] * operators.widen(self.broad || double, 2, 1)
+        const full = (1 << total) - 1
+        self.frame.byte(0x3d)
+        self.frame.little(4, full)
+        self.frame.put(&[0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0])
+    }
+    pub fn patch(self: &var Self, lane: u8, offset: u8, width: u8) {
+        early self.modern => self.frame.vector().change(lane, offset, width)
+        self.frame.put(&[0x66, 0x0f, 0x76, 0xdb, 0x66, 0x0f, 0x73, 0xdb, 16 - width])
+        self.frame.put(&[0x66, 0x0f, 0x73, 0xfb, offset, 0x66, 0x0f, 0x73, 0xfa, offset])
+        self.frame.put(&[0x66, 0x0f, 0xdf, 0xd8 | lane, 0x66, 0x0f, 0xeb, 0xda, 0x66, 0x0f, 0x6f, 0xc3 | (lane << 3)])
+    }
+    fn check(self: &var Self, lane: u8) {
+        early self.broad => self.frame.put(&[0xc5, 0xfd, 0xd7, 0xc0 | lane, 0x83, 0xf8, 0xff])
+        early self.modern => self.frame.put(&[0xc5, 0xf9, 0xd7, 0xc0 | lane, 0x3d, 0xff, 0xff, 0x00, 0x00])
+        self.frame.put(&[0x66, 0x0f, 0xd7, 0xc0 | lane, 0x3d, 0xff, 0xff, 0x00, 0x00])
     }
 }

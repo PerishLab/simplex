@@ -1,0 +1,205 @@
+import pass.control.window
+import ssa.graph
+
+const span: u64 = 0x100000000
+const seed: u64 = 0x7fffffff
+
+pub view Table {
+    pub routine: &graph.Routine
+    pub parent: usize
+    pub head: usize
+    pub tail: usize
+}
+
+Table : Copy {}
+
+pub struct Check {
+    pub block: usize
+    pub base: u64
+    pub width: u64
+    pub fact: window.Fact
+}
+
+Check : Copy {}
+
+struct Loop {
+    header: usize
+    slot: usize
+    base: u64
+    width: u64
+    fact: window.Fact
+}
+
+Loop : Copy {}
+
+struct Edge {
+    origin: usize
+    branch: graph.Branch
+}
+
+Edge : Copy {}
+
+struct Tally {
+    live: bool
+    entered: bool
+}
+
+Tally : Copy {}
+
+pub fn dominates(scratch: &[u64], parent: usize, root: usize, block: usize) -> bool {
+    let cursor = block
+    loop {
+        early cursor == root => break true
+        early cursor == 0 => break false
+        const next = scratch[parent + cursor]
+        early next == window.absent => break false
+        cursor = next.as<usize>()
+    }
+}
+
+Table : Self {
+    fn owner(self: &Self, value: u64) -> u64 {
+        const routine = self.routine
+        const index = value.as<usize>()
+        early index >= routine.tally.values => window.absent
+        routine.arena.scratch[index]
+    }
+    fn span(self: &Self, left: u64, right: u64) -> Option<window.Offset> {
+        const routine = self.routine
+        const probe = window.Graph { routine }
+        const sub = probe.subtracted(left)?
+        const minus = probe.literal(sub.count.as<u64>())?
+        early minus == 0 || minus == 0xffffffffffffffff => Option.none
+        const owner = self.owner(right)
+        early owner == window.absent => Option.none
+        const item = graph.node(routine.arena.nodes, owner.as<usize>())
+        early item.opcode != 9 || item.inputs.count != 2 => Option.none
+        const base = routine.arena.inputs[item.inputs.start]
+        const width = probe.literal(routine.arena.inputs[item.inputs.start + 1])?
+        early base != sub.start.as<u64>() || width != minus + 1 => Option.none
+        Option.some(window.Offset { base, shift: minus })
+    }
+    fn other(self: &Self, value: u64, left: u64, right: u64) -> window.Offset {
+        switch self.span(right, left) {
+            Option.some(found) => found
+            Option.none => window.Offset { base: value, shift: 0 }
+        }
+    }
+    pub fn margin(self: &Self, value: u64) -> window.Offset {
+        const routine = self.routine
+        const owner = self.owner(value)
+        early owner == window.absent => window.Offset { base: value, shift: 0 }
+        const item = graph.node(routine.arena.nodes, owner.as<usize>())
+        early item.opcode != 48 || item.inputs.count != 2 => window.Offset { base: value, shift: 0 }
+        const left = routine.arena.inputs[item.inputs.start]
+        const right = routine.arena.inputs[item.inputs.start + 1]
+        switch self.span(left, right) {
+            Option.some(found) => found
+            Option.none => self.other(value, left, right)
+        }
+    }
+    fn holds(self: &Self, block: usize, want: window.Fact) -> bool {
+        const routine = self.routine
+        const goal = want
+        let cursor = block
+        loop {
+            early goal.satisfies(routine.arena.scratch[self.head + cursor]) => break true
+            early goal.satisfies(routine.arena.scratch[self.tail + cursor]) => break true
+            early cursor == 0 => break false
+            const next = routine.arena.scratch[self.parent + cursor]
+            early next == window.absent => break false
+            cursor = next.as<usize>()
+        }
+    }
+    fn capped(self: &Self, word: u64, check: Check) -> bool {
+        early word == window.empty => false
+        const fact = window.decode(word)
+        early fact.left != check.base => false
+        switch (window.Graph { routine: self.routine }).literal(fact.right) {
+            Option.none => false
+            Option.some(value) => {
+                const bound = 0xffffffffffffffff - check.width
+                early !fact.tight => value <= bound
+                value == 0 || value - 1 <= bound
+            }
+        }
+    }
+    fn small(self: &Self, check: Check) -> bool {
+        const routine = self.routine
+        let cursor = check.block
+        loop {
+            const one = routine.arena.scratch[self.head + cursor]
+            early self.capped(one, check) => break true
+            const two = routine.arena.scratch[self.tail + cursor]
+            early self.capped(two, check) => break true
+            early cursor == 0 => break false
+            const next = routine.arena.scratch[self.parent + cursor]
+            early next == window.absent => break false
+            cursor = next.as<usize>()
+        }
+    }
+    fn header(self: &Self, block: usize, base: u64) -> usize {
+        const routine = self.routine
+        let cursor = block
+        loop {
+            const formal = graph.block(routine.arena.blocks, cursor).formal
+            const inside = base >= formal.start.as<u64>() && base < (formal.start + formal.count).as<u64>()
+            early inside => break cursor
+            early cursor == 0 => break routine.tally.blocks
+            const next = routine.arena.scratch[self.parent + cursor]
+            early next == window.absent => break routine.tally.blocks
+            cursor = next.as<usize>()
+        }
+    }
+    fn entry(self: &Self, incoming: u64) -> bool {
+        switch (window.Graph { routine: self.routine }).literal(incoming) {
+            Option.some(start) => start <= seed
+            Option.none => false
+        }
+    }
+    fn step(self: &Self, incoming: u64, ring: Loop) -> bool {
+        early incoming == ring.base => true
+        const part = (window.Graph { routine: self.routine }).offset(incoming)
+        part.base == ring.base && part.shift <= ring.width
+    }
+    fn edge(self: &Self, link: Edge, ring: Loop) -> Tally {
+        early link.branch.target != ring.header => Tally { live: true, entered: false }
+        early ring.slot >= link.branch.inputs.count => Tally { live: false, entered: false }
+        const routine = self.routine
+        const incoming = routine.arena.inputs[link.branch.inputs.start + ring.slot]
+        const back = dominates(routine.arena.scratch, self.parent, ring.header, link.origin)
+        early back => Tally { live: self.holds(link.origin, ring.fact) && self.step(incoming, ring), entered: false }
+        Tally { live: self.entry(incoming), entered: true }
+    }
+    fn scan(self: &Self, ring: Loop) -> bool {
+        const routine = self.routine
+        let entered = false
+        for origin in 0..routine.tally.blocks {
+            early origin != 0 && routine.arena.scratch[self.parent + origin] == window.absent => continue
+            const item = graph.block(routine.arena.blocks, origin)
+            early item.term.raw() == 0 => continue
+            const one = self.edge(Edge { origin, branch: item.taken }, ring)
+            early !one.live => false
+            entered = entered || one.entered
+            early item.term.raw() < 2 => continue
+            const two = self.edge(Edge { origin, branch: item.fall }, ring)
+            early !two.live => false
+            entered = entered || two.entered
+        }
+        entered
+    }
+    fn induced(self: &Self, check: Check) -> bool {
+        const routine = self.routine
+        early check.width > span => false
+        const index = check.base.as<usize>()
+        early index >= routine.tally.values || routine.arena.scratch[index] != window.absent => false
+        const root = self.header(check.block, check.base)
+        early root >= routine.tally.blocks => false
+        const slot = index - graph.block(routine.arena.blocks, root).formal.start
+        self.scan(Loop { header: root, slot, base: check.base, width: check.width, fact: check.fact })
+    }
+    pub fn safe(self: &Self, check: Check) -> bool {
+        early self.small(check) => true
+        self.induced(check)
+    }
+}
