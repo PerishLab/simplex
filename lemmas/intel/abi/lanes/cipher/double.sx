@@ -1,9 +1,11 @@
 import intel.abi.lanes.cipher.core
+import intel.abi.lanes.{integer, wide}
 import intel.abi.select
 import site.text.ascii
 
 pub view Writer {
     pub frame: &var select.Frame
+    pub modern: bool
 }
 
 struct Route {
@@ -31,21 +33,49 @@ struct Lanes {
 Lanes : Copy {}
 
 Writer : Self {
+    fn base(self: &var Self) -> integer.Writer {
+        integer.Writer { frame: self.frame, lane: 2, broad: false, modern: self.modern }
+    }
     fn emit(self: &var Self, code: u8, goal: u8, source: u8) {
         core.Emitter { frame: self.frame, wide: true }.emit(code, core.Operand { goal, source })
     }
     fn turn(self: &var Self, goal: u8, mode: u8, amount: u8) {
         core.Emitter { frame: self.frame, wide: true }.turn(goal, core.Shift { mode, amount })
     }
-    fn pull(self: &var Self, lane: u8, low: u8, high: u8) {
-        self.frame.put(&[0x66, 0x48 | ascii.select(low >= 8, [1, 0]), 0x0f, 0x7e, 0xc0 | (lane << 3) | (low & 7)])
-        self.frame.put(&[0x66, 0x0f, 0x73, 0xd8 | lane, 8])
-        self.frame.put(&[0x66, 0x48 | ascii.select(high >= 8, [1, 0]), 0x0f, 0x7e, 0xc0 | (lane << 3) | (high & 7)])
+    fn grab(self: &var Self, lane: u8, goal: u8) {
+        const first = 0x41 | ascii.select(lane < 8, [0x80, 0]) | ascii.select(goal < 8, [0x20, 0])
+        self.frame.put(&[0xc4, first, 0xf9, 0x7e, 0xc0 | ((lane & 7) << 3) | (goal & 7)])
     }
-    fn pack(self: &var Self, low: u8, high: u8) {
-        self.frame.put(&[0x66, 0x48 | ascii.select(low >= 8, [1, 0]), 0x0f, 0x6e, 0xc0 | (low & 7)])
-        self.frame.put(&[0x66, 0x48 | ascii.select(high >= 8, [1, 0]), 0x0f, 0x6e, 0xc8 | (high & 7)])
-        self.frame.put(&[0x66, 0x0f, 0x6c, 0xc1])
+    fn lower(self: &var Self, lane: u8, goal: u8) {
+        early self.modern => self.grab(lane, goal)
+        const lead = 0x48 | ascii.select(lane >= 8, [4, 0]) | ascii.select(goal >= 8, [1, 0])
+        self.frame.put(&[0x66, lead, 0x0f, 0x7e, 0xc0 | ((lane & 7) << 3) | (goal & 7)])
+    }
+    fn upper(self: &var Self, lane: u8, high: u8) {
+        const first = 0x43 | ascii.select(lane < 8, [0x80, 0]) | ascii.select(high < 8, [0x20, 0])
+        self.frame.put(&[0xc4, first, 0xf9, 0x16, 0xc0 | ((lane & 7) << 3) | (high & 7), 1])
+    }
+    fn pull(self: &var Self, lane: u8, hold: u8, pair: [u8; 2]) {
+        self.lower(lane, pair[0])
+        early self.modern => self.upper(lane, pair[1])
+        self.base().shift(integer.Form { code: 0x73, goal: hold, left: 3, right: lane }, 8)
+        self.lower(hold, pair[1])
+    }
+    fn insert(self: &var Self, goal: u8, low: u8, high: u8) {
+        const first = 0x41 | ascii.select(goal < 8, [0x80, 0]) | ascii.select(low < 8, [0x20, 0])
+        self.frame.put(&[0xc4, first, 0xf9, 0x6e, 0xc0 | ((goal & 7) << 3) | (low & 7)])
+        const next = 0x43 | ascii.select(goal < 8, [0x80, 0]) | ascii.select(high < 8, [0x20, 0])
+        const mode = 0x81 | ((goal ^ 15) << 3)
+        self.frame.put(&[0xc4, next, mode, 0x22, 0xc0 | ((goal & 7) << 3) | (high & 7), 1])
+    }
+    fn pack(self: &var Self, goal: u8, low: u8, high: u8) {
+        early self.modern => self.insert(goal, low, high)
+        const hold = wide.spare(goal, 255)
+        const lead = 0x48 | ascii.select(goal >= 8, [4, 0]) | ascii.select(low >= 8, [1, 0])
+        self.frame.put(&[0x66, lead, 0x0f, 0x6e, 0xc0 | ((goal & 7) << 3) | (low & 7)])
+        const top = 0x48 | ascii.select(high >= 8, [1, 0])
+        self.frame.put(&[0x66, top, 0x0f, 0x6e, 0xc0 | (hold << 3) | (high & 7)])
+        self.base().binary(integer.Form { code: 0x6c, goal, left: goal, right: hold })
     }
     fn sigma(self: &var Self, route: Route, turns: Shifts, shift: bool) {
         self.emit(0x89, 10, route.source)
@@ -74,48 +104,67 @@ Writer : Self {
         self.emit(0x09, 10, 11)
         self.emit(0x01, lanes.goal, 10)
     }
-    fn schedule(self: &var Self) {
-        self.pull(0, 0, 1)
-        self.frame.put(&[0x66, 0x48, 0x0f, 0x7e, 0xca])
-        self.sigma(Route { source: 1, goal: 0 }, Shifts { short: 1, middle: 8, wide: 7 }, true)
-        self.sigma(Route { source: 2, goal: 1 }, Shifts { short: 1, middle: 8, wide: 7 }, true)
-        self.pack(0, 1)
+    fn mix(self: &var Self, trio: [u8; 3], turns: Shifts) {
+        const goal = trio[0]
+        const hold = trio[1]
+        const source = trio[2]
+        let emit = self.base()
+        emit.shift(integer.Form { code: 0x73, goal, left: 2, right: source }, turns.short)
+        emit.shift(integer.Form { code: 0x73, goal: hold, left: 6, right: source }, 64 - turns.short)
+        emit.binary(integer.Form { code: 0xef, goal, left: goal, right: hold })
+        emit.shift(integer.Form { code: 0x73, goal: hold, left: 2, right: source }, turns.middle)
+        emit.binary(integer.Form { code: 0xef, goal, left: goal, right: hold })
+        emit.shift(integer.Form { code: 0x73, goal: hold, left: 6, right: source }, 64 - turns.middle)
+        emit.binary(integer.Form { code: 0xef, goal, left: goal, right: hold })
+        emit.shift(integer.Form { code: 0x73, goal: hold, left: 2, right: source }, turns.wide)
+        emit.binary(integer.Form { code: 0xef, goal, left: goal, right: hold })
     }
-    fn extend(self: &var Self) {
-        self.pull(0, 0, 1)
-        self.pull(1, 2, 6)
-        self.pull(2, 7, 8)
-        self.emit(0x01, 0, 7)
-        self.sigma(Route { source: 2, goal: 0 }, Shifts { short: 19, middle: 61, wide: 6 }, true)
-        self.emit(0x01, 1, 8)
-        self.sigma(Route { source: 6, goal: 1 }, Shifts { short: 19, middle: 61, wide: 6 }, true)
-        self.pack(0, 1)
+    fn schedule(self: &var Self, form: integer.Form) {
+        const used = wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right)
+        const pair = wide.pick(used)
+        const first = wide.pick(used | wide.bit(pair))
+        const second = wide.pick(used | wide.bit(pair) | wide.bit(first))
+        self.base().binary(integer.Form { code: 0xc6, goal: pair, ..form })
+        self.frame.byte(1)
+        self.mix([first, second, pair], Shifts { short: 1, middle: 8, wide: 7 })
+        self.base().binary(integer.Form { code: 0xd4, right: first, ..form })
     }
-    fn first(self: &var Self) {
-        self.pull(0, 0, 1)
-        self.pull(1, 2, 6)
-        self.pull(2, 7, 8)
+    fn extend(self: &var Self, form: integer.Form, third: u8) {
+        const used = wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right) | wide.bit(third)
+        const first = wide.pick(used)
+        const second = wide.pick(used | wide.bit(first))
+        self.mix([first, second, form.right], Shifts { short: 19, middle: 61, wide: 6 })
+        let emit = self.base()
+        emit.binary(integer.Form { code: 0xd4, goal: second, left: form.left, right: third })
+        emit.binary(integer.Form { code: 0xd4, goal: form.goal, left: second, right: first })
+    }
+    fn first(self: &var Self, form: integer.Form, third: u8) {
+        const hold = wide.pick(wide.bit(form.left) | wide.bit(form.right) | wide.bit(third))
+        self.pull(form.left, hold, [0, 1])
+        self.pull(form.right, hold, [2, 6])
+        self.pull(third, hold, [7, 8])
         self.sigma(Route { source: 8, goal: 1 }, Shifts { short: 14, middle: 18, wide: 41 }, false)
         self.choose(Lanes { alpha: 8, beta: 2, gamma: 6, goal: 1 })
         self.emit(0x01, 7, 1)
         self.sigma(Route { source: 7, goal: 0 }, Shifts { short: 14, middle: 18, wide: 41 }, false)
         self.choose(Lanes { alpha: 7, beta: 8, gamma: 2, goal: 0 })
-        self.pack(0, 1)
+        self.pack(form.goal, 0, 1)
     }
-    fn second(self: &var Self) {
-        self.pull(0, 0, 1)
-        self.frame.put(&[0x66, 0x48, 0x0f, 0x7e, 0xca])
-        self.pull(2, 6, 7)
+    fn second(self: &var Self, form: integer.Form, third: u8) {
+        const hold = wide.pick(wide.bit(form.left) | wide.bit(form.right) | wide.bit(third))
+        self.pull(form.left, hold, [0, 1])
+        self.lower(form.right, 2)
+        self.pull(third, hold, [6, 7])
         self.sigma(Route { source: 6, goal: 1 }, Shifts { short: 28, middle: 34, wide: 39 }, false)
         self.vote(Lanes { alpha: 6, beta: 7, gamma: 2, goal: 1 })
         self.sigma(Route { source: 1, goal: 0 }, Shifts { short: 28, middle: 34, wide: 39 }, false)
         self.vote(Lanes { alpha: 1, beta: 6, gamma: 7, goal: 0 })
-        self.pack(0, 1)
+        self.pack(form.goal, 0, 1)
     }
-    pub fn apply(self: &var Self, code: u8) {
-        early code == 65 => self.schedule()
-        early code == 68 => self.first()
-        early code == 69 => self.second()
-        self.extend()
+    pub fn apply(self: &var Self, form: integer.Form, third: u8) {
+        early form.code == 65 => self.schedule(form)
+        early form.code == 68 => self.first(form, third)
+        early form.code == 69 => self.second(form, third)
+        self.extend(form, third)
     }
 }

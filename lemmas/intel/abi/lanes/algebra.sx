@@ -31,20 +31,6 @@ bucket stage(code: u8) -> Stage on code {
     _ => Stage.other
 }
 
-enum Build {
-    pack
-    fill
-    load
-    other
-}
-
-bucket build(code: u8) -> Build on code {
-    0 => Build.pack
-    2 => Build.fill
-    3 => Build.load
-    _ => Build.other
-}
-
 struct Shape {
     lane: usize
     broad: bool
@@ -69,11 +55,23 @@ Step : Self {
         bytes.Writer { frame: self.frame, lane: self.shape.lane, broad: self.shape.broad, modern: self.shape.modern }
     }
     fn narrow(self: &var Self) -> vector.Narrow {
-        const modern = self.shape.modern
-        self.frame.vector().narrow(modern)
+        self.frame.vector().narrow(self.shape.modern)
     }
     fn half(self: &Self, word: encoding.Word) -> encoding.Word {
         encoding.Word { owned: pool.half(word.owned, self.index), ..word }
+    }
+    fn load(self: &var Self, fallback: u8, input: usize) -> u8 {
+        const word = self.half(self.frame.word(self.item, input))
+        early pool.vector(word.owned) => pool.lane(word.owned).as<u8>()
+        self.pull(fallback, input)
+        fallback
+    }
+    fn goal(self: &Self, used: u32) -> u8 {
+        const home = self.frame.home(self.item.outputs.start)
+        early home == pool.absent => wide.pick(used)
+        const word = self.half(encoding.Word { owned: home, depth: self.frame.shape().depth })
+        early pool.vector(word.owned) => pool.lane(word.owned).as<u8>()
+        wide.pick(used)
     }
     fn pull(self: &var Self, goal: u8, input: usize) {
         const word = self.half(self.frame.word(self.item, input))
@@ -91,23 +89,22 @@ Step : Self {
         early load => emit.copy(lane, peer)
         emit.copy(peer, lane)
     }
-    fn finish(self: &var Self) {
+    fn settle(self: &var Self, lane: u8) {
         const home = self.frame.home(self.item.outputs.start)
         early home == pool.absent
         const word = self.half(encoding.Word { owned: home, depth: self.frame.shape().depth })
-        early self.shape.broad => self.large(0, word, false)
+        early pool.vector(word.owned) && pool.lane(word.owned).as<u8>() == lane
+        early self.shape.broad => self.large(lane, word, false)
         let emit = self.narrow()
-        early pool.vector(word.owned) => emit.copy(vector.Lane { goal: pool.lane(word.owned).as<u8>(), source: 0 })
-        early emit.slot(0, encode.home(word), 0)
+        early pool.vector(word.owned) => emit.copy(vector.Lane { goal: pool.lane(word.owned).as<u8>(), source: lane })
+        early emit.slot(lane, encode.home(word), 0)
     }
     fn read(self: &var Self, goal: u8, index: usize, full: bool) {
         self.frame.read(11, self.item, index)
-        let emit = self.narrow()
-        emit.insert(vector.Lane { goal, source: 11 }, full)
+        self.narrow().insert(vector.Lane { goal, source: 11 }, full)
     }
     fn save(self: &var Self, lane: u8, index: usize, full: bool) {
-        let emit = self.narrow()
-        emit.extract(vector.Lane { goal: 11, source: lane }, full)
+        self.narrow().extract(vector.Lane { goal: 11, source: lane }, full)
         self.frame.keep(11, self.item, index)
     }
     fn pack(self: &var Self, base: usize, lane: u8) {
@@ -117,9 +114,10 @@ Step : Self {
     }
     fn assemble(self: &var Self) {
         self.pack(self.index * 2, 0)
-        early !self.shape.broad
+        early !self.shape.broad => self.settle(0)
         self.pack(2, 1)
         self.merge()
+        self.settle(0)
     }
     fn merge(self: &var Self) {
         early !self.shape.broad
@@ -141,12 +139,12 @@ Step : Self {
         early !self.shape.broad
         self.unpack(2, 1)
     }
-    fn memory(self: &var Self, load: bool) {
-        self.frame.read(11, self.item, operators.pick(load, 0, 1))
+    fn memory(self: &var Self, load: bool, lane: u8) {
+        const base = self.frame.pull(encoding.Register { code: 11 }, self.item, operators.pick(load, 0, 1))
         const code = ascii.select(load, [0x6f, 0x7f])
-        early self.shape.broad => self.frame.put(&[0xc4, 0xc1, 0x7e, code, 0x03])
-        early self.shape.modern => self.frame.put(&[0xc4, 0xc1, 0x7a, code, 0x03])
-        self.frame.put(&[0xf3, 0x41, 0x0f, code, 0x43, self.index.as<u8>() * 16])
+        let stream = self.frame.channel()
+        let emit = wide.Writer { stream: &var stream }
+        emit.memory(wide.Access { base, lane, shift: self.index.as<u8>() * 16, code, broad: self.shape.broad, modern: self.shape.modern }, true)
     }
     fn size(self: &Self) -> usize {
         const sizes: [usize; 3] = [1, 4, 8]
@@ -166,11 +164,7 @@ Step : Self {
         self.frame.read(11, self.item, 1)
         self.clip(self.shape.lane == 0)
         self.narrow().insert(vector.Lane { goal: 2, source: 11 }, self.shape.lane == 2)
-        const width = self.size().as<u8>()
-        early self.shape.modern => self.frame.vector().change(lane, offset, width)
-        self.frame.put(&[0x66, 0x0f, 0x76, 0xdb, 0x66, 0x0f, 0x73, 0xdb, 16 - width])
-        self.frame.put(&[0x66, 0x0f, 0x73, 0xfb, offset, 0x66, 0x0f, 0x73, 0xfa, offset])
-        self.frame.put(&[0x66, 0x0f, 0xdf, 0xd8 | lane, 0x66, 0x0f, 0xeb, 0xda, 0x66, 0x0f, 0x6f, 0xc3 | (lane << 3)])
+        self.bytes().patch(lane, offset, self.size().as<u8>())
     }
     fn access(self: &var Self, read: bool) {
         const at = (self.item.operand >> 16).as<usize>() * self.size()
@@ -180,54 +174,39 @@ Step : Self {
         self.split()
         const lane = ascii.select(self.shape.broad && at >= 16, [1, 0])
         early read => self.extract(lane, (at % 16).as<u8>())
-        early !chosen => self.finish()
+        early !chosen => self.settle(0)
         self.change(lane, (at % 16).as<u8>())
         self.merge()
-        self.finish()
+        self.settle(0)
     }
     fn mask(self: &var Self, check: bool) {
-        self.pull(0, 0)
-        self.bytes().bits()
+        const source = self.load(0, 0)
+        self.bytes().bits(source)
         early self.shape.double && self.index == 0 => self.frame.put(&[0x41, 0x89, 0xc3])
-        self.join()
-        self.all(check)
+        self.bytes().join(self.shape.double)
+        self.bytes().verify(self.shape.double, check)
         self.frame.keep(0, self.item, 0)
     }
-    fn join(self: &var Self) {
-        early !self.shape.double
-        const shift: [u8; 3] = [16, 4, 2]
-        self.frame.put(&[0xc1, 0xe0, shift[self.shape.lane], 0x44, 0x09, 0xd8])
-    }
-    fn all(self: &var Self, check: bool) {
-        early !check
-        const width: [u64; 3] = [16, 4, 2]
-        const total = width[self.shape.lane] * operators.widen(self.shape.broad || self.shape.double, 2, 1)
-        const full = (1 << total) - 1
-        self.frame.byte(0x3d)
-        self.frame.little(4, full)
-        self.frame.put(&[0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0])
+    fn probe(self: &var Self, lane: u8) {
+        self.bytes().probe(lane)
+        self.frame.keep(0, self.item, 0)
     }
     fn any(self: &var Self) {
         early self.index != 0
-        self.pull(0, 0)
-        self.combine()
-        self.bytes().probe()
-        self.frame.keep(0, self.item, 0)
-    }
-    fn combine(self: &var Self) {
-        early !self.shape.double
+        const low = self.load(0, 0)
+        early !self.shape.double => self.probe(low)
         self.index = 1
-        self.pull(1, 0)
-        self.frame.put(&[0x66, 0x0f, 0xeb, 0xc1])
+        const high = self.load(wide.spare(low, 255), 0)
         self.index = 0
+        self.writer().binary(integer.Form { code: 0xeb, goal: 0, left: low, right: high })
+        self.probe(0)
     }
     fn sum(self: &var Self) {
         early self.index != 0
         self.pull(0, 0)
         self.split()
         self.upper()
-        let emit = self.bytes()
-        emit.sum(self.shape.broad || self.shape.double)
+        self.bytes().sum(self.shape.broad || self.shape.double)
         self.save(0, 0, true)
     }
     fn upper(self: &var Self) {
@@ -236,54 +215,63 @@ Step : Self {
         self.pull(1, 0)
         self.index = 0
     }
-    fn shift(self: &var Self, code: u8) {
-        self.fetch(code < 54)
-        let emit = self.bytes()
-        emit.rotate(code, self.item.operand)
-    }
-    fn fetch(self: &var Self, dynamic: bool) {
-        early !dynamic
-        self.frame.read(11, self.item, 1)
-    }
     fn compute(self: &var Self, code: u8) {
-        switch build(code) {
-            Build.pack => self.assemble()
-            Build.fill => self.fill()
-            Build.load => self.memory(true)
-            Build.other => self.operate(code)
-        }
+        early code == 0 => self.assemble()
+        early code == 2 => self.fill()
+        early code == 3 => self.fetch()
+        self.operate(code)
     }
-    fn operate(self: &var Self, code: u8) {
-        self.pull(0, 0)
-        early code >= 50 => self.shift(code)
-        early code == 7 => self.apply(code)
-        self.pull(1, 1)
-        early code == 16 => self.ternary()
-        self.apply(code)
+    fn fetch(self: &var Self) {
+        const lane = self.goal(0)
+        self.memory(true, lane)
+        self.settle(lane)
     }
     fn fill(self: &var Self) {
         self.frame.read(11, self.item, 0)
-        let emit = self.writer()
-        emit.fill()
+        const lane = self.goal(0)
+        self.writer().fill(lane)
+        self.settle(lane)
     }
-    fn ternary(self: &var Self) {
-        self.pull(2, 2)
-        let emit = self.writer()
-        emit.apply(16)
+    fn count(self: &var Self, dynamic: bool) {
+        early !dynamic
+        self.frame.read(11, self.item, 1)
     }
-    fn apply(self: &var Self, code: u8) {
-        early code == 43 => self.bytes().shuffle()
-        early code == 46 || code == 47 => self.bytes().part(code == 46)
-        self.other(code)
+    fn invert(self: &var Self, form: integer.Form) {
+        self.writer().apply(form)
+        self.settle(form.goal)
     }
-    fn other(self: &var Self, code: u8) {
-        early code == 48 => self.bytes().dot()
-        let emit = self.writer()
-        emit.apply(code)
+    fn unary(self: &var Self, code: u8, left: u8) {
+        const lane = self.goal(wide.bit(left))
+        const form = integer.Form { code, goal: lane, left, right: 0 }
+        early code == 7 => self.invert(form)
+        self.count(code < 54)
+        self.bytes().rotate(form, self.item.operand)
+        self.settle(lane)
+    }
+    fn operate(self: &var Self, code: u8) {
+        const left = self.load(0, 0)
+        early code == 7 || code >= 50 => self.unary(code, left)
+        const right = self.load(wide.spare(left, 255), 1)
+        early code == 16 => self.ternary(left, right)
+        const lane = self.goal(wide.bit(left) | wide.bit(right))
+        self.apply(integer.Form { code, goal: lane, left, right })
+        self.settle(lane)
+    }
+    fn ternary(self: &var Self, left: u8, right: u8) {
+        const third = self.load(wide.spare(left, right), 2)
+        const lane = self.goal(wide.bit(left) | wide.bit(right) | wide.bit(third))
+        self.writer().ternary(integer.Form { code: 16, goal: lane, left, right }, third)
+        self.settle(lane)
+    }
+    fn apply(self: &var Self, form: integer.Form) {
+        early form.code == 43 => self.bytes().shuffle(form)
+        early form.code == 46 || form.code == 47 => self.bytes().part(form, form.code == 46)
+        early form.code == 48 => self.bytes().dot(form)
+        self.writer().apply(form)
     }
     fn store(self: &var Self) {
-        self.pull(0, 0)
-        self.memory(false)
+        const source = self.load(0, 0)
+        self.memory(false, source)
     }
     fn run(self: &var Self, code: u8) {
         switch stage(code) {
@@ -293,10 +281,7 @@ Step : Self {
             Stage.sum => self.sum()
             Stage.mask => self.mask(code == 28)
             Stage.any => self.any()
-            Stage.other => {
-                self.compute(code)
-                self.finish()
-            }
+            Stage.other => self.compute(code)
         }
     }
 }

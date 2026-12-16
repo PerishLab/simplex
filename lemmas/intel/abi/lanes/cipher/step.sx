@@ -1,5 +1,5 @@
 import intel.abi.lanes.cipher.{carry, core, digest, double, round, slice}
-import intel.abi.lanes.wide
+import intel.abi.lanes.{integer, wide}
 import intel.abi.select
 import intel.{encode, encoding, vector}
 import machine.register.pool
@@ -29,6 +29,29 @@ Step : Self {
     fn half(self: &Self, word: encoding.Word) -> encoding.Word {
         encoding.Word { owned: pool.half(word.owned, self.index), ..word }
     }
+    fn peek(self: &Self, input: usize) -> u8 {
+        const word = self.half(self.frame.word(self.item, input))
+        early pool.vector(word.owned) => pool.lane(word.owned).as<u8>()
+        255
+    }
+    fn target(self: &Self, output: usize) -> u8 {
+        const home = self.frame.home(output)
+        early home == pool.absent => 255
+        const word = self.half(encoding.Word { owned: home, depth: self.frame.shape().depth })
+        early pool.vector(word.owned) => pool.lane(word.owned).as<u8>()
+        255
+    }
+    fn load(self: &var Self, fallback: u8, input: usize) -> u8 {
+        const lane = self.peek(input)
+        early lane < 16 => lane
+        self.pull(fallback, input)
+        fallback
+    }
+    fn goal(self: &Self, used: u32) -> u8 {
+        const want = self.target(self.item.outputs.start)
+        early want < 16 => want
+        wide.pick(used)
+    }
     fn large(self: &var Self, lane: u8, word: encoding.Word, load: bool) {
         let stream = self.frame.channel()
         let emit = wide.Writer { stream: &var stream }
@@ -52,45 +75,85 @@ Step : Self {
         const home = self.frame.home(output)
         early home == pool.absent
         const word = self.half(encoding.Word { owned: home, depth: self.frame.shape().depth })
+        early pool.vector(word.owned) && pool.lane(word.owned).as<u8>() == lane
         early self.shape.broad => self.large(lane, word, false)
         let emit = self.narrow()
         early pool.vector(word.owned) => emit.copy(vector.Lane { goal: pool.lane(word.owned).as<u8>(), source: lane })
         early emit.slot(lane, encode.home(word), 0)
     }
-    fn fast(self: &var Self, code: u8) {
-        early code <= 63 => (round.Writer { frame: self.frame, broad: false }).apply(code)
-        (carry.Writer { frame: self.frame, broad: false, modern: true }).apply((self.item.operand >> 16).as<u8>())
+    fn fast(self: &var Self, form: integer.Form) {
+        early form.code <= 63 => (round.Writer { frame: self.frame, broad: false }).apply(form)
+        (carry.Writer { frame: self.frame, broad: false, modern: true }).apply(form, (self.item.operand >> 16).as<u8>())
     }
-    fn slow(self: &var Self, code: u8) {
-        early code <= 63 => (slice.Writer { frame: self.frame }).apply(code)
-        (carry.Writer { frame: self.frame, broad: false, modern: false }).apply((self.item.operand >> 16).as<u8>())
+    fn cover(self: &var Self, form: integer.Form) {
+        self.inputs()
+        (slice.Writer { frame: self.frame }).apply(form.code)
+        let emit = integer.Writer { frame: self.frame, lane: 0, broad: false, modern: false }
+        emit.copy(form.goal, 0)
     }
-    fn dual(self: &var Self, code: u8) {
-        const miss = (core.Branch { frame: self.frame }).require(operators.pick(code == 64, 0x01, 0x42).as<u8>())
-        self.fast(code)
+    fn slow(self: &var Self, form: integer.Form) {
+        early form.code <= 63 => self.cover(form)
+        (carry.Writer { frame: self.frame, broad: false, modern: false }).apply(form, (self.item.operand >> 16).as<u8>())
+    }
+    fn dual(self: &var Self, form: integer.Form) {
+        const miss = (core.Branch { frame: self.frame }).require(operators.pick(form.code == 64, 0x01, 0x42).as<u8>())
+        self.fast(form)
         const done = (core.Branch { frame: self.frame }).skip()
         core.Branch { frame: self.frame }.seal(miss)
-        self.slow(code)
+        self.slow(form)
         core.Branch { frame: self.frame }.seal(done)
     }
-    fn dispatch(self: &var Self, code: u8) {
-        const pair = self.shape.double && self.frame.shape().has(0x20)
-        early pair && code <= 64 => self.dual(code)
-        early code <= 63 && self.shape.modern => (round.Writer { frame: self.frame, broad: self.shape.broad }).apply(code)
+    fn maybe(self: &var Self, fallback: u8, input: usize) -> u8 {
+        early input >= self.item.inputs.count => 255
+        self.load(fallback, input)
+    }
+    fn direct(self: &var Self, code: u8) -> integer.Form {
+        const left = self.load(0, 0)
+        const right = self.maybe(wide.spare(left, 255), 1)
+        const used = wide.bit(left) | wide.bit(right)
+        integer.Form { code, goal: self.goal(used), left, right: operators.pick(right < 16, right.as<usize>(), 0).as<u8>() }
+    }
+    fn twin(self: &var Self, code: u8) {
+        const left = self.load(0, 0)
+        const right = self.load(wide.spare(left, 255), 1)
+        const third = self.maybe(wide.spare(left, right), 2)
+        const used = wide.bit(left) | wide.bit(right) | wide.bit(third)
+        const lane = self.goal(used)
+        (double.Writer { frame: self.frame, modern: self.shape.modern }).apply(integer.Form { code, goal: lane, left, right }, operators.pick(third < 16, third.as<usize>(), 0).as<u8>())
+        self.finish(self.item.outputs.start, lane)
+    }
+    fn native(self: &var Self, code: u8, pair: bool) {
+        const form = self.direct(code)
+        early pair => self.branch(form)
+        early code <= 63 => self.cycle(form)
+        (carry.Writer { frame: self.frame, broad: self.shape.broad, modern: true }).apply(form, (self.item.operand >> 16).as<u8>())
+        self.finish(self.item.outputs.start, form.goal)
+    }
+    fn branch(self: &var Self, form: integer.Form) {
+        self.dual(form)
+        self.finish(self.item.outputs.start, form.goal)
+    }
+    fn cycle(self: &var Self, form: integer.Form) {
+        (round.Writer { frame: self.frame, broad: self.shape.broad }).apply(form)
+        self.finish(self.item.outputs.start, form.goal)
+    }
+    fn plain(self: &var Self, code: u8) {
         early code <= 63 => (slice.Writer { frame: self.frame }).apply(code)
-        early code == 64 => (carry.Writer { frame: self.frame, broad: self.shape.broad, modern: self.shape.modern }).apply((self.item.operand >> 16).as<u8>())
-        early code == 66 || code == 67 || code == 71 => (digest.Writer { frame: self.frame, modern: self.shape.modern }).apply(code, false)
-        (double.Writer { frame: self.frame }).apply(code)
+        early code == 64 => (carry.Writer { frame: self.frame, broad: false, modern: false }).apply(integer.Form { code, goal: 0, left: 0, right: 1 }, (self.item.operand >> 16).as<u8>())
+        (digest.Writer { frame: self.frame, modern: self.shape.modern }).apply(code, false)
+    }
+    fn run(self: &var Self, code: u8) {
+        const pair = self.shape.double && self.frame.shape().has(0x20)
+        early code == 65 || (code >= 68 && code <= 70) => self.twin(code)
+        early code <= 64 && (self.shape.modern || pair) => self.native(code, pair)
+        self.inputs()
+        self.plain(code)
+        self.finish(self.item.outputs.start, 0)
     }
     fn inputs(self: &var Self) {
         for input in 0..self.item.inputs.count {
             self.pull(input.as<u8>(), input)
         }
-    }
-    fn run(self: &var Self, code: u8) {
-        self.inputs()
-        self.dispatch(code)
-        self.finish(self.item.outputs.start, 0)
     }
 }
 

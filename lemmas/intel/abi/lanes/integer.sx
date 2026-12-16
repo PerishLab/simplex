@@ -1,3 +1,4 @@
+import abi.lanes.wide
 import abi.select
 import site.text.ascii
 
@@ -17,7 +18,6 @@ enum Action {
     times
     least
     most
-    ternary
     and
     or
     exclusive
@@ -42,7 +42,6 @@ bucket classify(code: u8) -> Action on code {
     12 => Action.times
     14 => Action.least
     15 => Action.most
-    16 => Action.ternary
     30 => Action.and
     31 => Action.or
     32 => Action.exclusive
@@ -71,25 +70,70 @@ Writer : Self {
     fn length(self: &Self) -> u8 {
         ascii.select(self.broad, [4, 0])
     }
+    fn mark(self: &var Self, left: u8, right: u8) {
+        const bits = ascii.select(left >= 8, [4, 0]) | ascii.select(right >= 8, [1, 0])
+        early bits == 0
+        self.frame.byte(0x40 | bits)
+    }
+    pub fn encode(self: &var Self, map: u8, form: Form) {
+        const pair = 0xc0 | ((form.goal & 7) << 3) | (form.right & 7)
+        const second = ((form.left ^ 15) << 3) | self.length() | 1
+        early map == 1 && form.right < 8 => self.frame.put(&[0xc5, ascii.select(form.goal < 8, [0x80, 0]) | second, form.code, pair])
+        const first = 0x40 | map | ascii.select(form.goal < 8, [0x80, 0]) | ascii.select(form.right < 8, [0x20, 0])
+        self.frame.put(&[0xc4, first, second, form.code, pair])
+    }
+    fn plain(self: &var Self, map: u8, form: Form) {
+        const pair = 0xc0 | ((form.goal & 7) << 3) | (form.right & 7)
+        self.frame.byte(0x66)
+        self.mark(form.goal, form.right)
+        self.frame.byte(0x0f)
+        early map == 2 => self.frame.put(&[0x38, form.code, pair])
+        early map == 3 => self.frame.put(&[0x3a, form.code, pair])
+        self.frame.put(&[form.code, pair])
+    }
+    fn guarded(self: &var Self, map: u8, form: Form) {
+        const hold = wide.spare(form.goal, form.left)
+        self.copy(hold, form.right)
+        self.copy(form.goal, form.left)
+        self.plain(map, Form { right: hold, ..form })
+    }
+    fn emit(self: &var Self, map: u8, form: Form) {
+        early self.modern => self.encode(map, form)
+        early form.goal == form.right && form.goal != form.left => self.guarded(map, form)
+        self.copy(form.goal, form.left)
+        self.plain(map, form)
+    }
     pub fn copy(self: &var Self, goal: u8, source: u8) {
         early goal == source
-        early self.modern => self.frame.put(&[0xc5, 0xf9 | self.length(), 0x6f, 0xc0 | (goal << 3) | source])
-        self.frame.put(&[0x66, 0x0f, 0x6f, 0xc0 | (goal << 3) | source])
+        early self.modern => self.encode(1, Form { code: 0x6f, goal, left: 0, right: source })
+        self.plain(1, Form { code: 0x6f, goal, left: 0, right: source })
     }
     pub fn binary(self: &var Self, form: Form) {
-        early self.modern => self.frame.put(&[0xc5, 0x81 | self.length() | ((form.left ^ 15) << 3), form.code, 0xc0 | (form.goal << 3) | form.right])
-        self.copy(form.goal, form.left)
-        self.frame.put(&[0x66, 0x0f, form.code, 0xc0 | (form.goal << 3) | form.right])
+        self.emit(1, form)
     }
     pub fn prefix(self: &var Self, form: Form) {
-        early self.modern => self.frame.put(&[0xc4, 0xe2, 0x01 | self.length() | ((form.left ^ 15) << 3), form.code, 0xc0 | (form.goal << 3) | form.right])
-        self.copy(form.goal, form.left)
-        self.frame.put(&[0x66, 0x0f, 0x38, form.code, 0xc0 | (form.goal << 3) | form.right])
+        self.emit(2, form)
+    }
+    pub fn triple(self: &var Self, form: Form, mask: u8) {
+        self.emit(3, form)
+        self.frame.byte(mask)
+    }
+    fn turned(self: &var Self, form: Form, mask: u8) {
+        self.encode(1, form)
+        self.frame.byte(mask)
+    }
+    pub fn shuffle(self: &var Self, goal: u8, source: u8, mask: u8) {
+        const form = Form { code: 0x70, goal, left: 0, right: source }
+        early self.modern => self.turned(form, mask)
+        self.plain(1, form)
+        self.frame.byte(mask)
     }
     pub fn shift(self: &var Self, form: Form, count: u8) {
-        early self.modern => self.frame.put(&[0xc5, 0x81 | self.length() | ((form.goal ^ 15) << 3), form.code, 0xc0 | (form.left << 3) | form.right, count])
+        early self.modern => self.turned(Form { goal: form.left, left: form.goal, ..form }, count)
         self.copy(form.goal, form.right)
-        self.frame.put(&[0x66, 0x0f, form.code, 0xc0 | (form.left << 3) | form.goal, count])
+        self.frame.byte(0x66)
+        self.mark(0, form.goal)
+        self.frame.put(&[0x0f, form.code, 0xc0 | (form.left << 3) | (form.goal & 7), count])
     }
     pub fn zero(self: &var Self, goal: u8) {
         self.binary(Form { code: 0xef, goal, left: goal, right: goal })
@@ -97,157 +141,164 @@ Writer : Self {
     pub fn ones(self: &var Self, goal: u8) {
         self.binary(Form { code: 0x76, goal, left: goal, right: goal })
     }
-    fn invert(self: &var Self, goal: u8) {
-        const scratch = ascii.select(goal == 0, [5, 0])
-        self.ones(scratch)
-        self.binary(Form { code: 0xef, goal, left: goal, right: scratch })
+    fn invert(self: &var Self, goal: u8, source: u8) {
+        const hold = wide.spare(goal, source)
+        self.ones(hold)
+        self.binary(Form { code: 0xef, goal, left: source, right: hold })
     }
-    fn broadcast(self: &var Self) {
+    fn broadcast(self: &var Self, goal: u8) {
         const codes: [u8; 3] = [0x78, 0x58, 0x59]
-        self.frame.put(&[0xc4, 0xc1, ascii.select(self.lane == 2, [0xf9, 0x79]), 0x6e, 0xc3])
-        self.frame.put(&[0xc4, 0xe2, 0x79 | self.length(), codes[self.lane], 0xc0])
+        const low = goal & 7
+        const lead = 0x41 | ascii.select(goal < 8, [0x80, 0])
+        self.frame.put(&[0xc4, lead, ascii.select(self.lane == 2, [0xf9, 0x79]), 0x6e, 0xc3 | (low << 3)])
+        const wide = 0x42 | ascii.select(goal < 8, [0xa0, 0])
+        self.frame.put(&[0xc4, wide, 0x79 | self.length(), codes[self.lane], 0xc0 | (low << 3) | low])
     }
-    pub fn fill(self: &var Self) {
-        early self.modern => self.broadcast()
-        early self.lane == 0 => self.byte()
-        early self.lane == 1 => self.word()
-        self.frame.put(&[0x66, 0x49, 0x0f, 0x6e, 0xc3, 0x66, 0x0f, 0x6c, 0xc0])
+    pub fn fill(self: &var Self, goal: u8) {
+        early self.modern => self.broadcast(goal)
+        const low = goal & 7
+        const lead = 0x41 | ascii.select(self.lane == 2, [8, 0]) | ascii.select(goal >= 8, [4, 0])
+        self.frame.put(&[0x66, lead, 0x0f, 0x6e, 0xc3 | (low << 3)])
+        early self.lane == 2 => self.binary(Form { code: 0x6c, goal, left: goal, right: goal })
+        early self.lane == 1 => self.shuffle(goal, goal, 0)
+        self.binary(Form { code: 0x60, goal, left: goal, right: goal })
+        self.binary(Form { code: 0x61, goal, left: goal, right: goal })
+        self.shuffle(goal, goal, 0)
     }
-    fn byte(self: &var Self) {
-        self.frame.put(&[0x66, 0x41, 0x0f, 0x6e, 0xc3, 0x66, 0x0f, 0x60, 0xc0, 0x66, 0x0f, 0x61, 0xc0, 0x66, 0x0f, 0x70, 0xc0, 0x00])
+    fn multiply(self: &var Self, form: Form) {
+        early self.modern => self.prefix(Form { code: 0x40, ..form })
+        const used = wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right)
+        const a = wide.pick(used)
+        const c = wide.pick(used | wide.bit(a))
+        const d = wide.pick(used | wide.bit(a) | wide.bit(c))
+        self.binary(Form { code: 0xf4, goal: a, ..form })
+        self.shift(Form { code: 0x73, goal: c, left: 3, right: form.left }, 4)
+        self.shift(Form { code: 0x73, goal: d, left: 3, right: form.right }, 4)
+        self.binary(Form { code: 0xf4, goal: c, left: c, right: d })
+        self.shuffle(a, a, 0x08)
+        self.shuffle(c, c, 0x08)
+        self.binary(Form { code: 0x62, goal: form.goal, left: a, right: c })
     }
-    fn word(self: &var Self) {
-        self.frame.put(&[0x66, 0x41, 0x0f, 0x6e, 0xc3, 0x66, 0x0f, 0x70, 0xc0, 0x00])
+    fn quad(self: &var Self, form: Form) {
+        early self.modern => self.prefix(Form { code: 0x29, ..form })
+        const hold = wide.pick(wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right))
+        self.binary(Form { code: 0x76, goal: hold, ..form })
+        self.shuffle(form.goal, hold, 0xb1)
+        self.binary(Form { code: 0xdb, goal: form.goal, left: form.goal, right: hold })
     }
-    fn multiply(self: &var Self) {
-        early self.modern => self.prefix(Form { code: 0x40, goal: 0, left: 0, right: 1 })
-        self.copy(2, 0)
-        self.copy(3, 1)
-        self.binary(Form { code: 0xf4, goal: 0, left: 0, right: 1 })
-        self.frame.put(&[0x66, 0x0f, 0x73, 0xda, 4, 0x66, 0x0f, 0x73, 0xdb, 4])
-        self.binary(Form { code: 0xf4, goal: 2, left: 2, right: 3 })
-        self.frame.put(&[0x66, 0x0f, 0x70, 0xc0, 0x08, 0x66, 0x0f, 0x70, 0xd2, 0x08])
-        self.binary(Form { code: 0x62, goal: 0, left: 0, right: 2 })
+    fn half(self: &var Self, lane: u8, signed: bool) {
+        early !signed
+        self.shift(Form { code: 0x73, goal: lane, left: 2, right: lane }, 63)
     }
-    fn quad(self: &var Self) {
-        early self.modern => self.prefix(Form { code: 0x29, goal: 0, left: 0, right: 1 })
-        self.binary(Form { code: 0x76, goal: 0, left: 0, right: 1 })
-        self.frame.put(&[0x66, 0x0f, 0x70, 0xd0, 0xb1])
-        self.binary(Form { code: 0xdb, goal: 0, left: 0, right: 2 })
+    fn over(self: &var Self, form: Form, signed: bool) {
+        early signed && self.modern => self.prefix(Form { code: 0x37, ..form })
+        const used = wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right)
+        const a = wide.pick(used)
+        const b = wide.pick(used | wide.bit(a))
+        self.ones(a)
+        self.half(a, signed)
+        self.shift(Form { code: 0x72, goal: a, left: 6, right: a }, 31)
+        self.binary(Form { code: 0xef, goal: b, left: form.left, right: a })
+        self.binary(Form { code: 0xef, goal: a, left: a, right: form.right })
+        self.binary(Form { code: 0x76, goal: form.goal, left: b, right: a })
+        self.binary(Form { code: 0x66, goal: b, left: b, right: a })
+        self.shift(Form { code: 0x73, goal: a, left: 6, right: b }, 32)
+        self.binary(Form { code: 0xdb, goal: form.goal, left: form.goal, right: a })
+        self.binary(Form { code: 0xeb, goal: form.goal, left: form.goal, right: b })
+        self.shuffle(form.goal, form.goal, 0xf5)
     }
-    fn over(self: &var Self) {
-        early self.modern => self.prefix(Form { code: 0x37, goal: 0, left: 0, right: 1 })
-        self.binary(Form { code: 0x76, goal: 3, left: 0, right: 1 })
-        self.ones(4)
-        self.shift(Form { code: 0x72, goal: 4, left: 6, right: 4 }, 31)
-        self.binary(Form { code: 0xef, goal: 0, left: 0, right: 4 })
-        self.binary(Form { code: 0xef, goal: 1, left: 1, right: 4 })
-        self.binary(Form { code: 0x66, goal: 4, left: 0, right: 1 })
-        self.shift(Form { code: 0x73, goal: 4, left: 6, right: 4 }, 32)
-        self.binary(Form { code: 0xdb, goal: 3, left: 3, right: 4 })
-        self.ones(4)
-        self.shift(Form { code: 0x72, goal: 4, left: 6, right: 4 }, 31)
-        self.binary(Form { code: 0xef, goal: 0, left: 0, right: 4 })
-        self.binary(Form { code: 0xef, goal: 1, left: 1, right: 4 })
-        self.binary(Form { code: 0x66, goal: 0, left: 0, right: 1 })
-        self.binary(Form { code: 0xeb, goal: 0, left: 0, right: 3 })
-        self.frame.put(&[0x66, 0x0f, 0x70, 0xc0, 0xf5])
+    fn narrow(self: &var Self, form: Form) {
+        const hold = wide.spare(form.goal, 255)
+        self.binary(Form { code: 0xd8, ..form })
+        self.zero(hold)
+        self.binary(Form { code: 0x74, goal: form.goal, left: form.goal, right: hold })
+        self.invert(form.goal, form.goal)
     }
-    fn exceed(self: &var Self) {
-        early self.lane == 0 => self.narrow()
-        self.ones(4)
-        self.shift(Form { code: ascii.select(self.lane == 1, [0x72, 0x73]), goal: 4, left: 6, right: 4 }, ascii.select(self.lane == 1, [31, 63]))
-        self.binary(Form { code: 0xef, goal: 0, left: 0, right: 4 })
-        self.binary(Form { code: 0xef, goal: 1, left: 1, right: 4 })
-        early self.lane == 1 => self.binary(Form { code: 0x66, goal: 0, left: 0, right: 1 })
-        self.over()
+    fn exceed(self: &var Self, form: Form) {
+        early self.lane == 0 => self.narrow(form)
+        early self.lane == 2 && !self.modern => self.over(form, false)
+        const used = wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right)
+        const a = wide.pick(used)
+        const b = wide.pick(used | wide.bit(a))
+        self.ones(a)
+        self.shift(Form { code: ascii.select(self.lane == 1, [0x72, 0x73]), goal: a, left: 6, right: a }, ascii.select(self.lane == 1, [31, 63]))
+        self.binary(Form { code: 0xef, goal: b, left: form.right, right: a })
+        self.binary(Form { code: 0xef, goal: a, left: a, right: form.left })
+        early self.lane == 1 => self.binary(Form { code: 0x66, goal: form.goal, left: a, right: b })
+        self.prefix(Form { code: 0x37, goal: form.goal, left: a, right: b })
     }
-    fn narrow(self: &var Self) {
-        self.binary(Form { code: 0xd8, goal: 0, left: 0, right: 1 })
-        self.zero(2)
-        self.binary(Form { code: 0x74, goal: 0, left: 0, right: 2 })
-        self.invert(0)
+    fn match(self: &var Self, form: Form) {
+        const codes: [u8; 2] = [0x74, 0x76]
+        early self.lane < 2 => self.binary(Form { code: codes[self.lane], ..form })
+        self.quad(form)
     }
-    fn swap(self: &var Self) {
-        self.copy(4, 0)
-        self.copy(0, 1)
-        self.copy(1, 4)
+    fn rank(self: &var Self, form: Form) {
+        const codes: [u8; 2] = [0x64, 0x66]
+        early self.lane < 2 => self.binary(Form { code: codes[self.lane], ..form })
+        self.over(form, true)
     }
-    fn cover(self: &var Self) {
-        self.swap()
-        self.exceed()
-        self.invert(0)
+    fn bound(self: &var Self, form: Form) {
+        self.exceed(form)
+        self.invert(form.goal, form.goal)
     }
-    fn match(self: &var Self) {
-        early self.lane == 0 => self.binary(Form { code: 0x74, goal: 0, left: 0, right: 1 })
-        early self.lane == 1 => self.binary(Form { code: 0x76, goal: 0, left: 0, right: 1 })
-        self.quad()
+    fn negate(self: &var Self, form: Form) {
+        self.match(form)
+        self.invert(form.goal, form.goal)
     }
-    fn differ(self: &var Self) {
-        self.match()
-        self.invert(0)
+    fn extreme(self: &var Self, form: Form, minimum: bool) {
+        early self.lane == 0 => self.binary(Form { code: ascii.select(minimum, [0xda, 0xde]), ..form })
+        early self.lane == 1 && self.modern => self.prefix(Form { code: ascii.select(minimum, [0x3b, 0x3f]), ..form })
+        const used = wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right)
+        const mask = wide.pick(used)
+        const kept = ascii.select(minimum, [form.right, form.left])
+        const other = ascii.select(minimum, [form.left, form.right])
+        const a = wide.pick(used | wide.bit(mask))
+        self.exceed(Form { code: 0, goal: mask, ..form })
+        self.binary(Form { code: 0xdb, goal: a, left: kept, right: mask })
+        self.binary(Form { code: 0xdf, goal: mask, left: mask, right: other })
+        self.binary(Form { code: 0xeb, goal: form.goal, left: a, right: mask })
     }
-    fn rank(self: &var Self) {
-        early self.lane == 0 => self.binary(Form { code: 0x64, goal: 0, left: 0, right: 1 })
-        early self.lane == 1 => self.binary(Form { code: 0x66, goal: 0, left: 0, right: 1 })
-        self.over()
+    fn pair(self: &var Self, form: Form, third: u8) {
+        const swap = form.goal == form.right && form.goal != form.left
+        const left = ascii.select(swap, [form.right, form.left])
+        const right = ascii.select(swap, [form.left, form.right])
+        self.binary(Form { code: 0xef, goal: form.goal, left, right })
+        self.binary(Form { code: 0xef, goal: form.goal, left: form.goal, right: third })
     }
-    fn trail(self: &var Self) {
-        self.swap()
-        self.exceed()
+    pub fn ternary(self: &var Self, form: Form, third: u8) {
+        early form.goal != third => self.pair(form, third)
+        const hold = wide.pick(wide.bit(form.goal) | wide.bit(form.left) | wide.bit(form.right))
+        self.binary(Form { code: 0xef, goal: hold, ..form })
+        self.binary(Form { code: 0xef, goal: form.goal, left: third, right: hold })
     }
-    fn bound(self: &var Self) {
-        self.exceed()
-        self.invert(0)
-    }
-    fn extreme(self: &var Self, minimum: bool) {
-        early self.lane == 0 => self.binary(Form { code: ascii.select(minimum, [0xda, 0xde]), goal: 0, left: 0, right: 1 })
-        early self.lane == 1 && self.modern => self.prefix(Form { code: ascii.select(minimum, [0x3b, 0x3f]), goal: 0, left: 0, right: 1 })
-        self.copy(5, 0)
-        self.copy(2, 1)
-        self.exceed()
-        const kept = ascii.select(minimum, [2, 5])
-        const other = ascii.select(minimum, [5, 2])
-        self.binary(Form { code: 0xdb, goal: kept, left: kept, right: 0 })
-        self.binary(Form { code: 0xdf, goal: 0, left: 0, right: other })
-        self.binary(Form { code: 0xeb, goal: 0, left: 0, right: kept })
-    }
-    pub fn apply(self: &var Self, code: u8) {
+    pub fn apply(self: &var Self, form: Form) {
         const plus: [u8; 3] = [0xfc, 0xfe, 0xd4]
         const minus: [u8; 3] = [0xf8, 0xfa, 0xfb]
         const low: [u8; 3] = [0x60, 0x62, 0x6c]
         const high: [u8; 3] = [0x68, 0x6a, 0x6d]
-        switch classify(code) {
-            Action.invert => self.invert(0)
-            Action.add => self.binary(Form { code: plus[self.lane], goal: 0, left: 0, right: 1 })
-            Action.minus => self.binary(Form { code: minus[self.lane], goal: 0, left: 0, right: 1 })
-            Action.times => self.multiply()
-            Action.least => self.extreme(true)
-            Action.most => self.extreme(false)
-            Action.ternary => self.ternary()
-            Action.and => self.binary(Form { code: 0xdb, goal: 0, left: 0, right: 1 })
-            Action.or => self.binary(Form { code: 0xeb, goal: 0, left: 0, right: 1 })
-            Action.exclusive => self.binary(Form { code: 0xef, goal: 0, left: 0, right: 1 })
-            Action.clear => self.clear()
-            Action.saturate => self.binary(Form { code: 0xdc, goal: 0, left: 0, right: 1 })
-            Action.clamp => self.binary(Form { code: 0xd8, goal: 0, left: 0, right: 1 })
-            Action.equal => self.match()
-            Action.unequal => self.differ()
-            Action.greater => self.exceed()
-            Action.less => self.trail()
-            Action.above => self.cover()
-            Action.below => self.bound()
-            Action.signed => self.rank()
-            Action.zip => self.binary(Form { code: low[self.lane], goal: 0, left: 0, right: 1 })
-            Action.weave => self.binary(Form { code: high[self.lane], goal: 0, left: 0, right: 1 })
+        const flipped = Form { left: form.right, right: form.left, ..form }
+        switch classify(form.code) {
+            Action.invert => self.invert(form.goal, form.left)
+            Action.add => self.binary(Form { code: plus[self.lane], ..form })
+            Action.minus => self.binary(Form { code: minus[self.lane], ..form })
+            Action.times => self.multiply(form)
+            Action.least => self.extreme(form, true)
+            Action.most => self.extreme(form, false)
+            Action.and => self.binary(Form { code: 0xdb, ..form })
+            Action.or => self.binary(Form { code: 0xeb, ..form })
+            Action.exclusive => self.binary(Form { code: 0xef, ..form })
+            Action.clear => self.binary(Form { code: 0xdf, ..flipped })
+            Action.saturate => self.binary(Form { code: 0xdc, ..form })
+            Action.clamp => self.binary(Form { code: 0xd8, ..form })
+            Action.equal => self.match(form)
+            Action.unequal => self.negate(form)
+            Action.greater => self.exceed(form)
+            Action.less => self.exceed(flipped)
+            Action.above => self.bound(flipped)
+            Action.below => self.bound(form)
+            Action.signed => self.rank(form)
+            Action.zip => self.binary(Form { code: low[self.lane], ..form })
+            Action.weave => self.binary(Form { code: high[self.lane], ..form })
         }
-    }
-    fn ternary(self: &var Self) {
-        self.binary(Form { code: 0xef, goal: 0, left: 0, right: 1 })
-        self.binary(Form { code: 0xef, goal: 0, left: 0, right: 2 })
-    }
-    fn clear(self: &var Self) {
-        self.binary(Form { code: 0xdf, goal: 1, left: 1, right: 0 })
-        self.copy(0, 1)
     }
 }
