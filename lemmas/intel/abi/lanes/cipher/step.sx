@@ -37,22 +37,25 @@ Step : Self {
         early load => emit.copy(lane, peer)
         emit.copy(peer, lane)
     }
+    fn narrow(self: &var Self) -> vector.Narrow {
+        self.frame.vector().narrow(self.shape.modern)
+    }
     fn pull(self: &var Self, goal: u8, input: usize) {
         const word = self.half(self.frame.word(self.item, input))
         const source = pool.lane(word.owned).as<u8>()
         early self.shape.broad => self.large(goal, word, true)
-        let emit = self.frame.vector()
+        let emit = self.narrow()
         early pool.vector(word.owned) => emit.copy(vector.Lane { goal, source })
         early emit.slot(goal, encode.home(word), 1)
     }
-    fn finish(self: &var Self) {
-        const home = self.frame.home(self.item.outputs.start)
+    fn finish(self: &var Self, output: usize, lane: u8) {
+        const home = self.frame.home(output)
         early home == pool.absent
         const word = self.half(encoding.Word { owned: home, depth: self.frame.shape().depth })
-        early self.shape.broad => self.large(0, word, false)
-        let emit = self.frame.vector()
-        early pool.vector(word.owned) => emit.copy(vector.Lane { goal: pool.lane(word.owned).as<u8>(), source: 0 })
-        early emit.slot(0, encode.home(word), 0)
+        early self.shape.broad => self.large(lane, word, false)
+        let emit = self.narrow()
+        early pool.vector(word.owned) => emit.copy(vector.Lane { goal: pool.lane(word.owned).as<u8>(), source: lane })
+        early emit.slot(lane, encode.home(word), 0)
     }
     fn fast(self: &var Self, code: u8) {
         early code <= 63 => (round.Writer { frame: self.frame, broad: false }).apply(code)
@@ -76,19 +79,48 @@ Step : Self {
         early code <= 63 && self.shape.modern => (round.Writer { frame: self.frame, broad: self.shape.broad }).apply(code)
         early code <= 63 => (slice.Writer { frame: self.frame }).apply(code)
         early code == 64 => (carry.Writer { frame: self.frame, broad: self.shape.broad, modern: self.shape.modern }).apply((self.item.operand >> 16).as<u8>())
-        early code == 66 || code == 67 || code == 71 => (digest.Writer { frame: self.frame, modern: self.shape.modern }).apply(code)
+        early code == 66 || code == 67 || code == 71 => (digest.Writer { frame: self.frame, modern: self.shape.modern }).apply(code, false)
         (double.Writer { frame: self.frame }).apply(code)
     }
-    fn run(self: &var Self, code: u8) {
+    fn inputs(self: &var Self) {
         for input in 0..self.item.inputs.count {
             self.pull(input.as<u8>(), input)
         }
+    }
+    fn run(self: &var Self, code: u8) {
+        self.inputs()
         self.dispatch(code)
-        self.finish()
+        self.finish(self.item.outputs.start, 0)
     }
 }
 
 Emitter : Self {
+    fn matches(self: &Self, item: graph.Node, peer: graph.Node) -> bool {
+        early peer.opcode != 77 || peer.operand != (item.operand ^ 1) => false
+        const left = item.inputs.start
+        const right = peer.inputs.start
+        early self.frame.input(left) != self.frame.input(right + 1) => false
+        early self.frame.input(left + 1) != self.frame.input(right) => false
+        self.frame.input(left + 2) == self.frame.input(right + 2)
+    }
+    pub fn pair(self: &var Self, item: graph.Node, nodes: &[u64], range: graph.Range) -> usize {
+        early item.opcode != 77 || (item.operand | 1) != (0xa00 | 67) => 0
+        for index in 0..range.count {
+            const site = range.start + index
+            const peer = graph.node(nodes, site)
+            early peer.opcode == 0 => continue
+            early !self.matches(item, peer) => 0
+            const modern = self.frame.shape().has(0x40)
+            const shape = Shape { broad: false, double: false, modern }
+            let step = Step { frame: self.frame, item, shape, index: 0 }
+            step.inputs()
+            digest.Writer { frame: step.frame, modern }.apply(item.operand.as<u8>(), true)
+            step.finish(item.outputs.start, 0)
+            step.finish(peer.outputs.start, 1)
+            early true => site + 1
+        }
+        0
+    }
     pub fn lower(self: &var Self, item: graph.Node) {
         const large = (item.operand & 256) != 0
         const modern = self.frame.shape().has(0x40)
