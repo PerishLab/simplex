@@ -23,6 +23,10 @@ Step : Self {
     fn writer(self: &var Self) -> arithmetic.Writer {
         arithmetic.Writer { frame: self.frame, wide: self.full, broad: self.broad }
     }
+    fn narrow(self: &var Self) -> vector.Narrow {
+        const modern = self.frame.shape().has(0x40)
+        self.frame.vector().narrow(modern)
+    }
     fn half(self: &Self, word: encoding.Word) -> encoding.Word {
         encoding.Word { owned: pool.half(word.owned, self.index), ..word }
     }
@@ -30,7 +34,7 @@ Step : Self {
         const word = self.half(self.frame.word(self.item, input))
         const source = pool.lane(word.owned).as<u8>()
         early self.broad => self.large(goal, word, true)
-        let emit = self.frame.vector()
+        let emit = self.narrow()
         early pool.vector(word.owned) => emit.copy(vector.Lane { goal, source })
         early emit.slot(goal, encode.home(word), 1)
     }
@@ -47,24 +51,31 @@ Step : Self {
         early home == pool.absent
         const word = self.half(encoding.Word { owned: home, depth: self.frame.shape().depth })
         early self.broad => self.large(0, word, false)
-        let emit = self.frame.vector()
+        let emit = self.narrow()
         early pool.vector(word.owned) => emit.copy(vector.Lane { goal: pool.lane(word.owned).as<u8>(), source: 0 })
         early emit.slot(0, encode.home(word), 0)
     }
-    fn read(self: &var Self, goal: u8, index: usize, full: bool) {
+    fn fetch(self: &var Self, index: usize) {
+        const home = self.frame.word(self.item, index).owned
+        early pool.vector(home) => self.narrow().extract(vector.Lane { goal: 11, source: pool.lane(home).as<u8>() }, true)
         self.frame.read(11, self.item, index)
-        let emit = self.frame.vector()
+    }
+    fn read(self: &var Self, goal: u8, index: usize, full: bool) {
+        self.fetch(index)
+        let emit = self.narrow()
         emit.insert(vector.Lane { goal, source: 11 }, full)
     }
     fn save(self: &var Self, lane: u8, index: usize, full: bool) {
-        let emit = self.frame.vector()
+        let emit = self.narrow()
         emit.extract(vector.Lane { goal: 11, source: lane }, full)
+        const home = self.frame.home(self.item.outputs.start + index)
+        early pool.vector(home) => self.narrow().insert(vector.Lane { goal: pool.lane(home).as<u8>(), source: 11 }, true)
         self.frame.keep(11, self.item, index)
     }
     fn pack(self: &var Self, base: usize, lane: u8) {
         self.read(lane, base, true)
         self.read(2, base + 1, true)
-        self.frame.put(&[0x66, 0x0f, 0x6c, 0xc2 | (lane << 3)])
+        self.narrow().pack(lane)
     }
     fn assemble(self: &var Self) {
         self.pack(self.index * 2, 0)
@@ -82,7 +93,7 @@ Step : Self {
     }
     fn unpack(self: &var Self, base: usize, lane: u8) {
         self.save(lane, base, true)
-        self.frame.put(&[0x66, 0x0f, 0x73, 0xd8 | lane, 8])
+        self.narrow().shift(lane, 8)
         self.save(lane, base + 1, true)
     }
     fn scatter(self: &var Self) {
@@ -94,15 +105,20 @@ Step : Self {
     }
     fn fill(self: &var Self) {
         self.read(0, 0, self.full)
-        self.frame.put(&[0x0f, 0xc6, 0xc0, ascii.select(self.full, [0x44, 0])])
+        self.shuffle(ascii.select(self.full, [0x44, 0]))
         let emit = self.writer()
         emit.join(0)
+    }
+    fn shuffle(self: &var Self, mask: u8) {
+        early self.frame.shape().has(0x40) => self.frame.put(&[0xc5, 0xf8, 0xc6, 0xc0, mask])
+        self.frame.put(&[0x0f, 0xc6, 0xc0, mask])
     }
     fn memory(self: &var Self, load: bool) {
         const index = operators.pick(load, 0, 1)
         self.frame.read(11, self.item, index)
         const code = ascii.select(load, [0x10, 0x11])
         early self.broad => self.frame.put(&[0xc4, 0xc1, 0x7c, code, 0x03])
+        early self.frame.shape().has(0x40) => self.frame.put(&[0xc4, 0xc1, 0x78, code, 0x03])
         self.frame.put(&[0x41, 0x0f, code, 0x43, self.index.as<u8>() * 16])
     }
     fn portable(self: &var Self) {
@@ -125,12 +141,13 @@ Step : Self {
         scalar.Emitter { stream: &var stream, wide: self.full, fast: false }.emit(24)
     }
     fn extract(self: &var Self, lane: u8, offset: u8) {
-        self.frame.put(&[0x66, 0x0f, 0x73, 0xd8 | lane, offset])
+        self.narrow().shift(lane, offset)
         self.save(lane, 0, self.full)
     }
     fn change(self: &var Self, lane: u8, offset: u8) {
         self.read(2, 1, self.full)
         const width = ascii.select(self.full, [8, 4])
+        early self.frame.shape().has(0x40) => self.frame.vector().change(lane, offset, width)
         self.frame.put(&[0x66, 0x0f, 0x76, 0xdb, 0x66, 0x0f, 0x73, 0xdb, 16 - width])
         self.frame.put(&[0x66, 0x0f, 0x73, 0xfb, offset, 0x66, 0x0f, 0x73, 0xfa, offset])
         self.frame.put(&[0x0f, 0x55, 0xd8 | lane, 0x0f, 0x56, 0xda, 0x0f, 0x28, 0xc3 | (lane << 3)])
@@ -175,6 +192,21 @@ Step : Self {
         emit.fold(ascii.select(code == 23, [10, code - 10]), self.broad || self.double)
         self.save(0, 0, self.full)
     }
+    fn fused(self: &var Self) -> bool {
+        const home = self.frame.home(self.item.outputs.start)
+        const left = self.frame.word(self.item, 1).owned
+        const right = self.frame.word(self.item, 2).owned
+        early !pool.vector(home) || !pool.vector(left) || !pool.vector(right) => false
+        const goal = pool.lane(home).as<u8>()
+        const source = pool.lane(right).as<u8>()
+        const factor = pool.lane(left).as<u8>()
+        early goal == factor || goal == source => false
+        self.pull(goal, 0)
+        const lead = 0x42 | ascii.select(goal < 8, [0x80, 0]) | ascii.select(source < 8, [0x20, 0])
+        const mode = ascii.select(self.full, [0x85, 0x05]) | ((factor ^ 15) << 3)
+        self.frame.put(&[0xc4, lead, mode, 0xa8, 0xc0 | ((goal & 7) << 3) | (source & 7)])
+        true
+    }
     fn compute(self: &var Self, code: u8) {
         early code == 0 => self.assemble()
         early code == 2 => self.fill()
@@ -190,6 +222,7 @@ Step : Self {
         early code == 5 || code == 6 => self.access(code == 5)
         early code >= 23 => self.reduce(code)
         early code >= 17 => self.compare(code)
+        early code == 16 && self.broad && self.fused()
         self.compute(code)
         self.finish()
     }

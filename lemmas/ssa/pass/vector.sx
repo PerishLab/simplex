@@ -3,20 +3,89 @@ import ssa.graph
 struct Span {
     start: usize
     count: usize
-    reverse: bool
-    write: bool
+    order: usize
+    base: usize
+    site: usize
 }
 
 Span : Copy {}
+
+struct Plan {
+    span: Span
+    block: usize
+    count: usize
+    found: bool
+    write: bool
+}
+
+Plan : Self {
+    fn room(self: &Self, routine: &graph.Routine) -> bool {
+        const count = self.count
+        const width = self.span.count
+        early count == 0 => true
+        const tally = routine.tally
+        const nodes = tally.nodes + count
+        early nodes * graph.width > routine.arena.nodes.len() => false
+        early tally.edges + count * width > routine.arena.inputs.len() => false
+        early nodes * (graph.width + 1) + tally.blocks > routine.arena.scratch.len() => false
+        (tally.values + count) * 3 + nodes + tally.blocks * 6 + 2 <= routine.arena.scratch.len()
+    }
+    fn assemble(self: &Self, routine: &var graph.Routine, span: Span) -> u64 {
+        const block = self.block
+        const tally = routine.tally
+        const inputs = graph.Range { start: tally.edges, count: span.count }
+        for index in 0..span.count {
+            routine.arena.inputs[inputs.start + index] = routine.arena.inputs[position(span, routine.arena.inputs, index)]
+        }
+        const item = graph.node(routine.arena.nodes, span.site)
+        const outputs = graph.Range { start: tally.values, count: 1 }
+        graph.write(routine.arena.nodes, tally.nodes, graph.Node { inputs, outputs, ..item })
+        const origin = graph.origin(routine.arena.nodes, span.site.as<u64>())
+        graph.mark(routine.arena.nodes, graph.Range { start: tally.nodes, count: origin })
+        routine.arena.scratch[tally.blocks + tally.nodes] = routine.arena.scratch[block]
+        routine.arena.scratch[block] = tally.nodes.as<u64>() + 1
+        routine.tally.nodes += 1
+        routine.tally.values += 1
+        routine.tally.edges += span.count
+        tally.values.as<u64>()
+    }
+    fn supply(self: &var Self, routine: &var graph.Routine, range: Span) -> bool {
+        self.count += 1
+        early !self.write => true
+        const value = self.assemble(routine, range)
+        const at = position(range, routine.arena.inputs, 0)
+        routine.arena.inputs[at] = value
+        true
+    }
+}
+
+fn copy(nodes: graph.Range, routine: &var graph.Routine, next: &var usize) {
+    const start = nodes.start * graph.width
+    const length = nodes.count * graph.width
+    const at = routine.tally.blocks + routine.tally.nodes + *next * graph.width
+    routine.arena.scratch[at..at + length].copy(routine.arena.nodes[start..start + length])
+    *next = *next + nodes.count
+}
+
+fn unique(words: &[u64], inputs: graph.Range, base: usize) -> bool {
+    for index in 0..inputs.count {
+        const value = words[inputs.start + index]
+        early value.as<usize>() >= base + inputs.count => false
+        for prior in 0..index {
+            early words[inputs.start + prior] == value => false
+        }
+    }
+    true
+}
 
 fn lower(left: usize, right: usize) -> usize {
     early left < right => left
     right
 }
 
-fn position(span: Span, index: usize) -> usize {
-    early span.reverse => span.start + span.count - 1 - index
-    span.start + index
+fn position(span: Span, inputs: &[u64], index: usize) -> usize {
+    early span.order == 0 => span.start + index
+    span.start + (inputs[span.order - 1 + index].as<usize>() - span.base)
 }
 
 view Groups {
@@ -56,78 +125,81 @@ Groups : Self {
         self.used[value] = 1
     }
     fn origin(self: &Self, routine: &graph.Routine, span: Span) -> u64 {
-        const first = routine.arena.inputs[position(span, 0)].as<usize>()
+        const first = routine.arena.inputs[position(span, routine.arena.inputs, 0)].as<usize>()
+        early first >= self.source.len() => 0
         const source = graph.unpack(self.source[first])
         early source.count != span.count => 0
-        const reverse = self.used[first] == 2
+        const order = self.used[first].as<usize>()
         for index in 1..span.count {
-            const value = routine.arena.inputs[position(span, index)].as<usize>()
-            early reverse && value + index != first => 0
-            early !reverse && value != first + index => 0
+            const value = routine.arena.inputs[position(span, routine.arena.inputs, index)].as<usize>()
+            early order <= 1 && value != first + index => 0
+            early order > 1 && value != routine.arena.inputs[order - 2 + index].as<usize>() => 0
         }
         source.start.as<u64>()
     }
-    fn edge(self: &var Self, routine: &var graph.Routine, lane: graph.Branch, span: Span) -> bool {
+    fn edge(self: &Self, routine: &var graph.Routine, lane: graph.Branch, plan: &var Plan) -> bool {
+        const span = plan.span
         early span.start + span.count > lane.inputs.count => false
         const range = Span { start: lane.inputs.start + span.start, ..span }
         const source = self.origin(routine, range)
-        early source == 0 => false
-        early !span.write => true
-        routine.arena.inputs[position(range, 0)] = source - 1
+        const at = position(range, routine.arena.inputs, 0)
+        early source == 0 => plan.supply(routine, range)
+        plan.found = true
+        early !plan.write => true
+        routine.arena.inputs[at] = source - 1
         true
     }
-    fn link(self: &var Self, routine: &var graph.Routine, block: usize, span: Span) -> bool {
-        let found = false
+    fn link(self: &Self, routine: &var graph.Routine, block: usize, plan: &var Plan) -> bool {
         for index in 0..routine.tally.blocks {
             const entry = graph.block(routine.arena.blocks, index)
             early entry.term.raw() == 0 => continue
+            plan.block = index
             const taken = entry.taken.target == block
             const fall = entry.term.raw() >= 2 && entry.fall.target == block
-            early taken && !self.edge(routine, entry.taken, span) => false
-            early fall && !self.edge(routine, entry.fall, span) => false
-            found = found || taken || fall
+            early taken && !self.edge(routine, entry.taken, plan) => false
+            early fall && !self.edge(routine, entry.fall, plan) => false
         }
-        found
+        plan.write || (plan.found && plan.room(routine))
     }
-    fn join(self: &var Self, routine: &var graph.Routine, inputs: graph.Range) -> u64 {
+    fn join(self: &var Self, routine: &var graph.Routine, inputs: graph.Range, site: usize) -> u64 {
         const first = routine.arena.inputs[inputs.start].as<usize>()
-        const last = routine.arena.inputs[inputs.start + inputs.count - 1].as<usize>()
-        const base = lower(first, last)
-        const order = Span { start: base, count: inputs.count, reverse: first > last, write: false }
+        let base = first
         for index in 0..inputs.count {
             const value = routine.arena.inputs[inputs.start + index].as<usize>()
-            early self.used[value] != 0 || value != position(order, index) => 0
+            early self.used[value] != 0 => 0
+            base = lower(base, value)
         }
+        early !unique(routine.arena.inputs, inputs, base) => 0
         for block in 0..routine.tally.blocks {
             const formal = graph.block(routine.arena.blocks, block).formal
             early base < formal.start || base + inputs.count > formal.start + formal.count => continue
-            const span = Span { start: base - formal.start, ..order }
-            early !self.link(routine, block, span) => 0
-            self.link(routine, block, Span { write: true, ..span })
+            const span = Span { start: base - formal.start, count: inputs.count, order: inputs.start + 1, base, site }
+            let plan = Plan { span, block: 0, count: 0, found: false, write: false }
+            early !self.link(routine, block, &var plan) => 0
+            plan.write = true
+            self.link(routine, block, &var plan)
             self.source[first] = graph.pack(graph.Range { start: first + 1, count: inputs.count })
-            self.used[first] = 1
-            early order.reverse => self.reverse(first)
+            for index in 0..inputs.count { self.used[base + index] = 1 }
+            self.used[first] = inputs.start.as<u64>() + 2
             early true => first.as<u64>() + 1
         }
         0
     }
-    fn reverse(self: &var Self, first: usize) -> u64 {
-        self.used[first] = 2
-        first.as<u64>() + 1
-    }
-    fn cancel(self: &var Self, routine: &var graph.Routine, item: graph.Node) -> bool {
-        const value = self.resolve(self.origin(routine, Span { start: item.inputs.start, count: item.inputs.count, reverse: false, write: false }), routine, item.inputs)
+    fn cancel(self: &var Self, routine: &var graph.Routine, item: graph.Node, site: usize) -> bool {
+        const value = self.resolve(routine, item.inputs, site)
         early value == 0 => false
         self.aliases[item.outputs.start] = value
         true
     }
-    fn resolve(self: &var Self, value: u64, routine: &var graph.Routine, inputs: graph.Range) -> u64 {
+    fn resolve(self: &var Self, routine: &var graph.Routine, inputs: graph.Range, site: usize) -> u64 {
+        const value = self.origin(routine, Span { start: inputs.start, count: inputs.count, order: 0, base: 0, site })
         early value != 0 => value
-        self.join(routine, inputs)
+        self.join(routine, inputs, site)
     }
     fn follow(self: &Self, value: u64) -> u64 {
         let next = value
         for index in 0..self.aliases.len() {
+            early next.as<usize>() >= self.aliases.len() => break
             const alias = self.aliases[next.as<usize>()]
             early alias == 0 => break
             next = alias - 1
@@ -140,9 +212,29 @@ Groups : Self {
             routine.arena.inputs[at] = self.follow(routine.arena.inputs[at])
         }
     }
+    fn arrange(self: &Self, routine: &var graph.Routine) {
+        early self.aliases.len() == routine.tally.values
+        let next: usize = 0
+        for block in 0..routine.tally.blocks {
+            const entry = graph.block(routine.arena.blocks, block)
+            const start = next
+            copy(entry.nodes, routine, &var next)
+            let head = routine.arena.scratch[block].as<usize>()
+            loop {
+                early head == 0 => break
+                copy(graph.Range { start: head - 1, count: 1 }, routine, &var next)
+                head = routine.arena.scratch[routine.tally.blocks + head - 1].as<usize>()
+            }
+            graph.store(routine.arena.blocks, block, graph.Block { nodes: graph.Range { start, count: next - start }, ..entry })
+        }
+        const base = routine.tally.blocks + routine.tally.nodes
+        routine.arena.nodes[..next * graph.width].copy(routine.arena.scratch[base..base + next * graph.width])
+        routine.tally.nodes = next
+    }
     fn apply(self: &var Self, routine: &var graph.Routine) -> bool {
         for block in 0..routine.tally.blocks {
             const entry = graph.block(routine.arena.blocks, block)
+            routine.arena.scratch[block] = 0
             self.observe(routine, entry)
         }
         let changed = false
@@ -151,12 +243,13 @@ Groups : Self {
             for step in 0..entry.nodes.count {
                 const index = entry.nodes.start + step
                 const item = graph.node(routine.arena.nodes, index)
-                early !packed(item, 0) || !self.cancel(routine, item) => continue
+                early !packed(item, 0) || !self.cancel(routine, item, index) => continue
                 graph.write(routine.arena.nodes, index, graph.Node { opcode: 0, ..item })
                 changed = true
             }
         }
         early !changed => false
+        self.arrange(routine)
         for block in 0..routine.tally.blocks {
             const entry = graph.block(routine.arena.blocks, block)
             for step in 0..entry.nodes.count {
@@ -184,7 +277,7 @@ Pass : graph.Pass {
             found = true
             break
         }
-        early !found => false
+        early !found || routine.tally.blocks > routine.arena.scratch.len() => false
         const count = routine.tally.values
         const zero: u64 = 0
         let source = List.filled(count, zero)
