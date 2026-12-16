@@ -1,6 +1,8 @@
+import borrow.path
 import ir.instruction
 import model.frame.{arena, frame, lens, stack}
 import model.kind.catalog
+import pool.mask
 import site.text.operators
 
 pub view State {
@@ -17,16 +19,7 @@ pub interface Ownership {
 
 State : Self {
     pub fn factory(self: &var Self, row: usize) {
-        early self.cells[row] != 5
-        const parent = arena.cell(self.cells, row + Symbol.parent.raw())
-        early parent == 0
-        const mode = aggregate(self.cells[parent])
-        early mode == Aggregate.other
-        early mode == Aggregate.record && self.cells[parent + Symbol.flags.raw()] != 0
-        early arena.taper(self.cells, row) < lens.Slot.shift.raw() + self.left.symbols().as<usize>()
-        early !(arena.Words { words: lens.Words { cells: self.cells } }).forbids(arena.taper(self.cells, row))
-        arena.Cursor { left: self.left }.owner(self.cells[parent + Symbol.owner.raw()])
-        arena.Scope { cells: self.cells, left: self.left, edge: self.edge }.report(lens.Bounds { low: arena.cell(self.cells, parent + Symbol.name.raw()) - 1, high: 47 }, row, lens.Proof { reason: lens.Reason.storage, want: 0, actual: 0 })
+        path.Frame { cells: self.cells, left: self.left, edge: self.edge }.factory(row)
     }
     fn mark(self: &var Self, row: usize, whole: bool) {
         early !whole
@@ -74,6 +67,19 @@ State : Self {
         early fitted
         frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.fail()
     }
+    pub fn track(self: &var Self, bounds: lens.Bounds, span: lens.Bounds, whole: bool) {
+        self.mark(bounds.low, whole && span.high == 0)
+        const root = arena.load(self.cells, bounds.low + 1)
+        const live = owned(self.cells, root) || (mask.Frame { cells: self.cells, left: self.left, edge: self.edge }).needs(root)
+        early !live
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(operators.widen(whole, move, read), (self.cells[bounds.low] << 32) | bounds.high.as<u64>())
+        early span.high == 0
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(range, path.pack(span.low, span.high))
+    }
+    pub fn touch(self: &var Self, row: usize, span: path.Span) {
+        early span.member == 0
+        self.track(lens.Bounds { low: row, high: span.owner }, lens.Bounds { low: span.low, high: span.high }, false)
+    }
     fn report(self: &var Self, found: lens.Bounds) {
         early found.low == 0
         frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.paired(lens.Bounds { low: found.low, high: 53 }, found.high, lens.Proof { reason: lens.Reason.moved, want: 0, actual: 0 })
@@ -82,12 +88,11 @@ State : Self {
 
 State : Ownership {
     fn unsex(self: &var State, bounds: lens.Bounds, whole: bool) {
-        self.mark(bounds.low, whole)
-        early !owned(self.cells, arena.load(self.cells, bounds.low + 1))
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(operators.widen(whole, move, read), (self.cells[bounds.low] << 32) | bounds.high.as<u64>())
+        self.track(bounds, lens.Bounds { low: 0, high: 0 }, whole)
     }
     fn initialize(self: &var State, bounds: lens.Bounds) {
-        early !(bounds.low > 0 && owned(self.cells, bounds.high))
+        const live = owned(self.cells, bounds.high) || (mask.Frame { cells: self.cells, left: self.left, edge: self.edge }).needs(bounds.high)
+        early !(bounds.low > 0 && live)
         frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(reset, bounds.low.as<u64>() << 32)
     }
     fn finish(self: &var State, begin: usize) {
@@ -103,6 +108,7 @@ const zero: u64 = 0
 const read: u64 = 200
 const move: u64 = 201
 const reset: u64 = 202
+const range: u64 = 203
 
 struct Walk {
     begin: usize
@@ -162,6 +168,7 @@ Graph : Self {
         const begin = bounds.low
         const site = bounds.high
         let binder = self.code[site * 2 + 1] >> 32
+        const moved = path.fetch(self.code, site, range)
         let count = (State { cells: self.work, left: &var pluck, edge: &var stump }).enqueue(lens.Bounds { low: site + 1, high: 0 }, (site + 1).as<u64>())
         let head: usize = 0
         const half = lens.wagon(lens.Words { cells: self.work }) >> 1
@@ -171,8 +178,10 @@ Graph : Self {
             let oasis = instruction.opcode(self.code[index * 2])
             let abase = self.code[index * 2 + Word.operand.raw()]
             let same = binder == (abase >> 32)
-            early same && (oasis == read || oasis == move) => break (abase & 4294967295).as<usize>()
-            count = self.grown(Walk { begin, index, count }, same && oasis == reset)
+            const span = path.fetch(self.code, index, range)
+            const used = oasis == read || oasis == move
+            early same && used && path.overlaps(moved, span) => break (abase & 4294967295).as<usize>()
+            count = self.grown(Walk { begin, index, count }, same && oasis == reset && path.covers(span, moved))
             head += 1
         }
     }
@@ -271,26 +280,9 @@ fn access(code: &[u64]) -> bool {
 }
 
 enum Symbol: usize {
-    owner = 1
-    name = 2
-    parent = 7
     width = 9
     flags = 13
     resource = 14
-}
-
-enum Aggregate: u8 {
-    plain = 1
-    record = 2
-    other = 0
-}
-
-bucket aggregate(form: u64) -> Aggregate on form {
-    3 => Aggregate.plain
-    32 => Aggregate.plain
-    4 => Aggregate.record
-    33 => Aggregate.record
-    _ => Aggregate.other
 }
 
 enum Storage: u8 {
