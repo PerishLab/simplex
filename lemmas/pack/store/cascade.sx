@@ -1,0 +1,280 @@
+const blank: u8 = 0
+const slash: u8 = 0x2f
+const slant: u8 = 0x5c
+const colon: u8 = 0x3a
+const dot: u8 = 0x2e
+
+pub enum Reason: u8 {
+    valid = 0
+    empty = 1
+    relative = 2
+    root = 3
+    system = 4
+    home = 5
+    workspace = 6
+    overflow = 7
+}
+
+Reason : Copy {}
+
+pub enum Source: u8 {
+    none = 0
+    flag = 1
+    variable = 2
+    home = 3
+    profile = 4
+}
+
+Source : Copy {}
+
+pub struct Presence {
+    pub flag: bool
+    pub variable: bool
+}
+
+Presence : Copy {}
+
+pub struct Outcome {
+    pub size: usize
+    pub source: Source
+    pub reason: Reason
+}
+
+Outcome : Copy {}
+
+pub view Input {
+    pub flag: &[u8]
+    pub variable: &[u8]
+    pub home: &[u8]
+    pub profile: &[u8]
+}
+
+Input : Copy {}
+
+pub view Guard {
+    pub home: &[u8]
+    pub profile: &[u8]
+    pub workspace: &[u8]
+    pub manifest: bool
+}
+
+Guard : Copy {}
+
+fn letter(byte: u8) -> bool {
+    const folded = lower(byte)
+    folded >= 0x61 && folded <= 0x7a
+}
+
+fn lower(byte: u8) -> u8 {
+    early byte >= 0x41 && byte <= 0x5a => byte + 32
+    byte
+}
+
+fn separator(byte: u8) -> bool {
+    byte == slash || byte == slant
+}
+
+fn drive(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && letter(bytes[0]) && bytes[1] == colon
+}
+
+fn rooted(bytes: &[u8]) -> bool {
+    drive(bytes) && bytes.len() >= 3 && bytes[2] == slash
+}
+
+fn network(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && separator(bytes[0]) && separator(bytes[1])
+}
+
+fn trim(bytes: &[u8], double: bool) -> usize {
+    let end = bytes.len()
+    loop {
+        early end <= 1 || bytes[end - 1] != slash => break end
+        early double && end == 2 => break end
+        early end == 3 && rooted(bytes) => break end
+        end -= 1
+    }
+}
+
+pub fn normalize(raw: &[u8], haven: &var [u8]) -> usize {
+    early raw.len() == 0 || haven.len() == 0 => 0
+    const double = network(raw) && (raw.len() == 2 || !separator(raw[2]))
+    let used: usize = 0
+    let index: usize = 0
+    loop {
+        early index >= raw.len() => break trim(&haven[..used], double)
+        const byte = pick(raw[index] == slant, slash, raw[index])
+        index += 1
+        const repeat = byte == slash && used > 0 && haven[used - 1] == slash
+        early repeat && !(double && used == 1) => continue
+        early used >= haven.len() => break 0
+        haven[used] = byte
+        used += 1
+    }
+}
+
+fn dots(segment: &[u8]) -> bool {
+    early segment.len() == 1 && segment[0] == dot => true
+    segment.len() == 2 && segment[0] == dot && segment[1] == dot
+}
+
+fn parent(path: &[u8]) -> bool {
+    let start: usize = 0
+    let index: usize = 0
+    loop {
+        const edge = index == path.len() || path[index] == slash
+        early edge && dots(&path[start..index]) => break true
+        early index >= path.len() => break false
+        index += 1
+        early !edge => continue
+        start = index
+    }
+}
+
+fn root(path: &[u8]) -> bool {
+    const unit = path.len() == 1 && path[0] == slash
+    const wide = path.len() == 3 && rooted(path)
+    const twice = path.len() == 2 && path[0] == slash && path[1] == slash
+    const pair = twice || (path.len() == 2 && drive(path))
+    early unit || wide || pair => true
+    early path.len() < 2 || path[0] != slash || path[1] != slash => false
+    let count: usize = 0
+    for index in 2..path.len() {
+        early path[index] != slash => continue
+        count += 1
+    }
+    count <= 1
+}
+
+fn absolute(path: &[u8]) -> bool {
+    path.len() > 0 && (path[0] == slash || rooted(path))
+}
+
+enum System {
+    blocked
+    allowed
+}
+
+System : Copy {}
+
+bucket standard(word: &[u8]) -> System {
+    word == "/home" || word == "/users" || word == "/root" => System.blocked
+    word == "/tmp" || word == "/var" || word == "/var/tmp" => System.blocked
+    word == "/usr" || word == "/etc" || word == "/opt" => System.blocked
+    word == "/bin" || word == "/sbin" || word == "/lib" => System.blocked
+    word == "/lib64" || word == "/dev" || word == "/proc" => System.blocked
+    word == "/sys" || word == "/run" || word == "/srv" => System.blocked
+    word == "/mnt" || word == "/media" || word == "/boot" => System.blocked
+    word == "/private" || word == "/private/tmp" || word == "/private/var" => System.blocked
+    word == "/system" || word == "/library" || word == "/applications" => System.blocked
+    _ => System.allowed
+}
+
+bucket windows(word: &[u8]) -> System {
+    word == "/users" || word == "/windows" || word == "/temp" => System.blocked
+    word == "/program files" || word == "/program files (x86)" => System.blocked
+    word == "/programdata" || word == "/system volume information" => System.blocked
+    _ => System.allowed
+}
+
+view Sink {
+    bytes: &var [u8]
+}
+
+Sink : Self {
+    fn folded(self: &var Self, inflow: &[u8]) -> usize {
+        early inflow.len() == 0 || inflow.len() > self.bytes.len() => 0
+        for index in 0..inflow.len() { self.bytes[index] = lower(inflow[index]) }
+        inflow.len()
+    }
+    fn place(self: &var Self, raw: &[u8], source: Source, child: bool) -> Outcome {
+        early raw.len() == 0 => Outcome { size: 0, source, reason: Reason.empty }
+        const size = normalize(raw, self.bytes)
+        early size == 0 => Outcome { size: 0, source, reason: Reason.overflow }
+        early !child => Outcome { size, source, reason: Reason.valid }
+        const start = pick(self.bytes[size - 1] == slash, size - 1, size)
+        early self.bytes.len() - start < 9 => Outcome { size: 0, source, reason: Reason.overflow }
+        Outcome { size: "/.simplex".write(self.bytes, start), source, reason: Reason.valid }
+    }
+}
+
+fn system(path: &[u8]) -> bool {
+    early path[0] != slash && !rooted(path) => false
+    let small: [u8; 40] = [blank; 40]
+    let sink = Sink { bytes: &var small }
+    const start = pick(path[0] == slash, 0, 2)
+    const size = sink.folded(&path[start..])
+    early size == 0 => false
+    early start == 0 => standard(&small[..size]) == System.blocked
+    windows(&small[..size]) == System.blocked
+}
+
+pub view Scope {
+    pub left: &[u8]
+    pub right: &[u8]
+}
+
+Scope : Copy {}
+
+fn strip(bytes: &[u8]) -> &[u8] {
+    early bytes.len() >= 2 && bytes[0] == slash && bytes[1] == slash => &bytes[1..]
+    bytes
+}
+
+Scope : Self {
+    pub fn equal(self: Self) -> bool {
+        const left = strip(self.left)
+        const right = strip(self.right)
+        early left.len() != right.len() => false
+        const fold = drive(left) && drive(right)
+        for index in 0..left.len() {
+            const first = pick(fold, lower(left[index]), left[index])
+            const second = pick(fold, lower(right[index]), right[index])
+            early first != second => false
+        }
+        true
+    }
+    pub fn inside(self: Self) -> bool {
+        const left = strip(self.left)
+        const right = strip(self.right)
+        early right.len() == 0 || left.len() < right.len() => false
+        early !Scope { left: &left[..right.len()], right }.equal() => false
+        early left.len() == right.len() => true
+        left[right.len()] == slash
+    }
+}
+
+pub fn validate(path: &[u8], guard: Guard) -> Reason {
+    early path.len() == 0 => Reason.empty
+    early root(path) => Reason.root
+    early parent(path) => Reason.relative
+    early !absolute(path) => Reason.relative
+    early system(path) || system(strip(path)) => Reason.system
+    early guard.home.len() > 0 && Scope { left: path, right: guard.home }.equal() => Reason.home
+    early guard.profile.len() > 0 && Scope { left: path, right: guard.profile }.equal() => Reason.home
+    early guard.manifest => Reason.workspace
+    early guard.workspace.len() > 0 && Scope { left: path, right: guard.workspace }.inside() => Reason.workspace
+    Reason.valid
+}
+
+pub fn resolve(input: Input, presence: Presence, haven: &var [u8]) -> Outcome {
+    let sink = Sink { bytes: haven }
+    early presence.flag => sink.place(input.flag, Source.flag, false)
+    early presence.variable => sink.place(input.variable, Source.variable, false)
+    early input.home.len() > 0 => sink.place(input.home, Source.home, true)
+    early input.profile.len() > 0 => sink.place(input.profile, Source.profile, true)
+    Outcome { size: 0, source: Source.none, reason: Reason.empty }
+}
+
+pub fn explain(reason: Reason) -> Text {
+    switch reason {
+        Reason.valid => ""
+        Reason.empty => "empty data-home path"
+        Reason.relative => "relative or parent path (. / ..)"
+        Reason.root => "filesystem root directory"
+        Reason.system => "system or multi-user parent directory"
+        Reason.home => "bare user home directory without dedicated subdirectory"
+        Reason.workspace => "active workspace or lemma directory containing simplex.toml"
+        Reason.overflow => "data-home path exceeds maximum length"
+    }
+}
