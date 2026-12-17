@@ -1,0 +1,274 @@
+import edges
+import expression.look
+import numbers
+import site.text.operators
+import state
+import text.token
+
+struct Span {
+    start: usize
+    pad: usize
+    line: bool
+    comma: bool
+}
+
+Span : Copy {}
+
+struct Node {
+    parent: usize
+    close: usize
+    active: bool
+    spread: bool
+    table: bool
+    plan: Plan
+}
+
+Node : Copy {}
+
+struct Plan {
+    flat: usize
+    suffix: usize
+    reach: usize
+    broken: bool
+    dent: usize
+    span: Span
+}
+
+Plan : Copy {}
+
+fn raw(start: usize) -> Span {
+    Span { start, pad: 0, line: false, comma: false }
+}
+
+fn blank() -> Node {
+    const plan = Plan { flat: 0, suffix: 0, reach: 0, broken: false, dent: 0, span: raw(0) }
+    Node { parent: 0, close: 0, active: false, spread: false, table: false, plan }
+}
+
+fn cap(width: usize) -> usize {
+    operators.pick(width > numbers.target, numbers.target + 1, width)
+}
+
+pub fn compact(words: &var [state.Talon]) -> usize {
+    let count: usize = 0
+    for i in 0..words.len() {
+        const item = words[i]
+        early item.kind == 2 => continue
+        words[count] = item
+        count += 1
+    }
+    count
+}
+
+struct Position {
+    column: usize
+    dent: usize
+    size: usize
+}
+
+Position : Copy {}
+
+fn put(haven: &var [u8], at: usize, flag: bool, byte: u8) -> usize {
+    early !flag => at
+    haven[at] = byte
+    at + 1
+}
+
+pub view Sheet {
+    pub stream: state.Stream
+}
+
+Sheet : Self {
+    fn symbol(self: &Self, index: usize, mark: Text) -> bool {
+        const s = self.stream
+        early index >= s.lexemes.len() => false
+        token.same(s.source, s.lexemes[index], mark)
+    }
+    pub fn bounded(self: &Self) -> bool {
+        edges.Sheet { stream: self.stream }.bounded()
+    }
+    fn adjust(self: &Self, index: usize, node: Node, parent: usize) -> Node {
+        early !node.active => node
+        const brace = self.symbol(parent, "{")
+        early brace && self.symbol(index, "..") && (index == parent + 1 || self.symbol(index - 1, ",")) => Node { spread: true, ..node }
+        early self.symbol(index, ";") || (!brace && self.symbol(index, ":")) => Node { active: false, ..node }
+        node
+    }
+    fn accept(self: &Self, parent: usize, index: usize, outer: Node) -> bool {
+        early !outer.active || index <= parent + 1 => false
+        early !self.symbol(parent, "{") => true
+        early parent >= 2 && self.symbol(parent - 2, "->") => false
+        const s = self.stream
+        const line = s.source[s.lexemes[parent].end] == 0x0a
+        !line || outer.spread || self.symbol(index - 1, ",")
+    }
+    fn link(self: &Self, nodes: &var [Node]) -> bool {
+        const s = self.stream
+        const sheet = edges.Sheet { stream: s }
+        let parent = nodes.len()
+        let pending = false
+        let variants = nodes.len()
+        let payload = nodes.len()
+        for i in 0..nodes.len() {
+            const edge = sheet.edge(i)
+            early edge == edges.Edge.invalid => false
+            const head = edge == edges.Edge.open
+            const node = blank()
+            const body = pending && self.symbol(i, "{")
+            pending = !body && (pending || self.symbol(i, "enum"))
+            variants = operators.pick(body, i, variants)
+            const member = head && parent < nodes.len() && parent == variants
+            const variant = member && i >= 2 && s.source[s.lexemes[i - 2].end] == 0x0a
+            payload = operators.pick(variant, i, payload)
+            const declaration = body || payload < nodes.len()
+            const inside = parent < nodes.len() && nodes[parent].active
+            const active = head && !declaration && sheet.candidate(i, parent, inside)
+            const table = active && numbers.series(self.stream, i) != 0
+            nodes[i] = Node { parent, active, table, ..node }
+            parent = operators.pick(head, i, parent)
+            early head || parent == nodes.len() => continue
+            const outer = self.adjust(i, nodes[parent], parent)
+            nodes[parent] = outer
+            early edge != edges.Edge.close => continue
+            early self.symbol(i, ">") != self.symbol(parent, "<") => false
+            payload = operators.pick(parent == payload, nodes.len(), payload)
+            nodes[parent] = Node { close: i, active: self.accept(parent, i, outer), ..outer }
+            parent = outer.parent
+        }
+        parent == nodes.len()
+    }
+    fn start(self: &Self, index: usize) -> usize {
+        const s = self.stream
+        early index == 0 => 0
+        s.lexemes[index - 1].end
+    }
+    fn spacing(self: &Self, nodes: &[Node], index: usize, column: usize) -> Span {
+        const s = self.stream
+        const start = self.start(index)
+        const keep = raw(start)
+        early index == 0 || start >= s.lexemes[index].at || s.source[start] != 0x0a => keep
+        const prior = s.lexemes[index - 1]
+        early !prior.gap || !look.symbol(s.source, prior, `^(?:\|\||&&|==|!=|<=|>=|<<|>>|[|^&+*/%~-])$`) => keep
+        early column + nodes[index - 1].plan.reach > numbers.target => keep
+        Span { start: s.lexemes[index].at, pad: 1, line: false, comma: false }
+    }
+    fn gap(self: &Self, nodes: &[Node], index: usize, column: usize) -> Span {
+        const s = self.stream
+        const parent = nodes[index].parent
+        const keep = self.spacing(nodes, index, column)
+        early parent == nodes.len() || !nodes[parent].active => keep
+        const group = nodes[parent]
+        const item = s.lexemes[index]
+        early index + 1 == group.close && self.symbol(index, ",") => raw(item.end)
+        const last = index == group.close
+        const first = index == parent + 1
+        early !first && !last && !self.symbol(index - 1, ",") => keep
+        const edge = last || first
+        const pad = operators.pick(edge, operators.pick(self.symbol(parent, "{"), 1, 0), 1)
+        const joined = group.table && !edge && numbers.fits(column, item)
+        early !group.plan.broken || joined => Span { start: item.at, pad, line: false, comma: false }
+        const indent = group.plan.dent + operators.pick(last, 0, 4)
+        Span { start: item.at, pad: indent, line: true, comma: last && !group.spread }
+    }
+    fn reserve(self: &Self, nodes: &[Node], index: usize, tail: usize) -> usize {
+        const node = nodes[index]
+        const parent = node.parent
+        early parent == nodes.len() || !nodes[parent].active => tail
+        early nodes[parent].close == index => operators.pick(nodes[parent].spread, 0, 1)
+        early self.symbol(index, ",") => 1
+        tail
+    }
+    fn measure(self: &Self, nodes: &var [Node]) {
+        const s = self.stream
+        let suffix: usize = 0
+        let reach: usize = 0
+        let i = nodes.len()
+        loop {
+            early i == 0 => break
+            i -= 1
+            const item = s.lexemes[i]
+            const span = self.gap(&nodes, i, 0)
+            const width = item.end - span.start + span.pad
+            const node = nodes[i]
+            nodes[i] = Node { plan: Plan { suffix, reach, ..node.plan }, ..node }
+            const hard = span.start < item.at && s.source[span.start] == 0x0a
+            suffix = operators.pick(node.active, width, self.reserve(&nodes, i, cap(width + suffix)))
+            reach = self.reserve(&nodes, i, cap(width + reach))
+            reach = operators.pick(node.active, cap(width + node.plan.flat + nodes[node.close].plan.reach), reach)
+            suffix = operators.pick(hard, 0, suffix)
+            reach = operators.pick(hard, 0, reach)
+            early node.parent == nodes.len() => continue
+            const outer = nodes[node.parent]
+            const flat = operators.pick(hard, numbers.target + 1, cap(outer.plan.flat + node.plan.flat + width))
+            nodes[node.parent] = Node { plan: Plan { flat, ..outer.plan }, ..outer }
+        }
+    }
+    fn advance(self: &Self, index: usize, span: Span, point: Position) -> Position {
+        const s = self.stream
+        const item = s.lexemes[index]
+        early span.start == item.end => point
+        const size = point.size + item.end - span.start + span.pad + operators.pick(span.line, 1, 0) + operators.pick(span.comma, 1, 0)
+        early span.line => Position { size, dent: span.pad, column: span.pad + item.end - item.at }
+        let column = point.column + span.pad
+        let dent = point.dent
+        let margin = false
+        for i in span.start..item.at {
+            column = operators.pick(s.source[i] == 0x0a, 0, column + 1)
+            margin = margin || column == 0
+            dent = operators.pick(margin, column, dent)
+        }
+        Position { size, dent, column: column + item.end - item.at }
+    }
+    fn closure(self: &Self, nodes: &[Node], index: usize) -> bool {
+        early !self.symbol(index, "(") => false
+        let i = index + 1
+        loop {
+            early i >= nodes[index].close => break false
+            early self.symbol(i, "{") && self.symbol(i - 1, ")") => break true
+            i = operators.pick(nodes[i].close > i, nodes[i].close + 1, i + 1)
+        }
+    }
+    fn decide(self: &Self, nodes: &var [Node]) -> usize {
+        let point = Position { column: 0, dent: 0, size: 0 }
+        for i in 0..nodes.len() {
+            const span = self.gap(&nodes, i, point.column)
+            point = self.advance(i, span, point)
+            const node = nodes[i]
+            const broken = node.active && !self.closure(&nodes, i) && point.column + node.plan.flat + nodes[node.close].plan.suffix > numbers.target
+            nodes[i] = Node { plan: Plan { span, broken, dent: point.dent, ..node.plan }, ..node }
+        }
+        point.size
+    }
+    fn write(self: &Self, nodes: &[Node], haven: &var [u8]) {
+        const s = self.stream
+        let at: usize = 0
+        for i in 0..nodes.len() {
+            const span = nodes[i].plan.span
+            at = put(haven, at, span.comma, 0x2c)
+            at = put(haven, at, span.line, 0x0a)
+            for j in 0..span.pad { haven[at + j] = 0x20 }
+            at += span.pad
+            const count = s.lexemes[i].end - span.start
+            for j in 0..count { haven[at + j] = s.source[span.start + j] }
+            at += count
+        }
+        haven[at] = 0x0a
+    }
+    pub fn arrange(self: &Self) -> List<u8> {
+        const zero: u8 = 0
+        const s = self.stream
+        const count = s.lexemes.len()
+        let slots = List.filled(count, 0)
+        let nodes = slots.map((word) {
+            word
+            blank()
+        })
+        early nodes.len() != count || !self.link(&var nodes[..count]) => List.filled(0, zero)
+        self.measure(&var nodes[..count])
+        const size = self.decide(&var nodes[..count]) + 1
+        let haven = List.filled(size, zero)
+        early haven.len() != size => List.filled(0, zero)
+        self.write(&nodes[..count], &var haven[..size])
+        haven
+    }
+}
