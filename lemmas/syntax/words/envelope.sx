@@ -29,14 +29,8 @@ view Roster {
 
 Roster : Copy {}
 
-struct Scope {
-    rooted: bool
-    start: usize
-}
-
-Scope : Copy {}
-
 view Collected {
+    path: &[u8]
     out: &[u8]
     spans: &[usize]
     count: usize
@@ -64,10 +58,6 @@ view Bank {
     whole: bool
 }
 
-view Frame {
-    line: &var [u8]
-}
-
 fn exceeded(tally: cursor.Tally) -> bool { tally.unique * ratio[2] > ratio[0] * ratio[2] + tally.total * ratio[1] }
 
 fn clear(table: &var [u64]) -> bool {
@@ -75,19 +65,24 @@ fn clear(table: &var [u64]) -> bool {
     true
 }
 
-fn report(pair: store.Clip, outcome: cursor.Tally) -> i64 {
-    let index: usize = 0
-    loop {
-        early index >= outcome.batch.size => break notice.exit(outcome.rule)
+fn examine(site: notice.Site, start: usize, ledger: &var cursor.Ledger) -> i64 {
+    audit.file(&site.path[start..], site.source, ledger)
+    let outcome = *ledger.tally
+    early outcome.rule == 0 => 0
+    for index in 0..outcome.batch.size {
         const mark = outcome.batch.marks[index]
-        notice.report(pair.left, pair.right, mark & 255, mark >> 8)
-        index += 1
+        notice.report(site.path, site.source, mark & 255, mark >> 8)
     }
+    notice.exit(outcome.rule)
 }
 
-fn reject(pair: store.Clip, rule: usize, at: usize) -> i64 {
-    notice.report(pair.left, pair.right, rule, at)
+fn reject(path: &[u8], source: &[u8], rule: usize, at: usize) -> i64 {
+    notice.report(path, source, rule, at)
     notice.exit(rule)
+}
+
+fn invalid(path: &[u8]) -> i64 {
+    reject(path, &path[..0], rules.Code.terms.raw(), 0)
 }
 
 fn inherit(foreign: bool, words: &var [u8], owned: usize, root: &[u8]) -> usize {
@@ -115,34 +110,20 @@ fn rooted(store: &var [u8], text: &var [u8]) -> usize {
     roster.count
 }
 
-fn measured(got: i64) -> usize {
-    early got > 0 => got.as<usize>()
-    0
-}
-
 Runner : Self {
     fn intern(self: &Self, root: &[u8], roster: Roster) -> usize {
         early root.len() == 0 => roster.starts.len()
-        let index: usize = 0
-        loop {
-            early index >= roster.starts.len() => break index
+        for index in 0..roster.starts.len() {
             let file = self.graph.files[roster.starts[index]]
             let path = owner.trim(self.graph.data, file, roster.rooted)
-            early ascii.equal(&path[..roster.lengths[index]], root) => break index
-            index += 1
+            early ascii.equal(&path[..roster.lengths[index]], root) => index
         }
+        roster.starts.len()
     }
     fn conclude(self: &Self, first: modules.File, rooted: bool, tally: cursor.Tally) -> i64 {
         early !exceeded(tally) => 0
-        reject(store.Clip { left: owner.trim(self.graph.data, first, rooted), right: &self.graph.data[first.source..first.end] }, rules.Code.terms.raw(), 0)
-    }
-    fn examine(self: &Self, file: modules.File, scope: Scope, ledger: &var cursor.Ledger) -> i64 {
-        let path = owner.trim(self.graph.data, file, scope.rooted)
-        let source = &self.graph.data[file.source..file.end]
-        audit.file(&path[scope.start..], source, ledger)
-        let outcome = *ledger.tally
-        early outcome.rule != 0 => report(store.Clip { left: path, right: source }, outcome)
-        0
+        let path = owner.trim(self.graph.data, first, rooted)
+        reject(path, &self.graph.data[first.source..first.end], rules.Code.terms.raw(), 0)
     }
     fn chase(self: &Self, group: Group, whole: bool, seen: usize) -> bool {
         early whole => true
@@ -163,38 +144,36 @@ Runner : Self {
         let scratch = owner.Scratch { store: &var words, text: &var content, path: &var route }
         let source = owner.trim(self.graph.data, self.graph.files[group.start], group.rooted)
         let head = owner.header(group.root, source.len(), &var scratch)
-        early !head.valid => reject(store.Clip { left: &route[..head.path], right: &content[..head.text] }, rules.Code.terms.raw(), head.at)
+        early !head.valid => reject(&route[..head.path], &content[..head.text], rules.Code.terms.raw(), head.at)
         let roots = sheet.root.len() / terms.stride
         const foreign = owner.sealed(group.root)
         let track = sheet.whole && !foreign
         const scoped = track || roots > 0
         let stock = terms.Stock { root: sheet.root, roots, local: &words, count: head.count }
-        early !foreign && scoped && !terms.inside(stock) => reject(store.Clip { left: group.root, right: &group.root[..0] }, rules.Code.terms.raw(), 0)
+        early !foreign && scoped && !terms.inside(stock) => invalid(group.root)
         let owned = plant(track, &var words, terms.Supply { extra: sheet.root, count: head.count, added: roots })
         let total = inherit(foreign, &var words, owned, sheet.root)
-        early total > terms.quota => reject(store.Clip { left: group.root, right: &group.root[..0] }, rules.Code.terms.raw(), 0)
+        early total > terms.quota => invalid(group.root)
         early !(group.fresh || clear(sheet.table)) => 0
         let tally = cursor.tally()
         let bits: u32 = 0
         let raw: [u8; 1792] = [blank; 1792]
         let owners = sheet.owners
-        let scope = Scope { rooted: group.rooted, start: operators.pick(foreign, group.root.len() + 1, 0) }
+        let start = operators.pick(foreign, group.root.len() + 1, 0)
         let ledger = cursor.Ledger { store: &words, bound: owned | (total << 32), table: sheet.table, tally: &var tally, used: &var bits, bytes: &var raw }
-        let index: usize = 0
         let seen: usize = 0
-        let status: i64 = 0
-        loop {
-            early index >= owners.len() || status != 0 => break
-            let current = index
-            index += 1
+        for current in 0..owners.len() {
             early owners[current] != group.slot => continue
             seen += 1
-            status = self.examine(self.graph.files[current], scope, &var ledger)
+            let file = self.graph.files[current]
+            let path = owner.trim(self.graph.data, file, group.rooted)
+            let site = notice.Site { path, source: &self.graph.data[file.source..file.end] }
+            let status = examine(site, start, &var ledger)
+            early status != 0 => status
         }
-        early status != 0 => status
         cursor.blend(sheet.spent, skip(track, bits))
         early track || tally.rule != 0 => self.conclude(self.graph.files[group.start], group.rooted, tally)
-        early !foreign && (bits & terms.cover(owned)) != terms.cover(owned) && self.chase(group, sheet.whole, seen) => reject(store.Clip { left: group.root, right: &group.root[..0] }, rules.Code.terms.raw(), 0)
+        early !foreign && (bits & terms.cover(owned)) != terms.cover(owned) && self.chase(group, sheet.whole, seen) => invalid(group.root)
         self.conclude(self.graph.files[group.start], group.rooted, tally)
     }
     fn sweep(self: &Self, rooted: bool, table: &var [u64], bank: &var Bank) -> i64 {
@@ -204,16 +183,13 @@ Runner : Self {
         let owners = List.filled(size, 0)
         early starts.len() != size || lengths.len() != size || owners.len() != size => 8
         let count: usize = 0
-        let index: usize = 0
-        loop {
-            early index >= size => break
-            let current = index
+        for current in 0..size {
             let file = self.graph.files[current]
-            index += 1
             early modules.synthetic(self.graph.data, file) => continue
             let path = owner.trim(self.graph.data, file, rooted)
             let length = owner.span(path)
-            let slot = self.intern(&path[..length], Roster { starts: &starts[..count], lengths: &lengths[..count], rooted })
+            let roster = Roster { starts: &starts[..count], lengths: &lengths[..count], rooted }
+            let slot = self.intern(&path[..length], roster)
             owners[current] = slot + 1
             early slot < count => continue
             starts[count] = current
@@ -222,21 +198,18 @@ Runner : Self {
         }
         let local = Sheet { owners: &owners[..size], table, root: bank.root, spent: bank.spent, whole: bank.whole }
         let roots = local.root.len() / terms.stride
-        let group: usize = 0
-        loop {
-            early group >= count && !local.whole => break 0
-            early group >= count && cursor.read(local.spent) == terms.cover(roots) => break 0
-            early group >= count => break reject(store.Clip { left: &local.root[..0], right: &local.root[..0] }, rules.Code.terms.raw(), 0)
+        for group in 0..count {
             let start = starts[group]
             let length = lengths[group]
             let first = self.graph.files[start]
             let path = owner.trim(self.graph.data, first, rooted)
-            early length == 0 => break reject(store.Clip { left: path, right: &self.graph.data[first.source..first.end] }, rules.Code.capacity.raw(), 0)
+            early length == 0 => reject(path, &self.graph.data[first.source..first.end], rules.Code.capacity.raw(), 0)
             let item = Group { root: &path[..length], rooted, slot: group + 1, fresh: group == 0, start }
             let code = self.unit(item, &var local)
-            early code != 0 => break code
-            group += 1
+            early code != 0 => code
         }
+        early !local.whole || cursor.read(local.spent) == terms.cover(roots) => 0
+        invalid(&local.root[..0])
     }
     fn narrow(self: &Self, rooted: bool, bank: &var Bank) -> i64 {
         let table: [u64; 1024] = [zero; 1024]
@@ -250,7 +223,7 @@ pub fn batch(graph: modules.Graph, base: bool, whole: bool) -> i64 {
     let text: [u8; 4096] = [blank; 4096]
     let spent: u32 = 0
     let roots = rooted(&var chest, &var text)
-    early roots > terms.quota => reject(store.Clip { left: &name[..12], right: &text[..0] }, rules.Code.terms.raw(), 0)
+    early roots > terms.quota => reject(&name[..12], &text[..0], rules.Code.terms.raw(), 0)
     let bank = Bank { root: &chest[..roots * terms.stride], spent: &var spent, whole }
     let runner = Runner { graph }
     early graph.files.len() <= 4 => runner.narrow(base, &var bank)
@@ -260,21 +233,17 @@ pub fn batch(graph: modules.Graph, base: bool, whole: bool) -> i64 {
 }
 
 fn traverse(bundle: Collected, buffer: &var [u8], ledger: &var cursor.Ledger) -> i64 {
-    let index: usize = 0
-    loop {
-        early index >= bundle.count => break 0
+    for index in 0..bundle.count {
         let item = &bundle.out[bundle.spans[index * 2]..bundle.spans[index * 2] + bundle.spans[index * 2 + 1]]
         let got = manifest.load(item, buffer)
-        let size = measured(got)
-        let source = &buffer[..size]
-        audit.file(item, source, ledger)
-        let outcome = *ledger.tally
-        early outcome.rule != 0 => break report(store.Clip { left: item, right: source }, outcome)
-        index += 1
+        let size = operators.inter(got > 0, got, 0).as<usize>()
+        let status = examine(notice.Site { path: item, source: &buffer[..size] }, 0, ledger)
+        early status != 0 => status
     }
+    0
 }
 
-fn survey(path: &[u8], bundle: Collected, table: &var [u64], frame: &var Frame) -> i64 {
+fn survey(bundle: Collected, table: &var [u64], line: &var [u8]) -> i64 {
     let first = &bundle.out[bundle.spans[0]..bundle.spans[0] + bundle.spans[1]]
     let length = owner.span(first)
     let words: [u8; 320] = [blank; 320]
@@ -282,13 +251,14 @@ fn survey(path: &[u8], bundle: Collected, table: &var [u64], frame: &var Frame) 
     let content: [u8; 4096] = [blank; 4096]
     let scratch = owner.Scratch { store: &var words, text: &var content, path: &var route }
     let head = owner.header(&first[..length], first.len(), &var scratch)
-    early !head.valid => reject(store.Clip { left: &route[..head.path], right: &content[..head.text] }, rules.Code.terms.raw(), head.at)
+    early !head.valid => reject(&route[..head.path], &content[..head.text], rules.Code.terms.raw(), head.at)
     let chest: [u8; 320] = [blank; 320]
     let roots = rooted(&var chest, &var content)
-    early roots > terms.quota => reject(store.Clip { left: &name[..12], right: &content[..0] }, rules.Code.terms.raw(), 0)
-    early !terms.inside(terms.Stock { root: &chest, roots, local: &words, count: head.count }) => reject(store.Clip { left: path, right: &path[..0] }, rules.Code.terms.raw(), 0)
+    early roots > terms.quota => reject(&name[..12], &content[..0], rules.Code.terms.raw(), 0)
+    let stock = terms.Stock { root: &chest, roots, local: &words, count: head.count }
+    early !terms.inside(stock) => invalid(bundle.path)
     let total = inherit(false, &var words, head.count, &chest[..roots * terms.stride])
-    early total > terms.quota => reject(store.Clip { left: path, right: &path[..0] }, rules.Code.terms.raw(), 0)
+    early total > terms.quota => invalid(bundle.path)
     let limit: usize = 65536
     let buffer = List.filled(limit, blank)
     early buffer.len() != limit => 8
@@ -298,9 +268,9 @@ fn survey(path: &[u8], bundle: Collected, table: &var [u64], frame: &var Frame) 
     let ledger = cursor.Ledger { store: &words, bound: head.count | (total << 32), table, tally: &var tally, used: &var bits, bytes: &var raw }
     let code = traverse(bundle, &var buffer[..limit], &var ledger)
     early code != 0 => code
-    early (bits & terms.cover(head.count)) != terms.cover(head.count) => reject(store.Clip { left: path, right: &path[..0] }, rules.Code.terms.raw(), 0)
-    early exceeded(tally) => reject(store.Clip { left: path, right: &path[..0] }, rules.Code.terms.raw(), 0)
-    owner.blend(owner.Frame { store: &words, bytes: frame.line, count: total, bits })
+    early (bits & terms.cover(head.count)) != terms.cover(head.count) => invalid(bundle.path)
+    early exceeded(tally) => invalid(bundle.path)
+    owner.blend(owner.Frame { store: &words, bytes: line, count: total, bits })
     0
 }
 
@@ -312,8 +282,8 @@ pub fn folder(path: &[u8], line: &var [u8]) -> i64 {
     let count = query.collect(path, false, &var out[..65536], &var spans[..4096])
     early count == store.overflow => 8
     early count == 0 => 0
-    let frame = Frame { line }
-    survey(path, Collected { out: &out[..65536], spans: &spans[..4096], count }, &var table[..slots], &var frame)
+    let bundle = Collected { path, out: &out[..65536], spans: &spans[..4096], count }
+    survey(bundle, &var table[..slots], line)
 }
 
 pub fn inspect(span: store.Clip, text: &[u8]) -> cursor.Tally {
