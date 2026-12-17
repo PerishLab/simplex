@@ -1,5 +1,5 @@
 import ir.instruction
-import lift.{frame, locals}
+import lift.{dispatch, frame, locals, primitive}
 import site.text.operators
 import ssa.{catalog, graph}
 
@@ -54,26 +54,6 @@ view State {
     table: &[u64]
 }
 
-enum Action {
-    argument
-    drop
-    pick
-    store
-    load
-    increment
-    other
-}
-
-bucket action(opcode: u64) -> Action on opcode {
-    3 => Action.argument
-    36 => Action.drop
-    28 => Action.pick
-    16 => Action.store
-    17 => Action.load
-    18 => Action.increment
-    _ => Action.other
-}
-
 enum Tagged {
     yes
     no
@@ -96,26 +76,12 @@ fn origin(ordinal: usize, item: graph.Node) -> graph.Node {
     graph.Node { operand: stamp(item.opcode, item.operand, ordinal), ..item }
 }
 
-enum Expect {
-    one
-    two
-    none
-    other
-}
-
-bucket expect(opcode: u64) -> Expect on opcode {
-    12 => Expect.one
-    35 => Expect.two
-    47 => Expect.none
-    _ => Expect.other
-}
-
 pub fn matches(opcode: u64, radio: usize) -> bool {
-    switch expect(opcode) {
-        Expect.one => radio == 1
-        Expect.two => radio == 2
-        Expect.none => radio == 0
-        Expect.other => true
+    switch dispatch.expect(opcode) {
+        dispatch.Expect.one => radio == 1
+        dispatch.Expect.two => radio == 2
+        dispatch.Expect.none => radio == 0
+        dispatch.Expect.other => true
     }
 }
 
@@ -155,15 +121,7 @@ Cursor : Self {
         self.edges += 2
         const fresh = self.values
         self.values += 1
-        graph.write(arena.nodes, self.nodes, graph.Node {
-            opcode: instruction.Code.add.raw(),
-            flags: 0,
-            extra: 0,
-            operand: 0,
-            inputs: graph.Range { start, count: 2 },
-            outputs: graph.Range { start: fresh, count: 1 },
-        })
-        graph.mark(arena.nodes, graph.Range { start: self.nodes, count: 0 })
+        primitive.add(arena.nodes, self.nodes, start, fresh)
         self.nodes += 1
         *cell = fresh.as<u64>()
         true
@@ -176,41 +134,41 @@ Cursor : Self {
     }
     fn single(self: &var Self, arena: &var graph.Arena, state: State, current: Step) -> bool {
         const shape = state.shape
-        switch action(current.opcode) {
-            Action.argument => {
+        switch dispatch.action(current.opcode) {
+            dispatch.Action.argument => {
                 const index = current.operand.as<usize>()
                 early index >= shape.arity => false
                 self.push(arena, shape.stack, state.given[index])
             }
-            Action.drop => {
+            dispatch.Action.drop => {
                 early self.height <= shape.base => false
                 self.height -= 1
                 true
             }
-            Action.pick => {
+            dispatch.Action.pick => {
                 const depth = current.operand.as<usize>()
                 early depth >= self.height - shape.base => false
                 self.push(arena, shape.stack, arena.scratch[shape.stack + self.height - 1 - depth])
             }
-            Action.store => {
+            dispatch.Action.store => {
                 const slot = current.operand.as<usize>()
                 early slot >= shape.slots || self.height <= shape.base => false
                 self.height -= 1
                 state.cells[slot] = arena.scratch[shape.stack + self.height]
                 true
             }
-            Action.load => {
+            dispatch.Action.load => {
                 const slot = current.operand.as<usize>()
                 early slot >= shape.slots || state.cells[slot] == frame.missing => false
                 self.push(arena, shape.stack, state.cells[slot])
             }
-            Action.increment => {
+            dispatch.Action.increment => {
                 const slot = current.operand.as<usize>()
                 early slot >= shape.slots || !self.bump(arena, shape, &var state.cells[slot]) => false
                 graph.mark(arena.nodes, graph.Range { start: self.nodes - 1, count: current.at })
                 true
             }
-            Action.other => {
+            dispatch.Action.other => {
                 const form = catalog.shape(current.opcode, current.operand, state.table)
                 early !form.live || self.height - shape.base < form.pops => false
                 const item = origin(shape.ordinal, catalog.decode(current.opcode, current.operand, form))
