@@ -29,19 +29,26 @@ struct Plan {
     flat: usize
     suffix: usize
     reach: usize
-    broken: bool
-    dent: usize
+    wrap: Wrap
     span: Span
 }
 
 Plan : Copy {}
+
+struct Wrap {
+    split: usize
+    broken: bool
+    dent: usize
+}
+
+Wrap : Copy {}
 
 fn raw(start: usize) -> Span {
     Span { start, pad: 0, line: false, comma: false }
 }
 
 fn blank() -> Node {
-    const plan = Plan { flat: 0, suffix: 0, reach: 0, broken: false, dent: 0, span: raw(0) }
+    const plan = Plan { flat: 0, suffix: 0, reach: 0, wrap: Wrap { split: 0, broken: false, dent: 0 }, span: raw(0) }
     Node { parent: 0, close: 0, active: false, spread: false, table: false, plan }
 }
 
@@ -121,9 +128,10 @@ Sheet : Self {
             const variant = member && i >= 2 && s.source[s.lexemes[i - 2].end] == 0x0a
             payload = operators.pick(variant, i, payload)
             const declaration = body || payload < nodes.len()
+            const start = head && !declaration
+            const table = start && numbers.series(s, i) != 0
             const inside = parent < nodes.len() && nodes[parent].active
-            const active = head && !declaration && sheet.candidate(i, parent, inside)
-            const table = active && numbers.series(self.stream, i) != 0
+            const active = start && sheet.candidate(i, parent, inside)
             nodes[i] = Node { parent, active, table, ..node }
             parent = operators.pick(head, i, parent)
             early head || parent == nodes.len() => continue
@@ -132,7 +140,8 @@ Sheet : Self {
             early edge != edges.Edge.close => continue
             early self.symbol(i, ">") != self.symbol(parent, "<") => false
             payload = operators.pick(parent == payload, nodes.len(), payload)
-            nodes[parent] = Node { close: i, active: self.accept(parent, i, outer), ..outer }
+            const borrow = outer.table && sheet.borrowed(parent, i, outer.parent)
+            nodes[parent] = Node { close: i, active: borrow || self.accept(parent, i, outer), ..outer }
             parent = outer.parent
         }
         parent == nodes.len()
@@ -160,14 +169,15 @@ Sheet : Self {
         const group = nodes[parent]
         const item = s.lexemes[index]
         early index + 1 == group.close && self.symbol(index, ",") => raw(item.end)
+        early index == group.plan.wrap.split => Span { start: item.at, pad: group.plan.wrap.dent + 4, line: true, comma: false }
         const last = index == group.close
         const first = index == parent + 1
         early !first && !last && !self.symbol(index - 1, ",") => keep
         const edge = last || first
         const pad = operators.pick(edge, operators.pick(self.symbol(parent, "{"), 1, 0), 1)
         const joined = group.table && !edge && numbers.fits(column, item)
-        early !group.plan.broken || joined => Span { start: item.at, pad, line: false, comma: false }
-        const indent = group.plan.dent + operators.pick(last, 0, 4)
+        early !group.plan.wrap.broken || joined => Span { start: item.at, pad, line: false, comma: false }
+        const indent = group.plan.wrap.dent + operators.pick(last, 0, 4)
         Span { start: item.at, pad: indent, line: true, comma: last && !group.spread }
     }
     fn reserve(self: &Self, nodes: &[Node], index: usize, tail: usize) -> usize {
@@ -219,6 +229,40 @@ Sheet : Self {
         }
         Position { size, dent, column: column + item.end - item.at }
     }
+    fn split(self: &Self, nodes: &[Node], index: usize, point: Position) -> usize {
+        const close = nodes[index].close
+        early !self.symbol(index, "(") || close <= index + 4 => 0
+        const last = close - operators.pick(self.symbol(close - 1, ","), 2, 1)
+        early !self.symbol(last, "]") => 0
+        const open = nodes[last].parent
+        early open <= index + 2 || !nodes[open].table || !nodes[open].active => 0
+        const borrow = operators.pick(self.symbol(open - 1, "&"), 1, 0)
+        const split = open - borrow
+        early split <= index + 2 || !self.symbol(split - 1, ",") => 0
+        const width = point.dent + 4 + borrow + 1 + nodes[open].plan.flat + 1 + nodes[close].plan.suffix
+        early width > numbers.target => 0
+        let column = point.column
+        let i = index + 1
+        loop {
+            early i >= split => break split
+            const node = nodes[i]
+            early self.symbol(i, "[") => break 0
+            const span = self.gap(nodes, i, column)
+            const item = self.stream.lexemes[i]
+            early span.start < item.at && self.stream.source[span.start] == 0x0a => break 0
+            column += item.end - span.start + span.pad + node.plan.flat
+            early column > numbers.target => break 0
+            i = operators.pick(node.close > i, node.close + 1, i + 1)
+        }
+    }
+    fn wrap(self: &Self, nodes: &[Node], index: usize, point: Position) -> Wrap {
+        const node = nodes[index]
+        const flat = Wrap { split: 0, dent: point.dent, broken: false }
+        early !node.active || point.column + node.plan.flat + nodes[node.close].plan.suffix <= numbers.target => flat
+        early self.closure(nodes, index) => flat
+        const split = self.split(nodes, index, point)
+        Wrap { split, broken: split == 0, ..flat }
+    }
     fn closure(self: &Self, nodes: &[Node], index: usize) -> bool {
         early !self.symbol(index, "(") => false
         let i = index + 1
@@ -234,8 +278,9 @@ Sheet : Self {
             const span = self.gap(&nodes, i, point.column)
             point = self.advance(i, span, point)
             const node = nodes[i]
-            const broken = node.active && !self.closure(&nodes, i) && point.column + node.plan.flat + nodes[node.close].plan.suffix > numbers.target
-            nodes[i] = Node { plan: Plan { span, broken, dent: point.dent, ..node.plan }, ..node }
+            const wrap = self.wrap(&nodes, i, point)
+            const plan = Plan { span, wrap, ..node.plan }
+            nodes[i] = Node { plan, ..node }
         }
         point.size
     }
