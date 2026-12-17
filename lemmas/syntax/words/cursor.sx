@@ -1,24 +1,32 @@
 import lex.scan
 import site.text.ascii
-import words.table.{fuse, lexicon, masks, terms}
+import words.table.{fuse, lexicon, masks, probe, terms}
 
 const blank: u8 = 0
-const prime: u64 = 1099511628211
-const basis: u64 = 14695981039346656037
 
 pub struct Tally {
     pub total: usize
     pub unique: usize
     pub rule: usize
     pub at: usize
+    pub batch: Batch
+}
+
+pub struct Batch {
     pub target: Option<usize>
+    pub size: usize
+    pub marks: [usize; 16]
     pub collision: u32
 }
+
+Batch : Copy {}
 
 Tally : Copy {}
 
 pub fn tally() -> Tally {
-    Tally { total: 0, unique: 0, rule: 0, at: 0, target: Option.none, collision: 0 }
+    const empty: usize = 0
+    const batch = Batch { size: 0, marks: [empty; 16], target: Option.none, collision: 0 }
+    Tally { total: 0, unique: 0, rule: 0, at: 0, batch }
 }
 
 pub struct Token {
@@ -82,32 +90,7 @@ struct Slot {
 
 Slot : Copy {}
 
-fn nonzero(value: u64) -> u64 {
-    early value == 0 => 1
-    value
-}
-
-pub fn hash(word: &[u8]) -> u64 {
-    let value = basis ^ word.len().as<u64>()
-    let index: usize = 0
-    loop {
-        early index >= word.len() => break nonzero(value)
-        value = (value ^ word[index].as<u64>()) * prime
-        index += 1
-    }
-}
-
-fn locate(table: &[u64], tag: u64, mask: usize) -> usize {
-    let slot = (tag.as<usize>()) & mask
-    let step: usize = 0
-    loop {
-        early step > mask => break table.len()
-        let entry = table[slot]
-        early entry == 0 || (entry >> 16) == tag => break slot
-        slot = (slot + 1) & mask
-        step += 1
-    }
-}
+pub fn hash(word: &[u8]) -> u64 { probe.hash(word) }
 
 fn place(probe: Probe, word: &[u8]) -> usize {
     let cursor: usize = 0
@@ -134,21 +117,23 @@ fn note(used: &var u32, index: usize, owned: usize) {
     *used = *used | (1 << index.as<u32>())
 }
 
-fn digest(word: &[u8]) -> u64 {
-    early word.len() == 0 || word.len() > 32 => 0
-    let value = basis ^ word.len().as<u64>()
-    let index: usize = 0
-    loop {
-        early index >= word.len() => break nonzero(nonzero(value) >> 16)
-        let lower = word[index] | 32
-        early lower < 0x61 || lower > 0x7a => break 0
-        value = (value ^ lower.as<u64>()) * prime
-        index += 1
-    }
-}
-
 Tally : Self {
+    fn replace(self: &var Self, batch: Batch) {
+        const prior = *self
+        *self = Tally { batch, ..prior }
+    }
+    pub fn full(self: &Self) -> bool {
+        early self.batch.size == 16 => true
+        self.rule != 0 && self.rule != 93 && self.rule != 95
+    }
     fn fault(self: &var Self, at: usize, rule: usize) -> bool {
+        early self.full() => true
+        early self.rule != 0 && rule != 93 && rule != 95 => true
+        const prior = *self
+        let batch = prior.batch
+        batch.marks[batch.size] = (at << 8) | rule
+        batch.size += 1
+        self.replace(batch)
         early self.rule != 0 => true
         self.rule = rule
         self.at = at
@@ -157,11 +142,13 @@ Tally : Self {
     fn bump(self: &var Self) { self.total += 1 }
     fn count(self: &var Self) { self.unique += 1 }
     fn capture(self: &var Self, query: Query, bits: u32) -> bool {
-        switch (*self).target {
+        const prior = *self
+        const batch = prior.batch
+        switch batch.target {
             Option.none => false
             Option.some(site) => {
                 early site != query.at || bits == 0 => true
-                self.collision = bits
+                self.replace(Batch { collision: bits, ..batch })
                 self.fault(site, 96)
             }
         }
@@ -198,11 +185,11 @@ Ledger : Self {
     pub fn check(self: &var Self, query: Query) {
         let word = query.word
         let at = query.at
-        early (*self.tally).rule != 0 || word.len() == 0
+        early self.tally.full() || word.len() == 0
         early word.len() == 1 && word[0] == 0x5f
-        let tag = digest(word)
+        let tag = probe.digest(word)
         early tag == 0 => self.reject(query, at)
-        let found = locate(&self.table, tag, self.table.len() - 1)
+        let found = probe.locate(&self.table, tag, self.table.len() - 1)
         let fresh = found >= self.table.len() || self.table[found] == 0
         early fresh && self.admit(query, Slot { tag, found })
         let entry = self.table[found]
