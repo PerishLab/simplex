@@ -1,0 +1,154 @@
+import check.pool.cleanup
+import expression.coerce
+import expression.place.index
+import ir.instruction
+import model.frame.{arena, frame, lens, stack, table}
+import model.kind.array
+import step.plan
+
+pub struct Loop {
+    pub inner: plan.Form
+    cursor: lens.Bounds
+    leave: usize
+    level: lens.Bounds
+    cleanup: bool
+}
+
+Loop : Copy {}
+
+pub struct Source {
+    base: usize
+    length: usize
+    pub element: usize
+    token: usize
+    outer: usize
+}
+
+Source : Copy {}
+
+pub view Frame {
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+Frame : Self {
+    fn stack(self: &var Self) -> stack.Scope {
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    pub fn chosen(self: &var Self, bounds: lens.Bounds) -> usize {
+        let kind = self.stack().settle(bounds)
+        early arena.numeric(kind) && stack.width(self.cells, kind) == 1 => kind
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.fail()
+    }
+    fn bump(self: &var Self, bounds: lens.Bounds) {
+        self.stack().load(bounds)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), 1)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.add.raw(), 0)
+        self.stack().clip(bounds.high)
+        self.stack().store(bounds)
+    }
+    pub fn source(self: &var Self, group: lens.Group) -> Source {
+        early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: group.low, high: array.alter }) => self.array(group)
+        let inner = (array.Words { words: lens.Words { cells: self.cells } }).thank(group.low)
+        early inner > 0 => self.pointer(lens.Group { low: inner, ..group })
+        early (coerce.Layout { cells: self.cells }).rows(group.low) => self.pair(group)
+        Source { base: 0, length: 0, element: 0, token: group.high, outer: group.last }
+    }
+    fn array(self: &var Self, group: lens.Group) -> Source {
+        let chamber = self.stack().local(lens.Bounds { low: 0, high: group.low })
+        cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }.bluff(self.cells.len() - self.left.names().as<usize>() * arena.tape().right.tail.binding, 1)
+        self.stack().store(lens.Bounds { low: chamber, high: group.low })
+        let base = self.stack().local(lens.Bounds { low: 0, high: 3 })
+        let width = stack.width(self.cells, group.low)
+        self.stack().lexer(lens.Bounds { low: chamber, high: width })
+        self.stack().store(lens.Bounds { low: base, high: 3 })
+        self.sequence(group, base)
+    }
+    fn pointer(self: &var Self, group: lens.Group) -> Source {
+        let base = self.stack().local(lens.Bounds { low: 0, high: 3 })
+        self.stack().store(lens.Bounds { low: base, high: 3 })
+        self.sequence(group, base)
+    }
+    fn sequence(self: &var Self, group: lens.Group, base: usize) -> Source {
+        let length = self.stack().local(lens.Bounds { low: 0, high: 3 })
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), (array.Words { words: lens.Words { cells: self.cells } }).lasso(group.low).as<u64>())
+        self.stack().store(lens.Bounds { low: length, high: 3 })
+        Source { base, length, element: (array.Words { words: lens.Words { cells: self.cells } }).eaten(group.low), token: group.high, outer: group.last }
+    }
+    fn pair(self: &var Self, group: lens.Group) -> Source {
+        let pair = self.stack().local(lens.Bounds { low: 0, high: group.low })
+        const row = self.cells.len() - self.left.names().as<usize>() * arena.tape().right.tail.binding
+        self.stack().store(lens.Bounds { low: pair, high: group.low })
+        cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }.bluff(row, 1)
+        Source { base: pair, length: pair + 1, element: (array.Words { words: lens.Words { cells: self.cells } }).eaten(group.low), token: group.high, outer: group.last }
+    }
+    fn test(self: &var Self, cursor: lens.Bounds, end: usize) -> usize {
+        self.stack().load(cursor)
+        self.stack().load(lens.Bounds { low: end, high: cursor.high })
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.genus.raw(), 0)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.nonzero.raw(), 0)
+    }
+    pub fn range(self: &var Self, spec: plan.Range) -> Loop {
+        let outer = self.left.names().as<usize>()
+        let end = self.stack().local(lens.Bounds { low: 0, high: spec.kind })
+        let cursor = self.stack().local(lens.Bounds { low: 0, high: spec.kind })
+        self.stack().store(lens.Bounds { low: end, high: spec.kind })
+        self.stack().store(lens.Bounds { low: cursor, high: spec.kind })
+        let slot = self.stack().local(lens.Bounds { low: spec.token, high: spec.kind })
+        let head = self.left.used().as<usize>()
+        let bounds = lens.Bounds { low: cursor, high: spec.kind }
+        let leave = self.test(bounds, end)
+        self.stack().load(bounds)
+        self.stack().store(lens.Bounds { low: slot, high: spec.kind })
+        let level = lens.Bounds { low: outer, high: self.left.names().as<usize>() }
+        Loop { inner: body(head, level), cursor: bounds, leave, level, cleanup: false }
+    }
+    pub fn collection(self: &var Self, it: Source) -> Loop {
+        let cursor = self.stack().local(lens.Bounds { low: 0, high: 3 })
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), 0)
+        self.stack().store(lens.Bounds { low: cursor, high: 3 })
+        let slot = self.stack().local(lens.Bounds { low: it.token, high: it.element })
+        let head = self.left.used().as<usize>()
+        let bounds = lens.Bounds { low: cursor, high: 3 }
+        let leave = self.test(bounds, it.length)
+        self.stack().load(lens.Bounds { low: it.base, high: 3 })
+        self.stack().load(lens.Bounds { low: it.length, high: 3 })
+        self.stack().load(bounds)
+        index.Frame { cells: self.cells, left: self.left, edge: self.edge }.tread(it.element)
+        self.stack().store(lens.Bounds { low: slot, high: it.element })
+        let level = lens.Bounds { low: it.outer, high: self.left.names().as<usize>() }
+        Loop { inner: body(head, level), cursor: bounds, leave, level, cleanup: true }
+    }
+    fn dropped(self: &var Self, kind: usize) -> bool {
+        plan.Frame { cells: self.cells, left: self.left, edge: self.edge }.forget(kind)
+        false
+    }
+    fn repeat(self: &var Self, got: plan.Yield, cursor: lens.Bounds) {
+        const cycle = got.place.cycle
+        early got.stop && cycle.caulk == 0
+        early !got.stop && self.dropped(got.kind)
+        plan.Frame { cells: self.cells, left: self.left, edge: self.edge }.mend(cycle.caulk)
+        self.bump(cursor)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.jump.raw(), cycle.head.as<u64>())
+    }
+    fn release(self: &var Self, state: Loop) {
+        early !state.cleanup
+        cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }.decry(state.level)
+    }
+    pub fn finish(self: &var Self, state: Loop, got: plan.Yield, form: plan.Form) -> plan.Yield {
+        self.repeat(got, state.cursor)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.patch(state.leave, self.left.used().as<usize>())
+        self.release(state)
+        plan.Frame { cells: self.cells, left: self.left, edge: self.edge }.mend(got.place.cycle.breaks)
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(state.level.low)
+        early !arena.good(self.left) => plan.halt(form)
+        plan.pass(form, 0, false)
+    }
+}
+
+fn body(head: usize, level: lens.Bounds) -> plan.Form {
+    let floor = plan.puree(level.low, level.high)
+    let cycle = plan.Cycle { head, breaks: 0, caulk: 0, ranged: true, back: false, floor }
+    plan.Form { kind: 0, kept: 0, mark: 0, cycle }
+}
