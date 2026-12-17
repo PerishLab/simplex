@@ -1,0 +1,101 @@
+import expression.core.formula
+import expression.shape.mantissa
+import ir.instruction
+import model.frame.{arena, frame, lens, stack}
+import model.kind.seed
+import site.text.operators
+import step.plan
+
+pub view Frame {
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+Frame : Self {
+    fn stack(self: &var Self) -> stack.Scope {
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn frame(self: &var Self) -> frame.Scope {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn word(self: &var Self, sub: plan.Subject, index: usize) {
+        self.stack().load(lens.Bounds { low: sub.slot + index, high: 3 })
+        self.stack().load(lens.Bounds { low: sub.spare + index, high: 3 })
+        self.relate(sub.kind, instruction.Code.equal.raw())
+    }
+    fn words(self: &var Self, sub: plan.Subject, size: usize) -> bool {
+        self.stack().store(lens.Bounds { low: sub.spare, high: sub.kind })
+        let holes: usize = 0
+        let index: usize = 0
+        loop {
+            early !(index + 1 < size) => break
+            self.word(sub, index)
+            holes = self.frame().emit(instruction.Code.zero.raw(), holes.as<u64>())
+            index += 1
+        }
+        self.word(sub, index)
+        plan.Frame { cells: self.cells, left: self.left, edge: self.edge }.finish(holes, 0)
+        true
+    }
+    fn relate(self: &var Self, kind: usize, code: u64) {
+        early arena.floating(kind) && (mantissa.Number { cells: self.cells, left: self.left, edge: self.edge }).operation(lens.Bounds { low: kind, high: kind }, code) > 0
+        self.frame().emit(code, 0)
+    }
+    fn operands(self: &var Self, sub: plan.Subject, kind: usize) {
+        self.stack().store(lens.Bounds { low: sub.spare, high: kind })
+        self.stack().load(lens.Bounds { low: sub.slot, high: sub.kind })
+        self.stack().load(lens.Bounds { low: sub.spare, high: kind })
+    }
+    pub fn finish(self: &var Self, miss: usize) {
+        let over = self.frame().emit(instruction.Code.jump.raw(), 0)
+        let site = self.left.used().as<usize>()
+        self.frame().patch(miss, site)
+        self.frame().emit(instruction.Code.literal.raw(), 0)
+        let land = self.left.used().as<usize>()
+        self.frame().patch(over, land)
+    }
+    fn upper(self: &var Self, sub: plan.Subject, bounds: lens.Bounds) {
+        self.operands(sub, bounds.low)
+        self.relate(sub.kind, instruction.Code.less.raw())
+        self.finish(bounds.high)
+    }
+    fn reject(self: &var Self, kind: usize) {
+        plan.Frame { cells: self.cells, left: self.left, edge: self.edge }.forget(kind)
+        self.frame().fail()
+    }
+    pub fn compare(self: &var Self, sub: plan.Subject, kind: usize) {
+        let size = stack.width(self.cells, kind)
+        let have = stack.width(self.cells, sub.kind)
+        const same = size == have && fits(kind, sub.kind)
+        const width = operators.pick(same, size, 0)
+        early width > 0 && self.words(sub, width)
+        self.reject(kind)
+    }
+    fn compatible(self: &var Self, open: usize, kind: usize, base: usize) -> bool {
+        early open == 0 => false
+        early kind == 1 || base == 1 => false
+        early stack.width(self.cells, kind) != 1 => false
+        early stack.width(self.cells, base) != 1 => false
+        arena.compatible(kind, base)
+    }
+    fn bounds(self: &var Self, data: &[u8], sub: plan.Subject, low: usize) {
+        const base = (seed.Words { words: lens.Words { cells: self.cells } }).base(sub.kind)
+        let end = formula.atom(data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
+        early !(stack.width(self.cells, end) == 1 && end != 1 && arena.compatible(end, base)) => self.reject(end)
+        self.upper(sub, lens.Bounds { low: end, high: low })
+    }
+    pub fn range(self: &var Self, data: &[u8], sub: plan.Subject, kind: usize) {
+        const base = (seed.Words { words: lens.Words { cells: self.cells } }).base(sub.kind)
+        early !self.compatible(sub.open, kind, base) => self.reject(kind)
+        self.operands(sub, kind)
+        self.relate(base, instruction.Code.genus.raw())
+        let low = self.frame().emit(instruction.Code.zero.raw(), 0)
+        self.bounds(data, sub, low)
+    }
+}
+
+fn fits(kind: usize, subject: usize) -> bool {
+    early kind >= lens.Slot.shift.raw() => kind == subject
+    arena.compatible(subject, kind)
+}
