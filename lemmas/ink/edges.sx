@@ -1,0 +1,83 @@
+import expression.look
+import site.text.operators
+import state
+import text.token
+
+pub enum Edge {
+    open
+    close
+    plain
+    invalid
+}
+
+Edge : Copy {}
+
+pub view Sheet {
+    pub stream: state.Stream
+}
+
+Sheet : Self {
+    fn symbol(self: &Self, index: usize, mark: Text) -> bool {
+        const s = self.stream
+        early index >= s.lexemes.len() => false
+        token.same(s.source, s.lexemes[index], mark)
+    }
+    fn binder(self: &Self, index: usize) -> bool {
+        early index == 0 => false
+        early !self.stream.lexemes[index].gap => self.stream.lexemes[index - 1].kind == 3
+        self.symbol(index - 1, "=") || self.symbol(index - 1, ":=") || self.symbol(index - 1, "async")
+    }
+    pub fn edge(self: &Self, index: usize) -> Edge {
+        const s = self.stream
+        const item = s.lexemes[index]
+        early item.kind != 5 || item.end != item.at + 1 => Edge.plain
+        early look.symbol(s.source, item, `^(?:\(|\[|\{)$`) => Edge.open
+        early self.symbol(index, "<") && self.binder(index) => Edge.open
+        early look.symbol(s.source, item, `^(?:\)|\]|\})$`) || (!item.gap && self.symbol(index, ">")) => Edge.close
+        early !look.symbol(s.source, item, `^[<>]$`) => Edge.plain
+        early index + 1 >= s.lexemes.len() => Edge.invalid
+        const next = s.lexemes[index + 1]
+        early !item.gap || !next.gap || s.source[item.end] == 0x0a => Edge.invalid
+        Edge.plain
+    }
+    pub fn bounded(self: &Self) -> bool {
+        const s = self.stream
+        let depth: usize = 0
+        for i in 0..s.lexemes.len() {
+            const edge = self.edge(i)
+            depth += operators.pick(edge == Edge.open, 1, 0)
+            early depth > state.many => false
+            const line = i > 0 && s.lexemes[i - 1].kind == 2
+            const close = edge == Edge.close || (line && self.symbol(i, ">"))
+            depth -= operators.pick(depth > 0 && close, 1, 0)
+            depth -= operators.pick(line && depth >= 2 && self.symbol(i, ">>"), 2, 0)
+        }
+        true
+    }
+    fn record(self: &Self, index: usize) -> bool {
+        const s = self.stream
+        early !token.cased(s.source, s.lexemes[index - 1], [0x41, 0x5a]) => false
+        early self.symbol(index + 1, "..") => true
+        early index + 2 >= s.lexemes.len() || s.lexemes[index + 1].kind != 3 => false
+        look.symbol(s.source, s.lexemes[index + 2], `^(?::|,|\})$`)
+    }
+    fn slice(self: &Self, index: usize, parent: usize, active: bool) -> bool {
+        early self.symbol(parent, "<") => true
+        early !active && self.symbol(parent, "[") => true
+        early self.symbol(index - 1, ":") => !active || !self.symbol(parent, "{")
+        early !self.symbol(parent, "(") => false
+        parent > 0 && self.symbol(parent - 1, "fn")
+    }
+    pub fn candidate(self: &Self, index: usize, parent: usize, active: bool) -> bool {
+        const s = self.stream
+        early index == 0 => false
+        const item = s.lexemes[index]
+        const prior = s.lexemes[index - 1]
+        early self.symbol(index, "{") => self.record(index)
+        early self.symbol(index, "[") && (self.symbol(index - 1, "var") || self.symbol(index - 1, "->")) => false
+        early self.symbol(index, "[") && self.slice(index, parent, active) => false
+        early self.symbol(index, "[") => item.gap || look.symbol(s.source, prior, `^(?:\(|\[|,)$`)
+        early item.gap || !self.symbol(index, "(") || self.symbol(index - 1, "fn") => false
+        prior.kind == 3 || look.symbol(s.source, prior, `^(?:\)|\]|>)$`)
+    }
+}
