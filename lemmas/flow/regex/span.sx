@@ -1,5 +1,7 @@
 import ir.instruction
 import model.frame.{arena, frame, lens, stack, table}
+import model.kind.seed
+import site.text.operators
 
 pub view Frame {
     pub cells: &var [u64]
@@ -15,6 +17,7 @@ pub interface Output {
     fn set(self: &var Self, slot: usize)
     fn compare(self: &var Self, code: u64) -> usize
     fn write(self: &var Self, group: lens.Group) -> usize
+    fn number(self: &var Self, group: lens.Group, kind: usize, hex: bool) -> usize
     fn slice(self: &var Self, source: usize, bounds: Window)
     fn clear(self: &var Self, source: usize, bounds: Window)
     fn suffix(self: &var Self, bounds: Window)
@@ -63,6 +66,90 @@ Frame : Self {
         self.land(full)
         self.land(finish)
     }
+    fn local(self: &var Self) -> usize {
+        (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: 0, high: 3 })
+    }
+    fn emit(self: &var Self, code: u64) {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(code, 0)
+    }
+    fn signed(self: &var Self, source: usize, sign: usize, kind: usize) {
+        self.value(0)
+        self.set(sign)
+        early !seed.signed(kind)
+        self.get(source)
+        self.value(63)
+        self.emit(instruction.Code.right.raw())
+        self.set(sign)
+        self.get(sign)
+        const positive = self.jump(instruction.Code.zero.raw())
+        self.value(0)
+        self.get(source)
+        self.emit(instruction.Code.subtract.raw())
+        self.set(source)
+        self.land(positive)
+    }
+    fn repeat(self: &var Self, head: usize) {
+        const done = self.jump(instruction.Code.zero.raw())
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.jump.raw(), head.as<u64>())
+        self.land(done)
+    }
+    fn count(self: &var Self, source: usize, base: usize, sign: usize) -> usize {
+        const size = self.local()
+        const rest = self.local()
+        self.get(sign)
+        self.set(size)
+        self.get(source)
+        self.set(rest)
+        const head = self.left.used().as<usize>()
+        self.step(size)
+        self.get(rest)
+        self.value(base)
+        self.emit(instruction.Code.divide.raw())
+        self.set(rest)
+        self.get(rest)
+        self.repeat(head)
+        size
+    }
+    fn digit(self: &var Self, source: usize, base: usize) {
+        self.get(source)
+        self.value(base)
+        self.emit(instruction.Code.remainder.raw())
+        self.value(48)
+        self.emit(instruction.Code.add.raw())
+        early base == 10
+        const byte = self.local()
+        self.set(byte)
+        self.get(byte)
+        self.value(58)
+        self.emit(instruction.Code.less.raw())
+        const small = self.jump(instruction.Code.nonzero.raw())
+        self.get(byte)
+        self.value(39)
+        self.emit(instruction.Code.add.raw())
+        self.set(byte)
+        self.land(small)
+        self.get(byte)
+    }
+    fn fill(self: &var Self, group: lens.Group, base: usize, end: usize) {
+        const cursor = self.local()
+        self.get(end)
+        self.set(cursor)
+        const head = self.left.used().as<usize>()
+        self.get(cursor)
+        self.value(1)
+        self.emit(instruction.Code.subtract.raw())
+        self.set(cursor)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: group.high, high: 4 })
+        self.get(cursor)
+        self.digit(group.low, base)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.write.raw(), 1)
+        self.get(group.low)
+        self.value(base)
+        self.emit(instruction.Code.divide.raw())
+        self.set(group.low)
+        self.get(group.low)
+        self.repeat(head)
+    }
 }
 
 Frame : Output {
@@ -104,6 +191,35 @@ Frame : Output {
     }
     fn write(self: &var Frame, group: lens.Group) -> usize {
         self.copy(group)
+        self.get(group.last)
+        3
+    }
+    fn number(self: &var Frame, group: lens.Group, kind: usize, hex: bool) -> usize {
+        const base = operators.pick(hex, 16, 10)
+        const sign = self.local()
+        self.signed(group.low, sign, kind)
+        const size = self.count(group.low, base, sign)
+        const offset = self.limit(Window { left: group.last, right: group.high + 1 })
+        self.get(size)
+        self.get(group.high + 1)
+        self.get(group.last)
+        self.emit(instruction.Code.subtract.raw())
+        self.emit(instruction.Code.greater.raw())
+        const full = self.jump(instruction.Code.nonzero.raw())
+        self.get(sign)
+        const positive = self.jump(instruction.Code.zero.raw())
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: group.high, high: 4 })
+        self.get(group.last)
+        self.value(45)
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.write.raw(), 1)
+        self.land(positive)
+        self.get(group.last)
+        self.get(size)
+        self.emit(instruction.Code.add.raw())
+        self.set(group.last)
+        self.fill(group, base, group.last)
+        self.land(full)
+        self.land(offset)
         self.get(group.last)
         3
     }
