@@ -1,5 +1,5 @@
 import ir.instruction
-import lift.{expand, frame}
+import lift.{candidate, dispatch, expand, frame}
 import site.text.operators
 import ssa.{catalog, graph}
 
@@ -17,32 +17,6 @@ struct Leaf {
 
 Leaf : Copy {}
 
-enum Kind {
-    argument
-    leave
-    local
-    wide
-    flow
-    call
-    frame
-    other
-}
-
-bucket kind(opcode: u64) -> Kind on opcode {
-    3 => Kind.argument
-    14 | 27 | 46 => Kind.leave
-    16 | 17 | 18 => Kind.local
-    63 => Kind.wide
-    20 | 21 | 22 => Kind.flow
-    12 | 35 | 47 => Kind.call
-    19 | 33 => Kind.frame
-    _ => Kind.other
-}
-
-fn length(entry: catalog.Entry) -> usize { (entry.end - entry.begin) / 2 + 1 }
-
-fn word(entry: catalog.Entry, step: usize) -> usize { entry.begin + step * 2 }
-
 pub view Input {
     pub caller: &[u64]
     pub sites: &[u64]
@@ -52,54 +26,17 @@ pub view Input {
 Input : Copy {}
 
 Input : Self {
-    fn unique(self: &Self, ordinal: usize) -> bool {
-        const source = self.source
-        let seen = false
-        let at: usize = 0
-        loop {
-            early at + 1 >= source.words.len() => break seen
-            const opcode = instruction.opcode(source.words[at])
-            early opcode == instruction.Code.end.raw() => break seen
-            const operand = source.words[at + 1]
-            at += 2
-            early kind(opcode) != Kind.call || operand != ordinal.as<u64>() => continue
-            early seen => break false
-            seen = true
-        }
-    }
-    fn cycle(self: &Self, target: usize, owner: usize) -> bool {
-        const table = self.source.table
-        early target >= table.len() / catalog.stride => true
-        const start = catalog.entry(table, target).start
-        start == self.source.entry.start || start == owner
-    }
     fn accept(self: &Self, ordinal: usize) -> Option<Leaf> {
         const source = self.source
         const flags = ordinal * catalog.stride + 4
         early ordinal >= source.table.len() / catalog.stride || flags >= source.table.len() || (source.table[flags] & (foreign | 32)) != 0 => Option.none
         const entry = catalog.entry(source.table, ordinal)
-        const count = length(entry)
+        const count = candidate.length(entry)
         early entry.start == source.entry.start || entry.end < entry.begin => Option.none
         early count < 2 || count > budget => Option.none
         early entry.header.arity > 8 || entry.header.slots > 24 || entry.header.radio > 4 => Option.none
-        let flow: usize = 0
-        let calls: usize = 0
-        let bad = false
-        for step in 0..count {
-            const at = word(entry, step)
-            bad = bad || at + 1 >= source.words.len()
-            early bad => break
-            const form = kind(instruction.opcode(source.words[at]))
-            const operand = source.words[at + 1]
-            flow += operators.pick(form == Kind.flow, 1, 0)
-            calls += operators.pick(form == Kind.call, 1, 0)
-            const leak = form == Kind.frame || (form == Kind.argument && operand >= entry.header.arity)
-            const nested = form == Kind.call && self.cycle(operand.as<usize>(), entry.start)
-            bad = bad || leak || nested
-        }
-        const heavy = count > 28 && !self.unique(ordinal)
-        early bad || heavy => Option.none
-        early calls > 4 || flow > arms => Option.none
+        const flow = candidate.branches(ordinal, source, entry, count)?
+        early flow > arms => Option.none
         Option.some(Leaf { entry, arguments: entry.header.arity.as<usize>(), steps: count, ordinal })
     }
 }
@@ -138,7 +75,7 @@ fn moved(operand: u64, base: usize) -> u64 {
 fn aimed(operand: u64, entry: catalog.Entry) -> Option<usize> {
     early operand < entry.begin.as<u64>() => Option.none
     let step = (operand.as<usize>() - entry.begin) / 2
-    early step >= length(entry) => Option.none
+    early step >= candidate.length(entry) => Option.none
     Option.some(step)
 }
 
@@ -159,31 +96,31 @@ fn plant(input: Input, hit: Leaf, tape: Tape, goal: Goal) -> bool {
     let saved = loop {
         early spill == 0 => break true
         spill -= 1
-        early !emit(tape, at, Step { code: instruction.Code.store.raw(), operand: (home + spill).as<u64>(), at: word(hit.entry, 0), cursor: 0 }) => break false
+        early !emit(tape, at, Step { code: instruction.Code.store.raw(), operand: (home + spill).as<u64>(), at: candidate.word(hit.entry, 0), cursor: 0 }) => break false
         at += 2
     }
     early !saved => false
     let step: usize = 0
     let laid = loop {
         early step >= hit.steps => break true
-        const origin = word(hit.entry, step)
+        const origin = candidate.word(hit.entry, step)
         early origin + 1 >= source.words.len() => break false
         const opcode = instruction.opcode(source.words[origin])
         const operand = source.words[origin + 1]
         let code = source.words[origin]
         let next = operand
-        switch kind(opcode) {
-            Kind.argument => {
+        switch dispatch.kind(opcode) {
+            dispatch.Kind.argument => {
                 code = (code & 0xffffffffffff0000) | instruction.Code.load.raw()
                 next = (home + (operand & 0xffffffff).as<usize>()).as<u64>()
             }
-            Kind.leave => {
+            dispatch.Kind.leave => {
                 code = (code & 0xffffffffffff0000) | instruction.Code.jump.raw()
                 next = goal.next.as<u64>()
             }
-            Kind.local | Kind.wide => { next = moved(operand, goal.base) }
-            Kind.flow => { next = 0 }
-            Kind.call | Kind.frame | Kind.other => { next = expand.stamp(opcode, operand, hit.ordinal) }
+            dispatch.Kind.local | dispatch.Kind.wide => { next = moved(operand, goal.base) }
+            dispatch.Kind.flow => { next = 0 }
+            dispatch.Kind.call | dispatch.Kind.frame | dispatch.Kind.other => { next = expand.stamp(opcode, operand, hit.ordinal) }
         }
         local[step] = at
         early !emit(tape, at, Step { code, operand: next, at: origin, cursor: 0 }) => break false
@@ -194,11 +131,11 @@ fn plant(input: Input, hit: Leaf, tape: Tape, goal: Goal) -> bool {
     let step: usize = 0
     loop {
         early step >= hit.steps => break true
-        const origin = word(hit.entry, step)
+        const origin = candidate.word(hit.entry, step)
         const opcode = instruction.opcode(source.words[origin])
         let current = step
         step += 1
-        early kind(opcode) != Kind.flow => continue
+        early dispatch.kind(opcode) != dispatch.Kind.flow => continue
         switch aimed(source.words[origin + 1], hit.entry) {
             Option.some(found) => {
                 early local[found] == 0xffffffff => break false
@@ -228,10 +165,10 @@ view Place {
 
 fn inlineable(cursor: Cursor, input: Input) -> Option<Leaf> {
     const entry = input.source.entry
-    early cursor.step + 1 >= length(entry) => Option.none
-    const at = word(entry, cursor.step)
+    early cursor.step + 1 >= candidate.length(entry) => Option.none
+    const at = candidate.word(entry, cursor.step)
     early at + 1 >= input.caller.len() => Option.none
-    early kind(instruction.opcode(input.caller[at])) != Kind.call => Option.none
+    early dispatch.kind(instruction.opcode(input.caller[at])) != dispatch.Kind.call => Option.none
     const work = input
     const hit = work.accept(input.caller[at + 1].as<usize>())?
     early !expand.matches(instruction.opcode(input.caller[at]), hit.entry.header.radio.as<usize>()) => Option.none
@@ -241,7 +178,7 @@ fn inlineable(cursor: Cursor, input: Input) -> Option<Leaf> {
 
 fn reserve(cursor: Cursor, input: Input, map: &var [usize]) -> Place {
     let slots = cursor.slots
-    let count = length(input.source.entry)
+    let count = candidate.length(input.source.entry)
     let out = cursor.out
     let live = false
     let step: usize = 0
@@ -290,26 +227,26 @@ fn write(place: Place, tape: Tape, input: Input) -> bool {
     const entry = input.source.entry
     let slots = entry.header.slots.as<usize>()
     let step: usize = 0
-    let count = length(entry)
+    let count = candidate.length(entry)
     loop {
         early step >= count => break true
-        const at = word(entry, step)
+        const at = candidate.word(entry, step)
         early at + 1 >= input.caller.len() => break false
         const opcode = instruction.opcode(input.caller[at])
         const operand = input.caller[at + 1]
         const origin = site(input.sites, at)
         const cursor = place.map[step]
-        switch kind(opcode) {
-            Kind.call => {
+        switch dispatch.kind(opcode) {
+            dispatch.Kind.call => {
                 const added = graft(tape, Job { input, cursor: Cursor { step, slots, out: cursor, room: place.room } })
                 early (added >> 63) != 0 => break false
                 early (added & 0x4000000000000000) != 0 && !emit(tape, cursor, Step { code: input.caller[at], operand, at: origin, cursor: 0 }) => break false
                 slots += added & 0xffff
             }
-            Kind.flow => {
+            dispatch.Kind.flow => {
                 early !link(tape, place.map, entry, Step { code: input.caller[at], operand, at: origin, cursor }) => break false
             }
-            Kind.argument | Kind.leave | Kind.local | Kind.wide | Kind.frame | Kind.other => {
+            dispatch.Kind.argument | dispatch.Kind.leave | dispatch.Kind.local | dispatch.Kind.wide | dispatch.Kind.frame | dispatch.Kind.other => {
                 early !emit(tape, cursor, Step { code: input.caller[at], operand, at: origin, cursor: 0 }) => break false
             }
         }
@@ -319,7 +256,7 @@ fn write(place: Place, tape: Tape, input: Input) -> bool {
 
 pub fn open(image: &var [u64], sites: &var [u64], input: Input, room: usize) -> Option<catalog.Entry> {
     const entry = input.source.entry
-    let count = length(entry)
+    let count = candidate.length(entry)
     early count < 2 || count > cap => Option.none
     early room < entry.header.slots.as<usize>() => Option.none
     let map: [usize; 512] = [0; 512]
