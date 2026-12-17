@@ -1,0 +1,79 @@
+import check.borrow.ownership
+import check.pool.cleanup
+import expression.rules
+import ir.instruction
+import model.frame.{arena, frame, lens, stack, table}
+import model.kind.array
+import model.mold.projection
+
+pub view Frame {
+    pub cells: &var [u64]
+    pub left: &var lens.Left
+    pub edge: &var lens.Edge
+}
+
+Frame : Self {
+    fn frame(self: &var Self) -> frame.Scope {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn stack(self: &var Self) -> stack.Scope {
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn replace(self: &var Self, bounds: lens.Bounds) -> bool {
+        const level = self.left.names().as<usize>()
+        const saved = self.stack().local(lens.Bounds { low: 0, high: bounds.high })
+        self.stack().store(lens.Bounds { low: saved, high: bounds.high })
+        cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }.email(bounds)
+        self.stack().load(lens.Bounds { low: saved, high: bounds.high })
+        self.stack().store(bounds)
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        true
+    }
+    fn assign(self: &var Self, bounds: lens.Bounds) {
+        early (cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }).needs(bounds.high) && self.replace(bounds)
+        self.stack().store(bounds)
+    }
+    pub fn plant(self: &var Self, group: lens.Group, token: usize) -> usize {
+        let field = arena.taper(self.cells, group.high)
+        let offset = arena.load(self.cells, group.high + 4)
+        early arena.cell(self.cells, arena.cell(self.cells, group.high + 7)) == 50 => self.frame().fail()
+        early !(arena.compatible(field, group.last) && stack.width(self.cells, field) == stack.width(self.cells, group.last)) => (rules.Frame { cells: self.cells, left: self.left, edge: self.edge }).mismatch(lens.Group { low: field, high: group.last, last: token })
+        self.assign(lens.Bounds { low: group.low + offset, high: field })
+        0
+    }
+    pub fn put(self: &var Self, group: lens.Group) -> usize {
+        let offset = arena.load(self.cells, group.last + 4)
+        let size = stack.width(self.cells, group.high + lens.Slot.shift.raw())
+        early offset >= size => self.frame().fail()
+        let level = self.left.names().as<usize>()
+        let held = self.stack().local(lens.Bounds { low: 0, high: 3 })
+        self.stack().store(lens.Bounds { low: held, high: 3 })
+        self.stack().load(lens.Bounds { low: group.low, high: 3 })
+        self.frame().emit(instruction.Code.literal.raw(), size.as<u64>())
+        self.frame().emit(instruction.Code.literal.raw(), offset.as<u64>())
+        self.stack().load(lens.Bounds { low: held, high: 3 })
+        self.frame().emit(instruction.Code.write.raw(), 8)
+        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
+        0
+    }
+    pub fn read(self: &var Self, slot: usize, size: usize, span: lens.Bounds) {
+        for lane in 0..span.high {
+            self.stack().load(lens.Bounds { low: slot, high: 3 })
+            self.frame().emit(instruction.Code.literal.raw(), size.as<u64>())
+            self.frame().emit(instruction.Code.literal.raw(), (span.low + lane).as<u64>())
+            self.frame().emit(instruction.Code.read.raw(), 8)
+        }
+    }
+    pub fn project(self: &var Self, bounds: lens.Bounds, parry: projection.Field, reuse: bool) -> usize {
+        const drop = (cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }).needs(parry.kind)
+        const unit = lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: parry.kind, high: 3 }) && stack.width(self.cells, parry.kind) == 1
+        const owned = drop || (ownership.owned(self.cells, parry.kind) && !unit)
+        early owned && !reuse && !lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: parry.kind, high: array.letter }) => (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).report(lens.Bounds { low: self.left.position().as<usize>() - 1, high: 56 }, frame.nominal(parry.kind), lens.Proof { reason: lens.Reason.replica, want: 0, actual: 0 })
+        let size = stack.width(self.cells, bounds.low)
+        let words = stack.width(self.cells, parry.kind)
+        self.read(bounds.high, size, lens.Bounds { low: parry.offset, high: words })
+        let inner = (array.Words { words: lens.Words { cells: self.cells } }).eaten(parry.kind)
+        early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: parry.kind, high: array.letter }) => (array.Scope { cells: self.cells, left: self.left, edge: self.edge }).scour(inner)
+        parry.kind
+    }
+}
