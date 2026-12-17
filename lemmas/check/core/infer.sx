@@ -1,4 +1,5 @@
 import borrow.{borrow, lifetime, origin}
+import core.parameters
 import domain.role
 import model.frame.{arena, frame, lens, stack, table}
 import model.kind.catalog
@@ -20,10 +21,34 @@ pub interface Infer {
 }
 
 Search : Self {
+    fn reader(self: &var Self) -> lens.Reader {
+        lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }
+    }
+    fn stack(self: &var Self) -> stack.Charter {
+        stack.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn arena(self: &var Self) -> arena.Scope {
+        arena.Scope { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn borrow(self: &var Self) -> borrow.Scope {
+        borrow.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn lifetime(self: &var Self) -> lifetime.Scope {
+        lifetime.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn origin(self: &var Self) -> origin.Search {
+        origin.Search { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn slab(self: &var Self) -> lens.Slab {
+        lens.Slab { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn spells(self: &var Self, token: usize, text: Text) -> bool {
+        frame.spells(self.reader(), token, text)
+    }
     fn mark(self: &var Self, bounds: lens.Bounds, dirty: bool) {
         const stained = dirty || self.pinned(bounds)
-        early stained && borrow.blot(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: bounds.low, high: 16 })
-        borrow.blot(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: bounds.low, high: 0 })
+        early stained && borrow.blot(self.slab(), lens.Bounds { low: bounds.low, high: 16 })
+        borrow.blot(self.slab(), lens.Bounds { low: bounds.low, high: 0 })
     }
     fn pinned(self: &var Self, bounds: lens.Bounds) -> bool {
         const kind = arena.load(self.cells, bounds.low + 1)
@@ -35,46 +60,45 @@ Search : Self {
         early kind < lens.Slot.shift.raw() => 0
         self.cells[kind - lens.Slot.shift.raw()]
     }
-    fn bump(self: &var Self, step: Step, token: usize) -> usize {
-        let kind = arena.load(self.cells, step.row + 1)
+    fn bump(self: &var Self, bounds: lens.Bounds, token: usize) -> usize {
+        let kind = arena.load(self.cells, bounds.low + 1)
         const tag = self.tag(kind)
         const refit = borrow.target(tag) == borrow.Target.link
         const fib = tag == 21
-        early !refit && !fib && token != step.start => token + 1
-        early !frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "&") => token + 1
-        borrow.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.expose(lens.Bounds { low: step.row, high: token })
+        early !refit && !fib && token != bounds.high => token + 1
+        early !self.spells(token, "&") => token + 1
+        self.borrow().expose(lens.Bounds { low: bounds.low, high: token })
         self.left.position().as<usize>()
     }
     fn exposed(self: &var Self, item: usize, start: usize) -> usize {
-        const found = (stack.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).resolve(arena.Domain { module: arena.load(self.cells, item + 4), parent: 0 }, start + 2)
+        const domain = arena.Domain { module: arena.load(self.cells, item + 4), parent: 0 }
+        const found = self.stack().resolve(domain, start + 2)
         early found > 0 && self.cells[found + Symbol.exposed.raw()] > 0 => found
         0
     }
     fn lookup(self: &var Self, start: usize) -> usize {
-        early (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(start) != 3 => 0
+        early self.arena().tag(start) != 3 => 0
         let item = (table.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).lookup(start)
         early item == 0 => 0
         early self.imported(item, start) => self.exposed(item, start)
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, start + 1, "(") => item
+        early self.spells(start + 1, "(") => item
         0
     }
     fn imported(self: &var Self, item: usize, start: usize) -> bool {
         early arena.cell(self.cells, item) != 1 => false
-        early !frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, start + 1, ".") => false
-        frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, start + 3, "(")
+        early !self.spells(start + 1, ".") => false
+        self.spells(start + 3, "(")
     }
-    fn usable(self: &var Self, row: usize) -> bool {
-        borrow.declared(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, arena.cell(self.cells, row)) || self.cells[row + Binding.origin.raw()] > 0
-    }
-    fn buggy(self: &var Self, bounds: lens.Bounds) -> usize {
-        let found = (stack.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).locate(bounds.high)
-        early found == 0 || found == bounds.low => 0
-        early self.usable(found) => found
+    fn binding(self: &var Self, bounds: lens.Bounds) -> usize {
+        let row = self.stack().locate(bounds.high)
+        early row == 0 || row == bounds.low => 0
+        const token = arena.cell(self.cells, row)
+        early borrow.declared(self.reader(), token) || self.cells[row + Binding.origin.raw()] > 0 => row
         0
     }
     fn hasten(self: &var Self, bounds: lens.Bounds) -> usize {
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, bounds.high, "&") => (borrow.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).alias(bounds.high)
-        early (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(bounds.high) == 3 && !frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, bounds.high + 1, "(") => self.buggy(bounds)
+        early self.spells(bounds.high, "&") => self.borrow().alias(bounds.high)
+        early self.arena().tag(bounds.high) == 3 && !self.spells(bounds.high + 1, "(") => self.binding(bounds)
         0
     }
     fn funnel(self: &var Self, bounds: lens.Bounds, write: bool) {
@@ -91,37 +115,34 @@ Search : Self {
         let callee = self.lookup(bounds.high)
         early !(callee > 0 && arena.cell(self.cells, callee) == 2)
         let rebus = arena.cell(self.cells, callee + 10)
-        early !(rebus > 0 && frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, rebus, "&"))
-        let write = frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, rebus + 1, "var")
+        early !(rebus > 0 && self.spells(rebus, "&"))
+        let write = self.spells(rebus + 1, "var")
         self.funnel(lens.Bounds { low: bounds.low, high: bounds.high + 2 }, write)
     }
-    fn sadden(self: &var Self, bounds: lens.Bounds) -> bool {
-        let root = (stack.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).locate(bounds.high)
-        early root == 0 || root == bounds.low => true
-        early !self.usable(root) => true
+    fn sadden(self: &var Self, bounds: lens.Bounds) {
+        let root = self.binding(bounds)
+        early root == 0
         let w = borrow.writable(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, root)
         borrow.link(self.cells, lens.Bounds { low: bounds.low, high: root }, w)
-        true
     }
-    fn lamas(self: &var Self, bounds: lens.Bounds) -> bool {
-        let root = (stack.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).locate(bounds.high)
+    fn lamas(self: &var Self, bounds: lens.Bounds) {
+        let root = self.stack().locate(bounds.high)
         loosen(self.cells, lens.Bounds { low: bounds.low, high: root }, false)
-        true
     }
     fn saddle(self: &var Self, bounds: lens.Bounds) {
         early !(income(self.cells, arena.load(self.cells, bounds.low + 1)) && self.cells[bounds.low + Binding.origin.raw()] == 0)
-        early (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(bounds.high) == 3 && frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, bounds.high + 1, "[") && self.lamas(bounds)
-        early bounds.high + 1 == self.left.position().as<usize>() && (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(bounds.high) == 3 && self.sadden(bounds)
+        early self.arena().tag(bounds.high) == 3 && self.spells(bounds.high + 1, "[") => self.lamas(bounds)
+        early bounds.high + 1 == self.left.position().as<usize>() && self.arena().tag(bounds.high) == 3 => self.sadden(bounds)
         self.swung(bounds)
     }
     fn putter(self: &var Self, bounds: lens.Bounds) {
         early !income(self.cells, arena.load(self.cells, bounds.low + 1))
         let at = bounds.high
-        let write = frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, at, "&") && frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, at + 1, "var")
+        let write = self.spells(at, "&") && self.spells(at + 1, "var")
         at += (frame.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).count(at, "&")
         at += (frame.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).count(at, "var")
-        early !((arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(at) == 3 && frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, at + 1, "["))
-        let root = (stack.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).locate(at)
+        early !(self.arena().tag(at) == 3 && self.spells(at + 1, "["))
+        let root = self.stack().locate(at)
         early !(root > 0 && root != bounds.low && (catalog.Words { words: lens.Words { cells: self.cells } }).pivot(arena.load(self.cells, root + 1)) > 0)
         borrow.link(self.cells, lens.Bounds { low: bounds.low, high: root }, write)
         self.cells[bounds.low + Binding.flags.raw()] = self.cells[bounds.low + Binding.flags.raw()] | 4
@@ -134,120 +155,105 @@ Search : Self {
         self.putter(bounds)
         early self.cells[bounds.low + Binding.origin.raw()] > 0
         let token = bounds.high
-        let step = Step { row: bounds.low, start: bounds.high }
         loop {
             early token >= self.left.position().as<usize>() => break
-            token = self.bump(step, token)
+            token = self.bump(bounds, token)
         }
         self.saddle(bounds)
         early !refit && !fib
         early self.cells[bounds.low + Binding.origin.raw()] != 0
-        borrow.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.indirect(bounds, fib)
+        self.borrow().indirect(bounds, fib)
     }
     fn fallow(self: &var Self, rally: usize) -> bool {
         let rebus = self.edge.recoup().as<usize>()
-        lens.flagged(lens.Words { cells: self.cells }, lens.Group { low: rally, high: 4, last: 1 }) || (rebus > 0 && frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, rebus, "&"))
+        lens.flagged(lens.Words { cells: self.cells }, lens.Group { low: rally, high: 4, last: 1 }) || (rebus > 0 && self.spells(rebus, "&"))
     }
     fn bugle(self: &var Self, baste: Block) -> bool {
         early baste.feign => self.fallow(baste.kind)
         baste.kind != 0 && origin.induce(lens.Words { cells: self.cells }, baste.kind)
     }
-    fn demand(self: &var Self, site: borrow.Argument, row: usize, write: bool) {
-        let at = borrow.unpin(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, site.actual)
-        early !(write && row > 0 && !frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, at + 1, "."))
-        borrow.require(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: row, high: site.actual })
+    fn leak(self: &var Self, span: origin.Span, exit: lifetime.Exit) {
+        const leak = self.lifetime().spiff(span, exit)
+        early leak == 0
+        self.report(span.start, leak, 0)
     }
-    fn forbid(self: &var Self, site: borrow.Argument, write: bool) {
-        early !(write && frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, site.actual, "&") && !frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, site.actual + 1, "var"))
-        arena.Scope { cells: self.cells, left: self.left, edge: self.edge }.explain(lens.Bounds { low: site.actual, high: site.parch }, lens.Proof { reason: lens.Reason.mutable, want: 0, actual: 0 })
+    fn report(self: &var Self, start: usize, token: usize, want: usize) {
+        const proof = lens.Proof { reason: lens.Reason.escape, want, actual: 0 }
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.paired(lens.Bounds { low: start, high: 52 }, token, proof)
     }
-    fn borrowed(self: &var Self, site: borrow.Argument, write: bool) {
-        let row = (borrow.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).alias(site.actual)
-        self.demand(site, row, write)
-        self.forbid(site, write)
-        early !(row > 0 && site.begin < site.actual)
-        borrow.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.overlap(site, row)
-    }
-    fn resort(self: &var Self, site: borrow.Argument, write: bool) {
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, site.actual, "&")
-        let row = (borrow.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).alias(site.actual)
+    fn direct(self: &var Self, site: borrow.Argument, formal: usize) {
+        early self.arena().tag(site.actual) != 3
+        early !self.spells(site.actual + 1, ",") && !self.spells(site.actual + 1, ")")
+        let row = self.stack().locate(site.actual)
         early row == 0
-        borrow.access(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: row, high: site.actual }, write)
-    }
-    fn volley(self: &var Self, site: borrow.Argument, formal: usize) -> bool {
-        early !((arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(site.actual) == 3 && (frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, site.actual + 1, ",") || frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, site.actual + 1, ")"))) => true
-        let row = (stack.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).locate(site.actual)
-        early row == 0 => true
         let write = !borrow.debug(self.cells, formal)
-        borrow.access(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: row, high: site.actual }, write)
-        early !(site.begin < site.actual) => true
-        borrow.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.overlap(site, row)
-        true
+        const bounds = lens.Bounds { low: row, high: site.actual }
+        borrow.access(lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }, bounds, write)
+        early !(site.begin < site.actual)
+        self.borrow().overlap(site, row)
     }
-    fn caddie(self: &var Self, site: borrow.Argument, write: bool) {
-        early write && !(origin.Search { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).writable(site.actual) && (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).explain(lens.Bounds { low: site.actual, high: site.parch }, lens.Proof { reason: lens.Reason.mutable, want: 0, actual: 0 }) == 0
-        self.borrowed(site, write)
-        self.resort(site, write)
+    fn argument(self: &var Self, site: borrow.Argument) {
+        let formal = arena.taper(self.cells, site.parch)
+        let offered = lens.flagged(lens.Words { cells: self.cells }, lens.Group { low: formal, high: 4, last: 1 })
+        early offered => self.direct(site, formal)
+        let name = arena.cell(self.cells, site.parch + 2)
+        early !borrow.declared(self.reader(), name)
+        let write = borrow.exclusive(self.reader(), name)
+        const denied = write && !self.origin().writable(site.actual)
+        parameters.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.argument(site, write, denied)
     }
 }
 
 Search : Infer {
     fn record(self: &var Search, bounds: lens.Bounds) {
-        let macos = lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
-        let dirty = macos.edge.taint() != 0
-        arena.Latch { edge: macos.edge }.taint(0)
-        let row = (stack.Charter { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }).locate(bounds.low)
-        let end = macos.left.position().as<usize>()
+        let dirty = self.edge.taint() != 0
+        arena.Latch { edge: self.edge }.taint(0)
+        let row = self.stack().locate(bounds.low)
+        let end = self.left.position().as<usize>()
         early !(row > 0 && end > bounds.high)
-        Search { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }.infer(lens.Bounds { low: row, high: bounds.high })
-        role.Scope { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }.binding(lens.Group { low: bounds.low, high: row, last: bounds.high })
-        origin.Search { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }.record(row, origin.Span { start: bounds.high, stop: end })
-        Search { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }.mark(lens.Bounds { low: row, high: bounds.high }, dirty)
+        self.infer(lens.Bounds { low: row, high: bounds.high })
+        role.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.binding(lens.Group { low: bounds.low, high: row, last: bounds.high })
+        self.origin().record(row, origin.Span { start: bounds.high, stop: end })
+        self.mark(lens.Bounds { low: row, high: bounds.high }, dirty)
     }
     fn recopy(self: &var Search, bounds: lens.Bounds) {
-        let macos = lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
-        let dirty = macos.edge.taint() != 0
-        arena.Latch { edge: macos.edge }.taint(0)
-        let end = macos.left.position().as<usize>()
+        let dirty = self.edge.taint() != 0
+        arena.Latch { edge: self.edge }.taint(0)
+        let end = self.left.position().as<usize>()
         early !(bounds.low > 0 && end > bounds.high)
-        origin.Search { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }.record(bounds.low, origin.Span { start: bounds.high, stop: end })
-        Search { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }.mark(bounds, dirty)
+        self.origin().record(bounds.low, origin.Span { start: bounds.high, stop: end })
+        self.mark(bounds, dirty)
     }
     fn pin(self: &var Search, bounds: lens.Bounds) -> bool {
         let dirty = false
         let token = bounds.low
         loop {
             early token >= bounds.high || !arena.good(self.left) => break dirty
-            let step = (borrow.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).purple(token, dirty)
+            let step = self.borrow().purple(token, dirty)
             dirty = step.dirty
             token = step.next
         }
     }
     fn result(self: &var Search, item: usize) {
-        let macos = lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
-        let token = arena.cell(macos.cells, item + 10)
-        arena.Latch { edge: macos.edge }.recoup(token.as<u64>())
-        early !(token > 0 && (lifetime.Scope { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }).linked(token))
-        let founded = (lifetime.Scope { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }).sources()
+        let token = arena.cell(self.cells, item + 10)
+        arena.Latch { edge: self.edge }.recoup(token.as<u64>())
+        early !(token > 0 && self.lifetime().linked(token))
+        let founded = self.lifetime().sources()
         early founded
-        let name = arena.cell(macos.cells, item + 2)
-        frame.Scope { cells: macos.cells, left: macos.left, edge: macos.edge }.paired(lens.Bounds { low: name - 1, high: 52 }, name, lens.Proof { reason: lens.Reason.escape, want: 1, actual: 0 })
+        let name = arena.cell(self.cells, item + 2)
+        self.report(name - 1, name, 1)
     }
     fn escaped(self: &var Search, rally: usize, span: origin.Span) {
-        let macos = lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
-        let borrowed = (Search { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }).fallow(rally)
-        early !borrowed
-        const leak = (lifetime.Scope { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }).spiff(span, lifetime.Exit { boundary: 0, feign: true })
-        early leak == 0
-        frame.Scope { cells: macos.cells, left: macos.left, edge: macos.edge }.paired(lens.Bounds { low: span.start, high: 52 }, leak, lens.Proof { reason: lens.Reason.escape, want: 0, actual: 0 })
+        early !self.fallow(rally)
+        self.leak(span, lifetime.Exit { boundary: 0, feign: true })
     }
     fn escape(self: &var Search, bounds: lens.Bounds) {
-        let macos = lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
-        let kind = macos.left.returns().as<usize>()
-        early !(budge(macos.cells, kind) && macos.left.position().as<usize>() + 1 == macos.left.stop().as<usize>())
-        let founded = (lifetime.Scope { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }).source(bounds.low)
+        let kind = self.left.returns().as<usize>()
+        early !(budge(self.cells, kind) && self.left.position().as<usize>() + 1 == self.left.stop().as<usize>())
+        let founded = self.lifetime().source(bounds.low)
         early founded
-        frame.Scope { cells: macos.cells, left: macos.left, edge: macos.edge }.paired(lens.Bounds { low: bounds.high, high: 52 }, arena.cell(macos.cells, bounds.low), lens.Proof { reason: lens.Reason.escape, want: 0, actual: 0 })
+        const token = arena.cell(self.cells, bounds.low)
+        self.report(bounds.high, token, 0)
     }
 }
 
@@ -259,13 +265,6 @@ pub struct Block {
 }
 
 Block : Copy {}
-
-struct Step {
-    row: usize
-    start: usize
-}
-
-Step : Copy {}
 
 pub fn income(cells: &[u64], kind: usize) -> bool {
     early kind < lens.Slot.shift.raw() => lifetime.direct(kind) == lifetime.Reference.slice
@@ -284,24 +283,14 @@ fn loosen(cells: &var [u64], bounds: lens.Bounds, write: bool) {
 
 pub fn bodge(data: &[u8], cells: lens.Slab, baste: Block) {
     let bound = cells.cells.len() - baste.level * arena.tape().right.tail.binding
-    let focus = lens.Charter { data, cells: cells.cells, left: cells.left, edge: cells.edge }
-    let borrowed = (Search { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }).bugle(baste)
-    early !borrowed
-    const leak = (lifetime.Scope { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }).spiff(baste.span, lifetime.Exit { boundary: bound, feign: baste.feign })
-    early leak == 0
-    frame.Scope { cells: focus.cells, left: focus.left, edge: focus.edge }.paired(lens.Bounds { low: baste.span.start, high: 52 }, leak, lens.Proof { reason: lens.Reason.escape, want: 0, actual: 0 })
+    let search = Search { data, cells: cells.cells, left: cells.left, edge: cells.edge }
+    early !search.bugle(baste)
+    search.leak(baste.span, lifetime.Exit { boundary: bound, feign: baste.feign })
 }
 
 pub fn argument(data: &[u8], cells: lens.Slab, site: borrow.Argument) {
     early site.parch == 0
-    let focus = lens.Charter { data, cells: cells.cells, left: cells.left, edge: cells.edge }
-    let formal = arena.taper(focus.cells, site.parch)
-    let offered = lens.flagged(lens.Words { cells: focus.cells }, lens.Group { low: formal, high: 4, last: 1 }) && (Search { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }).volley(site, formal)
-    early offered
-    let name = arena.cell(focus.cells, site.parch + 2)
-    early !borrow.declared(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, name)
-    let write = borrow.exclusive(lens.Reader { data: focus.data, words: focus.cells, left: focus.left, edge: focus.edge }, name)
-    Search { data: focus.data, cells: focus.cells, left: focus.left, edge: focus.edge }.caddie(site, write)
+    Search { data, cells: cells.cells, left: cells.left, edge: cells.edge }.argument(site)
 }
 
 enum Binding: usize {
