@@ -1,8 +1,7 @@
 import check.borrow.{borrow, origin, ownership, path}
 import check.core.infer
 import expression.core.{range, stock}
-import expression.{lookup, rules}
-import expression.place.{index, view}
+import expression.place.{edges, index, view}
 import expression.walk.driver
 import ir.instruction
 import model.frame.{arena, frame, lens, stack, table}
@@ -26,22 +25,6 @@ Frame : Self {
         early imply => arena.load(self.cells, kind - lens.Slot.shift.raw() + 4) + lens.Slot.shift.raw()
         kind
     }
-    fn bounds(self: &var Self, spec: rules.Borrow, high: usize) {
-        const earth = (array.Words { words: lens.Words { cells: self.cells } }).eaten(spec.kind)
-        const intent = earth != 2 && stack.width(self.cells, earth) == 1
-        self.wide(spec, high, intent)
-        early intent
-        lookup.Frame { cells: self.cells, left: self.left, edge: self.edge }.narrow(spec, high)
-    }
-    fn wide(self: &var Self, spec: rules.Borrow, high: usize, intent: bool) {
-        early !intent
-        rules.Frame { cells: self.cells, left: self.left, edge: self.edge }.wide(lens.Group { low: spec.base, high: spec.low, last: high }, arena.grain((array.Words { words: lens.Words { cells: self.cells } }).eaten(spec.kind)))
-    }
-    fn bound(self: &var Self, eager: &var driver.Eager, slot: usize) {
-        let kind = driver.bound(eager, lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
-        rules.Frame { cells: self.cells, left: self.left, edge: self.edge }.require(arena.compatible(kind, 3))
-        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: slot, high: 3 })
-    }
 }
 
 pub view Scope {
@@ -52,12 +35,24 @@ pub view Scope {
 }
 
 Scope : Self {
+    fn slab(self: &var Self) -> lens.Slab {
+        lens.Slab { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn stack(self: &var Self) -> stack.Scope {
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn frame(self: &var Self) -> frame.Scope {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn values(self: &var Self) -> view.Scope {
+        view.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
+    }
     pub fn borrowed(self: &var Self, eager: &var driver.Eager) -> usize {
         const data = self.data
         let start = self.left.position().as<usize>() - 1
-        let write = table.take(data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "var")
-        early stack.reads(data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "[") => (view.Scope { data, cells: self.cells, left: self.left, edge: self.edge }).befool(eager)
-        let name = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).name()
+        let write = table.take(data, self.slab(), "var")
+        early stack.reads(data, self.slab(), "[") => self.values().befool(eager)
+        let name = self.stack().name()
         const row = (stack.Charter { data, cells: self.cells, left: self.left, edge: self.edge }).locate(name)
         early !(row > 0) => self.result(eager, lens.Bounds { low: name, high: start }, write)
         let kind = arena.load(self.cells, row + 1)
@@ -67,11 +62,11 @@ Scope : Self {
         let base = arena.load(self.cells, row + 2)
         let out = self.befoul(eager, Local { base, kind, name, row, start }, write)
         infer.Search { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.escape(lens.Bounds { low: row, high: start })
-        borrow.carry(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, row)
+        borrow.carry(self.slab(), row)
         out
     }
     fn probe(self: &var Self, kind: usize) -> path.Span {
-        early !(lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 4 }) && stack.reads(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".")) => path.Span { low: 0, high: 0, member: 0, offset: 0, kind: 0, owner: 0 }
+        early !(lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 4 }) && stack.reads(self.data, self.slab(), ".")) => path.Span { low: 0, high: 0, member: 0, offset: 0, kind: 0, owner: 0 }
         path.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.peek(kind)
     }
     fn note(self: &var Self, bounds: lens.Bounds, kind: usize) {
@@ -80,8 +75,8 @@ Scope : Self {
     }
     fn liaise(self: &var Self, name: usize) -> usize {
         let item = (table.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).lookup(name)
-        early !(item > 0 && arena.cell(self.cells, item) == 1 && table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".")) => item
-        let target = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).name()
+        early !(item > 0 && arena.cell(self.cells, item) == 1 && table.take(self.data, self.slab(), ".")) => item
+        let target = self.stack().name()
         let module = arena.load(self.cells, item + 4)
         const found = (stack.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).resolve(arena.Domain { module, parent: 0 }, target)
         early found > 0 && self.cells[found + Symbol.exposed.raw()] > 0 => found
@@ -91,112 +86,61 @@ Scope : Self {
         let dairy = arena.cell(self.cells, lance.row)
         lance.kind == 3 && (borrow.declared(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, dairy) || self.cells[lance.row + Binding.origin.raw()] > 0)
     }
-    fn rocket(self: &var Self, eager: &var driver.Eager, bounds: lens.Bounds) {
-        early stack.reads(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "]") && (view.Frame { cells: self.cells, left: self.left, edge: self.edge }).stores(bounds)
-        Frame { cells: self.cells, left: self.left, edge: self.edge }.bound(eager, bounds.high)
-    }
-    fn spanned(self: &var Self, eager: &var driver.Eager, spec: rules.Borrow, mark: Mark) -> usize {
-        const high = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: 0, high: 3 })
-        let highs = self.left.position().as<usize>()
-        self.rocket(eager, lens.Bounds { low: spec.base, high })
-        let heart = self.left.position().as<usize>()
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "]")
-        range.audit(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, range.Bounds {
-            baker: mark.baker,
-            baggy: mark.baggy,
-            lapse: mark.lapse,
-            laser: mark.laser,
-            highs,
-            heart,
-        }, mark.delimiter)
-        Frame { cells: self.cells, left: self.left, edge: self.edge }.bounds(spec, high)
-        early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: spec.kind, high: array.letter }) => (array.Scope { cells: self.cells, left: self.left, edge: self.edge }).scour((array.Words { words: lens.Words { cells: self.cells } }).eaten(spec.kind))
-        spec.kind
-    }
-    fn obstruct(self: &var Self, eager: &var driver.Eager, spec: rules.Borrow, mark: Mark) -> usize {
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), 0)
-        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: spec.low, high: 3 })
-        let delimiter = self.left.position().as<usize>()
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.next()
-        self.spanned(eager, spec, Mark { laser: mark.lapse, delimiter, ..mark })
-    }
-    fn occasion(self: &var Self, eager: &var driver.Eager, spec: rules.Borrow, mark: Mark) -> usize {
-        let got = driver.bound(eager, lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
-        rules.Frame { cells: self.cells, left: self.left, edge: self.edge }.require(arena.compatible(got, 3))
-        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: spec.low, high: 3 })
-        let laser = self.left.position().as<usize>()
-        self.span(eager, spec, Mark { laser, ..mark })
-    }
-    fn opalesce(self: &var Self, eager: &var driver.Eager, spec: rules.Borrow, mark: Mark) -> usize {
-        early stack.reads(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "..") => self.obstruct(eager, spec, mark)
-        self.occasion(eager, spec, mark)
-    }
-    fn orient(self: &var Self, eager: &var driver.Eager, lance: Local) -> usize {
-        let baggy = self.left.position().as<usize>()
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "[")
-        let level = self.left.names().as<usize>()
-        const low = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: 0, high: 3 })
-        let lapse = self.left.position().as<usize>()
-        let spec = rules.Borrow { base: lance.base, kind: lance.kind, low }
-        let mark = Mark { baker: lance.name, baggy, lapse, laser: lapse, delimiter: 0 }
-        let out = self.opalesce(eager, spec, mark)
-        table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
-        out
-    }
     fn skill(self: &var Self, eager: &var driver.Eager, lance: Local) -> usize {
-        early lance.kind == 5 => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).diagnose(self.left.position().as<usize>(), 78)
-        early range.income(self.cells, lance.kind) => self.orient(eager, lance)
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.fail()
+        early lance.kind == 5 => self.frame().diagnose(self.left.position().as<usize>(), 78)
+        early range.income(self.cells, lance.kind) => (edges.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).borrowed(eager, lens.Bounds { low: lance.base, high: lance.kind }, lance.name)
+        self.frame().fail()
     }
     fn result(self: &var Self, eager: &var driver.Eager, bounds: lens.Bounds, write: bool) -> usize {
         let item = (Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).liaise(bounds.low)
-        early !(item > 0 && arena.cell(self.cells, item) == 8 && self.cells[item + Symbol.form.raw()] == 1) => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).fail()
+        early !(item > 0 && arena.cell(self.cells, item) == 8 && self.cells[item + Symbol.form.raw()] == 1) => self.frame().fail()
         early write => (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).explain(lens.Bounds { low: bounds.high, high: item }, lens.Proof { reason: lens.Reason.mutable, want: 0, actual: 0 })
-        view.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.bedeck(eager, lens.Bounds { low: item, high: bounds.low })
+        self.values().bedeck(eager, lens.Bounds { low: item, high: bounds.low })
     }
     fn beetle(self: &var Self, eager: &var driver.Eager, f: Field) -> usize {
-        early !f.indirect => (view.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).berry(eager, index.Place { slot: f.slot + f.offset, kind: f.kind, indirect: false, row: 0, start: f.start })
+        early !f.indirect => self.values().berry(eager, index.Place { slot: f.slot + f.offset, kind: f.kind, indirect: false, row: 0, start: f.start })
         let level = self.left.names().as<usize>()
-        let pasty = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: 0, high: 3 })
-        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: f.slot, high: 3 })
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), stack.width(self.cells, f.base).as<u64>())
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), f.offset.as<u64>())
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.address.raw(), 8)
-        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: pasty, high: 3 })
-        let out = (view.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).berry(eager, index.Place { slot: pasty, kind: f.kind, indirect: true, row: 0, start: f.start })
+        let pasty = self.stack().local(lens.Bounds { low: 0, high: 3 })
+        self.stack().load(lens.Bounds { low: f.slot, high: 3 })
+        let size = stack.width(self.cells, f.base).as<u64>()
+        self.frame().emit(instruction.Code.literal.raw(), size)
+        self.frame().emit(instruction.Code.literal.raw(), f.offset.as<u64>())
+        self.frame().emit(instruction.Code.address.raw(), 8)
+        self.stack().store(lens.Bounds { low: pasty, high: 3 })
+        let out = self.values().berry(eager, index.Place { slot: pasty, kind: f.kind, indirect: true, row: 0, start: f.start })
         table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
         out
     }
     fn befall(self: &var Self, eager: &var driver.Eager, f: Field) -> usize {
         early !f.indirect => self.fasten(eager, Local { base: f.slot + f.offset, kind: f.kind, name: f.start, row: 0, start: f.start })
         let level = self.left.names().as<usize>()
-        let taste = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: 0, high: f.kind })
+        let taste = self.stack().local(lens.Bounds { low: 0, high: f.kind })
         let size = stack.width(self.cells, f.base).as<u64>()
         for lane in 0..2 {
-            stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: f.slot, high: 3 })
-            frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), size)
-            frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.literal.raw(), (f.offset + lane).as<u64>())
-            frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.read.raw(), 8)
+            self.stack().load(lens.Bounds { low: f.slot, high: 3 })
+            self.frame().emit(instruction.Code.literal.raw(), size)
+            self.frame().emit(instruction.Code.literal.raw(), (f.offset + lane).as<u64>())
+            self.frame().emit(instruction.Code.read.raw(), 8)
         }
-        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: taste, high: f.kind })
+        self.stack().store(lens.Bounds { low: taste, high: f.kind })
         let out = self.fasten(eager, Local { base: taste, kind: f.kind, name: f.start, row: 0, start: f.start })
         table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
         out
     }
     fn fasten(self: &var Self, eager: &var driver.Eager, lance: Local) -> usize {
-        early stack.attached(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "[") => self.skill(eager, lance)
+        early stack.attached(self.data, self.slab(), "[") => self.skill(eager, lance)
         Frame { cells: self.cells, left: self.left, edge: self.edge }.loads(lens.Bounds { low: lance.base, high: lance.kind })
     }
     fn laths(self: &var Self, eager: &var driver.Eager, lance: Local) -> usize {
         let kind = lance.kind
-        early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: array.alter }) => (view.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).berry(eager, index.Place { slot: lance.base, kind, indirect: false, row: 0, start: lance.name })
+        early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: array.alter }) => self.values().berry(eager, index.Place { slot: lance.base, kind, indirect: false, row: 0, start: lance.name })
         let target = (array.Words { words: lens.Words { cells: self.cells } }).thank(kind)
-        early target > 0 => (view.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).berry(eager, index.Place { slot: lance.base, kind: target, indirect: true, row: 0, start: lance.name })
-        early stack.attached(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "[") => self.skill(eager, lance)
+        early target > 0 => self.values().berry(eager, index.Place { slot: lance.base, kind: target, indirect: true, row: 0, start: lance.name })
+        early stack.attached(self.data, self.slab(), "[") => self.skill(eager, lance)
         early range.income(self.cells, kind) => (Frame { cells: self.cells, left: self.left, edge: self.edge }).loads(lens.Bounds { low: lance.base, high: kind })
         early kind >= lens.Slot.shift.raw() && self.cells[kind - lens.Slot.shift.raw()] == 15 => (Frame { cells: self.cells, left: self.left, edge: self.edge }).loads(lens.Bounds { low: lance.base, high: kind })
-        early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 50 }) && stack.reads(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".") => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).diagnose(lance.start, 79)
-        early (lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 4 }) || lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 10 })) && stack.reads(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".") => self.tenure(eager, lance)
+        early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 50 }) && stack.reads(self.data, self.slab(), ".") => self.frame().diagnose(lance.start, 79)
+        early (lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 4 }) || lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 10 })) && stack.reads(self.data, self.slab(), ".") => self.tenure(eager, lance)
         early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 10 }) => (Frame { cells: self.cells, left: self.left, edge: self.edge }).loads(lens.Bounds { low: lance.base, high: kind })
         early (Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).interdict(lance) => (Frame { cells: self.cells, left: self.left, edge: self.edge }).loads(lens.Bounds { low: lance.base, high: 3 })
         stock.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.located(lens.Bounds { low: lance.base, high: kind })
@@ -205,34 +149,19 @@ Scope : Self {
         let saved = self.left.position().as<usize>()
         let imply = lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: lance.kind, high: 10 })
         let root = (Frame { cells: self.cells, left: self.left, edge: self.edge }).tensor(lance.kind, imply)
-        early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: root, high: 50 }) => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).diagnose(lance.start, 79)
-        let parry = projection.path(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, root)
-        early parry.member > 0 && lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: parry.kind, high: 50 }) && stack.reads(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".") => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).diagnose(lance.start, 79)
+        early lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: root, high: 50 }) => self.frame().diagnose(lance.start, 79)
+        let parry = projection.path(self.data, self.slab(), root)
+        early parry.member > 0 && lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: parry.kind, high: 50 }) && stack.reads(self.data, self.slab(), ".") => self.frame().diagnose(lance.start, 79)
         early parry.member > 0 && lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: parry.kind, high: array.alter }) => self.beetle(eager, Field { slot: lance.base, base: root, offset: parry.offset, kind: parry.kind, indirect: imply, start: lance.name })
         early parry.member > 0 && range.income(self.cells, parry.kind) => self.befall(eager, Field { slot: lance.base, base: root, offset: parry.offset, kind: parry.kind, indirect: imply, start: lance.name })
         arena.Cursor { left: self.left }.seek(saved)
         stock.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.located(lens.Bounds { low: lance.base, high: lance.kind })
     }
     fn befoul(self: &var Self, eager: &var driver.Eager, lance: Local, write: bool) -> usize {
-        early (catalog.Words { words: lens.Words { cells: self.cells } }).pivot(lance.kind) > 0 && table.follow(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "[") => (vault.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).index(eager, vault.Place { row: lance.row, slot: lance.base, kind: lance.kind, mutable: write, talon: lance.start })
+        early (catalog.Words { words: lens.Words { cells: self.cells } }).pivot(lance.kind) > 0 && table.follow(self.data, self.slab(), "[") => (vault.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).index(eager, vault.Place { row: lance.row, slot: lance.base, kind: lance.kind, mutable: write, talon: lance.start })
         self.laths(eager, lance)
     }
-    fn span(self: &var Self, eager: &var driver.Eager, spec: rules.Borrow, mark: Mark) -> usize {
-        let delimiter = self.left.position().as<usize>()
-        early table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "..") => self.spanned(eager, spec, Mark { delimiter, ..mark })
-        stock.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.pointed(spec)
-    }
 }
-
-struct Mark {
-    baker: usize
-    baggy: usize
-    lapse: usize
-    laser: usize
-    delimiter: usize
-}
-
-Mark : Copy {}
 
 struct Local {
     base: usize
