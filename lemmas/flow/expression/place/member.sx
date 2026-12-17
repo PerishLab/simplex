@@ -4,8 +4,9 @@ import expression.rules
 import expression.walk.driver
 import ir.instruction
 import model.frame.{arena, frame, lens, stack, table}
-import model.kind.array
+import model.kind.{array, seed}
 import regex.{lower, span}
+import site.text.operators
 import syntax.regex.automaton
 
 view Frame {
@@ -67,14 +68,15 @@ pub view Scope {
 }
 
 Scope : Self {
-    pub fn invoke(self: &var Self, eager: &var driver.Eager) -> usize {
+    pub fn invoke(self: &var Self, eager: &var driver.Eager, kind: usize) -> usize {
         const level = self.left.names().as<usize>()
-        const source = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: 0, high: 4 })
-        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: source, high: 4 })
+        const shape = operators.pick(arena.wheel(kind), kind, 4)
+        const source = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: 0, high: shape })
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: source, high: shape })
         const m = (Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).method()
         const c = (Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).count(m)
         table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "(")
-        const out = self.execute(eager, Call { method: m, source, count: c })
+        const out = self.execute(eager, Call { method: m, source, kind, count: c })
         table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ")")
         table.Scope { cells: self.cells, left: self.left, edge: self.edge }.restore(level)
         out
@@ -86,6 +88,7 @@ Scope : Self {
         early table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "strip") => Method.strip
         early table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "capture") => Method.capture
         early table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "spans") => Method.spans
+        early table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "hex") => Method.hex
         Frame { cells: self.cells, left: self.left, edge: self.edge }.written()
     }
     fn count(self: &var Self, method: Method) -> usize {
@@ -123,7 +126,7 @@ Scope : Self {
             Method.find => result
             Method.strip => self.strip(lens.Bounds { low: call.source, high: pattern })
             Method.capture | Method.spans => self.groups(call, pattern)
-            Method.write => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).fail()
+            Method.write | Method.hex => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).fail()
         }
     }
     fn strip(self: &var Self, bounds: lens.Bounds) -> usize {
@@ -166,7 +169,8 @@ Scope : Self {
         }
         array.Scope { cells: self.cells, left: self.left, edge: self.edge }.make(lens.Bounds { low: earth, high: call.count })
     }
-    fn write(self: &var Self, eager: &var driver.Eager, source: usize) -> usize {
+    fn write(self: &var Self, eager: &var driver.Eager, call: Call) -> usize {
+        const source = call.source
         let token = self.left.position().as<usize>()
         early !(Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).mutable() => (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).explain(lens.Bounds { low: token, high: 0 }, lens.Proof { reason: lens.Reason.mutable, want: 0, actual: 0 })
         const haven = eager.value(lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
@@ -175,6 +179,8 @@ Scope : Self {
         stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: slot, high: 4 })
         table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ",")
         const at = (Frame { cells: self.cells, left: self.left, edge: self.edge }).number(eager)
+        const kind = call.kind
+        early arena.wheel(kind) => span.Frame { cells: self.cells, left: self.left, edge: self.edge }.number(lens.Group { low: source, high: slot, last: at }, kind, call.method == Method.hex)
         span.Frame { cells: self.cells, left: self.left, edge: self.edge }.write(lens.Group { low: source, high: slot, last: at })
     }
     fn offset(self: &var Self, eager: &var driver.Eager, call: Call) {
@@ -184,7 +190,7 @@ Scope : Self {
         span.Frame { cells: self.cells, left: self.left, edge: self.edge }.suffix(span.Window { left: call.source, right: at })
     }
     fn execute(self: &var Self, eager: &var driver.Eager, call: Call) -> usize {
-        early call.method == Method.write => self.write(eager, call.source)
+        early call.method == Method.write || call.method == Method.hex => self.write(eager, call)
         Frame { cells: self.cells, left: self.left, edge: self.edge }.subject(call)
         self.offset(eager, call)
         early !(Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).checked(call.count) => (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).diagnose(self.left.position().as<usize>(), 77)
@@ -202,12 +208,14 @@ enum Method {
     capture
     spans
     write
+    hex
 }
 
 Method : Copy {}
 
 struct Call {
     method: Method
+    kind: usize
     source: usize
     count: usize
 }
@@ -221,11 +229,12 @@ fn closure(data: &[u8], cells: lens.Slab, open: usize) -> bool {
 }
 
 pub fn known(data: &[u8], cells: lens.Slab, kind: usize) -> bool {
-    early !lower.subject(kind, 4, 5) => false
+    early !lower.subject(kind, 4, 5) && !arena.wheel(kind) => false
     const at = cells.left.position().as<usize>()
     early at >= cells.left.tokens().as<usize>() => false
     const next = at + 1
     const call = frame.spells(lens.Reader { data, words: cells.cells, left: cells.left, edge: cells.edge }, next, "(")
+    early arena.wheel(kind) => call && (frame.spells(lens.Reader { data, words: cells.cells, left: cells.left, edge: cells.edge }, at, "write") || (!seed.signed(kind) && frame.spells(lens.Reader { data, words: cells.cells, left: cells.left, edge: cells.edge }, at, "hex")))
     const generic = frame.spells(lens.Reader { data, words: cells.cells, left: cells.left, edge: cells.edge }, next, "<")
     const mark = (frame.Scope { cells: cells.cells, left: cells.left, edge: cells.edge }).mark(at)
     switch operation.pattern(&data[mark.start..mark.end]) {
