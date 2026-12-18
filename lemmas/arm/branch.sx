@@ -47,17 +47,12 @@ Emitter : Self {
         let writer = self.frame.writer()
         writer.emit(opcode)
     }
-    fn unfold(self: &var Self, pair: encode.Lanes, place: encode.Slot) -> bool {
+    fn paired(self: &var Self, pair: encode.Lanes, place: encode.Slot, load: bool) {
         let writer = self.frame.writer()
-        writer.restore(pair, place)
-        true
+        early load => writer.restore(pair, place)
+        writer.save(pair, place)
     }
-    fn restore(self: &var Self, register: encode.Register, place: encode.Slot) -> bool {
-        let writer = self.frame.writer()
-        writer.load(register, place)
-        true
-    }
-    fn preserve(self: &var Self, mark: Mark, load: bool) {
+    fn scalar(self: &var Self, mark: Mark, slots: u64, load: bool) {
         let list: [usize; 8] = [0; 8]
         let count: usize = 0
         for index in 20..28 {
@@ -65,31 +60,26 @@ Emitter : Self {
             list[count] = index
             count += 1
         }
-        const slots = self.frame.shape().slots
-        let rank = pool.scalar(mark.spills)
+        const rank = pool.scalar(mark.spills)
         let at: usize = 0
         loop {
             early at + 1 >= count => break
             const pair = encode.Lanes { low: list[at + 1], high: list[at] }
-            const place = slot(slots, rank + 1)
-            rank += 2
+            self.paired(pair, slot(slots, rank + at + 1), load)
             at += 2
-            early load && self.unfold(pair, place) => continue
-            let writer = self.frame.writer()
-            writer.save(pair, place)
         }
-        const index = operators.pick(at < count, at, 0)
-        const tail = operators.pick(at < count, list[index], 0)
-        self.tail(tail, slot(slots, rank), load)
+        early at >= count
+        const register = encode.Register { code: list[at] }
+        const place = slot(slots, rank + at)
+        let writer = self.frame.writer()
+        early load => writer.load(register, place)
+        writer.store(register, place)
+    }
+    fn preserve(self: &var Self, mark: Mark, load: bool) {
+        const slots = self.frame.shape().slots
+        self.scalar(mark, slots, load)
         let emit = self.frame.vector()
         emit.preserve(mark.saved, (slots >> 32) + pool.narrow(mark.spills).as<u64>() * 2, load)
-    }
-    fn tail(self: &var Self, code: usize, place: encode.Slot, load: bool) {
-        early code == 0
-        const register = encode.Register { code }
-        early load && self.restore(register, place)
-        let writer = self.frame.writer()
-        writer.store(register, place)
     }
     fn probe(self: &var Self, bytes: u64) -> bool {
         let writer = self.frame.writer()
@@ -147,9 +137,9 @@ Emitter : Self {
         for index in 0..used { edge.work[used + index] = edge.work[stride + index] }
         self.shuffle(edge.work, used)
     }
-    fn jump(self: &var Self, edge: &var Edge, lane: graph.Branch) {
+    fn jump(self: &var Self, edge: &var Edge, lane: graph.Branch, fall: bool) {
         self.moves(edge, lane)
-        early lane.target == edge.mark.next
+        early fall && lane.target == edge.mark.next
         let writer = self.frame.writer()
         writer.transfer(patch.Target.block(edge.mark.origin + lane.target), 0x14000000)
     }
@@ -292,19 +282,17 @@ Emitter : Self {
         const opcode = self.condition(edge.table, entry)
         const at = self.frame.position()
         self.emit(opcode)
-        self.moves(edge, entry.taken)
-        let writer = self.frame.writer()
-        writer.transfer(patch.Target.block(edge.mark.origin + entry.taken.target), 0x14000000)
+        self.jump(edge, entry.taken, false)
         const delta = self.frame.position() - at
         early self.frame.overflow()
         early delta > 0xffffc && self.frame.reject()
         self.frame.patch(at, 4, (opcode | ((delta / 4) << 5)).as<u64>())
-        self.jump(edge, entry.fall)
+        self.jump(edge, entry.fall, true)
     }
     pub fn finish(self: &var Self, edge: &var Edge, entry: graph.Block) {
         switch entry.term {
             graph.Term.leave => self.leave(edge, entry)
-            graph.Term.jump => self.jump(edge, entry.taken)
+            graph.Term.jump => self.jump(edge, entry.taken, true)
             graph.Term.zero | graph.Term.nonzero | graph.Term.equal | graph.Term.differ | graph.Term.below | graph.Term.above | graph.Term.less | graph.Term.greater => self.fork(edge, entry)
         }
     }
