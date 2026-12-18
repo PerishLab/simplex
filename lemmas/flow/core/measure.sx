@@ -1,13 +1,11 @@
 import core.{locate, operation}
 import expression.shape.mantissa
-import ir.instruction
 import model.data.infix
 import model.frame.{arena, frame, lens, stack, table}
-import model.kind.{array, catalog, seed}
+import model.kind.seed
 import site.text.operators
 
 enum Symbol: usize {
-    parent = 7
     exposed = 8
     flags = 13
 }
@@ -35,6 +33,29 @@ pub interface Evaluate {
 }
 
 Scope : Self {
+    fn slab(self: &var Self) -> lens.Slab {
+        lens.Slab { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn search(self: &var Self) -> locate.Search {
+        locate.Search { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn spells(self: &var Self, token: usize, word: Text) -> bool {
+        frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, word)
+    }
+    fn need(self: &var Self, word: Text) {
+        table.need(self.data, self.slab(), word)
+    }
+    fn finish(self: &var Self) {
+        self.need(">")
+        self.need("(")
+        self.need(")")
+    }
+    fn length(self: &var Self) {
+        self.need(".")
+        self.need("len")
+        self.need("(")
+        self.need(")")
+    }
     fn envenom(self: &var Self, item: usize) -> bool {
         early item == 0 => false
         early self.cells[item] == 9 => true
@@ -47,119 +68,36 @@ Scope : Self {
         const kind = self.cells[item + Constant.kind.raw()]
         kind < 4 || kind > 5
     }
-    fn primitive(self: &var Self, token: usize) -> usize {
-        const reader = lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }
-        const wide = frame.spells(reader, token, "u8x32") || frame.spells(reader, token, "u32x8") || frame.spells(reader, token, "u64x4")
-        early wide || frame.spells(reader, token, "f32x8") || frame.spells(reader, token, "f64x4") => 32
-        const half = frame.spells(reader, token, "u32x4") || frame.spells(reader, token, "u64x2") || frame.spells(reader, token, "u8x16")
-        const pair = half || frame.spells(reader, token, "f32x4") || frame.spells(reader, token, "f64x2")
-        early pair || frame.spells(reader, token, "u128") => 16
-        early frame.spells(reader, token, "Text") || frame.spells(reader, token, "Regexp") || frame.spells(reader, token, "Carry") => 16
-        early frame.spells(reader, token, "u8") || frame.spells(reader, token, "i8") || frame.spells(reader, token, "bool") => 1
-        early frame.spells(reader, token, "u16") || frame.spells(reader, token, "i16") => 2
-        early frame.spells(reader, token, "u32") || frame.spells(reader, token, "i32") || frame.spells(reader, token, "f32") => 4
-        const quad = frame.spells(reader, token, "u64") || frame.spells(reader, token, "usize") || frame.spells(reader, token, "isize")
-        early quad || frame.spells(reader, token, "i64") || frame.spells(reader, token, "f64") => 8
-        0
-    }
-    fn glean(self: &var Self, bounds: lens.Bounds) -> usize {
-        let got = (catalog.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).grace(bounds.low)
-        early got > 0 => got
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(bounds.high, 49)
-    }
-    fn measure(self: &var Self, bounds: lens.Bounds) -> usize {
-        const token = bounds.low
-        const depth = bounds.high
-        let size = self.primitive(token)
-        early size > 0 => size
-        let pooled = (catalog.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).handle(token)
-        early pooled > 0 => pooled
-        let search = locate.Search { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
-        let item = search.subject(token)
-        early item > 0 && self.cells[item] == 32 && table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "<") => self.glean(lens.Bounds { low: item, high: token })
-        early item > 0 && self.cells[item] == 4 && depth < 64 => self.fields(lens.Bounds { low: item, high: depth + 1 })
-        early item > 0 && self.cells[item] == 46 && depth < 64 => self.molder(lens.Bounds { low: arena.cell(self.cells, item + 10), high: depth + 1 })
-        early item > 0 && self.cells[item] == 3 && self.cells[item + Symbol.flags.raw()] == 2 => 4
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(token, 49)
-    }
-    fn fields(self: &var Self, bounds: lens.Bounds) -> usize {
-        const item = bounds.low
-        let row = item + arena.tape().right.scale.stride
-        let total: usize = 0
-        loop {
-            early !(arena.good(self.left) && row < self.left.ceiling().as<usize>() &&
-                self.cells[row + Symbol.parent.raw()] == item.as<u64>()) => break total
-            let at = arena.cell(self.cells, row + 10)
-            total += self.width(lens.Bounds { low: at, high: bounds.high })
-            row += arena.tape().right.scale.stride
-        }
-    }
-    fn width(self: &var Self, bounds: lens.Bounds) -> usize {
-        early bounds.high == 0 => 1
-        self.molder(bounds)
-    }
-    fn molder(self: &var Self, bounds: lens.Bounds) -> usize {
-        let saved = self.left.position().as<usize>()
-        arena.Cursor { left: self.left }.seek(bounds.low)
-        let size = self.retype(bounds.high)
-        arena.Cursor { left: self.left }.seek(saved)
-        size
-    }
-    fn retype(self: &var Self, depth: usize) -> usize {
-        early table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "[") => self.monger(depth)
-        let token = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).name()
-        self.measure(lens.Bounds { low: token, high: depth })
-    }
-    fn monger(self: &var Self, depth: usize) -> usize {
-        const earth = self.retype(depth + 1)
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ";")
-        const count = array.chaff(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge })
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "]")
-        earth * count
-    }
     fn reflect(self: &var Self, bounds: lens.Bounds) -> Value {
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "<")
-        early bounds.high == 0 => self.reflects()
+        self.need("<")
+        early bounds.high == 0 => self.size()
         let token = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).name()
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ">")
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "(")
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ")")
+        self.finish()
         let item = (table.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).lookup(token)
-        early !(item > 0 && self.cells[item] == bounds.high.as<u64>()) => failed(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: bounds.low, high: 49 })
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".")
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "len")
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "(")
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ")")
-        integer(self.fields(lens.Bounds { low: item, high: 0 }).as<u64>())
+        early !(item > 0 && self.cells[item] == bounds.high.as<u64>()) => failed(self.slab(), lens.Bounds { low: bounds.low, high: 49 })
+        self.length()
+        integer(self.search().count(item).as<u64>())
     }
-    fn reflects(self: &var Self) -> Value {
-        const bytes = self.retype(0)
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ">")
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, "(")
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ")")
+    fn size(self: &var Self) -> Value {
+        const bytes = self.search().size()
+        self.finish()
         integer(bytes.as<u64>())
     }
     fn mapped(self: &var Self, token: usize, counted: bool) -> Value {
-        let search = locate.Search { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
-        table.need(search.data, lens.Slab { cells: search.cells, left: search.left, edge: search.edge }, "<")
-        const target = search.nominal()
-        table.need(search.data, lens.Slab { cells: search.cells, left: search.left, edge: search.edge }, ",")
-        const protocol = search.nominal()
-        table.need(search.data, lens.Slab { cells: search.cells, left: search.left, edge: search.edge }, ">")
-        table.need(search.data, lens.Slab { cells: search.cells, left: search.left, edge: search.edge }, "(")
-        table.need(search.data, lens.Slab { cells: search.cells, left: search.left, edge: search.edge }, ")")
-        const hit = search.mapping(lens.Bounds { low: target, high: protocol })
+        self.need("<")
+        const target = self.search().nominal()
+        self.need(",")
+        const protocol = self.search().nominal()
+        self.finish()
+        const hit = self.search().mapping(lens.Bounds { low: target, high: protocol })
         early !counted => truth(hit > 0)
-        early hit == 0 => failed(lens.Slab { cells: search.cells, left: search.left, edge: search.edge }, lens.Bounds { low: token, high: 100 })
-        table.need(search.data, lens.Slab { cells: search.cells, left: search.left, edge: search.edge }, ".")
-        table.need(search.data, lens.Slab { cells: search.cells, left: search.left, edge: search.edge }, "len")
-        table.need(search.data, lens.Slab { cells: search.cells, left: search.left, edge: search.edge }, "(")
-        table.need(search.data, lens.Slab { cells: search.cells, left: search.left, edge: search.edge }, ")")
-        integer(locate.entries(lens.Slab { cells: search.cells, left: search.left, edge: search.edge }, hit))
+        early hit == 0 => failed(self.slab(), lens.Bounds { low: token, high: 100 })
+        self.length()
+        integer(locate.entries(self.slab(), hit))
     }
     fn rookie(self: &var Self, token: usize) -> usize {
         const item = (table.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).lookup(token)
-        early !(item > 0 && self.cells[item] == 1 && table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".")) => item
+        early !(item > 0 && self.cells[item] == 1 && table.take(self.data, self.slab(), ".")) => item
         const target = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).name()
         const home = arena.load(self.cells, item + 4)
         const found = (stack.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).resolve(arena.Domain { module: home, parent: 0 }, target)
@@ -171,12 +109,12 @@ Scope : Self {
         early local > 0 => Value { bits: self.cells[local + Binding.value.raw()], kind: arena.load(self.cells, local + 1) }
         const item = self.rookie(token)
         early self.sheave(item) => Value { bits: self.cells[item + Constant.value.raw()], kind: self.cells[item + Constant.kind.raw()].as<usize>() }
-        early self.envenom(item) => failed(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: token, high: 50 })
-        failed(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: token, high: 51 })
+        early self.envenom(item) => failed(self.slab(), lens.Bounds { low: token, high: 50 })
+        failed(self.slab(), lens.Bounds { low: token, high: 51 })
     }
     fn group(self: &var Self) -> Value {
-        const result = binary(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, 1)
-        table.need(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ")")
+        const result = binary(self.data, self.slab(), 1)
+        self.need(")")
         result
     }
     fn negate(self: &var Self) -> Value {
@@ -185,7 +123,7 @@ Scope : Self {
     fn invert(self: &var Self, token: usize) -> Value {
         const got = self.atom()
         early got.kind == 1 => truth(got.bits == 0)
-        failed(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: token, high: 51 })
+        failed(self.slab(), lens.Bounds { low: token, high: 51 })
     }
     fn number(self: &var Self, token: usize) -> Value {
         const value = (mantissa.Parser { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).decode(token)
@@ -195,38 +133,36 @@ Scope : Self {
     fn atom(self: &var Self) -> Value {
         const token = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).next()
         early (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(token) == 4 => self.number(token)
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "true") => truth(true)
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "false") => truth(false)
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "-") => self.negate()
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "!") => self.invert(token)
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "(") => self.group()
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "fields") => self.reflect(lens.Bounds { low: token, high: 4 })
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "variants") => self.reflect(lens.Bounds { low: token, high: 3 })
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "size") => self.reflect(lens.Bounds { low: token, high: 0 })
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "mapped") => self.mapped(token, false)
-        early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "mapping") => self.mapped(token, true)
+        early self.spells(token, "true") => truth(true)
+        early self.spells(token, "false") => truth(false)
+        early self.spells(token, "-") => self.negate()
+        early self.spells(token, "!") => self.invert(token)
+        early self.spells(token, "(") => self.group()
+        early self.spells(token, "fields") => self.reflect(lens.Bounds { low: token, high: 4 })
+        early self.spells(token, "variants") => self.reflect(lens.Bounds { low: token, high: 3 })
+        early self.spells(token, "size") => self.reflect(lens.Bounds { low: token, high: 0 })
+        early self.spells(token, "mapped") => self.mapped(token, false)
+        early self.spells(token, "mapping") => self.mapped(token, true)
         self.named(token)
     }
 }
 
 Scope : Evaluate {
     fn assertion(self: &var Scope, token: usize) -> Value {
-        let macos = lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
-        table.need(macos.data, lens.Slab { cells: macos.cells, left: macos.left, edge: macos.edge }, "(")
-        let got = (Scope { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }).group()
+        self.need("(")
+        let got = self.group()
         early got.kind == 1 && got.bits == 1 => Value { bits: 0, kind: 0 }
-        failed(lens.Slab { cells: macos.cells, left: macos.left, edge: macos.edge }, lens.Bounds { low: token, high: 48 })
+        failed(self.slab(), lens.Bounds { low: token, high: 48 })
     }
     fn burst(self: &var Scope) -> Value {
-        let macos = lens.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
-        let name = (stack.Scope { cells: macos.cells, left: macos.left, edge: macos.edge }).name()
-        table.Charter { data: macos.data, cells: macos.cells, left: macos.left, edge: macos.edge }.skip(":")
-        table.need(macos.data, lens.Slab { cells: macos.cells, left: macos.left, edge: macos.edge }, "=")
-        let got = binary(macos.data, lens.Slab { cells: macos.cells, left: macos.left, edge: macos.edge }, 1)
-        stack.Scope { cells: macos.cells, left: macos.left, edge: macos.edge }.local(lens.Bounds { low: name, high: got.kind })
-        const total = lens.wagon(lens.Words { cells: macos.cells })
-        let row = total - macos.left.names().as<usize>() * arena.tape().right.tail.binding
-        macos.cells[row + Binding.value.raw()] = got.bits
+        let name = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).name()
+        table.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.skip(":")
+        self.need("=")
+        let got = binary(self.data, self.slab(), 1)
+        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.local(lens.Bounds { low: name, high: got.kind })
+        const total = lens.wagon(lens.Words { cells: self.cells })
+        let row = total - self.left.names().as<usize>() * arena.tape().right.tail.binding
+        self.cells[row + Binding.value.raw()] = got.bits
         Value { bits: 0, kind: 0 }
     }
 }
