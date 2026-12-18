@@ -34,19 +34,20 @@ pub view Out {
     pub bytes: &var [u8]
 }
 
-fn store(ok: bool, ir: &[u64], out: &var Out) {
-    early !ok
-    for index in 0..ir.len() { out.words[index] = ir[index] }
+Out : Self {
+    fn store(self: &var Self, ir: &[u64], ready: bool) {
+        early !ready
+        for index in 0..ir.len() { self.words[index] = ir[index] }
+    }
+    fn write(self: &var Self, ir: &[u64]) -> artifact.Image {
+        const built = binary.linked(binary.Words { data: ir }, self.bytes, binary.Words { data: &ir[..0] })
+        const bytes = artifact.size(built)
+        self.store(ir, bytes > 0)
+        artifact.Image { bytes, fault: artifact.fault(built) }
+    }
 }
 
-fn write(ir: &[u64], out: &var Out) -> artifact.Image {
-    const built = binary.linked(binary.Words { data: ir }, out.bytes, binary.Words { data: &ir[..0] })
-    const bytes = artifact.size(built)
-    store(bytes > 0, ir, out)
-    artifact.Image { bytes, fault: artifact.fault(built) }
-}
-
-fn interlard(files: &[modules.File], output: usize) -> usize {
+fn reserve(files: &[modules.File], output: usize) -> usize {
     early output >= 65536 => operators.pick(output < limits.words, output, limits.words)
     let bytes: usize = 0
     for i in 0..files.len() { bytes += files[i].end - files[i].source }
@@ -54,24 +55,19 @@ fn interlard(files: &[modules.File], output: usize) -> usize {
     operators.pick(need < limits.words, need, limits.words)
 }
 
-fn shoppe(labor: usize) -> usize {
+fn estimate(labor: usize) -> usize {
     early labor <= 1024 => (3 + arena.tape().right.scale.stride) * (labor + 1)
     8 * (labor + 1)
 }
 
 fn extend(low: usize, high: usize, file: modules.File) -> usize {
     early !(file.source <= file.end && file.end <= low) => 0
-    let need = shoppe(file.end - file.source)
+    let need = estimate(file.end - file.source)
     early need < maximum - high => high + need
     0
 }
 
-fn zeroed(words: &var [u64], at: u64) -> usize {
-    words[Word.at.raw()] = at
-    0
-}
-
-fn forearm(file: modules.File, start: usize) -> u64 {
+fn offset(file: modules.File, start: usize) -> u64 {
     early start >= file.source && start <= file.end => (start - file.source).as<u64>()
     0
 }
@@ -84,45 +80,50 @@ view Session {
 }
 
 Session : Self {
+    fn slab(self: &var Self) -> lens.Slab {
+        lens.Slab { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn reject(self: &Self, words: &var [u64], fault: u64) -> usize {
+        const g = self.g
+        (input.Module { data: g.data, files: g.files, cells: self.cells, left: self.left, edge: self.edge }).rejected(words, fault)
+    }
+    fn verify(self: &var Self) -> bool {
+        clone.verify(self.g.data, self.g.files, self.slab())
+    }
+    fn entry(self: &var Self) -> bool {
+        lower.entry(lens.Charter { data: self.g.data, cells: self.cells, left: self.left, edge: self.edge }, self.g.files)
+    }
     fn keep(self: &var Session, words: &var [u64]) -> usize {
-        early self.cells.len() > arena.tape().right.tail.least => input.evidence(self.g.files, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, words)
+        early self.cells.len() > arena.tape().right.tail.least => input.evidence(self.g.files, self.slab(), words)
         (record.Source { graph: self.g }).reject(words, rules.Code.capacity.raw())
     }
-    fn output(self: &var Session, cache: vault.Store, out: &var Out) -> usize {
+    fn finish(self: &var Session, cache: vault.Store, out: &var Out) -> usize {
+        early self.edge.stubs() > 0 => self.checked(out.words)
         const base = self.left.origin().as<usize>()
         const count = self.left.used().as<usize>()
         let schedule: [u64; 128] = [zero; 128]
-        const layers = (waves.Graph { graph: self.g }).schedule(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, &var schedule)
+        const layers = (waves.Graph { graph: self.g }).schedule(self.slab(), &var schedule)
         const ir = &self.cells[base..base + count]
         early !audit.vet(ir, out.words) => 0
         const result = (linux.Plan { request: intel.Request { words: ir, meta: &ir[..0], schedule: &schedule[..layers], store: cache } }).waved(out.bytes)
-        early result.bytes == 0 => (input.Module { data: self.g.data, files: self.g.files, cells: self.cells, left: self.left, edge: self.edge }).rejected(out.words, result.fault)
-        store(count <= out.words.len(), ir, out)
+        early result.bytes == 0 => self.reject(out.words, result.fault)
+        out.store(ir, count <= out.words.len())
         result.bytes
     }
     fn checked(self: &var Session, words: &var [u64]) -> usize {
         const base = self.left.origin().as<usize>()
         const count = self.left.used().as<usize>()
-        early !(count > 0 && validation.check(&self.cells[base..base + count]).live) => (input.Module { data: self.g.data, files: self.g.files, cells: self.cells, left: self.left, edge: self.edge }).rejected(words, 0)
-        early self.edge.stubs() == 0 => 1
-        Graph { graph: self.g }.parked(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, words)
+        early !(count > 0 && validation.check(&self.cells[base..base + count]).live) => self.reject(words, 0)
+        self.status(true, words)
     }
-    fn finish(self: &var Session, cache: vault.Store, out: &var Out) -> usize {
-        early self.edge.stubs() > 0 => self.checked(out.words)
-        self.output(cache, out)
-    }
-    fn outlive(self: &var Session, ready: bool, out: &var Out) -> usize {
+    fn emit(self: &var Session, ready: bool, out: &var Out) -> usize {
         let empty: [u8; 1] = [0; 1]
         early !ready => self.keep(out.words)
         self.finish(vault.none(&empty), out)
     }
-    fn kibitz(self: &var Session, ready: bool, words: &var [u64]) -> usize {
-        early ready && self.edge.stubs() > 0 => (Graph { graph: self.g }).parked(lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, words)
+    fn status(self: &var Session, ready: bool, words: &var [u64]) -> usize {
+        early ready && self.edge.stubs() > 0 => (Graph { graph: self.g }).parked(self.slab(), words)
         early ready => 1
-        self.keep(words)
-    }
-    fn circle(self: &var Session, ready: bool, words: &var [u64]) -> usize {
-        early ready => self.checked(words)
         self.keep(words)
     }
 }
@@ -135,7 +136,7 @@ Plan : Copy {}
 
 Plan : Self {
     fn room(self: &Plan, output: usize) -> usize {
-        let terms = interlard(self.g.files, output) + arena.tape().right.tail.header + 1024 +
+        let terms = reserve(self.g.files, output) + arena.tape().right.tail.header + 1024 +
             arena.tape().right.tail.binding * (limits.parameters + limits.locals).as<usize>()
         let index: usize = 0
         loop {
@@ -149,24 +150,24 @@ Plan : Self {
         let stump = lens.edge()
         let cells = List.filled(self.room(out.words.len()), zero)
         const size = cells.len()
-        let taped = size >= arena.tape().right.tail.header && (input.Graph { graph: self.g }).taped(lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump }, feed.tape)
-        let graded = taped && grade.routines(self.g, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump }, feed.store)
-        let lowered = graded && lower.entry(lens.Charter { data: self.g.data, cells: &var cells[..size], left: &var pluck, edge: &var stump }, self.g.files)
-        let ready = lowered && clone.verify(self.g.data, self.g.files, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
         let run = Session { g: self.g, cells: &var cells[..size], left: &var pluck, edge: &var stump }
+        let taped = size >= arena.tape().right.tail.header && (input.Graph { graph: self.g }).taped(run.slab(), feed.tape)
+        let graded = taped && grade.routines(self.g, run.slab(), feed.store)
+        let lowered = graded && run.entry()
+        let ready = lowered && run.verify()
         early !ready => run.keep(out.words)
         run.finish(feed.store, out)
     }
-    fn varnish(self: &Plan, words: &var [u64]) -> usize {
+    fn inspect(self: &Plan, words: &var [u64]) -> usize {
         let pluck = lens.fresh()
         let stump = lens.edge()
         let cells = List.filled(self.room(words.len()), zero)
         let size = cells.len()
-        let parsed = size >= arena.tape().right.tail.header && (input.Graph { graph: self.g }).lichen(lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
-        let lowered = parsed && lower.routines(self.g.data, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
-        let ready = lowered && clone.verify(self.g.data, self.g.files, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
         let run = Session { g: self.g, cells: &var cells[..size], left: &var pluck, edge: &var stump }
-        run.kibitz(ready, words)
+        let parsed = size >= arena.tape().right.tail.header && (input.Graph { graph: self.g }).lichen(run.slab())
+        let lowered = parsed && lower.routines(self.g.data, run.slab())
+        let ready = lowered && run.verify()
+        run.status(ready, words)
     }
     fn release(self: &Plan, index: usize, bytes: &var [u8], size: usize) -> usize {
         const prefix = (identity.Graph { graph: self.g }).prefix(index)
@@ -175,12 +176,8 @@ Plan : Self {
     }
 }
 
-fn guarded(words: &[u64]) -> bool {
-    words.len() >= 21 && words[Word.guard.raw()] == 1
-}
-
-fn targeted(words: &[u64]) -> bool {
-    words.len() >= 11 && words[Word.target.raw()] != 0
+fn feed(words: &[u64], offsets: &[usize], empty: &[u8]) -> vault.Feed {
+    vault.Feed { tape: tape.Tape { words, offsets, counts: offsets }, store: vault.none(empty) }
 }
 
 pub fn commit(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &var [u8]) -> usize {
@@ -188,7 +185,7 @@ pub fn commit(data: &[u8], files: &[modules.File], words: &var [u64], bytes: &va
     let z: [usize; 1] = [0; 1]
     let empty: [u8; 1] = [0; 1]
     let out = Out { words, bytes }
-    Graph { graph: modules.Graph { data, files } }.wired(vault.Feed { tape: tape.Tape { words: &u[..0], offsets: &z[..0], counts: &z[..0] }, store: vault.none(&empty) }, &var out)
+    Graph { graph: modules.Graph { data, files } }.wired(feed(&u[..0], &z[..0], &empty), &var out)
 }
 
 pub view Graph {
@@ -202,13 +199,13 @@ Graph : Self {
         let stump = lens.edge()
         let cells = List.filled(plan.room(words.len()), zero)
         const size = cells.len()
-        let parsed = size >= arena.tape().right.tail.header && (input.Graph { graph: self.graph }).survey(lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
-        let ready = parsed && lower.program(self.graph.data, self.graph.files, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
-        let out = Out { words, bytes }
         let run = Session { g: self.graph, cells: &var cells[..size], left: &var pluck, edge: &var stump }
+        let parsed = size >= arena.tape().right.tail.header && (input.Graph { graph: self.graph }).survey(run.slab())
+        let ready = parsed && lower.program(self.graph.data, self.graph.files, run.slab())
+        let out = Out { words, bytes }
         early !ready => run.keep(out.words)
         const built = (Frame { cells: run.cells, left: run.left, edge: run.edge }).deliver(&var out)
-        early built.bytes == 0 => (input.Module { data: self.graph.data, files: self.graph.files, cells: run.cells, left: run.left, edge: run.edge }).rejected(out.words, built.fault)
+        early built.bytes == 0 => run.reject(out.words, built.fault)
         built.bytes
     }
     pub fn parked(self: &Self, slab: lens.Slab, words: &var [u64]) -> usize {
@@ -218,13 +215,15 @@ Graph : Self {
         const raw = (packed & 4294967295).as<usize>()
         words[Word.state.raw()] = stubbed
         words[Word.owner.raw()] = owner.as<u64>()
-        early owner < self.graph.files.len() => zeroed(words, forearm(self.graph.files[owner], raw))
+        early owner >= self.graph.files.len() => 0
+        words[Word.at.raw()] = offset(self.graph.files[owner], raw)
         0
     }
     pub fn wired(self: &Self, feed: vault.Feed, out: &var Out) -> usize {
-        let dynamic = out.words.len() >= 11 && (out.words[Word.shared.raw()] != 0 || coordinate.hinge(self.graph.data, self.graph.files))
-        early dynamic && guarded(out.words) => audit.block(out.words)
-        early dynamic || targeted(out.words) => native.wired(self.graph, feed, out.words, out.bytes)
+        const header = out.words.len() >= 11
+        let dynamic = header && (out.words[Word.shared.raw()] != 0 || coordinate.hinge(self.graph.data, self.graph.files))
+        early dynamic && out.words.len() >= 21 && out.words[Word.guard.raw()] == 1 => audit.block(out.words)
+        early dynamic || (header && out.words[Word.target.raw()] != 0) => native.wired(self.graph, feed, out.words, out.bytes)
         let plan = Plan { g: self.graph }
         let size = plan.commits(feed, out)
         plan.release(0, out.bytes, size)
@@ -235,11 +234,12 @@ Graph : Self {
         let stump = lens.edge()
         let cells = List.filled(plan.room(words.len()), zero)
         const size = cells.len()
-        let parsed = size >= arena.tape().right.tail.header && input.print(self.graph, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
-        let lowered = parsed && lower.program(self.graph.data, self.graph.files, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
-        let ready = lowered && clone.verify(self.graph.data, self.graph.files, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
         let run = Session { g: self.graph, cells: &var cells[..size], left: &var pluck, edge: &var stump }
-        run.circle(ready, words)
+        let parsed = size >= arena.tape().right.tail.header && input.print(self.graph, run.slab())
+        let lowered = parsed && lower.program(self.graph.data, self.graph.files, run.slab())
+        let ready = lowered && run.verify()
+        early ready => run.checked(words)
+        run.keep(words)
     }
     pub fn taped(self: &Self, entries: &[usize], feed: vault.Feed, words: &var [u64]) -> usize {
         let plan = Plan { g: self.graph }
@@ -247,17 +247,17 @@ Graph : Self {
         let stump = lens.edge()
         let cells = List.filled(plan.room(words.len()), zero)
         const size = cells.len()
-        let linked = size >= arena.tape().right.tail.header && (input.Graph { graph: self.graph }).linked(entries, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump }, feed.tape)
-        let graded = linked && grade.routines(self.graph, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump }, feed.store)
-        let ready = graded && clone.verify(self.graph.data, self.graph.files, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
         let run = Session { g: self.graph, cells: &var cells[..size], left: &var pluck, edge: &var stump }
-        run.kibitz(ready, words)
+        let linked = size >= arena.tape().right.tail.header && (input.Graph { graph: self.graph }).linked(entries, run.slab(), feed.tape)
+        let graded = linked && grade.routines(self.graph, run.slab(), feed.store)
+        let ready = graded && run.verify()
+        run.status(ready, words)
     }
     pub fn workspace(self: &Self, entries: &[usize], words: &var [u64]) -> usize {
         let u: [u64; 1] = [0; 1]
         let z: [usize; 1] = [0; 1]
         let empty: [u8; 1] = [0; 1]
-        Graph { graph: self.graph }.taped(entries, vault.Feed { tape: tape.Tape { words: &u[..0], offsets: &z[..0], counts: &z[..0] }, store: vault.none(&empty) }, words)
+        self.taped(entries, feed(&u[..0], &z[..0], &empty), words)
     }
     pub fn works(self: &Self, entries: &[usize], out: Out) -> usize {
         let plan = Plan { g: self.graph }
@@ -268,15 +268,15 @@ Graph : Self {
             let stump = lens.edge()
             let cells = List.filled(capacity, zero)
             const size = cells.len()
-            let parsed = size >= arena.tape().right.tail.header && entries.len() >= 2 &&
-                input.workspace(self.graph, entries, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
-            let routed = parsed && lower.routines(self.graph.data, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
-            let ready = routed && (input.Charter { data: self.graph.data, cells: &var cells[..size], left: &var pluck, edge: &var stump }).snick(entries[1])
-            let lowered = ready && lower.entry(lens.Charter { data: self.graph.data, cells: &var cells[..size], left: &var pluck, edge: &var stump }, self.graph.files)
-            const checked = lowered && clone.verify(self.graph.data, self.graph.files, lens.Slab { cells: &var cells[..size], left: &var pluck, edge: &var stump })
-            const fault = pluck.notice() % 256 == 80
             let run = Session { g: self.graph, cells: &var cells[..size], left: &var pluck, edge: &var stump }
-            early !(ready && !lowered && fault) => break run.outlive(checked, &var mutex)
+            let parsed = size >= arena.tape().right.tail.header && entries.len() >= 2 &&
+                input.workspace(self.graph, entries, run.slab())
+            let routed = parsed && lower.routines(self.graph.data, run.slab())
+            let ready = routed && (input.Charter { data: self.graph.data, cells: run.cells, left: run.left, edge: run.edge }).snick(entries[1])
+            let lowered = ready && run.entry()
+            const checked = lowered && run.verify()
+            const fault = run.left.notice() % 256 == 80
+            early !(ready && !lowered && fault) => break run.emit(checked, &var mutex)
             const full = plan.room(limits.words)
             early capacity >= full => break run.keep(mutex.words)
             capacity = full
@@ -287,7 +287,7 @@ Graph : Self {
     pub fn verify(self: &Self, words: &var [u64]) -> usize {
         early coordinate.nests(self.graph.data, self.graph.files) => audit.verify(self.graph.data, self.graph.files, words)
         let plan = Plan { g: self.graph }
-        plan.varnish(words)
+        plan.inspect(words)
     }
 }
 
@@ -301,7 +301,7 @@ Frame : Self {
     fn deliver(self: &var Self, out: &var Out) -> artifact.Image {
         const base = self.left.origin().as<usize>()
         const count = self.left.used().as<usize>()
-        early count <= out.words.len() => write(&self.cells[base..base + count], out)
+        early count <= out.words.len() => out.write(&self.cells[base..base + count])
         artifact.image(0)
     }
 }
