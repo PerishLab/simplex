@@ -16,13 +16,6 @@ struct Layout {
 
 Layout : Copy {}
 
-struct Wire {
-    packed: u64
-    slot: usize
-}
-
-Wire : Copy {}
-
 enum Form {
     unary
     select
@@ -49,93 +42,48 @@ bucket shape(opcode: u64) -> Shape on opcode {
     _ => Shape.plain
 }
 
-enum Choice {
-    alias
-    constant
-    none
+fn incoming(blocks: &[u64], packed: u64) -> graph.Range {
+    const block = (packed & 0xffffffff).as<usize>()
+    const entry = graph.block(blocks, block)
+    branch.select((packed >> 32) == 0, entry.taken, entry.fall).inputs
 }
 
-bucket choice(seen: bool, uniform: bool, matched: bool) -> Choice {
-    !seen => Choice.none
-    uniform => Choice.alias
-    matched => Choice.constant
-    _ => Choice.none
-}
-
-fn chase(scratch: &[u64], alias: usize, value: u64) -> u64 {
-    let cursor = value
-    loop {
-        const next = scratch[alias + cursor.as<usize>()]
-        early next == cursor => break cursor
-        cursor = next
-    }
-}
-
-fn fact(scratch: &[u64], literal: usize, value: u64) -> fold.Fact {
-    const index = value.as<usize>()
-    fold.Fact { value, literal: scratch[literal + index], fixed: scratch[index] != 0 }
-}
-
-fn incoming(wire: Wire, routine: &graph.Routine) -> u64 {
-    const block = (wire.packed & 0xffffffff).as<usize>()
-    const entry = graph.block(routine.arena.blocks, block)
-    early (wire.packed >> 32) == 0 => routine.arena.inputs[entry.taken.inputs.start + wire.slot]
-    routine.arena.inputs[entry.fall.inputs.start + wire.slot]
-}
-
-struct Tally {
-    unique: u64
-    constant: u64
-    uniform: bool
-    matched: bool
-    seen: bool
-}
-
-Tally : Copy {}
-
-fn observe(tally: Tally, resolved: u64, item: fold.Fact) -> Tally {
-    switch choice(tally.seen, true, false) {
-        Choice.none => Tally { unique: resolved, constant: item.literal, uniform: tally.uniform, matched: item.fixed, seen: true }
-        Choice.alias | Choice.constant => Tally {
-            uniform: tally.uniform && resolved == tally.unique,
-            matched: tally.matched && item.fixed && item.literal == tally.constant,
-            ..tally
-        }
-    }
+fn observe(seen: bool, prior: fold.Fact, item: fold.Fact) -> fold.Fact {
+    early !seen => item
+    early prior.value == item.value => prior
+    const fixed = prior.fixed && item.fixed && prior.literal == item.literal
+    fold.Fact { value: absent, fixed, literal: prior.literal }
 }
 
 Layout : Self {
-    fn copy(self: &Self, scratch: &var [u64], wire: Wire) {
-        scratch[self.alias + wire.slot] = wire.packed
-        const item = fact(scratch, self.literal, wire.packed)
-        early !item.fixed
-        scratch[wire.slot] = 1
-        scratch[self.literal + wire.slot] = item.literal
+    fn chase(self: &Self, scratch: &[u64], value: u64) -> u64 {
+        let cursor = value
+        loop {
+            const next = scratch[self.alias + cursor.as<usize>()]
+            early next == cursor => break cursor
+            cursor = next
+        }
     }
-    fn collapse(self: &Self, routine: &var graph.Routine, span: graph.Range, value: u64) -> bool {
-        const slot = value.as<usize>() - span.start
-        const head = routine.arena.scratch[self.heads + span.count].as<usize>()
-        const tail = routine.arena.scratch[self.heads + span.count + 1].as<usize>()
-        let tally = Tally { unique: absent, constant: 0, uniform: true, matched: true, seen: false }
-        for cursor in head..tail {
-            const raw = incoming(Wire { packed: routine.arena.scratch[self.edges + cursor], slot }, routine)
-            const resolved = chase(routine.arena.scratch, self.alias, raw)
-            early resolved == value => continue
-            const item = fact(routine.arena.scratch, self.literal, resolved)
-            tally = observe(tally, resolved, item)
-        }
-        switch choice(tally.seen, tally.uniform && tally.unique != absent, tally.matched) {
-            Choice.alias => {
-                self.copy(routine.arena.scratch, Wire { packed: tally.unique, slot: value.as<usize>() })
-                true
-            }
-            Choice.constant => {
-                routine.arena.scratch[value.as<usize>()] = 1
-                routine.arena.scratch[self.literal + value.as<usize>()] = tally.constant
-                false
-            }
-            Choice.none => false
-        }
+    fn fact(self: &Self, scratch: &[u64], value: u64) -> fold.Fact {
+        const index = value.as<usize>()
+        fold.Fact { value, literal: scratch[self.literal + index], fixed: scratch[index] != 0 }
+    }
+    fn record(self: &Self, scratch: &var [u64], slot: usize, literal: u64) {
+        scratch[slot] = 1
+        scratch[self.literal + slot] = literal
+    }
+    fn copy(self: &Self, scratch: &var [u64], slot: usize, target: u64) -> bool {
+        scratch[self.alias + slot] = target
+        const item = self.fact(scratch, target)
+        early !item.fixed => true
+        self.record(scratch, slot, item.literal)
+        true
+    }
+    fn collapse(self: &Self, scratch: &var [u64], slot: usize, item: fold.Fact) -> bool {
+        early item.value != absent => self.copy(scratch, slot, item.value)
+        early !item.fixed => false
+        self.record(scratch, slot, item.literal)
+        false
     }
     fn formal(self: &Self, routine: &var graph.Routine, block: usize) -> bool {
         const entry = graph.block(routine.arena.blocks, block)
@@ -145,7 +93,21 @@ Layout : Self {
         early head == tail => false
         let changed = false
         for slot in 0..entry.formal.count {
-            changed = self.collapse(routine, graph.Range { start: entry.formal.start, count: block }, (entry.formal.start + slot).as<u64>()) || changed
+            const value = entry.formal.start + slot
+            let seen = false
+            let tally = fold.Fact { value: absent, literal: 0, fixed: false }
+            for cursor in head..tail {
+                const packed = routine.arena.scratch[self.edges + cursor]
+                const inputs = incoming(routine.arena.blocks, packed)
+                const raw = routine.arena.inputs[inputs.start + slot]
+                const resolved = self.chase(routine.arena.scratch, raw)
+                early resolved == value.as<u64>() => continue
+                const item = self.fact(routine.arena.scratch, resolved)
+                tally = observe(seen, tally, item)
+                seen = true
+            }
+            early !seen => continue
+            changed = self.collapse(routine.arena.scratch, value, tally) || changed
         }
         changed
     }
@@ -161,17 +123,17 @@ Layout : Self {
         switch form(item.opcode) {
             Form.unary => {
                 const input = routine.arena.inputs[start]
-                fold.unary(fold.Action { opcode: item.opcode, operand: item.operand }, fact(routine.arena.scratch, self.literal, input), self.origin(routine, input))
+                fold.unary(fold.Action { opcode: item.opcode, operand: item.operand }, self.fact(routine.arena.scratch, input), self.origin(routine, input))
             }
             Form.select => fold.select(
-                fact(routine.arena.scratch, self.literal, routine.arena.inputs[start]),
-                fact(routine.arena.scratch, self.literal, routine.arena.inputs[start + 1]),
-                fact(routine.arena.scratch, self.literal, routine.arena.inputs[start + 2]),
+                self.fact(routine.arena.scratch, routine.arena.inputs[start]),
+                self.fact(routine.arena.scratch, routine.arena.inputs[start + 1]),
+                self.fact(routine.arena.scratch, routine.arena.inputs[start + 2]),
             )
             Form.binary => fold.binary(
                 item.opcode,
-                fact(routine.arena.scratch, self.literal, routine.arena.inputs[start]),
-                fact(routine.arena.scratch, self.literal, routine.arena.inputs[start + 1]),
+                self.fact(routine.arena.scratch, routine.arena.inputs[start]),
+                self.fact(routine.arena.scratch, routine.arena.inputs[start + 1]),
             )
             Form.other => fold.Outcome.keep
         }
@@ -179,14 +141,13 @@ Layout : Self {
     fn replace(self: &Self, routine: &var graph.Routine, range: graph.Range) {
         for offset in 0..range.count {
             const at = range.start + offset
-            routine.arena.inputs[at] = chase(routine.arena.scratch, self.alias, routine.arena.inputs[at])
+            routine.arena.inputs[at] = self.chase(routine.arena.scratch, routine.arena.inputs[at])
         }
     }
     fn condition(self: &Self, scratch: &[u64], entry: graph.Block) -> u64 {
-        const alias = self.alias
-        early entry.term.raw() < 4 => chase(scratch, alias, entry.condition)
+        early entry.term.raw() < 4 => self.chase(scratch, entry.condition)
         const pair = graph.unpack(entry.condition)
-        graph.pack(graph.Range { start: chase(scratch, alias, pair.start.as<u64>()).as<usize>(), count: chase(scratch, alias, pair.count.as<u64>()).as<usize>() })
+        graph.pack(graph.Range { start: self.chase(scratch, pair.start.as<u64>()).as<usize>(), count: self.chase(scratch, pair.count.as<u64>()).as<usize>() })
     }
     fn rewrite(self: &Self, routine: &var graph.Routine) {
         for block in 0..routine.tally.blocks {
@@ -209,16 +170,14 @@ Layout : Self {
         switch self.evaluate(routine, item) {
             fold.Outcome.keep => probe.share(routine, index)
             fold.Outcome.constant(value) => {
-                const out = item.outputs.start
-                routine.arena.scratch[out] = 1
-                routine.arena.scratch[self.literal + out] = value
+                self.record(routine.arena.scratch, item.outputs.start, value)
                 graph.write(routine.arena.nodes, index, graph.Node { opcode: 2, flags: 0, extra: 0, operand: value, inputs: graph.Range { start: 0, count: 0 }, outputs: item.outputs })
                 probe.share(routine, index) || true
             }
             fold.Outcome.alias(target) => {
-                self.copy(routine.arena.scratch, Wire { packed: target, slot: item.outputs.start })
+                const changed = self.copy(routine.arena.scratch, item.outputs.start, target)
                 graph.write(routine.arena.nodes, index, graph.Node { opcode: 0, flags: 0, extra: 0, ..item })
-                true
+                changed
             }
             fold.Outcome.rewrite(fresh) => {
                 routine.arena.inputs[item.inputs.start] = fresh.input
@@ -232,15 +191,11 @@ Layout : Self {
         const probe = hash
         switch shape(item.opcode) {
             Shape.text => {
-                const tail = item.outputs.start + 1
-                routine.arena.scratch[tail] = 1
-                routine.arena.scratch[self.literal + tail] = item.extra
+                self.record(routine.arena.scratch, item.outputs.start + 1, item.extra)
                 false
             }
             Shape.literal => {
-                const out = item.outputs.start
-                routine.arena.scratch[out] = 1
-                routine.arena.scratch[self.literal + out] = item.operand
+                self.record(routine.arena.scratch, item.outputs.start, item.operand)
                 probe.share(routine, index)
             }
             Shape.plain => self.plain(routine, hash, index)
