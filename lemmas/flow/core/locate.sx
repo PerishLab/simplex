@@ -1,4 +1,5 @@
 import model.frame.{arena, frame, lens, stack, table}
+import model.kind.{array, catalog}
 
 pub view Search {
     pub data: &[u8]
@@ -14,6 +15,84 @@ pub interface Lookup {
 }
 
 Search : Self {
+    fn slab(self: &var Self) -> lens.Slab {
+        lens.Slab { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    pub fn size(self: &var Self) -> usize {
+        self.parse(0)
+    }
+    pub fn count(self: &var Self, item: usize) -> usize {
+        self.fields(lens.Bounds { low: item, high: 0 })
+    }
+    fn primitive(self: &var Self, token: usize) -> usize {
+        const reader = lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }
+        const wide = frame.spells(reader, token, "u8x32") || frame.spells(reader, token, "u32x8") || frame.spells(reader, token, "u64x4")
+        early wide || frame.spells(reader, token, "f32x8") || frame.spells(reader, token, "f64x4") => 32
+        const half = frame.spells(reader, token, "u32x4") || frame.spells(reader, token, "u64x2") || frame.spells(reader, token, "u8x16")
+        const pair = half || frame.spells(reader, token, "f32x4") || frame.spells(reader, token, "f64x2")
+        early pair || frame.spells(reader, token, "u128") => 16
+        early frame.spells(reader, token, "Text") || frame.spells(reader, token, "Regexp") || frame.spells(reader, token, "Carry") => 16
+        early frame.spells(reader, token, "u8") || frame.spells(reader, token, "i8") || frame.spells(reader, token, "bool") => 1
+        early frame.spells(reader, token, "u16") || frame.spells(reader, token, "i16") => 2
+        early frame.spells(reader, token, "u32") || frame.spells(reader, token, "i32") || frame.spells(reader, token, "f32") => 4
+        const quad = frame.spells(reader, token, "u64") || frame.spells(reader, token, "usize") || frame.spells(reader, token, "isize")
+        early quad || frame.spells(reader, token, "i64") || frame.spells(reader, token, "f64") => 8
+        0
+    }
+    fn generic(self: &var Self, bounds: lens.Bounds) -> usize {
+        let got = (catalog.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).grace(bounds.low)
+        early got > 0 => got
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(bounds.high, 49)
+    }
+    fn measure(self: &var Self, bounds: lens.Bounds) -> usize {
+        const token = bounds.low
+        const depth = bounds.high
+        let size = self.primitive(token)
+        early size > 0 => size
+        let pooled = (catalog.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).handle(token)
+        early pooled > 0 => pooled
+        let item = self.subject(token)
+        early item > 0 && self.cells[item] == 32 && table.take(self.data, self.slab(), "<") => self.generic(lens.Bounds { low: item, high: token })
+        early item > 0 && self.cells[item] == 4 && depth < 64 => self.fields(lens.Bounds { low: item, high: depth + 1 })
+        early item > 0 && self.cells[item] == 46 && depth < 64 => self.stored(lens.Bounds { low: arena.cell(self.cells, item + 10), high: depth + 1 })
+        early item > 0 && self.cells[item] == 3 && self.cells[item + lens.Slot.flags.raw()] == 2 => 4
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(token, 49)
+    }
+    fn fields(self: &var Self, bounds: lens.Bounds) -> usize {
+        const item = bounds.low
+        let row = item + arena.tape().right.scale.stride
+        let total: usize = 0
+        loop {
+            early !(arena.good(self.left) && row < self.left.ceiling().as<usize>() &&
+                self.cells[row + Symbol.parent.raw()] == item.as<u64>()) => break total
+            let at = arena.cell(self.cells, row + 10)
+            total += self.width(lens.Bounds { low: at, high: bounds.high })
+            row += arena.tape().right.scale.stride
+        }
+    }
+    fn width(self: &var Self, bounds: lens.Bounds) -> usize {
+        early bounds.high == 0 => 1
+        self.stored(bounds)
+    }
+    fn stored(self: &var Self, bounds: lens.Bounds) -> usize {
+        let saved = self.left.position().as<usize>()
+        arena.Cursor { left: self.left }.seek(bounds.low)
+        let size = self.parse(bounds.high)
+        arena.Cursor { left: self.left }.seek(saved)
+        size
+    }
+    fn parse(self: &var Self, depth: usize) -> usize {
+        early table.take(self.data, self.slab(), "[") => self.array(depth)
+        let token = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).name()
+        self.measure(lens.Bounds { low: token, high: depth })
+    }
+    fn array(self: &var Self, depth: usize) -> usize {
+        const element = self.parse(depth + 1)
+        table.need(self.data, self.slab(), ";")
+        const count = array.chaff(self.data, self.slab())
+        table.need(self.data, self.slab(), "]")
+        element * count
+    }
     fn located(self: &var Self, owner: u64, at: usize) -> usize {
         const saved = self.left.position().as<usize>()
         const prior = self.left.owner()
@@ -36,7 +115,7 @@ Search : Lookup {
     }
     fn nominal(self: &var Search) -> usize {
         const token = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).name()
-        early !table.take(self.data, lens.Slab { cells: self.cells, left: self.left, edge: self.edge }, ".") => self.subject(token)
+        early !table.take(self.data, self.slab(), ".") => self.subject(token)
         const unit = (table.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).lookup(token)
         const target = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).name()
         early !(unit > 0 && self.cells[unit] == 1) => 0
