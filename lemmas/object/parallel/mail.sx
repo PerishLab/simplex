@@ -47,14 +47,10 @@ fn read(lock: &thread.Lock<u64>) -> u64 {
     value
 }
 
-fn upper(values: &[usize], index: usize) -> u64 {
-    early index >= values.len() => 0
-    values[index].as<u64>() & 4294967295
-}
-
-fn operators(both: bool) -> usize {
-    early both => 2
-    1
+fn width(total: usize, at: usize, limit: usize) -> usize {
+    const left = total - at
+    early left < limit => left
+    limit
 }
 
 struct Track {
@@ -64,16 +60,6 @@ struct Track {
     patches: usize
     traps: usize
     imports: usize
-}
-
-Track : Copy {}
-
-fn fits(actual: Track, want: Track) -> bool {
-    early actual.bytes != want.bytes || actual.offsets != want.offsets => false
-    early actual.blocks != want.blocks => false
-    early actual.patches != want.patches => false
-    early actual.traps != want.traps => false
-    actual.imports == want.imports
 }
 
 fn build(head: &[u64; 5]) -> shard.Shard {
@@ -89,10 +75,10 @@ fn build(head: &[u64; 5]) -> shard.Shard {
     let fixes = patch.records(patches)
     let sites = List.filled(traps + 4, 0)
     let foreign = artifact.relocations(imports)
-    const ready = fits(
-        Track { bytes: bytes.len(), offsets: offsets.len(), blocks: cells.len(), patches: fixes.len(), traps: sites.len(), imports: foreign.len() },
-        Track { bytes: used, offsets: routines, blocks, patches, traps: traps + 4, imports },
-    )
+    const code = bytes.len() == used && offsets.len() == routines
+    const tables = cells.len() == blocks && fixes.len() == patches
+    const links = sites.len() == traps + 4 && foreign.len() == imports
+    const ready = code && tables && links
     shard.Shard {
         bytes,
         offsets,
@@ -180,7 +166,7 @@ interface Stream {
     fn pairs(self: &Self, values: &[usize], tag: u64)
     fn longs(self: &Self, values: &[u64])
     fn links(self: &Self, items: &[artifact.Relocation])
-    fn close(self: &Self, fault: u64) -> i64
+    fn close(self: &Self, tag: u64, fault: u64) -> i64
 }
 
 fn pack(bytes: &[u8], at: usize, words: &var [u64; 5]) -> usize {
@@ -214,15 +200,11 @@ Box : Stream {
         loop {
             early at >= values.len() => break
             let words: [u64; 5] = [zero; 5]
-            let count: usize = 0
-            for w in 0..5 {
-                const first = at + w * 2
-                early first >= values.len() => break
-                const low = values[first].as<u64>() & 4294967295
-                const next = first + 1
-                const high = upper(values, next)
-                words[w] = low | (high << 32)
-                count += operators(next < values.len())
+            const count = width(values.len(), at, 10)
+            for i in 0..count {
+                const slot = i / 2
+                const part = values[at + i].as<u64>() & 4294967295
+                words[slot] = words[slot] | (part << ((i % 2) * 32).as<u64>())
             }
             self.push(&words, tag + count.as<u64>())
             at += count
@@ -233,30 +215,23 @@ Box : Stream {
         loop {
             early at >= values.len() => break
             let words: [u64; 5] = [zero; 5]
-            let count: usize = 0
-            for w in 0..5 {
-                early at + w >= values.len() => break
-                words[w] = values[at + w]
-                count += 1
-            }
+            const count = width(values.len(), at, 5)
+            for w in 0..count { words[w] = values[at + w] }
             self.push(&words, 128 + count.as<u64>())
             at += count
         }
     }
     fn links(self: &Box, items: &[artifact.Relocation]) {
-        let at: usize = 0
-        loop {
-            early at >= items.len() => break
+        for at in 0..items.len() {
             let words: [u64; 5] = [zero; 5]
             words[0] = items[at].offset.as<u64>()
             words[1] = items[at].ordinal.as<u64>()
             self.push(&words, 160)
-            at += 1
         }
     }
-    fn close(self: &Box, fault: u64) -> i64 {
+    fn close(self: &Box, tag: u64, fault: u64) -> i64 {
         let words: [u64; 5] = [fault, zero, zero, zero, zero]
-        self.push(&words, 3)
+        self.push(&words, tag)
         0
     }
 }
@@ -288,7 +263,7 @@ Box : Channel {
         tag
     }
     fn send(self: &Box, built: &shard.Shard, span: graph.Range) -> i64 {
-        early !built.counts.ready => self.close(built.counts.fault)
+        early !built.counts.ready => self.close(3, built.counts.fault)
         let head: [u64; 5] = [
             built.counts.used.as<u64>(),
             built.counts.blocks.as<u64>(),
@@ -303,9 +278,7 @@ Box : Channel {
         self.longs(&built.links.patches[..built.counts.patches])
         self.pairs(&built.links.traps[4..4 + built.counts.traps], 144)
         self.links(&built.links.imports)
-        let end: [u64; 5] = [zero; 5]
-        self.push(&end, 2)
-        0
+        self.close(2, zero)
     }
     fn receive(self: &Box, span: graph.Range) -> shard.Shard {
         let head: [u64; 5] = [zero; 5]
