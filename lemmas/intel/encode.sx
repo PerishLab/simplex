@@ -48,15 +48,19 @@ pub fn home(word: encoding.Word) -> u64 {
     frame.spill(word)
 }
 
+fn mode(source: u8, goal: u8) -> u8 {
+    0xc0 + ((source & 7) << 3) + (goal & 7)
+}
+
 Writer : Self {
     pub fn across(self: &var Self, move: Move, opcode: u8) {
         self.stream.byte(encoding.marker(move.source, move.goal))
         self.stream.byte(opcode)
-        self.stream.byte(0xc0 + ((move.source & 7) << 3) + (move.goal & 7))
+        self.stream.byte(mode(move.source, move.goal))
     }
     pub fn reverse(self: &var Self, move: Move, opcode: u8) {
         self.stream.byte(encoding.marker(move.goal, move.source))
-        self.stream.put(&[0x0f, opcode, 0xc0 + ((move.goal & 7) << 3) + (move.source & 7)])
+        self.stream.put(&[0x0f, opcode, mode(move.goal, move.source)])
     }
     pub fn copy(self: &var Self, move: Move) {
         early move.goal == move.source
@@ -66,17 +70,14 @@ Writer : Self {
         let writer = encoding.Writer { stream: self.stream }
         writer.immediate(goal, value)
     }
-    fn displaced(self: &var Self, mode: u8, offset: u64) -> bool {
-        self.stream.put(&[mode, offset.as<u8>()])
+    fn memory(self: &var Self, access: Access, base: u8, offset: u64) -> bool {
+        self.stream.byte(encoding.marker(access.code, base))
+        self.stream.byte(access.opcode)
+        self.relative(encoding.Memory { base, offset, width: 8 }, access.code)
         true
     }
     pub fn access(self: &var Self, access: Access, offset: u64) -> bool {
-        self.stream.byte(encoding.marker(access.code, 0))
-        self.stream.byte(access.opcode)
-        early encoding.short(offset) => self.displaced(0x45 + ((access.code & 7) << 3), offset)
-        self.stream.byte(0x85 + ((access.code & 7) << 3))
-        self.stream.little(4, offset)
-        true
+        self.memory(access, 5, offset)
     }
     pub fn load(self: &var Self, goal: encoding.Register, offset: u64) {
         self.access(Access { opcode: 0x8b, code: goal.code }, offset)
@@ -84,22 +85,8 @@ Writer : Self {
     pub fn store(self: &var Self, source: encoding.Register, offset: u64) {
         self.access(Access { opcode: 0x89, code: source.code }, offset)
     }
-    fn base(self: &var Self, code: u8) -> bool {
-        self.stream.put(&[0x04 + ((code & 7) << 3), 0x24])
-        true
-    }
-    fn near(self: &var Self, access: Access, offset: u64) -> bool {
-        self.stream.put(&[0x44 + ((access.code & 7) << 3), 0x24, offset.as<u8>()])
-        true
-    }
     pub fn stack(self: &var Self, access: Access, offset: u64) -> bool {
-        self.stream.byte(encoding.marker(access.code, 0))
-        self.stream.byte(access.opcode)
-        early offset == 0 => self.base(access.code)
-        early encoding.short(offset) => self.near(access, offset)
-        self.stream.put(&[0x84 + ((access.code & 7) << 3), 0x24])
-        self.stream.little(4, offset)
-        true
+        self.memory(access, 4, offset)
     }
     pub fn recall(self: &var Self, goal: encoding.Register, offset: u64) {
         self.stack(Access { opcode: 0x8b, code: goal.code }, offset)
@@ -133,13 +120,13 @@ Writer : Self {
         self.stream.put(&[0x5b])
         true
     }
-    fn paired(self: &var Self, left: u8, right: u8) -> bool {
-        early !(left < 16 && right < 16) => false
-        self.across(Move { goal: left, source: right }, 0x39)
+    fn paired(self: &var Self, move: Move, opcode: u8) -> bool {
+        early move.goal >= 16 || move.source >= 16 => false
+        self.across(move, opcode)
         true
     }
     fn direct(self: &var Self, left: u8, right: u8, pair: [encoding.Word; 2]) -> bool {
-        early self.paired(left, right) => true
+        early self.paired(Move { goal: left, source: right }, 0x39) => true
         early left < 16 && !pool.vector(pair[1].owned) => self.access(Access { opcode: 0x3b, code: left }, home(pair[1]))
         false
     }
@@ -156,22 +143,19 @@ Writer : Self {
         self.access(Access { opcode: 0x3b, code: 3 }, home(pair[1]))
         self.stream.put(&[0x5b])
     }
-    fn buried(self: &var Self, word: encoding.Word, term: graph.Term) -> u8 {
-        early pool.vector(word.owned) => (vector.Writer { stream: self.stream }).probe(pool.lane(word.owned).as<u8>(), term == graph.Term.zero)
+    fn test(self: &var Self, word: encoding.Word) {
+        const code = placed(word.owned)
+        early code < 16 => self.across(Move { goal: code, source: code }, 0x85)
         self.access(Access { opcode: 0x83, code: 7 }, home(word))
         self.stream.byte(0)
-        early term == graph.Term.zero => 0x84
-        0x85
     }
-    fn probe(self: &var Self, word: encoding.Word, term: graph.Term) -> u8 {
-        let code = placed(word.owned)
-        early code >= 16 => self.buried(word, term)
-        self.across(Move { goal: code, source: code }, 0x85)
-        early term == graph.Term.zero => 0x84
-        0x85
+    fn probe(self: &var Self, word: encoding.Word, zero: bool) -> u8 {
+        early pool.vector(word.owned) => (vector.Writer { stream: self.stream }).probe(pool.lane(word.owned).as<u8>(), zero)
+        self.test(word)
+        ascii.select(zero, [0x84, 0x85])
     }
     pub fn condition(self: &var Self, term: graph.Term, pair: [encoding.Word; 2]) -> u8 {
-        early term == graph.Term.zero || term == graph.Term.nonzero => self.probe(pair[0], term)
+        early term == graph.Term.zero || term == graph.Term.nonzero => self.probe(pair[0], term == graph.Term.zero)
         self.compare(pair)
         branch(term)
     }
@@ -225,10 +209,6 @@ Writer : Self {
         self.access(Access { opcode: 0xff, code: 6 }, home(from))
         self.access(Access { opcode: 0x8f, code: 0 }, home(into))
     }
-    fn flip(self: &var Self, move: Move) -> bool {
-        self.stream.put(&[encoding.marker(move.goal, move.source), 0x87, 0xc0 + ((move.goal & 7) << 3) + (move.source & 7)])
-        true
-    }
     fn traded(self: &var Self, left: u64, right: u64, depth: u64) -> bool {
         let emit = vector.Writer { stream: self.stream }
         const first = home(encoding.Word { owned: left, depth })
@@ -236,7 +216,7 @@ Writer : Self {
         early emit.swap(left, right, [first, second]) => true
         const one = placed(left)
         const two = placed(right)
-        early one < 16 && two < 16 => self.flip(Move { goal: one, source: two })
+        early self.paired(Move { goal: two, source: one }, 0x87) => true
         early one < 16 && (pool.spilled(right) || pool.dropped(right)) => self.access(Access { opcode: 0x87, code: one }, second)
         false
     }
