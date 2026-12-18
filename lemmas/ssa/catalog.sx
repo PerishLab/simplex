@@ -130,28 +130,28 @@ pub fn entry(table: &[u64], ordinal: usize) -> Entry {
     const frame = graph.unpack(table[base + Slot.frame.raw()])
     const mask = table[base + Slot.mask.raw()]
     const flags = table[base + Slot.flags.raw()]
-    Entry {
-        start: span.start,
-        begin: span.count,
-        end: pair.start,
-        header: graph.Header {
-            arity: pair.count.as<u64>(),
-            radio: frame.start.as<u64>(),
-            slots: frame.count.as<u64>(),
-            mask,
-            shaped: (flags & 1) != 0,
-            mapped: (flags & 2) != 0,
-        },
+    const header = graph.Header {
+        arity: pair.count.as<u64>(),
+        radio: frame.start.as<u64>(),
+        slots: frame.count.as<u64>(),
+        mask,
+        shaped: (flags & 1) != 0,
+        mapped: (flags & 2) != 0,
     }
+    Entry { start: span.start, begin: span.count, end: pair.start, header }
 }
 
 fn record(table: &var [u64], ordinal: usize, item: Entry) {
     const base = ordinal * stride
-    const flags = operators.widen(item.header.shaped, 1, 0) | operators.widen(item.header.mapped, 2, 0)
-    table[base + Slot.span.raw()] = graph.pack(graph.Range { start: item.start, count: item.begin })
-    table[base + Slot.pair.raw()] = graph.pack(graph.Range { start: item.end, count: item.header.arity.as<usize>() })
-    table[base + Slot.frame.raw()] = graph.pack(graph.Range { start: item.header.radio.as<usize>(), count: item.header.slots.as<usize>() })
-    table[base + Slot.mask.raw()] = item.header.mask
+    const header = item.header
+    const span = graph.Range { start: item.start, count: item.begin }
+    const pair = graph.Range { start: item.end, count: header.arity.as<usize>() }
+    const frame = graph.Range { start: header.radio.as<usize>(), count: header.slots.as<usize>() }
+    const flags = operators.widen(header.shaped, 1, 0) | operators.widen(header.mapped, 2, 0)
+    table[base + Slot.span.raw()] = graph.pack(span)
+    table[base + Slot.pair.raw()] = graph.pack(pair)
+    table[base + Slot.frame.raw()] = graph.pack(frame)
+    table[base + Slot.mask.raw()] = header.mask
     table[base + Slot.flags.raw()] = flags
 }
 
@@ -167,34 +167,25 @@ fn lanes(mapped: bool, stream: flow.Stream, index: usize) -> u64 {
     0
 }
 
-fn plain(stream: flow.Stream, bounds: flow.Span, arity: u64) -> Entry {
-    const stop = control.finish(stream, flow.Span { start: bounds.start + 2, end: bounds.end }, instruction.Code.exit.raw())
-    Entry {
-        start: bounds.start,
-        begin: bounds.start + 2,
-        end: stop,
-        header: graph.Header { arity, radio: 1, slots: 1, mask: 0, shaped: false, mapped: false },
-    }
-}
-
-fn header(stream: flow.Stream, bounds: flow.Span) -> Entry {
+fn header(stream: flow.Stream, bounds: flow.Span) -> graph.Header {
     const index = bounds.start
-    const end = bounds.end
     const arity = instruction.opcode(stream.words[index + Field.arity.raw()])
-    early !control.opening(stream, bounds) => plain(stream, bounds, arity)
+    const shaped = control.opening(stream, bounds)
+    early !shaped => graph.Header { arity, radio: 1, slots: 1, mask: 0, shaped, mapped: false }
     const radio = instruction.opcode(stream.words[index + Field.radio.raw()])
     const slots = instruction.opcode(stream.words[index + Field.slots.raw()])
-    const mapped = control.mapped(stream.words, index, end)
-    const begin = index + 6 + operators.widen(mapped, 2, 0).as<usize>()
+    const mapped = control.mapped(stream.words, index, bounds.end)
     const mask = lanes(mapped, stream, index)
-    const term = control.terminal(radio)
-    const stop = control.finish(stream, flow.Span { start: begin, end }, term)
-    Entry {
-        start: index,
-        begin,
-        end: stop,
-        header: graph.Header { arity, radio, slots, mask, shaped: true, mapped },
-    }
+    graph.Header { arity, radio, slots, mask, shaped, mapped }
+}
+
+fn routine(stream: flow.Stream, bounds: flow.Span) -> Entry {
+    const start = bounds.start
+    const info = header(stream, bounds)
+    const begin = start + operators.pick(info.shaped, 6, 2) + operators.pick(info.mapped, 2, 0)
+    const body = flow.Span { start: begin, end: bounds.end }
+    const end = control.finish(stream, body, control.terminal(info.radio))
+    Entry { start, begin, end, header: info }
 }
 
 pub fn count(words: &[u64]) -> usize {
@@ -203,27 +194,29 @@ pub fn count(words: &[u64]) -> usize {
     let index: usize = 0
     loop {
         early index + 1 >= end => break found
-        found += operators.widen(words[index] == instruction.Code.frame.raw(), 1, 0).as<usize>()
+        found += operators.pick(words[index] == instruction.Code.frame.raw(), 1, 0)
         index += 2
     }
 }
 
 pub fn scan(words: &[u64], table: &var [u64]) -> Summary {
+    const invalid = Summary { routines: 0, peak: 0, slots: 0, end: 0, live: false }
     const end = site.mark(words)
-    early end == 0 || end + 1 >= words.len() || words[end] != instruction.Code.end.raw() => Summary { routines: 0, peak: 0, slots: 0, end: 0, live: false }
+    early end == 0 || end + 1 >= words.len() || words[end] != instruction.Code.end.raw() => invalid
     let index: usize = 0
     let ordinal: usize = 0
     let peak: usize = 0
     let slots: usize = 0
     loop {
         early index == end => break Summary { routines: ordinal, peak, slots, end, live: ordinal > 0 }
-        early index > end || words[index] != instruction.Code.frame.raw() || (ordinal + 1) * stride > table.len() => break Summary { routines: 0, peak: 0, slots: 0, end: 0, live: false }
-        const item = header(flow.Stream { words }, flow.Span { start: index, end })
-        early item.end >= end => break Summary { routines: 0, peak: 0, slots: 0, end: 0, live: false }
+        early index > end || words[index] != instruction.Code.frame.raw() || (ordinal + 1) * stride > table.len() => break invalid
+        const item = routine(flow.Stream { words }, flow.Span { start: index, end })
+        early item.end >= end => break invalid
         record(table, ordinal, item)
         const length = (item.end - item.begin) / 2 + 1
-        peak = operators.widen(peak > length, peak.as<u64>(), length.as<u64>()).as<usize>()
-        slots = operators.widen(slots > item.header.slots.as<usize>(), slots.as<u64>(), item.header.slots).as<usize>()
+        peak = operators.pick(peak > length, peak, length)
+        const width = item.header.slots.as<usize>()
+        slots = operators.pick(slots > width, slots, width)
         ordinal += 1
         index = item.end + 2
     }
@@ -265,11 +258,14 @@ fn fault(operand: u64) -> u64 {
 }
 
 pub fn decode(opcode: u64, operand: u64, arity: Arity) -> graph.Node {
-    const item = graph.Node { opcode, operand, flags: 0, extra: 0, inputs: graph.Range { start: 0, count: arity.pops }, outputs: graph.Range { start: 0, count: arity.pushes } }
+    const inputs = graph.Range { start: 0, count: arity.pops }
+    const outputs = graph.Range { start: 0, count: arity.pushes }
+    const item = graph.Node { opcode, operand, flags: 0, extra: 0, inputs, outputs }
+    const low = operand & 0xffffffff
     switch layout(opcode) {
-        Layout.offset => graph.Node { operand: operand & 0xffffffff, extra: operand >> 32, ..item }
-        Layout.checked | Layout.width => graph.Node { operand: 0, flags: fault(operand), extra: operand & 0xffffffff, ..item }
-        Layout.read | Layout.trapped => graph.Node { operand: operand & 0xffffffff, flags: fault(operand), ..item }
+        Layout.offset => graph.Node { operand: low, extra: operand >> 32, ..item }
+        Layout.checked | Layout.width => graph.Node { operand: 0, flags: fault(operand), extra: low, ..item }
+        Layout.read | Layout.trapped => graph.Node { operand: low, flags: fault(operand), ..item }
         Layout.call | Layout.plain => item
     }
 }
@@ -283,13 +279,13 @@ fn valid(item: graph.Node) -> bool {
     const small = item.flags <= 0xffff
     const clean = small && (item.flags & graph.safe) == 0
     switch layout(item.opcode) {
-        Layout.checked => { zero && small }
-        Layout.read => { item.extra == 0 && small }
-        Layout.width => { zero && clean && item.extra <= 0xffffffff }
-        Layout.trapped => { item.extra == 0 && clean }
-        Layout.offset => { item.flags == 0 && item.operand <= 0xffffffff }
-        Layout.call => { (item.flags == 0 || item.flags == graph.carried) && item.extra == 0 }
-        Layout.plain => { item.flags == 0 && item.extra == 0 }
+        Layout.checked => zero && small
+        Layout.read => item.extra == 0 && small
+        Layout.width => zero && clean && item.extra <= 0xffffffff
+        Layout.trapped => item.extra == 0 && clean
+        Layout.offset => item.flags == 0 && item.operand <= 0xffffffff
+        Layout.call => (item.flags == 0 || item.flags == graph.carried) && item.extra == 0
+        Layout.plain => item.flags == 0 && item.extra == 0
     }
 }
 
