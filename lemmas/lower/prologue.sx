@@ -2,6 +2,7 @@ import check.borrow.ownership
 import check.core.receiver
 import check.fiber.{abi, cancel, fiber, layout}
 import check.pool.cleanup
+import ir.flow.control
 import ir.{instruction, limits}
 import model.frame.{arena, frame, index, lens, stack}
 import model.kind.catalog
@@ -30,6 +31,9 @@ pub interface Prologue {
 }
 
 Lower : Self {
+    fn frame(self: &var Self) -> frame.Scope {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }
+    }
     fn captured(self: &var Self, item: usize) -> bool {
         const form = self.cells[item]
         early form == 37 => true
@@ -47,26 +51,19 @@ Lower : Self {
     }
     fn shed(self: &var Self, kind: usize) {
         early !(layout.impose(self.cells, kind))
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.diagnose(self.left.position().as<usize>() - 1, 58)
+        self.frame().diagnose(self.left.position().as<usize>() - 1, 58)
     }
     fn known(self: &var Self, bounds: lens.Bounds) -> usize {
         early arena.compatible(bounds.low, bounds.high) => bounds.low
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.fail()
+        self.frame().fail()
     }
     fn shadowed(self: &var Self, group: lens.Group) -> bool {
         early group.low == 0 => true
-        let d = group.high
-        loop {
-            early d > group.last => break false
-            const r = self.cells.len() - d * arena.tape().right.tail.binding
-            early arena.cell(self.cells, r) == group.low => break true
-            d += 1
+        for lane in group.high..group.last {
+            const row = self.cells.len() - (lane + 1) * arena.tape().right.tail.binding
+            early arena.cell(self.cells, row) == group.low => true
         }
-    }
-    fn adjourn(self: &var Self, group: lens.Group) {
-        const talon = arena.cell(self.cells, group.low)
-        early self.shadowed(lens.Group { low: talon, high: group.high + 1, last: group.last })
-        cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }.bluff(group.low, 1)
+        false
     }
     fn exceed(self: &var Self, reason: lens.Reason, count: usize) {
         const prior = lens.clear()
@@ -80,7 +77,7 @@ Lower : Prologue {
     fn leaps(self: &var Lower, item: usize) -> usize {
         let offset: usize = 0
         loop {
-            const member = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).member(lens.Bounds { low: item, high: offset })
+            const member = self.frame().member(lens.Bounds { low: item, high: offset })
             early member == 0 || !arena.good(self.left) => break offset
             let name = arena.cell(self.cells, member + record.Field.name.raw())
             const kind = arena.taper(self.cells, member)
@@ -90,12 +87,12 @@ Lower : Prologue {
     }
     fn advert(self: &var Lower) {
         const top = self.left.names().as<usize>()
-        let depth: usize = 1
-        loop {
-            early depth > top => break
+        for lane in 0..top {
+            const depth = lane + 1
             const row = self.cells.len() - depth * arena.tape().right.tail.binding
-            self.adjourn(lens.Group { low: row, high: depth, last: top })
-            depth += 1
+            const talon = arena.cell(self.cells, row)
+            early self.shadowed(lens.Group { low: talon, high: depth, last: top }) => continue
+            cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }.bluff(row, 1)
         }
     }
     fn aligned(self: &var Lower, item: usize) -> bool {
@@ -108,8 +105,7 @@ Lower : Prologue {
             early kind == 3 || kind == 7 => continue
             early (catalog.Words { words: lens.Words { cells: self.cells } }).impose(kind) => continue
             early lens.flagged(lens.Words { cells: self.cells }, lens.Group { low: kind, high: 3, last: 2 }) => continue
-            early kind < lens.Slot.shift.raw() => break false
-            early self.cells[kind - lens.Slot.shift.raw()] != 37 => break false
+            early !lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 37 }) => break false
             valid = self.external(kind)
         }
     }
@@ -127,26 +123,26 @@ Lower : Prologue {
         0
     }
     fn hoover(self: &var Lower, item: usize) {
-        let kind = arena.cell(self.cells, item + Adapter.kind.raw())
+        let kind = arena.cell(self.cells, item + abi.Symbol.kind.raw())
         let site = self.left.used().as<usize>()
         self.begin(abi.retort(kind).raw())
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.patch(site + Frame.result.raw(), abi.revamp(kind).raw())
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.patch(site + Frame.slots.raw(), abi.runtimes(kind).raw())
+        self.frame().patch(site + Patch.result.raw(), abi.revamp(kind).raw())
+        self.frame().patch(site + Patch.slots.raw(), abi.runtimes(kind).raw())
         fiber.Frame { cells: self.cells, left: self.left, edge: self.edge }.revoke(item)
     }
     fn cocoon(self: &var Lower, item: usize) {
-        let target = arena.cell(self.cells, item + Adapter.target.raw())
+        let target = arena.cell(self.cells, item + abi.Cleanup.parent.raw())
         let site = self.left.used().as<usize>()
         self.begin(1)
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.patch(site + Frame.result.raw(), 0)
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.patch(site + Frame.slots.raw(), 4)
+        self.frame().patch(site + Patch.result.raw(), 0)
+        self.frame().patch(site + Patch.slots.raw(), 4)
         cancel.Scope { cells: self.cells, left: self.left, edge: self.edge }.careen(target)
     }
     fn begin(self: &var Lower, count: usize) {
         early count > limits.parameters.as<usize>() => self.exceed(lens.Reason.parameters, count)
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.frame.raw(), count.as<u64>())
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.results.raw(), 0)
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(instruction.Code.slots.raw(), 0)
+        self.frame().emit(instruction.Code.frame.raw(), count.as<u64>())
+        self.frame().emit(instruction.Code.results.raw(), 0)
+        self.frame().emit(instruction.Code.slots.raw(), 0)
     }
     fn mouth(self: &var Lower) {
         let link = self.left.thick().as<usize>()
@@ -155,7 +151,7 @@ Lower : Prologue {
             early link == 0 || !arena.good(self.left) => break
             let base = self.left.origin().as<usize>()
             let next = arena.cell(self.cells, base + link + Patch.next.raw())
-            frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.patch(link, haven)
+            self.frame().patch(link, haven)
             link = next
         }
         arena.Cursor { left: self.left }.thick(0)
@@ -163,7 +159,7 @@ Lower : Prologue {
     fn hollow(self: &var Lower, bounds: lens.Bounds) -> bool {
         const out = arena.taper(self.cells, bounds.low)
         const width = stack.width(self.cells, out)
-        for lane in 0..width { (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).emit(instruction.Code.literal.raw(), 0) }
+        for lane in 0..width { self.frame().emit(instruction.Code.literal.raw(), 0) }
         arena.Cursor { left: self.left }.seek(arena.cell(self.cells, bounds.low + record.Field.limit.raw()))
         self.finish(lens.Bounds { low: bounds.high, high: out })
         true
@@ -173,10 +169,10 @@ Lower : Prologue {
         const size = stack.width(self.cells, bounds.high)
         early size > limits.parameters.as<usize>() => self.exceed(lens.Reason.results, size)
         let peak = self.left.peak().as<usize>()
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.patch(bounds.low + 2, size)
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.patch(bounds.low + 4, peak)
+        self.frame().patch(bounds.low + Patch.result.raw(), size)
+        self.frame().patch(bounds.low + Patch.slots.raw(), peak)
         stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.clip(bounds.high)
-        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }.emit(lens.lookup(size, [1, instruction.Code.exit.raw(), 2, instruction.Code.pair.raw(), 2, instruction.Code.pair.raw(), instruction.Code.many.raw()]), 0)
+        self.frame().emit(control.terminal(size.as<u64>()), 0)
         ownership.State { cells: self.cells, left: self.left, edge: self.edge }.finish(bounds.low)
     }
 }
@@ -197,38 +193,45 @@ pub interface Parameters {
 }
 
 Scope : Self {
-    fn disposable(self: &var Self, kind: usize, slot: Slot) -> bool {
+    fn lower(self: &var Self) -> Lower {
+        Lower { cells: self.cells, left: self.left, edge: self.edge }
+    }
+    fn reader(self: &var Self) -> lens.Reader {
+        lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }
+    }
+    fn disposable(self: &var Self, kind: usize, bounds: lens.Bounds) -> bool {
         early kind < lens.Slot.shift.raw() => false
         const form = self.cells[kind - lens.Slot.shift.raw()]
         early form == 3 => (cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }).needs(kind)
         early form != 4 => false
-        early self.addressed(lens.Bounds { low: slot.item, high: slot.member }) => true
-        early (Lower { cells: self.cells, left: self.left, edge: self.edge }).owned(kind - lens.Slot.shift.raw()) => true
+        early self.addressed(bounds) => true
+        early self.lower().owned(kind - lens.Slot.shift.raw()) => true
         cleanup.Scope { cells: self.cells, left: self.left, edge: self.edge }.needs(kind)
     }
-    fn cohere(self: &var Self, slot: Slot) {
-        let kind = arena.taper(self.cells, slot.member)
-        let name = arena.cell(self.cells, slot.member + record.Field.name.raw())
-        early slot.offset == 0 && slot.spread > 0 => stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.unpack(lens.Group { low: name, high: kind, last: slot.spread })
-        let interrupt = kind >= lens.Slot.shift.raw() && self.cells[kind - lens.Slot.shift.raw()] == 37
-        early !interrupt && !catalog.spool(self.cells, kind, catalog.plane) && !self.disposable(kind, slot)
-        let place = (stack.Scope { cells: self.cells, left: self.left, edge: self.edge }).local(lens.Bounds { low: name, high: kind })
-        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.load(lens.Bounds { low: arena.tape().right.tail.argument + receiver.offset(slot.offset, slot.spread), high: kind })
-        stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.store(lens.Bounds { low: place, high: kind })
+    fn cohere(self: &var Self, bounds: lens.Bounds, offset: usize, spread: usize) {
+        let kind = arena.taper(self.cells, bounds.high)
+        let name = arena.cell(self.cells, bounds.high + record.Field.name.raw())
+        early offset == 0 && spread > 0 => stack.Scope { cells: self.cells, left: self.left, edge: self.edge }.unpack(lens.Group { low: name, high: kind, last: spread })
+        let interrupt = lens.tagged(lens.Words { cells: self.cells }, lens.Bounds { low: kind, high: 37 })
+        early !interrupt && !catalog.spool(self.cells, kind, catalog.plane) && !self.disposable(kind, bounds)
+        let slots = stack.Scope { cells: self.cells, left: self.left, edge: self.edge }
+        let place = slots.local(lens.Bounds { low: name, high: kind })
+        const source = arena.tape().right.tail.argument + receiver.offset(offset, spread)
+        slots.load(lens.Bounds { low: source, high: kind })
+        slots.store(lens.Bounds { low: place, high: kind })
     }
 }
 
 Scope : Parameters {
     fn addressed(self: &var Scope, bounds: lens.Bounds) -> bool {
-        let start = arena.cell(self.cells, bounds.low + record.Field.body.raw())
+        let token = arena.cell(self.cells, bounds.low + record.Field.body.raw())
         let stop = arena.cell(self.cells, bounds.low + record.Field.limit.raw())
         let name = arena.cell(self.cells, bounds.high + record.Field.name.raw())
-        let token = start
         loop {
             early token >= stop => break false
-            let next = ascii.step(frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token + 1, "var"), token + 1)
-            early frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, token, "&") &&
-                frame.equal(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: name, high: next }) => break true
+            let next = ascii.step(frame.spells(self.reader(), token + 1, "var"), token + 1)
+            early frame.spells(self.reader(), token, "&") &&
+                frame.equal(self.reader(), lens.Bounds { low: name, high: next }) => break true
             token += 1
         }
     }
@@ -237,9 +240,9 @@ Scope : Parameters {
         const spread = (receiver.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spread(bounds.low)
         loop {
             early offset >= bounds.high => break
-            let member = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).member(lens.Bounds { low: bounds.low, high: offset })
+            let member = self.lower().frame().member(lens.Bounds { low: bounds.low, high: offset })
             let kind = arena.taper(self.cells, member)
-            self.cohere(Slot { item: bounds.low, member, offset, spread })
+            self.cohere(lens.Bounds { low: bounds.low, high: member }, offset, spread)
             offset += stack.width(self.cells, kind)
         }
     }
@@ -249,10 +252,10 @@ Scope : Parameters {
         let mask: u64 = 0
         loop {
             early offset == bounds.high => break mask
-            let member = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).member(lens.Bounds { low: bounds.low, high: offset })
+            let member = self.lower().frame().member(lens.Bounds { low: bounds.low, high: offset })
             let kind = arena.taper(self.cells, member)
             let name = arena.cell(self.cells, member + record.Field.name.raw())
-            early !((Lower { cells: self.cells, left: self.left, edge: self.edge }).external(kind) || frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, name + 2, "&")) => break (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).fail().as<u64>()
+            early !(self.lower().external(kind) || frame.spells(self.reader(), name + 2, "&")) => break self.lower().frame().fail().as<u64>()
             let size = stack.width(self.cells, kind)
             mask = cover(mask, lens.Group { low: offset, high: size, last: used })
             used = spent(lens.Bounds { low: used, high: size })
@@ -261,29 +264,21 @@ Scope : Parameters {
     }
     fn inferred(self: &var Scope, item: usize) -> bool {
         let name = arena.cell(self.cells, item + record.Field.name.raw())
-        frame.spells(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, name - 1, "inline")
+        frame.spells(self.reader(), name - 1, "inline")
     }
     fn result(self: &var Scope, bounds: lens.Bounds) -> usize {
         const declared = arena.taper(self.cells, bounds.low)
-        early declared > 0 => (Lower { cells: self.cells, left: self.left, edge: self.edge }).known(lens.Bounds { low: declared, high: bounds.high })
-        early !(self.inferred(bounds.low)) => (Lower { cells: self.cells, left: self.left, edge: self.edge }).discard(bounds.high)
+        early declared > 0 => self.lower().known(lens.Bounds { low: declared, high: bounds.high })
+        early !(self.inferred(bounds.low)) => self.lower().discard(bounds.high)
         arena.set(self.cells, lens.Bounds { low: bounds.low + 3, high: bounds.high })
         bounds.high
     }
 }
 
-enum Adapter: usize {
-    kind = 5
-    target = 7
-}
-
-enum Frame: usize {
-    result = 2
-    slots = 4
-}
-
 enum Patch: usize {
     next = 1
+    result = 2
+    slots = 4
 }
 
 pub fn routine(cells: lens.Slab, ordinal: usize) -> usize {
@@ -296,15 +291,6 @@ pub fn routine(cells: lens.Slab, ordinal: usize) -> usize {
         item += arena.tape().right.scale.stride
     }
 }
-
-struct Slot {
-    item: usize
-    member: usize
-    offset: usize
-    spread: usize
-}
-
-Slot : Copy {}
 
 fn cover(mask: u64, group: lens.Group) -> u64 {
     early !(group.high <= 4 && group.last + group.high <= 6) => mask
