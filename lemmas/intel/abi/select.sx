@@ -120,7 +120,7 @@ Frame : Self {
         const count = lanes.len()
         let work: [u64; 18] = [0; 18]
         for index in 0..count {
-            work[index] = self.homes[self.inputs[item.inputs.start + order[index].as<usize>()].as<usize>()]
+            work[index] = self.word(item, order[index].as<usize>()).owned
             work[count + index] = encoding.index(lanes[index])
         }
         const depth = self.mode.depth
@@ -138,52 +138,36 @@ Frame : Self {
         let emit = self.slab()
         emit.parallel(&var work, count, depth)
     }
-    fn bridge(self: &var Self, lane: u8, offset: u64, load: bool) -> bool {
+    fn bridge(self: &var Self, lane: u8, offset: u64, load: bool) {
         let emit = self.vector()
         emit.bridge(encoding.Memory { base: 4, offset, width: 8 }, lane, load)
     }
-    fn lift(self: &var Self, word: encoding.Word, offset: u64) -> bool {
+    fn lift(self: &var Self, item: graph.Node, index: usize, slot: usize) {
+        const word = encoding.Word { owned: self.homes[item.outputs.start + index], depth: self.mode.depth }
+        const offset = (slot * 8).as<u64>()
         let code = encode.placed(word.owned)
-        early code < 16 => self.recall(code, offset)
+        early code < 16 => (encode.Writer { stream: self.stream }).recall(encoding.Register { code }, offset)
         early pool.vector(word.owned) => self.bridge(pool.lane(word.owned).as<u8>(), offset, true)
-        early !pool.spilled(word.owned) && !pool.dropped(word.owned) => true
+        early !pool.spilled(word.owned) && !pool.dropped(word.owned)
         let emit = self.encode()
         emit.stack(encode.Access { opcode: 0xff, code: 6 }, offset)
         emit.access(encode.Access { opcode: 0x8f, code: 0 }, encode.home(word))
     }
-    fn recall(self: &var Self, code: u8, offset: u64) -> bool {
-        let emit = self.encode()
-        emit.recall(encoding.Register { code }, offset)
-        true
-    }
-    fn store(self: &var Self, source: u8, offset: u64) -> bool {
-        let emit = self.encode()
-        emit.plant(encoding.Register { code: source }, offset)
-        true
-    }
-    fn deposit(self: &var Self, word: encoding.Word, offset: u64) -> bool {
-        const index = encode.placed(word.owned)
-        early index < 16 => self.store(index, offset)
+    fn deposit(self: &var Self, word: encoding.Word, offset: u64) {
+        const code = encode.placed(word.owned)
+        early code < 16 => (encode.Writer { stream: self.stream }).plant(encoding.Register { code }, offset)
         early pool.vector(word.owned) => self.bridge(pool.lane(word.owned).as<u8>(), offset, false)
         let emit = self.encode()
         emit.access(encode.Access { opcode: 0xff, code: 6 }, encode.home(word))
         emit.stack(encode.Access { opcode: 0x8f, code: 0 }, offset)
     }
-    fn place(self: &var Self, item: graph.Node, count: usize) {
-        const depth = self.mode.depth
-        for index in 0..count {
-            const word = encoding.Word { owned: self.homes[self.inputs[item.inputs.start + index].as<usize>()], depth }
-            self.deposit(word, ((count - 1 - index) * 8).as<u64>())
-        }
-    }
-    fn wide(self: &var Self, item: graph.Node, radio: usize, pad: u64) -> bool {
-        const depth = self.mode.depth
-        for index in 0..radio { self.lift(encoding.Word { owned: self.homes[item.outputs.start + index], depth }, ((radio - 1 - index) * 8).as<u64>()) }
+    fn wide(self: &var Self, item: graph.Node, radio: usize, pad: u64) {
+        for index in 0..radio { self.lift(item, index, radio - 1 - index) }
         let emit = frame.Writer { stream: self.stream }
         emit.bump(radio.as<u64>() * 8 + pad)
-        true
     }
-    fn results(self: &var Self, item: graph.Node, pad: u64) {
+    fn results(self: &var Self, item: graph.Node, radio: usize, pad: u64) {
+        early radio > 2 => self.wide(item, radio, pad)
         self.receive(item, &[0, 2])
         let emit = frame.Writer { stream: self.stream }
         emit.bump(pad)
@@ -194,12 +178,8 @@ Frame : Self {
         let lead = frame.Writer { stream: self.stream }
         lead.pad(pad)
         const base = item.inputs.start
-        const depth = self.mode.depth
-        for index in 0..arity {
-            const word = encoding.Word { owned: self.homes[self.inputs[base + index].as<usize>()], depth }
-            let emit = slab.Writer { stream: self.stream }
-            emit.push(word)
-        }
+        let emit = slab.Writer { stream: self.stream }
+        emit.arguments(slab.Stack { homes: self.homes, values: &self.inputs[base..base + arity], depth: self.mode.depth })
         pad
     }
     fn direct(self: &var Self, item: graph.Node, ordinal: usize) -> bool {
@@ -228,10 +208,7 @@ Frame : Self {
         self.stream.put(&[0x48, 0x8d, 0x3c, 0x24])
         let emit = self.encode()
         emit.ring(patch.Target.routine(ordinal), self.mode.turn)
-        const depth = self.mode.depth
-        for index in 0..target.header.radio.as<usize>() {
-            self.lift(encoding.Word { owned: self.homes[item.outputs.start + index], depth }, (index * 8).as<u64>())
-        }
+        for index in 0..target.header.radio.as<usize>() { self.lift(item, index, index) }
         true
     }
     pub fn route(self: &var Self, item: graph.Node, ordinal: usize) -> bool {
@@ -255,12 +232,14 @@ Frame : Self {
         const turn = self.mode.turn
         let emit = self.encode()
         emit.ring(patch.Target.routine(ordinal), turn)
-        early radio > 2 => self.wide(item, radio, pad)
-        self.results(item, pad)
+        self.results(item, radio, pad)
         true
     }
     fn parked(self: &var Self, item: graph.Node, count: usize) -> bool {
-        self.place(item, count)
+        for index in 0..count {
+            const word = self.word(item, index)
+            self.deposit(word, ((count - 1 - index) * 8).as<u64>())
+        }
         const lanes = survey.channels(self.mode.has(1))
         let emit = self.encode()
         for index in 0..3 { emit.recall(encoding.Register { code: lanes[index] }, ((count - 1 - index) * 8).as<u64>()) }
@@ -309,7 +288,6 @@ Frame : Self {
         self.stream.put(&[0xff, 0xd0])
         let restore = self.encode()
         restore.turn(turn)
-        early radio > 2 && self.wide(item, radio, pad)
-        self.results(item, pad)
+        self.results(item, radio, pad)
     }
 }
