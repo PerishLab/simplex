@@ -7,6 +7,7 @@ import machine.{address, arithmetic, carry, frame, mantissa}
 import machine.plan.emit.{patch, trap}
 import machine.register.pool
 import site.rules
+import site.text.ascii
 import slab
 import ssa.graph
 
@@ -25,41 +26,34 @@ view Immediate {
 }
 
 Immediate : Self {
-    fn direct(self: &var Self, offset: u64, value: u64) -> bool {
+    fn direct(self: &var Self, offset: u64, value: u64) {
         let emit = encode.Writer { stream: self.stream }
         emit.access(encode.Access { opcode: 0xc7, code: 0 }, offset)
         self.stream.little(4, value)
-        true
     }
-    fn clear(self: &var Self, lane: u8) {
-        let emit = vector.Writer { stream: self.stream }
-        emit.clear(vector.Lane { goal: lane, source: lane })
-    }
-    fn load(self: &var Self, value: u64) {
+    fn scratch(self: &var Self, value: u64) -> encoding.Register {
+        const target = wrap(3)
+        self.stream.byte(0x53)
         let emit = encode.Writer { stream: self.stream }
-        emit.immediate(wrap(3), value)
+        emit.immediate(target, value)
+        target
     }
-    fn insert(self: &var Self, lane: u8) {
+    fn lane(self: &var Self, goal: u8, value: u64) {
+        early value == 0 && !self.modern => (vector.Writer { stream: self.stream }).clear(vector.Lane { goal, source: goal })
+        const source = self.scratch(value)
         let emit = vector.Narrow { stream: self.stream, modern: self.modern }
-        emit.insert(vector.Lane { goal: lane, source: 3 }, true)
-    }
-    fn lane(self: &var Self, lane: u8, value: u64) {
-        early value == 0 && !self.modern => self.clear(lane)
-        self.stream.put(&[0x53])
-        self.load(value)
-        self.insert(lane)
-        self.stream.put(&[0x5b])
+        emit.insert(vector.Lane { goal, source: source.code }, true)
+        self.stream.byte(0x5b)
     }
     fn spilled(self: &var Self, word: encoding.Word, value: u64) {
         early pool.vector(word.owned) => self.lane(pool.lane(word.owned).as<u8>(), value)
         early !pool.spilled(word.owned) && !pool.dropped(word.owned)
         const offset = encode.home(word)
-        early encoding.fits(value) && self.direct(offset, value)
-        self.stream.put(&[0x53])
-        let emit = encode.Writer { stream: self.stream }
-        emit.immediate(wrap(3), value)
-        emit.store(wrap(3), offset)
-        self.stream.put(&[0x5b])
+        early encoding.fits(value) => self.direct(offset, value)
+        const source = self.scratch(value)
+        let output = encode.Writer { stream: self.stream }
+        output.store(source, offset)
+        self.stream.byte(0x5b)
     }
 }
 
@@ -72,9 +66,9 @@ pub fn constant(stream: &var patch.Stream, word: encoding.Word, value: u64, mode
     slot.spilled(word, value)
 }
 
-fn logic(opcode: u64) -> u8 {
-    early opcode == 10 => 0x21
-    early opcode == 11 => 0x09
+fn binary(opcode: u64) -> u8 {
+    early opcode == 10 || opcode == 11 => ascii.select(opcode == 10, [0x21, 0x09])
+    early opcode == 30 || opcode == 31 => ascii.select(opcode == 30, [0x29, 0x01])
     0x31
 }
 
@@ -92,9 +86,7 @@ enum Kind {
     store
     increment
     compare
-    logic
-    add
-    subtract
+    combine
     shift
     divide
     remainder
@@ -135,9 +127,7 @@ bucket kind(opcode: u64) -> Kind on opcode {
     16 => Kind.store
     18 => Kind.increment
     4 | 5 | 6 | 7 | 8 | 9 => Kind.compare
-    10 | 11 | 67 => Kind.logic
-    31 => Kind.add
-    30 => Kind.subtract
+    10 | 11 | 30 | 31 | 67 => Kind.combine
     54 | 55 | 68 => Kind.shift
     56 => Kind.divide
     57 => Kind.remainder
@@ -195,55 +185,26 @@ Emitter : Self {
     fn local(self: &Self, slot: u64) -> u64 {
         frame.local(self.frame.shape().depth, slot)
     }
-    fn reference(self: &var Self, item: graph.Node) {
+    fn load(self: &var Self, item: graph.Node, opcode: u8) {
         let target = self.frame.goal(wrap(11), item, 0)
         const offset = self.local(item.operand)
         let emit = self.frame.encode()
-        emit.access(encode.Access { opcode: 0x8d, code: target }, offset)
+        emit.access(encode.Access { opcode, code: target }, offset)
         self.frame.flush(wrap(target), item, 0)
     }
-    fn load(self: &var Self, item: graph.Node) {
-        let target = wrap(self.frame.goal(wrap(11), item, 0))
-        const offset = self.local(item.operand)
-        let emit = self.frame.encode()
-        emit.load(target, offset)
-        self.frame.flush(target, item, 0)
-    }
-    fn store(self: &var Self, item: graph.Node) {
+    fn store(self: &var Self, item: graph.Node, opcode: u8) {
         let source = self.frame.pull(wrap(11), item, 0)
         const offset = self.local(item.operand)
         let emit = self.frame.encode()
-        emit.store(wrap(source), offset)
-    }
-    fn increment(self: &var Self, item: graph.Node) {
-        let source = self.frame.pull(wrap(11), item, 0)
-        const offset = self.local(item.operand)
-        let emit = self.frame.encode()
-        emit.access(encode.Access { opcode: 0x01, code: source }, offset)
-    }
-    fn floating(self: &var Self, item: graph.Node) {
-        let emit = mantissa.Emitter { frame: self.frame }
-        emit.binary(item)
-    }
-    fn convert(self: &var Self, item: graph.Node) {
-        let emit = mantissa.Emitter { frame: self.frame }
-        emit.convert(item)
+        emit.access(encode.Access { opcode, code: source }, offset)
     }
     fn compute(self: &var Self, item: graph.Node, pad: &var trap.Trap, form: Kind) {
         let emit = arithmetic.Emitter { frame: self.frame }
         switch form {
             Kind.compare => emit.relate(item, item.opcode.as<u8>())
-            Kind.logic => {
+            Kind.combine => {
                 const value = emit.literal(item)
-                emit.combine(item, logic(item.opcode), value)
-            }
-            Kind.add => {
-                const value = emit.literal(item)
-                emit.combine(item, 0x01, value)
-            }
-            Kind.subtract => {
-                const value = emit.literal(item)
-                emit.combine(item, 0x29, value)
+                emit.combine(item, binary(item.opcode), value)
             }
             Kind.shift => { emit.shift(item, shift(item.opcode)) }
             Kind.divide => { emit.divide(item, false, pad) }
@@ -268,7 +229,7 @@ Emitter : Self {
             Kind.write => emit.write(item, pad)
             Kind.index => { emit.locate(item, false, pad) }
             Kind.element => { emit.locate(item, true, pad) }
-            Kind.literal | Kind.argument | Kind.local | Kind.load | Kind.store | Kind.increment | Kind.compare | Kind.logic | Kind.add | Kind.subtract | Kind.shift | Kind.divide | Kind.remainder | Kind.select | Kind.invert | Kind.product | Kind.mask | Kind.extend | Kind.floating | Kind.convert | Kind.text | Kind.pointer | Kind.call | Kind.host | Kind.allocate | Kind.fill | Kind.free | Kind.indirect | Kind.apply | Kind.carry | Kind.other => {}
+            Kind.literal | Kind.argument | Kind.local | Kind.load | Kind.store | Kind.increment | Kind.compare | Kind.combine | Kind.shift | Kind.divide | Kind.remainder | Kind.select | Kind.invert | Kind.product | Kind.mask | Kind.extend | Kind.floating | Kind.convert | Kind.text | Kind.pointer | Kind.call | Kind.host | Kind.allocate | Kind.fill | Kind.free | Kind.indirect | Kind.apply | Kind.carry | Kind.other => {}
         }
     }
     fn heap(self: &var Self, item: graph.Node, form: Kind) {
@@ -277,7 +238,7 @@ Emitter : Self {
             Kind.allocate => { emit.allocate(item) }
             Kind.fill => { emit.fill(item) }
             Kind.free => { emit.free(item) }
-            Kind.literal | Kind.argument | Kind.local | Kind.load | Kind.store | Kind.increment | Kind.compare | Kind.logic | Kind.add | Kind.subtract | Kind.shift | Kind.divide | Kind.remainder | Kind.select | Kind.invert | Kind.product | Kind.mask | Kind.extend | Kind.floating | Kind.convert | Kind.text | Kind.pointer | Kind.call | Kind.host | Kind.record | Kind.slice | Kind.span | Kind.row | Kind.read | Kind.address | Kind.write | Kind.index | Kind.element | Kind.indirect | Kind.apply | Kind.carry | Kind.other => {}
+            Kind.literal | Kind.argument | Kind.local | Kind.load | Kind.store | Kind.increment | Kind.compare | Kind.combine | Kind.shift | Kind.divide | Kind.remainder | Kind.select | Kind.invert | Kind.product | Kind.mask | Kind.extend | Kind.floating | Kind.convert | Kind.text | Kind.pointer | Kind.call | Kind.host | Kind.record | Kind.slice | Kind.span | Kind.row | Kind.read | Kind.address | Kind.write | Kind.index | Kind.element | Kind.indirect | Kind.apply | Kind.carry | Kind.other => {}
         }
     }
     pub fn lower(self: &var Self, item: graph.Node, pad: &var trap.Trap) {
@@ -291,13 +252,13 @@ Emitter : Self {
         switch form {
             Kind.literal => self.literal(item)
             Kind.argument => self.argument(item)
-            Kind.local => self.reference(item)
-            Kind.load => self.load(item)
-            Kind.store => self.store(item)
-            Kind.increment => self.increment(item)
-            Kind.compare | Kind.logic | Kind.add | Kind.subtract | Kind.shift | Kind.divide | Kind.remainder | Kind.select | Kind.invert | Kind.product | Kind.mask | Kind.extend => self.compute(item, pad, form)
-            Kind.floating => self.floating(item)
-            Kind.convert => self.convert(item)
+            Kind.local => self.load(item, 0x8d)
+            Kind.load => self.load(item, 0x8b)
+            Kind.store => self.store(item, 0x89)
+            Kind.increment => self.store(item, 0x01)
+            Kind.compare | Kind.combine | Kind.shift | Kind.divide | Kind.remainder | Kind.select | Kind.invert | Kind.product | Kind.mask | Kind.extend => self.compute(item, pad, form)
+            Kind.floating => (mantissa.Emitter { frame: self.frame }).binary(item)
+            Kind.convert => (mantissa.Emitter { frame: self.frame }).convert(item)
             Kind.text => self.frame.text(item)
             Kind.pointer => self.frame.pointer(item.operand.as<usize>(), item)
             Kind.call => self.call(item)
