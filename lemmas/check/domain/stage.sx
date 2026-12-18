@@ -15,19 +15,53 @@ pub interface Stages {
     fn audit(self: &var Self, files: &[modules.File])
 }
 
+struct Names {
+    tokens: [usize; 16]
+    count: usize
+}
+
+Names : Self {
+    fn store(self: &var Self, token: usize) {
+        early self.count >= self.tokens.len() || token == 0
+        self.tokens[self.count] = token
+        self.count = self.count + 1
+    }
+}
+
+struct State {
+    names: Names
+    values: Names
+    seen: [usize; 4]
+    depth: usize
+}
+
+State : Self {
+    fn reset(self: &var Self, skip: bool) -> bool {
+        early !skip => false
+        self.names.count = 0
+        self.values.count = 0
+        self.depth = 0
+        for index in 0..4 { self.seen[index] = 0 }
+        true
+    }
+}
+
 Scope : Self {
-    fn dispatch(self: &var Self, files: &[modules.File]) {
-        scan.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.routines(files, 1)
+    fn scan(self: &var Self) -> scan.Scope {
+        scan.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }
     }
-    fn clauses(self: &var Self, files: &[modules.File]) {
-        scan.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.clauses(files)
+    fn frame(self: &var Self) -> frame.Scope {
+        frame.Scope { cells: self.cells, left: self.left, edge: self.edge }
     }
-    fn idle(self: &var Self, files: &[modules.File]) {
-        scan.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.routines(files, 4)
+    fn tag(self: &var Self, token: usize) -> usize {
+        (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(token)
+    }
+    fn spell(self: &var Self, token: usize, word: Text) -> bool {
+        (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, word)
     }
     fn number(self: &var Self, token: usize) -> usize {
-        early (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(token) != 4 => 0
-        let mark = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token)
+        early self.tag(token) != 4 => 0
+        let mark = self.frame().mark(token)
         let at = mark.start
         let value: usize = 0
         loop {
@@ -39,7 +73,7 @@ Scope : Self {
         }
     }
     fn decimal(self: &var Self, token: usize) -> bool {
-        let mark = (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token)
+        let mark = self.frame().mark(token)
         let at = mark.start
         loop {
             early at >= mark.end => break false
@@ -51,7 +85,7 @@ Scope : Self {
         let at = bounds.low
         loop {
             early at >= bounds.high => break false
-            early (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at, ".") || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at, "..") => break true
+            early self.spell(at, ".") || self.spell(at, "..") => break true
             at += 1
         }
     }
@@ -59,7 +93,7 @@ Scope : Self {
         let at = open + 1
         let end = self.left.tokens().as<usize>()
         loop {
-            early at >= end || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at, "]") => break at
+            early at >= end || self.spell(at, "]") => break at
             at += 1
         }
     }
@@ -71,46 +105,41 @@ Scope : Self {
         let mode: usize = 0
         loop {
             early at >= close => break value
-            let sign = operators.pick((literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at, "+") || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at, "-"), 1, 0)
+            let sign = operators.pick(self.spell(at, "+") || self.spell(at, "-"), 1, 0)
             mode = operators.pick(sign == 1, 1, mode)
-            let part = operators.pick((arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(at) == 4, self.number(at), 0)
+            let part = operators.pick(self.tag(at) == 4, self.number(at), 0)
             let direct = operators.pick(mode == 0 && at + 1 == close, part, value)
             value = operators.pick(mode == 1 && part > 0, part, direct)
             at += 1
         }
     }
-    fn recall(self: &var Self, names: &[usize], bounds: lens.Bounds) -> bool {
-        let i: usize = 0
-        loop {
-            early i >= bounds.low => break false
-            let hit = names[i] > 0 && frame.equal(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: names[i], high: bounds.high })
-            early hit => break true
-            i += 1
+    fn recall(self: &var Self, names: &Names, token: usize) -> bool {
+        for index in 0..names.count {
+            let name = names.tokens[index]
+            early name > 0 && frame.equal(lens.Reader { data: self.data, words: self.cells, left: self.left, edge: self.edge }, lens.Bounds { low: name, high: token }) => true
         }
+        false
     }
-    fn keep(self: &var Self, seen: &var [usize], token: usize) -> usize {
+    fn keep(self: &var Self, seen: &var [usize], token: usize) -> bool {
         let value = self.offset(token)
-        early value == 0 => 0
-        let i: usize = 0
+        early value == 0 => false
         let count: usize = 0
         loop {
-            early i >= 4 || seen[i] == 0 => break
-            early seen[i] == value => break
+            early count >= seen.len() || seen[count] == 0 => break
+            early seen[count] == value => false
             count += 1
-            i += 1
         }
-        early i < 4 && seen[i] == value => 0
-        early count >= 3 => 3
+        early count >= 3 => true
         seen[count] = value
-        early count + 1 == 3 && (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).diagnose(token, 111) == 0 => 3
-        count + 1
+        early count < 2 => false
+        self.frame().diagnose(token, 111) == 0
     }
-    fn integer(self: &var Self, token: usize) -> usize {
-        early (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "u8") || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "u16") || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "u32") => 1
-        early (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "u64") || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "usize") => 1
-        early (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "i8") || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "i16") || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "i32") => 1
-        early (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "i64") || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "isize") => 1
-        0
+    fn integer(self: &var Self, token: usize) -> bool {
+        early self.spell(token, "u8") || self.spell(token, "u16") || self.spell(token, "u32") => true
+        early self.spell(token, "u64") || self.spell(token, "usize") => true
+        early self.spell(token, "i8") || self.spell(token, "i16") || self.spell(token, "i32") => true
+        early self.spell(token, "i64") || self.spell(token, "isize") => true
+        false
     }
     fn symbol(self: &var Self, token: usize) -> bool {
         const row = (table.Charter { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).lookup(token)
@@ -118,24 +147,24 @@ Scope : Self {
         const form = self.cells[row]
         (form == 2 || form == 8) && arena.wheel(arena.taper(self.cells, row))
     }
-    fn scalar(self: &var Self, values: &[usize], bounds: lens.Bounds) -> bool {
+    fn scalar(self: &var Self, values: &Names, token: usize) -> bool {
         let stop = self.left.tokens().as<usize>()
-        let at = bounds.high + operators.pick((literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(bounds.high, "-"), 1, 0)
+        let at = token + operators.pick(self.spell(token, "-"), 1, 0)
         early at >= stop => false
-        let kind = (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(at)
+        let kind = self.tag(at)
         early kind == 4 => !self.decimal(at)
         early kind != 3 => false
-        early (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at, "true") || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at, "false") => false
-        self.recall(values, lens.Bounds { low: bounds.low, high: at }) || self.symbol(at)
+        early self.spell(at, "true") || self.spell(at, "false") => false
+        self.recall(values, at) || self.symbol(at)
     }
-    fn filled(self: &var Self, values: &[usize], bounds: lens.Bounds) -> bool {
-        let at = bounds.high
+    fn filled(self: &var Self, values: &Names, at: usize) -> bool {
         let stop = self.left.tokens().as<usize>()
-        early !(at + 5 < stop && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at, "List") && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at + 1, ".") && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at + 2, "filled") && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at + 3, "(")) => false
+        early at + 5 >= stop || !self.spell(at, "List") || !self.spell(at + 1, ".") => false
+        early !self.spell(at + 2, "filled") || !self.spell(at + 3, "(") => false
         let index = at + 4
         loop {
-            early index >= stop || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(index, ")") => break false
-            early (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(index, ",") => break self.scalar(values, lens.Bounds { low: bounds.low, high: index + 1 })
+            early index >= stop || self.spell(index, ")") => break false
+            early self.spell(index, ",") => break self.scalar(values, index + 1)
             index += 1
         }
     }
@@ -145,69 +174,71 @@ Scope : Self {
         loop {
             early at == 0 => break 0
             at -= 1
-            early (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at, "&") || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at, "var") => continue
-            early !(literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(at, ":") || at == 0 => break 0
+            early self.spell(at, "&") || self.spell(at, "var") => continue
+            early !self.spell(at, ":") || at == 0 => break 0
             at -= 1
-            early (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(at) != 3 => break 0
+            early self.tag(at) != 3 => break 0
             break at
         }
     }
-    fn borrow(self: &var Self, active: bool, names: &[usize], bounds: lens.Bounds) -> usize {
+    fn borrow(self: &var Self, active: bool, names: &Names, token: usize) -> usize {
         early !active => 0
-        let right = bounds.high + operators.pick((literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(bounds.high, "&"), 1, 0)
-        right += operators.pick((literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(right, "var"), 1, 0)
-        early (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(right) != 3 => 0
-        early !self.recall(names, lens.Bounds { low: bounds.low, high: right }) => 0
-        early !(literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(right + 1, "[") => 1
+        let right = token + operators.pick(self.spell(token, "&"), 1, 0)
+        right += operators.pick(self.spell(right, "var"), 1, 0)
+        early self.tag(right) != 3 => 0
+        early !self.recall(names, right) => 0
+        early !self.spell(right + 1, "[") => 1
         let close = self.shut(right + 1)
         early self.dotted(lens.Bounds { low: right + 1, high: close }) => 1
         2
     }
+    fn named(self: &var Self, token: usize) -> bool {
+        token > 0 && self.tag(token - 1) == 3
+    }
+    fn binding(self: &var Self, token: usize) -> bool {
+        early !self.spell(token, "=") || token < 2 || !self.named(token) => false
+        self.spell(token - 2, "let") || self.spell(token - 2, "const")
+    }
+    fn typed(self: &var Self, token: usize) -> bool {
+        early self.spell(token, "[") && self.integer(token + 1) => true
+        self.spell(token, "List") && self.spell(token + 1, "<") && self.integer(token + 2)
+    }
+    fn slot(self: &var Self, state: &var State, token: usize) -> bool {
+        let opened = operators.pick(self.spell(token, "{"), 1, 0)
+        let exited = operators.pick(self.spell(token, "}") && state.depth > 0, 1, 0)
+        state.depth = state.depth + opened - exited
+        let marked = self.spell(token, ":") && self.named(token) && self.integer(token + 1)
+        state.values.store(operators.pick(marked, token - 1, 0))
+        let equal = self.binding(token)
+        let local = equal && state.depth > 0
+        let copied = self.borrow(local, &state.names, token + 1)
+        let direct = equal && copied == 0 && !self.spell(token + 1, "[")
+        let plain = direct && self.scalar(&state.values, token + 1)
+        state.values.store(operators.pick(plain || copied == 2, token - 1, 0))
+        let array = local && self.spell(token + 1, "[") && self.scalar(&state.values, token + 2)
+        let list = local && self.filled(&state.values, token + 1)
+        let name = self.binder(self.typed(token), token)
+        let owned = name > 0 && !(state.depth == 0 && self.spell(name - 1, "const"))
+        state.names.store(operators.pick(owned, name, operators.pick(array || list || copied == 1, token - 1, 0)))
+        let named = self.named(token)
+        let hit = self.spell(token, "[") && named && self.recall(&state.names, token - 1)
+        hit && self.keep(&var state.seen, token)
+    }
     fn slots(self: &var Self, files: &[modules.File]) {
-        let names: [usize; 16] = [0; 16]
-        let values: [usize; 16] = [0; 16]
-        let held: usize = 0
-        let tally: usize = 0
-        let seen: [usize; 4] = [0; 4]
-        let count: usize = 0
-        let depth: usize = 0
-        let token: usize = 0
+        let state = State { names: Names { tokens: [0; 16], count: 0 }, values: Names { tokens: [0; 16], count: 0 }, seen: [0; 4], depth: 0 }
         let owner: usize = 0
         let open = true
         let stop = self.left.tokens().as<usize>()
-        loop {
-            early !arena.good(self.left) || token >= stop || count >= 3 => break
-            let cut = (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(token) == 0
+        for token in 0..stop {
+            early !arena.good(self.left) => break
+            let cut = self.tag(token) == 0
             let entered = !cut && open
             open = cut
-            owner = scan.locate(entered, files, (frame.Scope { cells: self.cells, left: self.left, edge: self.edge }).mark(token).start, owner)
+            owner = scan.locate(entered, files, self.frame().mark(token).start, owner)
             arena.Cursor { left: self.left }.owner(owner.as<u64>())
             let skip = cut || (owner < files.len() && modules.synthetic(self.data, files[owner]))
-            held = operators.pick(skip, 0, held)
-            tally = operators.pick(skip, 0, tally)
-            count = operators.pick(skip, 0, count)
-            depth = operators.pick(skip, 0, depth)
-            maybe(&var seen, skip)
-            let opened = operators.pick(!skip && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "{"), 1, 0)
-            let exited = operators.pick(!skip && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "}") && depth > 0, 1, 0)
-            depth = depth + opened - exited
-            let marked = !skip && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, ":") && token > 0 && (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(token - 1) == 3 && self.integer(token + 1) == 1
-            tally = store(&var values, lens.Bounds { low: tally, high: operators.pick(marked, token - 1, 0) })
-            let equal = !skip && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "=") && token >= 2 && (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(token - 1) == 3 && ((literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token - 2, "let") || (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token - 2, "const"))
-            let copied = self.borrow(equal && depth > 0, &names, lens.Bounds { low: held, high: token + 1 })
-            let plain = equal && copied == 0 && !(literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token + 1, "[") && self.scalar(&values, lens.Bounds { low: tally, high: token + 1 })
-            tally = store(&var values, lens.Bounds { low: tally, high: operators.pick(plain || copied == 2, token - 1, 0) })
-            let array = equal && depth > 0 && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token + 1, "[") && self.scalar(&values, lens.Bounds { low: tally, high: token + 2 })
-            let list = equal && depth > 0 && self.filled(&values, lens.Bounds { low: tally, high: token + 1 })
-            let typed = !skip && (((literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "[") && self.integer(token + 1) == 1) || ((literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "List") && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token + 1, "<") && self.integer(token + 2) == 1))
-            let name = self.binder(typed, token)
-            let owned = name > 0 && !(depth == 0 && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(name - 1, "const"))
-            held = store(&var names, lens.Bounds { low: held, high: operators.pick(owned, name, operators.pick(array || list || copied == 1, token - 1, 0)) })
-            let named = !skip && token > 0 && (arena.Scope { cells: self.cells, left: self.left, edge: self.edge }).tag(token - 1) == 3
-            let hit = !skip && (literal.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }).spell(token, "[") && named && self.recall(&names, lens.Bounds { low: held, high: token - 1 })
-            token += 1
-            early !hit => continue
-            count = self.keep(&var seen, token - 1)
+            early state.reset(skip) => continue
+            early self.slot(&var state, token) => break
         }
     }
 }
@@ -217,22 +248,10 @@ Scope : Stages {
         early !arena.good(self.left)
         receiver.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.verify(files, true)
         early !arena.good(self.left)
-        self.dispatch(files)
-        self.clauses(files)
-        self.idle(files)
+        self.scan().routines(files, 1)
+        self.scan().clauses(files)
+        self.scan().routines(files, 4)
         self.slots(files)
-        scan.Scope { data: self.data, cells: self.cells, left: self.left, edge: self.edge }.routines(files, 8)
+        self.scan().routines(files, 8)
     }
-}
-
-fn store(table: &var [usize], bounds: lens.Bounds) -> usize {
-    early bounds.low >= table.len() || bounds.high == 0 => bounds.low
-    table[bounds.low] = bounds.high
-    bounds.low + 1
-}
-
-fn maybe(seen: &var [usize], cut: bool) -> bool {
-    early !cut => false
-    for index in 0..4 { seen[index] = 0 }
-    true
 }
