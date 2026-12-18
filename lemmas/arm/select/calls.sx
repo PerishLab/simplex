@@ -15,6 +15,11 @@ fn mask(count: usize) -> u64 {
     (1 << count.as<u64>()) - 1
 }
 
+fn space(radio: usize, stacked: bool) -> u64 {
+    early stacked => (radio * 16).as<u64>()
+    ((radio * 8 + 15) & 0xfffffffffffffff0).as<u64>()
+}
+
 fn anchor(meta: &[u64], kind: u64) -> usize {
     early kind < 9 => 3 + kind.as<usize>()
     16 + (meta[2].as<usize>() + meta[3].as<usize>()) * 8 + (kind - 9).as<usize>()
@@ -99,7 +104,7 @@ Emitter : Self {
         const arity = target.header.arity.as<usize>()
         const radio = target.header.radio.as<usize>()
         early (item.flags & graph.carried) != 0 && self.forward(item, vector)
-        const bytes = ((radio * 8 + 15) & 0xfffffffffffffff0).as<u64>()
+        const bytes = space(radio, false)
         self.stage(item, arity)
         self.tape.push(code.Code {
             left: operand.literal(item.operand),
@@ -108,21 +113,23 @@ Emitter : Self {
             ..code.plain(opcode.Code.indirect.raw())
         })
         self.tape.block(vector)
+        self.unpack(item, radio, false)
+    }
+    fn unpack(self: &var Self, item: graph.Node, radio: usize, stacked: bool) {
         for index in 0..radio {
+            const offset = operators.pick(stacked, (radio - 1 - index) * 16, index * 8)
             self.tape.push(code.Code {
                 target: operand.virtual(item.outputs.start + index),
-                left: operand.literal((index * 8).as<u64>()),
+                left: operand.literal(offset.as<u64>()),
                 ..code.plain(opcode.Code.take.raw())
             })
         }
         self.tape.push(code.Code {
-            left: operand.literal(bytes),
+            left: operand.literal(space(radio, stacked)),
             ..code.plain(opcode.Code.drop.raw())
         })
     }
-    fn stacked(self: &var Self, item: graph.Node, target: catalog.Entry, vector: u64) {
-        const arity = target.header.arity.as<usize>()
-        const radio = target.header.radio.as<usize>()
+    fn stack(self: &var Self, item: graph.Node, arity: usize) {
         self.tape.push(code.Code {
             left: operand.literal((arity * 16).as<u64>()),
             ..code.plain(opcode.Code.reserve.raw())
@@ -134,6 +141,11 @@ Emitter : Self {
                 ..code.plain(opcode.Code.push.raw())
             })
         }
+    }
+    fn stacked(self: &var Self, item: graph.Node, target: catalog.Entry, vector: u64) {
+        const arity = target.header.arity.as<usize>()
+        const radio = target.header.radio.as<usize>()
+        self.stack(item, arity)
         const returned = mask(radio) & 3
         self.tape.push(code.Code {
             left: operand.literal(item.operand),
@@ -142,17 +154,7 @@ Emitter : Self {
         })
         self.tape.block(vector)
         early radio <= 2 && self.capture(item, radio)
-        for index in 0..radio {
-            self.tape.push(code.Code {
-                target: operand.virtual(item.outputs.start + index),
-                left: operand.literal(((radio - 1 - index) * 16).as<u64>()),
-                ..code.plain(opcode.Code.take.raw())
-            })
-        }
-        self.tape.push(code.Code {
-            left: operand.literal((radio * 16).as<u64>()),
-            ..code.plain(opcode.Code.drop.raw())
-        })
+        self.unpack(item, radio, true)
     }
     pub fn invoke(self: &var Self, entries: &[u64], meta: &[u64], item: graph.Node) {
         const ordinal = item.operand.as<usize>()
@@ -167,17 +169,7 @@ Emitter : Self {
     pub fn dynamic(self: &var Self, item: graph.Node) {
         const arity = item.operand.as<usize>()
         const radio = item.outputs.count
-        self.tape.push(code.Code {
-            left: operand.literal((arity * 16).as<u64>()),
-            ..code.plain(opcode.Code.reserve.raw())
-        })
-        for index in 0..arity {
-            self.tape.push(code.Code {
-                left: operand.virtual(cursor.input(self.inputs, item, index)),
-                right: operand.literal(((arity - 1 - index) * 16).as<u64>()),
-                ..code.plain(opcode.Code.push.raw())
-            })
-        }
+        self.stack(item, arity)
         self.tape.push(code.Code {
             left: operand.virtual(cursor.input(self.inputs, item, arity)),
             effect: code.Effect { reads: 0, writes: mask(radio) & 3, hazard: opcode.hazard, reuse: false },
@@ -186,15 +178,18 @@ Emitter : Self {
         self.tape.block(0xffffffff)
         self.collect(item, radio)
     }
-    pub fn host(self: &var Self, meta: &[u64], item: graph.Node) {
-        const arity = memory.henna(item.operand)
-        self.stage(item, arity)
+    fn runtime(self: &var Self, slot: u64, arity: usize, radio: usize) {
         self.tape.push(code.Code {
-            left: operand.literal(anchor(meta, item.operand).as<u64>()),
-            effect: code.Effect { reads: mask(arity), writes: 1, hazard: opcode.hazard, reuse: false },
+            left: operand.literal(slot),
+            effect: code.Effect { reads: mask(arity), writes: mask(radio), hazard: opcode.hazard, reuse: false },
             ..code.plain(opcode.Code.runtime.raw())
         })
         self.tape.block(0xffffffff)
+    }
+    pub fn host(self: &var Self, meta: &[u64], item: graph.Node) {
+        const arity = memory.henna(item.operand)
+        self.stage(item, arity)
+        self.runtime(anchor(meta, item.operand).as<u64>(), arity, 1)
         self.collect(item, 1)
     }
     pub fn allocate(self: &var Self, item: graph.Node) {
@@ -203,12 +198,7 @@ Emitter : Self {
             left: operand.literal(item.operand),
             ..code.plain(opcode.Code.literal.raw())
         })
-        self.tape.push(code.Code {
-            left: operand.literal(12),
-            effect: code.Effect { reads: 1, writes: 3, hazard: opcode.hazard, reuse: false },
-            ..code.plain(opcode.Code.runtime.raw())
-        })
-        self.tape.block(0xffffffff)
+        self.runtime(12, 1, 2)
         self.collect(item, 2)
     }
     pub fn fill(self: &var Self, item: graph.Node) {
@@ -218,22 +208,12 @@ Emitter : Self {
             left: operand.literal(item.operand),
             ..code.plain(opcode.Code.literal.raw())
         })
-        self.tape.push(code.Code {
-            left: operand.literal(13),
-            effect: code.Effect { reads: 7, writes: 3, hazard: opcode.hazard, reuse: false },
-            ..code.plain(opcode.Code.runtime.raw())
-        })
-        self.tape.block(0xffffffff)
+        self.runtime(13, 3, 2)
         self.collect(item, 2)
     }
     pub fn release(self: &var Self, item: graph.Node) {
         self.stage(item, 2)
-        self.tape.push(code.Code {
-            left: operand.literal(14),
-            effect: code.Effect { reads: 3, writes: 0, hazard: opcode.hazard, reuse: false },
-            ..code.plain(opcode.Code.runtime.raw())
-        })
-        self.tape.block(0xffffffff)
+        self.runtime(14, 2, 0)
     }
     fn result(self: &var Self, item: graph.Node) {
         self.tape.block(256)
