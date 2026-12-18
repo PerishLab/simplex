@@ -13,10 +13,7 @@ pub struct Image {
 
 Image : Copy {}
 
-pub fn skirt(meta: &[u64]) -> usize {
-    early meta.len() < 2 || meta[0] != 1 => 0
-    48
-}
+pub fn skirt(meta: &[u64]) -> usize { mode(meta) * 48 }
 
 pub fn mode(meta: &[u64]) -> usize {
     early meta.len() < 2 || meta[0] != 1 => 0
@@ -57,9 +54,9 @@ Pen : Self {
         patch.write(self.bytes, at, 4, value)
         true
     }
-    fn feed(self: &var Self, at: usize, blob: Blob) {
-        for index in 0..blob.size {
-            const place = blob.at + index
+    fn feed(self: &var Self, at: usize, start: usize, size: usize) {
+        for index in 0..size {
+            const place = start + index
             const word = table.packed[place / 8]
             self.bytes[at + index] = ((word >> ((place % 8) * 8).as<u64>()) & 255).as<u8>()
         }
@@ -70,20 +67,18 @@ Pen : Self {
         const after = rests[kind]
         const size = head + after
         early size == 0 || self.at + size + 48 > self.bytes.len() => 0
-        self.feed(self.at, Blob { at: 0, size: head })
-        self.feed(self.at + head, Blob { at: tails[kind], size: after })
+        self.feed(self.at, 0, head)
+        self.feed(self.at + head, tails[kind], after)
         size
     }
     fn calls(self: &var Self) -> bool {
         const sites: [usize; 3] = [0x3b3, 0x3d5, 0x396]
         const goals: [usize; 3] = [0, 5, 10]
-        let fine = true
         for index in 0..3 {
-            early !fine => continue
             const site = self.at + sites[index]
-            fine = self.write(site, goals[index].as<u64>() - (site + 4).as<u64>())
+            early !self.write(site, goals[index].as<u64>() - (site + 4).as<u64>()) => false
         }
-        fine
+        true
     }
     fn adjust(self: &var Self, kind: usize) -> bool {
         switch target(kind) {
@@ -124,14 +119,13 @@ Pen : Self {
         for slot in 0..count { order[slot] = slot }
         let deck = Deck { offsets, order: &var order, scratch: &var scratch }
         deck.sort(count)
-        let fine = true
         for slot in 0..count {
-            early !fine => break
             const ordinal = order[slot]
             const at = self.at + 8 + slot * 8
-            fine = self.write(at, offsets[ordinal].as<u64>()) && self.write(at + 4, (8 + count * 8 + ordinal * 20).as<u64>())
+            early !self.write(at, offsets[ordinal].as<u64>()) => false
+            early !self.write(at + 4, (8 + count * 8 + ordinal * 20).as<u64>()) => false
         }
-        fine
+        true
     }
 }
 
@@ -171,25 +165,23 @@ fn cue(words: &[u64]) -> usize {
     }
 }
 
-struct Blob {
-    at: usize
-    size: usize
-}
-
-Blob : Copy {}
-
 view Ink {
     bytes: &var [u8]
     words: &[u64]
 }
 
 Ink : Self {
-    fn copy(self: &var Self, place: usize, blob: Blob) -> bool {
-        early place + blob.size > self.bytes.len() => false
-        for index in 0..blob.size {
-            const word = self.words[blob.at + index / 8]
+    fn copy(self: &var Self, place: usize, cursor: &var usize, size: u64) -> bool {
+        early size > 0x100000 || place + size.as<usize>() > self.bytes.len() => false
+        const start = *cursor + 1
+        const end = start + ((size + 7) / 8).as<usize>()
+        early end > self.words.len() => false
+        const packed = &self.words[start..end]
+        for index in 0..size.as<usize>() {
+            const word = packed[index / 8]
             self.bytes[place + index] = ((word >> ((index % 8) * 8).as<u64>()) & 255).as<u8>()
         }
+        *cursor = end
         true
     }
     fn entry(self: &var Self, meta: usize, values: &[u64; 5], has: bool) -> bool {
@@ -202,54 +194,43 @@ Ink : Self {
         const end = map + 8 + count * 28
         const mark = cue(self.words)
         early mark + 1 >= self.words.len() || self.words[mark] != instruction.Code.trace.raw() => Option.some(end)
-        const next = mark + 1
-        const paths = self.words[next]
+        let cursor = mark + 1
+        const paths = self.words[cursor]
         early paths > 4096 => Option.some(end)
-        const zero: u64 = 0
-        let slots = List.filled(paths.as<usize>() * 2 + 2, zero)
-        early slots.len() < paths.as<usize>() * 2 + 2 => Option.none
-        let cursor = mark + 2
+        const length = paths.as<usize>() * 2 + 2
+        let slots = patch.records(length)
+        early slots.len() < length => Option.none
+        cursor += 1
         let place = end
-        let index: usize = 0
-        loop {
-            early index == paths.as<usize>() || cursor >= self.words.len() => break
+        for index in 0..paths.as<usize>() {
+            early cursor >= self.words.len() => Option.none
             const size = self.words[cursor]
-            const words = ((size + 7) / 8).as<usize>()
-            early cursor + 1 + words > self.words.len() || size > 0x100000 => break
-            early !self.copy(place, Blob { at: cursor + 1, size: size.as<usize>() }) => Option.none
+            early !self.copy(place, &var cursor, size) => Option.none
             slots[index * 2] = (place - map).as<u64>()
             slots[index * 2 + 1] = size
             place += size.as<usize>()
-            cursor += 1 + words
-            index += 1
         }
-        early index != paths.as<usize>() || cursor >= self.words.len() => Option.none
+        early cursor >= self.words.len() => Option.none
         const routines = self.words[cursor]
         cursor += 1
-        let row: usize = 0
-        loop {
-            early row == count || row == routines.as<usize>() => break Option.some(place)
-            early cursor >= self.words.len() => Option.none
+        for row in 0..count {
+            early row == routines.as<usize>() => break
+            early cursor + 1 >= self.words.len() => Option.none
             const line = self.words[cursor]
             cursor += 1
-            early cursor >= self.words.len() => Option.none
             const wide = self.words[cursor]
-            const words = ((wide + 7) / 8).as<usize>()
-            early cursor + 1 + words > self.words.len() || wide > 0x100000 => Option.none
-            const name = place
-            early !self.copy(place, Blob { at: cursor + 1, size: wide.as<usize>() }) => Option.none
-            place += wide.as<usize>()
-            cursor += 1 + words
+            early !self.copy(place, &var cursor, wide) => Option.none
             early cursor >= self.words.len() => Option.none
             const path = self.words[cursor].as<usize>()
             cursor += 1
             const meta = map + 8 + count * 8 + row * 20
             const has = path < paths.as<usize>()
             const slot = operators.pick(has, path * 2, 0)
-            const values: [u64; 5] = [line, (name - map).as<u64>(), wide, slots[slot], slots[slot + 1]]
+            const values: [u64; 5] = [line, (place - map).as<u64>(), wide, slots[slot], slots[slot + 1]]
             early !self.entry(meta, &values, has) => Option.none
-            row += 1
+            place += wide.as<usize>()
         }
+        Option.some(place)
     }
 }
 
