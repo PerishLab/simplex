@@ -27,12 +27,22 @@ pub fn prefix(wide: bool) -> u8 {
     ascii.select(wide, [0xf2, 0xf3])
 }
 
-fn mark(goal: u8, source: u8) -> u8 {
-    ascii.select(goal >= 8, [4, 0]) + ascii.select(source >= 8, [1, 0])
+const codes: [u8; 4] = [0x7f, 0x6f, 0x7e, 0xd6]
+
+fn marker(lane: Lane) -> u8 {
+    encoding.marker(lane.goal, lane.source)
 }
 
-fn spare(lane: u8) -> u8 {
-    ascii.select(lane == 0, [1, 0])
+fn lead(marker: u8, code: u8) -> u8 {
+    code ^ ((marker - 0x48) << 5)
+}
+
+fn field(lane: Lane) -> u8 {
+    ((lane.goal & 7) << 3) | (lane.source & 7)
+}
+
+fn mode(lane: Lane) -> u8 {
+    0xc0 | field(lane)
 }
 
 Writer : Self {
@@ -47,69 +57,58 @@ Writer : Self {
     pub fn upper(self: &var Self) {
         self.stream.put(&[0xc5, 0xf8, 0x77])
     }
-    fn prefix(self: &var Self, goal: u8, source: u8) {
-        const bits = mark(goal, source)
+    fn prefix(self: &var Self, lane: Lane) {
+        const bits: u8 = marker(lane) - 0x48
         early bits == 0
         self.stream.byte(0x40 + bits)
     }
-    fn near(self: &var Self, low: u8, offset: u64) -> bool {
-        self.stream.put(&[0x45 + low, offset.as<u8>()])
-        true
-    }
-    fn frame(self: &var Self, head: Lane, lane: u8, offset: u64) -> bool {
-        self.stream.byte(head.goal)
-        self.prefix(lane, 0)
-        self.stream.put(&[0x0f, head.source])
-        const low = (lane & 7) << 3
-        early encoding.short(offset) => self.near(low, offset)
-        self.stream.byte(0x85 + low)
-        self.stream.little(4, offset)
-        true
+    fn frame(self: &var Self, lane: Lane, offset: u64, mode: u8) {
+        self.stream.byte(ascii.select(mode == 3, [0x66, 0xf3]))
+        self.prefix(lane)
+        self.stream.put(&[0x0f, codes[mode.as<usize>()]])
+        self.memory(lane, offset)
     }
     pub fn slot(self: &var Self, lane: u8, offset: u64, mode: u8) -> bool {
-        const lead: [u8; 4] = [0xf3, 0xf3, 0xf3, 0x66]
-        const code: [u8; 4] = [0x7f, 0x6f, 0x7e, 0xd6]
-        const index = (mode & 3).as<usize>()
-        self.frame(Lane { goal: lead[index], source: code[index] }, lane, offset)
+        self.frame(Lane { goal: lane, source: 5 }, offset, mode & 3)
+        true
     }
     pub fn push(self: &var Self, lane: u8) {
-        self.stream.put(&[0x48, 0x83, 0xec, 0x10, 0xf3])
-        self.prefix(lane, 0)
-        self.stream.put(&[0x0f, 0x7f, 0x04 + ((lane & 7) << 3), 0x24])
+        self.stream.put(&[0x48, 0x83, 0xec, 0x10])
+        self.frame(Lane { goal: lane, source: 4 }, 0, 0)
     }
     pub fn pop(self: &var Self, lane: u8) {
-        self.stream.byte(0xf3)
-        self.prefix(lane, 0)
-        self.stream.put(&[0x0f, 0x6f, 0x04 + ((lane & 7) << 3), 0x24, 0x48, 0x83, 0xc4, 0x10])
+        self.frame(Lane { goal: lane, source: 4 }, 0, 1)
+        self.stream.put(&[0x48, 0x83, 0xc4, 0x10])
     }
     pub fn stack(self: &var Self, lane: u8) {
-        self.stream.put(&[0x48, 0x83, 0xec, 0x08, 0x66])
-        self.prefix(lane, 0)
-        self.stream.put(&[0x0f, 0xd6, 0x04 + ((lane & 7) << 3), 0x24])
+        self.stream.put(&[0x48, 0x83, 0xec, 0x08])
+        self.frame(Lane { goal: lane, source: 4 }, 0, 3)
     }
     pub fn copy(self: &var Self, lane: Lane) {
         early lane.goal == lane.source
         self.stream.byte(0x66)
-        self.prefix(lane.goal, lane.source)
-        self.stream.put(&[0x0f, 0x6f, 0xc0 + ((lane.goal & 7) << 3) + (lane.source & 7)])
+        self.prefix(lane)
+        self.stream.put(&[0x0f, 0x6f, mode(lane)])
     }
     pub fn clear(self: &var Self, lane: Lane) {
         self.stream.byte(0x66)
-        self.prefix(lane.goal, lane.source)
-        self.stream.put(&[0x0f, 0xef, 0xc0 + ((lane.goal & 7) << 3) + (lane.source & 7)])
+        self.prefix(lane)
+        self.stream.put(&[0x0f, 0xef, mode(lane)])
+    }
+    fn transfer(self: &var Self, lane: Lane, wide: bool, code: u8) {
+        const lead = marker(lane) - ascii.select(wide, [0, 8])
+        self.stream.put(&[0x66, lead, 0x0f, code, mode(lane)])
     }
     pub fn extract(self: &var Self, lane: Lane, wide: bool) {
-        const lead = encoding.marker(lane.source, lane.goal) - ascii.select(wide, [0, 8])
-        self.stream.put(&[0x66, lead, 0x0f, 0x7e, 0xc0 + ((lane.source & 7) << 3) + (lane.goal & 7)])
+        self.transfer(Lane { goal: lane.source, source: lane.goal }, wide, 0x7e)
     }
     pub fn insert(self: &var Self, lane: Lane, wide: bool) {
-        const lead = encoding.marker(lane.goal, lane.source) - ascii.select(wide, [0, 8])
-        self.stream.put(&[0x66, lead, 0x0f, 0x6e, 0xc0 + ((lane.goal & 7) << 3) + (lane.source & 7)])
+        self.transfer(lane, wide, 0x6e)
     }
     pub fn scalar(self: &var Self, lane: Lane, opcode: u8, wide: bool) {
         self.stream.byte(prefix(wide))
-        self.prefix(lane.goal, lane.source)
-        self.stream.put(&[0x0f, opcode, 0xc0 + ((lane.goal & 7) << 3) + (lane.source & 7)])
+        self.prefix(lane)
+        self.stream.put(&[0x0f, opcode, mode(lane)])
     }
     pub fn compare(self: &var Self, lane: Lane, predicate: u8, wide: bool) {
         self.scalar(lane, 0xc2, wide)
@@ -121,47 +120,42 @@ Writer : Self {
     }
     pub fn ordered(self: &var Self, lane: Lane, wide: bool) {
         self.tag(wide)
-        self.prefix(lane.goal, lane.source)
-        self.stream.put(&[0x0f, 0x2e, 0xc0 + ((lane.goal & 7) << 3) + (lane.source & 7)])
+        self.prefix(lane)
+        self.stream.put(&[0x0f, 0x2e, mode(lane)])
     }
     pub fn integral(self: &var Self, lane: Lane, wide: bool) {
-        self.stream.put(&[prefix(wide), encoding.marker(lane.goal, lane.source), 0x0f, 0x2a, 0xc0 + ((lane.goal & 7) << 3) + (lane.source & 7)])
+        self.stream.put(&[prefix(wide), marker(lane), 0x0f, 0x2a, mode(lane)])
     }
     pub fn truncate(self: &var Self, lane: Lane, wide: bool) {
-        self.stream.put(&[prefix(wide), encoding.marker(lane.goal, lane.source), 0x0f, 0x2c, 0xc0 + ((lane.goal & 7) << 3) + (lane.source & 7)])
+        self.stream.put(&[prefix(wide), marker(lane), 0x0f, 0x2c, mode(lane)])
     }
     pub fn product(self: &var Self, item: Product) {
-        const first: u8 = ascii.select(item.high < 8, [0x80, 0]) | 0x40 | ascii.select(item.source < 8, [0x20, 0]) | 0x02
+        const lane = Lane { goal: item.high, source: item.source }
         const second: u8 = 0x80 | (((item.low ^ 15) & 15) << 3) | 0x03
-        const mode: u8 = 0xc0 | ((item.high & 7) << 3) | (item.source & 7)
-        self.stream.put(&[0xc4, first, second, 0xf6, mode])
+        self.stream.put(&[0xc4, lead(marker(lane), 0xe2), second, 0xf6, mode(lane)])
     }
     pub fn carry(self: &var Self, lane: Lane, second: bool) {
         const lead = ascii.select(second, [0xf3, 0x66])
-        self.stream.put(&[lead, encoding.marker(lane.goal, lane.source), 0x0f, 0x38, 0xf6, 0xc0 + ((lane.goal & 7) << 3) + (lane.source & 7)])
+        self.stream.put(&[lead, marker(lane), 0x0f, 0x38, 0xf6, mode(lane)])
     }
-    fn memory(self: &var Self, goal: u8, base: u8, offset: u64) {
-        const low = base & 7
+    fn memory(self: &var Self, lane: Lane, offset: u64) {
+        const low = lane.source & 7
         const empty = offset == 0 && low != 5
         const short = encoding.short(offset)
         const size = ascii.select(empty, [0, ascii.select(short, [1, 4])])
         const mode = ascii.select(empty, [0, ascii.select(short, [0x40, 0x80])])
-        const mark: [u8; 2] = [mode + ((goal & 7) << 3) + low, 0x24]
+        const mark: [u8; 2] = [mode | field(lane), 0x24]
         self.stream.put(&mark[..ascii.select(low == 4, [2, 1]).as<usize>()])
         self.stream.little(size.as<usize>(), offset)
     }
     pub fn chain(self: &var Self, site: encoding.Memory, goal: u8, second: bool) {
         const lead = ascii.select(second, [0xf3, 0x66])
-        self.stream.put(&[lead, encoding.marker(goal, site.base), 0x0f, 0x38, 0xf6])
-        self.memory(goal, site.base, site.offset)
+        const lane = Lane { goal, source: site.base }
+        self.stream.put(&[lead, marker(lane), 0x0f, 0x38, 0xf6])
+        self.memory(lane, site.offset)
     }
     pub fn wide(self: &var Self, site: encoding.Memory, lane: u8, load: bool) {
-        const lead = ascii.select(load, [0xf3, 0x66])
-        const opcode = ascii.select(load, [0x7e, 0xd6])
-        self.stream.byte(lead)
-        self.prefix(lane, site.base)
-        self.stream.put(&[0x0f, opcode])
-        self.memory(lane, site.base, site.offset)
+        self.frame(Lane { goal: lane, source: site.base }, site.offset, ascii.select(load, [2, 3]))
     }
     fn bounce(self: &var Self, target: u64, source: u64) -> bool {
         self.push(0)
@@ -177,7 +171,7 @@ Writer : Self {
         true
     }
     fn trade(self: &var Self, lane: u8, offset: u64) -> bool {
-        const scratch = spare(lane)
+        const scratch = ascii.select(lane == 0, [1, 0])
         self.push(scratch)
         self.slot(scratch, offset, 1)
         self.slot(lane, offset, 0)
@@ -196,10 +190,6 @@ Writer : Self {
         self.pop(0)
         true
     }
-    fn duplicate(self: &var Self, goal: u8, source: u8) -> bool {
-        self.copy(Lane { goal, source })
-        true
-    }
     fn into(self: &var Self, lane: Lane) -> bool {
         self.insert(lane, true)
         true
@@ -209,10 +199,13 @@ Writer : Self {
         self.extract(lane, true)
         true
     }
-    fn lane(self: &var Self, into: u64, from: u64, offsets: [u64; 2]) -> bool {
-        early pool.vector(into) && pool.vector(from) => self.duplicate(pool.lane(into).as<u8>(), pool.lane(from).as<u8>())
-        early pool.vector(from) && pool.dropped(into) => self.slot(pool.lane(from).as<u8>(), offsets[0], 0)
-        false
+    fn lane(self: &var Self, into: u64, from: u64, offset: u64) -> bool {
+        early !pool.vector(from) => false
+        const source = pool.lane(from).as<u8>()
+        early pool.dropped(into) => self.slot(source, offset, 0)
+        early !pool.vector(into) => false
+        self.copy(Lane { goal: pool.lane(into).as<u8>(), source })
+        true
     }
     fn spill(self: &var Self, into: u64, from: u64, offsets: [u64; 2]) -> bool {
         early pool.vector(into) && pool.dropped(from) => self.slot(pool.lane(into).as<u8>(), offsets[1], 1)
@@ -229,7 +222,7 @@ Writer : Self {
     pub fn glide(self: &var Self, into: u64, from: u64, offsets: [u64; 2]) -> bool {
         early pool.paired(into) => self.glide(pool.half(into, 0), pool.half(from, 0), offsets) && self.glide(pool.half(into, 1), pool.half(from, 1), [offsets[0] + 16, offsets[1] + 16])
         early pool.broad(into) || (into >> 32) == 5 => (wide.Writer { stream: self.stream }).move([into, from], offsets, false)
-        early self.lane(into, from, offsets) || self.spill(into, from, offsets) || self.cross(into, from) => true
+        early self.lane(into, from, offsets[0]) || self.spill(into, from, offsets) || self.cross(into, from) => true
         early pool.vector(into) && pool.spilled(from) => self.slot(pool.lane(into).as<u8>(), offsets[1], 2)
         early pool.spilled(into) && pool.vector(from) => self.slot(pool.lane(from).as<u8>(), offsets[0], 3)
         false
@@ -279,8 +272,7 @@ pub view Narrow {
 
 Narrow : Self {
     fn transfer(self: &var Self, lane: Lane, full: bool, code: u8) {
-        const lead = 0xe1 ^ (mark(lane.goal, lane.source) << 5)
-        self.stream.put(&[0xc4, lead, ascii.select(full, [0xf9, 0x79]), code, 0xc0 | ((lane.goal & 7) << 3) | (lane.source & 7)])
+        self.stream.put(&[0xc4, lead(marker(lane), 0xe1), ascii.select(full, [0xf9, 0x79]), code, mode(lane)])
     }
     pub fn insert(self: &var Self, lane: Lane, full: bool) {
         early !self.modern => (Writer { stream: self.stream }).insert(lane, full)
@@ -298,7 +290,6 @@ Narrow : Self {
     }
     pub fn slot(self: &var Self, lane: u8, offset: u64, mode: u8) -> bool {
         early !self.modern => (Writer { stream: self.stream }).slot(lane, offset, mode)
-        const codes: [u8; 4] = [0x7f, 0x6f, 0x7e, 0xd6]
         const lead = ascii.select(lane >= 8, [0, 0x80]) | ascii.select(mode == 3, [0x79, 0x7a])
         self.stream.put(&[0xc5, lead, codes[mode.as<usize>()], 0x85 | ((lane & 7) << 3)])
         self.stream.little(4, offset)
