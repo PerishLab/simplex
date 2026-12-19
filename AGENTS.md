@@ -12,7 +12,7 @@ Simplex（`Project #13 · Simplex · Native`）拥有 `.sx` 语言规范、`simp
 
 ## Invariants
 
-- **工作区拓扑**：根 `simplex.toml`（`simplex.workspace/v1`）承载 15 个无环编译器 Lemma（`ir`、`site`、`ink`、`pack`、`syntax`、`model`、`check`、`flow`、`lower`、`ssa`、`machine`、`arm`、`intel`、`object`、`cli`）与 `apps/simplex`，严守零回边 DAG。
+- **工作区拓扑**：根 `simplex.toml`（`simplex.workspace/v1`）承载 15 个无环编译器 Lemma（`ir`、`site`、`ink`、`pack`、`syntax`、`model`、`check`、`flow`、`lower`、`ssa`、`machine`、`arm`、`intel`、`object`、`cli`）、独立的终端界面 Lemma `tui` 与 `apps/simplex`，严守零回边 DAG。
 - **三代确定性自举**：干净检出经 Wharf 稳定版自举（`simplex build lemmas/cli/process.sx -o ./sxc` → `./sxc build simplex -o ./simplex` → `./simplex build simplex -o ./simplex2`），`G1 == G2` 逐字节一致。
 - **热缓存与并发确定性**：增量缓存仅驻留 `SIMPLEX_HOME/cache`（仓内零生成缓存与锁文件）并附 SHA-256 校验，冷热缓存及单多核波次产物逐字节一致。
 - **发行槽位**：`apps/<app>/main.sx` 内嵌 4096 字节 `RELEASE.IDENT.V2` 槽位（ELF64/PE32+ `.relid`，Mach-O `__DATA,__relid`）供 Wharf 离线绑定，本地构建输出 `0.0.0`。
@@ -23,6 +23,9 @@ Simplex（`Project #13 · Simplex · Native`）拥有 `.sx` 语言规范、`simp
 - **传递依赖解析**：同 `(scope, name)` 仅选相同 `x/y/channel` 下最高 `z`，主次版本或频道冲突直接打印双引入链并退出 `7`，拉取强制 SHA-256 校验且零回退。
 - **零权能单测与黑盒边界**：`simplex specs` 仅经公开接口调用被测模块并禁绝宿主权能、线程、动态库或外部导入（违者退出 `7`）；真实宿主黑盒场景归 Seatrial。
 - **热点暂存与驱逐**：根 `AGENTS.md` 为唯一非结构化章程，硬约束单行成条；热点一旦下沉为编译器门禁、`simplex cookbook` 或 `plumb` 规则，须同提交驱逐。
+
+- **终端边界**：`import tty` 提供 `open()`、`Session.raw()`、`size()` 和 `restore()`。重定向时处理不可用结果。一次会话由同一调用方持有，退出时显式恢复。输入、输出走 `process`。独立应用在清单中声明正式发布的 `perish/tui` 后可导入 `tui.{cell, edit, history, keys, paint, screen}`。这些模块只处理数据。
+- **交互循环**：按 `keys.Decoder.read` 返回的 `used` 前进，保留解码器跨块接收 UTF-8 和括号粘贴。仅 `submit` 确认输入，流尾调用 `finish()`。输出到达时追加到 `history.create(行数, 每行字节上限)`，编辑与滚动独立。按窗口尺寸更新 `paint.Painter`，仅在 `draw` 成功后写出 `frame()`。处理容量不足和短写，回看锚点随旧行淘汰而钳制。显示列宽按标量估算，不能保证所有终端的组合字形一致。
 
 ## Non-goals
 

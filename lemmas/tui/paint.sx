@@ -1,0 +1,185 @@
+import tui.{edit, history, screen}
+
+struct Buffer {
+    bytes: List<u8>
+    used: usize
+    full: bool
+}
+
+fn buffer(limit: usize) -> Buffer {
+    const zero: u8 = 0
+    Buffer { bytes: List.filled(limit, zero), used: 0, full: false }
+}
+
+Buffer : Self {
+    fn clear(self: &var Self) {
+        self.used = 0
+        self.full = false
+    }
+    fn store(self: &var Self, data: &[u8]) {
+        const end = self.used + data.len()
+        self.bytes[self.used..end].copy(data)
+        self.used = end
+    }
+    fn add(self: &var Self, data: &[u8]) {
+        self.full = self.full || data.len() > self.bytes.len() - self.used
+        early !self.full => self.store(data)
+    }
+    fn put(self: &var Self, byte: u8) {
+        const single: [u8; 1] = [byte]
+        self.add(&single)
+    }
+    fn number(self: &var Self, value: usize) {
+        let digits: [u8; 20] = [0; 20]
+        let start: usize = 20
+        let rest = value
+        loop {
+            start -= 1
+            digits[start] = (48 + rest % 10).as<u8>()
+            rest = rest / 10
+            early rest == 0 => break
+        }
+        self.add(&digits[start..])
+    }
+    fn move(self: &var Self, row: usize, column: usize) {
+        self.put(27)
+        self.put(91)
+        self.number(row)
+        self.put(59)
+        self.number(column)
+        self.put(72)
+    }
+    fn erase(self: &var Self, row: usize) {
+        const erase: [u8; 4] = [27, 91, 50, 75]
+        self.move(row, 1)
+        self.add(&erase)
+    }
+}
+
+pub struct Painter {
+    pane: screen.Screen
+    width: usize
+    height: usize
+    reset: bool
+    cache: Cache
+    output: Buffer
+}
+
+struct Cache {
+    column: usize
+    count: usize
+    offset: usize
+    previous: Buffer
+    next: Buffer
+}
+
+fn rows(height: usize) -> usize {
+    early height == 0 => 0
+    height - 1
+}
+
+pub fn create(width: usize, height: usize, limit: usize) -> Painter {
+    const pane = screen.create(width, rows(height))
+    const cache = Cache { column: 0, count: 0, offset: 0, previous: buffer(limit), next: buffer(limit) }
+    Painter { pane, width, height, reset: true, cache, output: buffer(limit) }
+}
+
+Painter : Self {
+    pub fn size(self: &var Self, width: usize, height: usize) {
+        self.reset = self.reset || width != self.width || height != self.height
+        self.pane.size(width, rows(height))
+        self.width = width
+        self.height = height
+    }
+    pub fn scroll(self: &var Self, log: &history.History, delta: i64) {
+        self.pane.scroll(log, delta)
+    }
+    pub fn resume(self: &var Self) {
+        self.pane.resume()
+    }
+    fn clear(self: &var Self) {
+        const clear: [u8; 4] = [27, 91, 50, 74]
+        self.output.add(&clear)
+        self.cache.previous.used = 0
+        self.cache.count = 0
+        self.reset = false
+    }
+    fn begin(self: &var Self) {
+        self.cache.next.clear()
+        self.cache.offset = 0
+        early self.reset => self.clear()
+    }
+    fn write(self: &var Self, index: usize, start: usize, limit: usize) {
+        self.output.erase(index)
+        self.output.add(&self.cache.next.bytes[start..limit])
+    }
+    fn row(self: &var Self, index: usize, start: usize) {
+        const base = self.cache.offset
+        loop {
+            early self.cache.offset == self.cache.previous.used || self.cache.previous.bytes[self.cache.offset] == 0 => break
+            self.cache.offset += 1
+        }
+        const end = self.cache.offset
+        self.cache.offset = pick(end < self.cache.previous.used, end + 1, end)
+        const limit = self.cache.next.used
+        self.cache.next.put(0)
+        const changed = &self.cache.next.bytes[start..limit] != &self.cache.previous.bytes[base..end]
+        early changed => self.write(index, start, limit)
+    }
+    fn prompt(self: &var Self) {
+        const mark: u8 = pick(self.pane.live(), 62, 94)
+        self.cache.next.put(mark)
+    }
+    fn label(self: &var Self) {
+        early self.width > 1 || !self.pane.live() => self.prompt()
+    }
+    fn input(self: &var Self, line: &edit.Editor) -> usize {
+        self.label()
+        const width = self.width - self.cache.next.used
+        const window = line.window(width)
+        const column = self.cache.next.used + window.column + 1
+        self.cache.next.add(window.text)
+        self.row(self.height, 0)
+        pick(width == 0, 1, column)
+    }
+    fn visible(self: &Self, log: &history.History) -> usize {
+        const top = self.pane.top(log)
+        early top >= log.end() => 0
+        const count = log.end() - top
+        early count >= self.height => self.height - 1
+        count
+    }
+    fn paint(self: &var Self, log: &history.History, line: &edit.Editor) {
+        const column = self.input(line)
+        const count = self.visible(log)
+        const total = pick(count > self.cache.count, count, self.cache.count)
+        for index in 0..total {
+            early self.cache.next.full || self.output.full => break
+            const start = self.cache.next.used
+            self.cache.next.add(self.pane.row(log, index))
+            self.row(index + 1, start)
+        }
+        self.cache.count = count
+        const moved = self.cache.column != column
+        self.cache.column = column
+        early self.output.used > 0 || moved => self.output.move(self.height, column)
+    }
+    fn cancel(self: &var Self) -> bool {
+        self.reset = true
+        self.output.clear()
+        false
+    }
+    pub fn draw(self: &var Self, log: &history.History, line: &edit.Editor) -> bool {
+        self.output.clear()
+        early self.width == 0 || self.height == 0 => true
+        self.begin()
+        self.paint(log, line)
+        early self.output.full || self.cache.next.full => self.cancel()
+        self.cache.previous.clear()
+        self.cache.previous.add(&self.cache.next.bytes[..self.cache.next.used])
+        true
+    }
+    pub fn frame(self: &Self) -> &[u8] {
+        &self.output.bytes[..self.output.used]
+    }
+}
