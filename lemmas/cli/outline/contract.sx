@@ -1,3 +1,5 @@
+import results
+import site.file.store
 import site.rules.cite
 import site.text.{ascii, operators, stream}
 import syntax.parse.body.{part, plan}
@@ -11,6 +13,8 @@ struct Line {
 Line : Copy {}
 
 view Paper {
+    index: &var results.Index
+    file: results.File
     tokens: stream.Tokens
     bytes: &var [u8]
     used: usize
@@ -53,8 +57,8 @@ fn cursor(mark: usize) -> stream.State {
     stream.State { index: mark, code: 0, at: 0, control: 0, mark: 0, count: 0 }
 }
 
-pub fn list(t: stream.Tokens, bytes: &var [u8], used: usize) -> usize {
-    let out = Paper { tokens: t, bytes, used, line: Line { number: 1, offset: 0 } }
+pub fn list(t: stream.Tokens, page: store.Buffer, index: &var results.Index, file: results.File) -> usize {
+    let out = Paper { index, file, tokens: t, bytes: page.haven, used: page.at, line: Line { number: 1, offset: 0 } }
     let at: usize = 0
     let depth: usize = 0
     loop {
@@ -106,23 +110,34 @@ Paper : Self {
         self.lead(start, nested)
         self.finish(stream.Span { start, end })
     }
-    fn method(self: &var Self, mark: usize, owner: stream.Span) {
+    fn qualify(self: &var Self, owner: stream.Span) {
+        early owner.end == 0
+        self.copy(owner)
+        early self.used >= self.bytes.len()
+        self.used = ".".write(self.bytes, self.used)
+    }
+    fn signature(self: &var Self, mark: usize, owner: stream.Span) {
         const t = self.tokens
-        const name = operators.declared(t, mark + 1)
+        const name = operators.pick(stream.same(t, mark + 1, "def"), mark + 2, operators.declared(t, mark + 1))
         early name == 0
         let state = cursor(mark)
         let spec = shape.Spec { data: t.data, words: t.words, state: &var state }
-        spec.recline()
+        const mode = spec.recline()
         early state.code != 0
         const start = stream.origin(t, mark)
         const split = stream.origin(t, name)
         const end = stream.eject(t, state.index - 1)
         self.lead(start, false)
         self.copy(stream.Span { start, end: split })
-        self.copy(owner)
+        self.qualify(owner)
+        early mode != shape.inferred => self.finish(stream.Span { start: split, end })
+        self.copy(stream.Span { start: split, end })
         early self.used >= self.bytes.len()
-        self.used = ".".write(self.bytes, self.used)
-        self.finish(stream.Span { start: split, end })
+        const progress = self.index.render(self.file, split, store.Buffer { haven: self.bytes, at: self.used })
+        self.file.row = progress.row
+        const at = progress.used
+        early at == 0 || at >= self.bytes.len() => self.overflow()
+        self.used = "\n".write(self.bytes, at)
     }
     fn methods(self: &var Self, at: usize, owner: stream.Span) -> usize {
         let next = at
@@ -133,7 +148,7 @@ Paper : Self {
             next += 1
             depth = balance(self.tokens, mark, depth)
             early depth != 1 || !stream.same(self.tokens, mark, "pub") => continue
-            self.method(mark, owner)
+            self.signature(mark, owner)
         }
     }
     fn conform(self: &var Self, mark: usize) -> usize {
@@ -195,6 +210,7 @@ Paper : Self {
         }
     }
     fn contract(self: &var Self, mark: usize) {
+        early stream.same(self.tokens, mark + 1, "def") => self.signature(mark, stream.Span { start: 0, end: 0 })
         const probe = ascii.step(stream.same(self.tokens, mark + 1, "dylib"), mark + 1)
         const kind = part.classify(self.tokens, probe, plan.Scope { depth: 0, public: true })
         switch kind {
