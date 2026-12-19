@@ -1,6 +1,9 @@
 import command.{buffer, spec}
 import contract
 import lesson.guide
+import lower.input
+import model.frame.lens
+import results
 import site.file.{paths, store}
 import site.host
 import site.text.{operators, stream}
@@ -27,6 +30,7 @@ view Section {
 Section : Copy {}
 
 view Sheet {
+    index: &var results.Index
     catalog: Catalog
     words: &var [u64]
 }
@@ -77,7 +81,7 @@ fn module(sheet: Sheet, owner: usize, page: store.Buffer) -> Result<usize, i64> 
     const at = "\n".write(page.haven, end)
     const section = Section { catalog, owner, source }
     const used = section.edges(store.Buffer { haven: page.haven, at })?
-    section.declarations(store.Buffer { haven: page.haven, at: used }, sheet.words)
+    section.declarations(store.Buffer { haven: page.haven, at: used }, sheet.words, sheet.index)
 }
 
 fn batch(sheet: Sheet, order: &[usize], page: store.Buffer) -> Result<usize, i64> {
@@ -85,7 +89,7 @@ fn batch(sheet: Sheet, order: &[usize], page: store.Buffer) -> Result<usize, i64
     let index: usize = 0
     loop {
         early index == order.len() => break Result.ok(used)
-        switch module(Sheet { catalog: sheet.catalog, words: sheet.words }, order[index], store.Buffer { haven: page.haven, at: used }) {
+        switch module(Sheet { index: sheet.index, catalog: sheet.catalog, words: sheet.words }, order[index], store.Buffer { haven: page.haven, at: used }) {
             Result.ok(at) => {
                 used = at
             }
@@ -110,22 +114,45 @@ fn write(bytes: &[u8]) -> i64 {
 
 pub fn show(catalog: &spec.Source, roots: &[usize], base: &[u8], rooted: bool) -> i64 {
     const graph = catalog.graph()
-    const catalog = Catalog { graph, roots, base, rooted }
     const count = roots.len()
     let order: [usize; 1024] = [0; 1024]
-    catalog.sort(&var order[..count])
     const size = graph.data.len() * 4 + 4096
     let output = List.filled(size, spec.blank)
     const room = extent(span(graph.files))
     let words = List.filled(room, verdict.blank)
     early output.len() != size || room == 0 || words.len() != room => 8
-    switch batch(Sheet { catalog, words: &var words[..room] }, &order[..count], store.Buffer { haven: &var output[..size], at: 0 }) {
+    const catalog = Catalog { graph, roots, base, rooted }
+    catalog.sort(&var order[..count])
+    switch catalog.render(&order[..count], &var words[..room], &var output[..size]) {
         Result.ok(used) => write(&output[..used])
         Result.err(code) => code
     }
 }
 
 Catalog : Self {
+    fn resolve(self: &Self, slab: lens.Slab) -> bool {
+        const catalog = *self
+        const graph = catalog.graph
+        const roots = catalog.roots
+        early roots.len() == 1 => input.library(graph.data, graph.files, slab)
+        let packed: [usize; 1025] = [0; 1025]
+        const count = buffer.prepay(&roots[..0], roots, roots.len(), &var packed)
+        count > 0 && input.workspace(graph, &packed[..count], slab)
+    }
+    fn render(self: &Self, order: &[usize], words: &var [u64], output: &var [u8]) -> Result<usize, i64> {
+        const catalog = *self
+        let index = results.Index { cells: List.filled(0, spec.zero), left: lens.fresh(), needed: false }
+        const used = batch(Sheet { index: &var index, catalog, words }, order, store.Buffer { haven: output, at: 0 })?
+        early !index.needed => Result.ok(used)
+        const total = catalog.graph.data.len() * 24 + 131072
+        let cells = List.filled(total, spec.zero)
+        early cells.len() != total => Result.err(8)
+        let left = lens.fresh()
+        let edge = lens.edge()
+        early !catalog.resolve(lens.Slab { cells: &var cells[..total], left: &var left, edge: &var edge }) => Result.ok(used)
+        let found = results.Index { cells, left, needed: false }
+        batch(Sheet { index: &var found, catalog, words }, order, store.Buffer { haven: output, at: 0 })
+    }
     fn name(self: &Self, index: usize) -> spec.Span {
         const catalog = *self
         const file = catalog.graph.files[index]
@@ -214,7 +241,7 @@ Section : Self {
         guide.hint(18)
         7
     }
-    fn declarations(self: &Self, page: store.Buffer, words: &var [u64]) -> Result<usize, i64> {
+    fn declarations(self: &Self, page: store.Buffer, words: &var [u64], index: &var results.Index) -> Result<usize, i64> {
         const section = *self
         early section.catalog.base == "." => Result.ok(page.at)
         const source = section.source
@@ -227,6 +254,7 @@ Section : Self {
         const t = stream.Tokens { data: source, words: &words[..census.count * 3] }
         const parsed = sound(path, t, census.count)
         early parsed != 0 => Result.err(parsed)
-        Result.ok(contract.list(t, page.haven, page.at))
+        const file = results.File { graph: section.catalog.graph, owner: section.owner, row: 0 }
+        Result.ok(contract.list(t, page, index, file))
     }
 }
