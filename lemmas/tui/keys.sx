@@ -1,0 +1,194 @@
+import tui.cell
+
+pub enum Key {
+    wait
+    text
+    erase
+    left
+    right
+    up
+    down
+    previous
+    next
+    submit
+    interrupt
+    begin
+    end
+    unknown
+    invalid
+    truncated
+}
+
+pub struct Event {
+    pub key: Key
+    pub used: usize
+}
+
+enum Mode {
+    plain
+    scalar
+    escape
+    control
+    alternate
+    string
+    tail
+    prefix
+}
+
+pub struct Decoder {
+    bytes: List<u8>
+    used: usize
+    size: usize
+    mode: Mode
+    paste: bool
+    skip: bool
+}
+
+pub fn create() -> Decoder {
+    const zero: u8 = 0
+    Decoder { bytes: List.filled(4, zero), used: 0, size: 0, mode: Mode.plain, paste: false, skip: false }
+}
+
+fn length(first: u8) -> usize {
+    early first < 0x80 => 1
+    early first < 0xe0 => 2
+    early first < 0xf0 => 3
+    4
+}
+
+fn allowed(first: u8, second: u8) -> bool {
+    early first == 0xe0 => second >= 0xa0
+    early first == 0xed => second < 0xa0
+    early first == 0xf0 => second >= 0x90
+    early first == 0xf4 => second < 0x90
+    true
+}
+
+Decoder : Self {
+    pub fn text(self: &Self) -> &[u8] {
+        &self.bytes[..self.size]
+    }
+    fn reset(self: &var Self, mode: Mode, key: Key) -> Key {
+        self.used = 0
+        self.mode = mode
+        key
+    }
+    pub fn finish(self: &var Self) -> Key {
+        const pending = self.mode != Mode.plain || self.paste
+        self.paste = false
+        self.skip = false
+        self.size = 0
+        early pending => self.reset(Mode.plain, Key.truncated)
+        Key.wait
+    }
+    fn extend(self: &var Self, byte: u8) -> Key {
+        const invalid = byte >= 128 && (byte < 0xc2 || byte > 0xf4)
+        early self.used == 0 && invalid => Key.invalid
+        early self.used == 1 && !allowed(self.bytes[0], byte) => self.reset(Mode.plain, Key.invalid)
+        self.bytes[self.used] = byte
+        self.used += 1
+        self.mode = Mode.scalar
+        early self.used < length(self.bytes[0]) => Key.wait
+        self.size = cell.read(&self.bytes[..self.used]).size
+        early self.size == 0 => self.reset(Mode.plain, Key.invalid)
+        self.reset(Mode.plain, Key.text)
+    }
+    fn plain(self: &var Self, byte: u8) -> Key {
+        early byte == 27 => self.reset(Mode.escape, Key.wait)
+        self.skip = byte == 13
+        const line = byte == 10 || byte == 13
+        early line && self.mode == Mode.scalar => self.reset(Mode.plain, Key.invalid)
+        self.mode = Mode.plain
+        self.used = 0
+        early self.paste && (line || byte == 9) => self.extend(32)
+        early byte >= 32 && byte != 127 => self.extend(byte)
+        early self.paste => Key.unknown
+        early line => Key.submit
+        early byte == 3 => Key.interrupt
+        early byte == 8 || byte == 127 => Key.erase
+        Key.unknown
+    }
+    fn escape(self: &var Self, byte: u8) -> Key {
+        early byte == 91 => self.reset(Mode.control, Key.wait)
+        early byte == 79 => self.reset(Mode.alternate, Key.wait)
+        early self.paste => self.reset(Mode.plain, Key.unknown)
+        early byte == 93 || byte == 80 => self.reset(Mode.string, Key.wait)
+        early byte == 88 || byte == 94 || byte == 95 => self.reset(Mode.string, Key.wait)
+        early byte < 48 => self.reset(Mode.prefix, Key.wait)
+        self.reset(Mode.plain, Key.unknown)
+    }
+    fn command(self: &var Self, byte: u8) -> Key {
+        const alternate = self.mode == Mode.alternate
+        const count = self.used
+        self.used = 0
+        self.mode = Mode.plain
+        early count == 0 && !self.paste => arrow(byte)
+        early alternate || byte != 126 => Key.unknown
+        early self.paste && &self.bytes[..count] == "201" => self.close()
+        early self.paste => Key.unknown
+        early &self.bytes[..count] == "200" => self.open()
+        early &self.bytes[..count] == "5" => Key.previous
+        early &self.bytes[..count] == "6" => Key.next
+        Key.unknown
+    }
+    fn open(self: &var Self) -> Key {
+        self.paste = true
+        self.reset(Mode.plain, Key.begin)
+    }
+    fn close(self: &var Self) -> Key {
+        self.paste = false
+        Key.end
+    }
+    fn control(self: &var Self, byte: u8) -> Key {
+        early byte >= 64 => self.command(byte)
+        early self.used == self.bytes.len() => Key.wait
+        self.bytes[self.used] = byte
+        self.used += 1
+        Key.wait
+    }
+    fn string(self: &var Self, byte: u8) -> Key {
+        early byte == 3 => self.reset(Mode.plain, Key.interrupt)
+        early byte == 24 || byte == 26 => self.reset(Mode.plain, Key.unknown)
+        const stop = self.mode == Mode.tail && self.used == 0 && byte == 92
+        early byte == 7 || stop => self.reset(Mode.plain, Key.unknown)
+        early byte == 27 => self.reset(Mode.tail, Key.wait)
+        const marker: [u8; 5] = [91, 50, 48, 48, 126]
+        early self.mode != Mode.tail || byte != marker[self.used] => self.reset(Mode.string, Key.wait)
+        self.used += 1
+        early self.used == marker.len() => self.open()
+        Key.wait
+    }
+    fn sequence(self: &var Self, byte: u8) -> Key {
+        early self.mode == Mode.escape => self.escape(byte)
+        early self.mode == Mode.control || self.mode == Mode.alternate => self.control(byte)
+        early byte < 48 => Key.wait
+        self.reset(Mode.plain, Key.unknown)
+    }
+    pub fn read(self: &var Self, data: &[u8]) -> Event {
+        self.size = 0
+        for index in 0..data.len() {
+            const key = self.push(data[index])
+            early key != Key.wait => Event { key, used: index + 1 }
+        }
+        Event { key: Key.wait, used: data.len() }
+    }
+    fn push(self: &var Self, byte: u8) -> Key {
+        self.size = 0
+        const skip = self.skip && byte == 10
+        self.skip = false
+        early skip => Key.wait
+        early self.mode == Mode.string || self.mode == Mode.tail => self.string(byte)
+        early self.mode == Mode.scalar && byte >= 128 && byte < 192 => self.extend(byte)
+        const sequence = self.mode != Mode.plain && self.mode != Mode.scalar
+        early sequence && byte >= 32 && byte < 127 => self.sequence(byte)
+        self.plain(byte)
+    }
+}
+
+fn arrow(byte: u8) -> Key {
+    early byte == 65 => Key.up
+    early byte == 66 => Key.down
+    early byte == 67 => Key.right
+    early byte == 68 => Key.left
+    Key.unknown
+}
