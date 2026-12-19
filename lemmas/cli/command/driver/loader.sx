@@ -174,37 +174,42 @@ Intake : Self {
         self.cursor.owner = saved
         second
     }
-    fn search(self: &var Self, entry: usize) -> i64 {
+    fn search(self: &var Self, entry: usize, cuts: &[usize]) -> alias.Match {
         const local = stage.locate(self.data, &self.table, &var self.cursor, stage.Route.local)
-        early local != 0 => local
+        early local != 0 => alias.Match { size: local, cut: cuts[self.cursor.owner] }
         const second = self.neighbor(entry)
-        early second != 0 => second
+        early second != 0 => alias.Match { size: second, cut: cuts[entry] }
         const pass = stage.locate(self.data, &self.table, &var self.cursor, stage.Route.pass)
-        early pass != 0 => pass
-        early self.cursor.span.mark >= 1024 => -8
+        early pass != 0 => alias.Match { size: pass, cut: cuts[self.cursor.owner] }
+        early self.cursor.span.mark >= 1024 => alias.Match { size: -8, cut: 0 }
         const root = stage.locate(self.data, &self.table, &var self.cursor, stage.Route.root)
-        early root != 0 => root
+        early root != 0 => alias.Match { size: root, cut: 0 }
         const lemma = stage.locate(self.data, &self.table, &var self.cursor, stage.Route.lemma)
-        early lemma != 0 => lemma
+        early lemma != 0 => alias.Match { size: lemma, cut: 0 }
         alias.fetch(self.data, self.table[self.cursor.owner], self.cursor, self.plan)
     }
-    fn remand(self: &var Self, entry: usize) -> Result<i64, i64> {
-        const size = dwell(self.search(entry))?
+    fn remand(self: &var Self, entry: usize, cuts: &var [usize]) -> Result<i64, i64> {
+        const found = self.search(entry, &cuts)
+        const size = dwell(found.size)?
         let fancy: [u8; 1024] = [spec.blank; 1024]
         let at = operators.cap(self.data.len(), spec.Capacity.limit.raw())
         spec.transfer(&self.data[at..at + size], &var fancy)
-        Result.ok(self.link(&fancy[..size]))
+        const before = self.cursor.count
+        const code = self.link(&fancy[..size])
+        early self.cursor.count == before => Result.ok(code)
+        cuts[before] = found.cut
+        Result.ok(code)
     }
-    fn follow(self: &var Self, scratch: &[u8], entry: usize) -> i64 {
+    fn follow(self: &var Self, scratch: &[u8], entry: usize, cuts: &var [usize]) -> i64 {
         let at = operators.cap(self.data.len(), spec.Capacity.limit.raw())
         early self.cursor.span.mark == 0 || self.cursor.span.mark > spec.Capacity.limit.raw() || at + self.cursor.span.mark > self.data.len() => 8
         spec.transfer(&scratch[..self.cursor.span.mark], &var self.data[at..])
-        switch self.remand(entry) {
+        switch self.remand(entry, cuts) {
             Result.ok(code) => code
             Result.err(code) => code
         }
     }
-    fn chase(self: &var Self, edge: directives.Edge, entry: usize) -> i64 {
+    fn chase(self: &var Self, edge: directives.Edge, entry: usize, cuts: &var [usize]) -> i64 {
         let ravel: [u8; 1024] = [spec.blank; 1024]
         let scratch: [u8; 1024] = [spec.blank; 1024]
         let have = buffer.Window { text: &self.data, index: 0 }.snippet(self.table[self.cursor.owner], edge, &var ravel)
@@ -212,29 +217,29 @@ Intake : Self {
         let path = report.convert(&ravel[..have], &var scratch)
         self.cursor.span.mark = path
         early have == 0 || path == 0 => 7
-        self.follow(&scratch[..path], entry)
+        self.follow(&scratch[..path], entry, cuts)
     }
-    fn crisp(self: &var Self, edge: directives.Edge, roots: &var Roots) -> i64 {
+    fn crisp(self: &var Self, edge: directives.Edge, roots: &var Roots, cuts: &var [usize]) -> i64 {
         let entry = self.cursor.owner
-        early self.audit.mode != spec.Mode.workspace => self.chase(edge, 0)
+        early self.audit.mode != spec.Mode.workspace => self.chase(edge, 0, cuts)
         entry = roots.files[entry]
         let before = self.cursor.count
-        let code = self.chase(edge, entry)
+        let code = self.chase(edge, entry, cuts)
         early code != 0 => code
         self.nanos(edge, roots, spec.Span { start: before, end: entry })
         code
     }
-    fn apply(self: &var Self, edge: directives.Edge, roots: &var Roots) -> spec.Move {
+    fn apply(self: &var Self, edge: directives.Edge, roots: &var Roots, cuts: &var [usize]) -> spec.Move {
         let next = edge.next
         switch directive(edge.kind) {
             Directive.done => buffer.moved(0, next, true)
             Directive.shared => {
                 early self.audit.mode == spec.Mode.seal || self.audit.mode == spec.Mode.trial => buffer.moved(0, next, false)
-                buffer.moved(self.crisp(edge, roots), next, false)
+                buffer.moved(self.crisp(edge, roots, cuts), next, false)
             }
             Directive.local => {
                 early self.intermix(edge, roots) => buffer.moved(0, next, false)
-                buffer.moved(self.crisp(edge, roots), next, false)
+                buffer.moved(self.crisp(edge, roots, cuts), next, false)
             }
             Directive.invalid => buffer.moved(7, next, true)
         }
@@ -244,6 +249,12 @@ Intake : Self {
         7
     }
     pub fn scan(self: &var Self, roots: &var Roots) -> i64 {
+        let cuts = List.filled(self.table.len(), 0)
+        early cuts.len() != self.table.len() => 8
+        self.collect(roots, &var cuts)
+    }
+    pub fn collect(self: &var Self, roots: &var Roots, cuts: &var [usize]) -> i64 {
+        early cuts.len() < self.table.len() => 8
         let seen: [usize; 256] = [0; 256]
         let shard: usize = 0
         let step = buffer.moved(0, 0, false)
@@ -257,11 +268,12 @@ Intake : Self {
             shard = count(edge, skip, shard)
             early debit.kind != 0 => break view.blame(debit)
             early edge.kind != 0 && edge.next <= step.offset => break self.stalled(edge)
-            step = self.apply(edge, roots)
+            step = self.apply(edge, roots, cuts)
             self.report(edge, step.code)
         }
     }
-    pub fn inspect(self: &var Self, roots: &var Roots, checked: usize, reuse: bool) -> i64 {
+    pub fn inspect(self: &var Self, roots: &var Roots, cuts: &var [usize], reuse: bool) -> i64 {
+        const checked = operators.pick(self.audit.receipt, 2048, 0)
         let cap: usize = 65536
         let scratch = List.filled(cap, zero)
         let work = timing.seed(timing.start(self.audit.timed))
@@ -276,7 +288,7 @@ Intake : Self {
             code = work.take(timing.Lane.review, book.inspect(self.context(self.audit.mode), checked, &var scratch[..cap]))
             early code != 0 => break
             work.hold()
-            code = work.take(timing.Lane.scan, self.scan(roots))
+            code = work.take(timing.Lane.scan, self.collect(roots, cuts))
             self.cursor.owner = self.cursor.owner + 1
         }
         early code != 0 => work.settle(code)
@@ -287,10 +299,10 @@ Intake : Self {
         code = work.take(timing.Lane.externs, guide.settle(audit.externs(&self.data, &self.table[..self.cursor.count], self.cursor.rooted)))
         work.settle(code)
     }
-    pub fn review(self: &var Self) -> spec.Loaded {
+    pub fn review(self: &var Self, cuts: &var [usize]) -> spec.Loaded {
         let files: [usize; 2] = [0; 2]
         let roots = Roots { files: &var files, initial: 0, shadow: false, clash: false, nested: false }
-        const code = self.inspect(&var roots, operators.pick(self.audit.receipt, 2048, 0), false)
+        const code = self.inspect(&var roots, cuts, false)
         spec.Loaded { code, count: self.cursor.count, used: self.cursor.used }
     }
 }
